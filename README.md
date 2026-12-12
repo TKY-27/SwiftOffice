@@ -10,7 +10,7 @@ Add SwiftPPTX to your package dependencies and link it to your target.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", branch: "main")
+    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", .upToNextMinor(from: "0.1.0"))
 ],
 targets: [
     .target(name: "YourTarget", dependencies: ["SwiftPPTX"])
@@ -106,7 +106,7 @@ Run `swift build` and `swift test` from the repository root. To generate the [sa
 SWIFTPPTX_SHOWCASE_OUT="$PWD/showcase.pptx" swift test --filter VisualShowcaseTests
 ```
 
-The [technical specification](docs/SPECIFICATION.md) covers layout, package structure, and serialization. Pull requests are welcome. Please include a regression test for bug fixes and remove personal data from sample files.
+The [technical specification](docs/SPECIFICATION.md) covers layout, package structure, and serialization. See [Contributing](.github/CONTRIBUTING.md) for bug reports and pull requests.
 
 ## License
 

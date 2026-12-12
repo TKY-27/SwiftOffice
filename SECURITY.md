@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Please use **Report a vulnerability** on the [Security tab](https://github.com/TKY-27/SwiftPPTX/security) when available. If the button is missing, open an issue asking for a private contact channel without disclosing details. Share the affected revision, Swift version, platform, and a minimal reproduction privately. Remove confidential content from any example files.
+Please [report vulnerabilities privately](https://github.com/TKY-27/SwiftPPTX/security/advisories/new) through GitHub. Share the affected revision, Swift version, platform, and a minimal reproduction privately. Remove confidential content from any example files.
 
 ## Handling untrusted files
 

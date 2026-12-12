@@ -10,7 +10,7 @@ SwiftでPowerPointファイル（`.pptx`）を作成・読み込み・編集で�
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", branch: "main")
+    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", .upToNextMinor(from: "0.1.0"))
 ],
 targets: [
     .target(name: "YourTarget", dependencies: ["SwiftPPTX"])
@@ -106,7 +106,7 @@ try deck.write(
 SWIFTPPTX_SHOWCASE_OUT="$PWD/showcase.pptx" swift test --filter VisualShowcaseTests
 ```
 
-レイアウトやファイル構造、書き出しの仕組みは[技術仕様](docs/SPECIFICATION.md)にまとめています。プルリクエストを歓迎します。不具合の修正には回帰テストを添え、サンプルファイルからは個人情報を取り除いてください。
+レイアウトやファイル構造、書き出しの仕組みは[技術仕様](docs/SPECIFICATION.md)にまとめています。不具合の報告やプルリクエストについては[貢献ガイド](.github/CONTRIBUTING.md)をご覧ください。
 
 ## ライセンス
 
