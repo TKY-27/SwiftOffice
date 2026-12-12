@@ -1,3 +1,7 @@
+import struct SwiftOfficeCore.XMLDocument
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -18,7 +22,7 @@ public struct WriteOptions: Sendable, Hashable {
         validateBeforeWrite: Bool = false,
         normalizeImages: Bool = true,
         deterministicTimestamps: Bool = true,
-        generatorName: String = "SwiftPPTX",
+        generatorName: String = "SwiftOffice",
         limits: SecurityLimits = .standard
     ) {
         self.validateBeforeWrite = validateBeforeWrite
@@ -30,7 +34,7 @@ public struct WriteOptions: Sendable, Hashable {
 }
 
 extension Presentation {
-    public func data(options: WriteOptions = WriteOptions()) throws(PPTXError) -> Data {
+    public func data(options: WriteOptions = WriteOptions()) throws(OfficeError) -> Data {
         if options.validateBeforeWrite {
             let report = validate(limits: options.limits)
             if report.hasErrors {
@@ -41,7 +45,7 @@ extension Presentation {
         return try serializer.serialize()
     }
 
-    public func write(to url: URL, options: WriteOptions = WriteOptions()) throws(PPTXError) {
+    public func write(to url: URL, options: WriteOptions = WriteOptions()) throws(OfficeError) {
         guard url.isFileURL else {
             throw .ioError("Destination URL must be a file URL: \(url.absoluteString)")
         }
@@ -62,7 +66,7 @@ extension Presentation {
 // MARK: - Atomic POSIX File Writer
 
 private enum AtomicFileWriter {
-    static func write(_ data: Data, to destinationURL: URL, in parentDirectory: URL) throws(PPTXError) {
+    static func write(_ data: Data, to destinationURL: URL, in parentDirectory: URL) throws(OfficeError) {
         let tempFileName = ".\(destinationURL.lastPathComponent).\(UUID().uuidString.lowercased()).tmp"
         let tempURL = parentDirectory.appendingPathComponent(tempFileName)
         let tempPath = tempURL.path
@@ -85,8 +89,8 @@ private enum AtomicFileWriter {
             _ = tempPath.withCString { unlink($0) }
         }
 
-        do throws(PPTXError) {
-            try data.withTypedUnsafeBytes { rawBuffer throws(PPTXError) in
+        do throws(OfficeError) {
+            try data.withTypedUnsafeBytes { rawBuffer throws(OfficeError) in
                 guard let baseAddress = rawBuffer.baseAddress else { return }
                 var totalWritten = 0
                 let totalCount = rawBuffer.count
@@ -185,7 +189,7 @@ private struct PackageSerializer {
         self.slideIndexByID = map
     }
 
-    mutating func serialize() throws(PPTXError) -> Data {
+    mutating func serialize() throws(OfficeError) -> Data {
         try enforceSecurityLimits()
 
         let hasAnyNotes = presentation.slides.contains { $0.notes != nil }
@@ -346,7 +350,7 @@ private struct PackageSerializer {
 
     // MARK: - Security Limits
 
-    private func enforceSecurityLimits() throws(PPTXError) {
+    private func enforceSecurityLimits() throws(OfficeError) {
         if presentation.slides.count > options.limits.maxSlideCount {
             throw .securityLimitExceeded(
                 "Slide count \(presentation.slides.count) exceeds limit \(options.limits.maxSlideCount)."
@@ -370,7 +374,7 @@ private struct PackageSerializer {
         in elements: [SlideElement],
         depth: Int,
         maxDepth: Int
-    ) throws(PPTXError) -> Int {
+    ) throws(OfficeError) -> Int {
         var total = 0
         for el in elements {
             total += 1
@@ -389,7 +393,7 @@ private struct PackageSerializer {
 
     // MARK: - Standard Master & Preserved Store Hydration
 
-    private mutating func emitStandardThemeMasterAndLayouts(into presentationPart: String) throws(PPTXError) -> String {
+    private mutating func emitStandardThemeMasterAndLayouts(into presentationPart: String) throws(OfficeError) -> String {
         let themePath = "ppt/theme/theme1.xml"
         let masterPath = "ppt/slideMasters/slideMaster1.xml"
 
@@ -455,7 +459,7 @@ private struct PackageSerializer {
     private mutating func hydratePreservedStore(
         _ store: PreservedPackageStore,
         hasAnyNotes: Bool
-    ) throws(PPTXError) -> (slideMasterRelIds: [String], notesMasterRelId: String?, notesMasterPartPath: String?) {
+    ) throws(OfficeError) -> (slideMasterRelIds: [String], notesMasterRelId: String?, notesMasterPartPath: String?) {
         let presentationPart = "ppt/presentation.xml"
 
         // Identify all targets referenced directly by PreservedElement instances so we never drop them
@@ -600,7 +604,7 @@ private struct PackageSerializer {
         return (slideMasterRelIds, notesMasterRelId, notesMasterPartPath)
     }
 
-    private mutating func ensureStandardPresentationSupportParts(presentationPart: String) throws(PPTXError) {
+    private mutating func ensureStandardPresentationSupportParts(presentationPart: String) throws(OfficeError) {
         let existingRels = package.relationships(for: presentationPart)
         let hasType: (String) -> Bool = { targetType in
             existingRels.contains { $0.type == targetType }
@@ -765,7 +769,7 @@ private struct PackageSerializer {
         slidePartPath: String,
         notesPartPath: String?,
         notesMasterPartPath: String
-    ) throws(PPTXError) {
+    ) throws(OfficeError) {
         let layoutTargetPath = try resolveLayoutPartPath(for: slide)
         package.addRelationship(
             from: slidePartPath,
@@ -945,7 +949,7 @@ private struct PackageSerializer {
         slidePartPath: String,
         notesPartPath: String,
         notesMasterPartPath: String
-    ) throws(PPTXError) {
+    ) throws(OfficeError) {
         package.addRelationship(
             from: notesPartPath,
             type: OPCRelationshipTypes.notesMaster,
@@ -1042,7 +1046,7 @@ private struct PackageSerializer {
         try package.setXMLPart(notesPartPath, contentType: OPCContentTypes.notesSlide, document: XMLDocument(root: root))
     }
 
-    private mutating func resolveLayoutPartPath(for slide: Slide) throws(PPTXError) -> String {
+    private mutating func resolveLayoutPartPath(for slide: Slide) throws(OfficeError) -> String {
         if let custom = slide.customLayoutPartPath {
             let norm = OPCPackage.normalizePartPath(custom)
             if package.partData(norm) != nil {
@@ -1098,7 +1102,7 @@ private struct PackageSerializer {
     private mutating func serializeSlideBackground(
         _ background: Slide.Background,
         slidePartPath: String
-    ) throws(PPTXError) -> XMLElement {
+    ) throws(OfficeError) -> XMLElement {
         let fillElement: XMLElement
         switch background {
         case .solid(let color):
@@ -1263,7 +1267,7 @@ private struct PackageSerializer {
         slidePartPath: String,
         sourceSlidePartPath: String?,
         groupDepth: Int = 0
-    ) throws(PPTXError) -> XMLElement {
+    ) throws(OfficeError) -> XMLElement {
         switch element {
         case .textBox(let tb):
             let id = nextShapeId
@@ -1436,7 +1440,7 @@ private struct PackageSerializer {
         _ picture: Picture,
         id: Int,
         slidePartPath: String
-    ) throws(PPTXError) -> XMLElement {
+    ) throws(OfficeError) -> XMLElement {
         let cached = try embedImage(picture.image)
         let metadata = cached.metadata
         let orientedSize = (5...8).contains(metadata.exifOrientation)
@@ -1551,7 +1555,7 @@ private struct PackageSerializer {
         slidePartPath: String,
         sourceSlidePartPath: String?,
         groupDepth: Int
-    ) throws(PPTXError) -> XMLElement {
+    ) throws(OfficeError) -> XMLElement {
         let cNvPr = buildNonVisualDrawingProps(
             id: id,
             name: group.name ?? "Group \(id)",
@@ -1857,7 +1861,7 @@ private struct PackageSerializer {
         _ chartElement: ChartElement,
         id: Int,
         slidePartPath: String
-    ) throws(PPTXError) -> XMLElement {
+    ) throws(OfficeError) -> XMLElement {
         let chartPartPath = allocateAvailablePartPath(
             directory: "ppt/charts",
             prefix: "chart",
@@ -2282,7 +2286,7 @@ private struct PackageSerializer {
 
     // MARK: - Media Deduplication & Common Shape Helpers
 
-    private mutating func embedImage(_ asset: ImageAsset) throws(PPTXError) -> CachedMedia {
+    private mutating func embedImage(_ asset: ImageAsset) throws(OfficeError) -> CachedMedia {
         let inputHash = asset.sha256Hex
         if let existing = mediaByInputHash[inputHash] {
             return existing

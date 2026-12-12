@@ -1,3 +1,5 @@
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 extension Presentation {

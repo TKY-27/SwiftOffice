@@ -1,3 +1,5 @@
+import struct SwiftOfficeCore.XMLDocument
+import struct SwiftOfficeCore.XMLElement
 import Foundation
 import Testing
 @testable import SwiftPPTX
@@ -7,7 +9,7 @@ struct ArchiveAndXMLTests {
 
     private func fixtureURL(_ name: String) throws -> URL {
         guard let url = Bundle.module.url(forResource: name, withExtension: "pptx", subdirectory: "Fixtures") else {
-            throw PPTXError.ioError("Missing test fixture \(name).pptx")
+            throw OfficeError.ioError("Missing test fixture \(name).pptx")
         }
         return url
     }
@@ -46,14 +48,14 @@ struct ArchiveAndXMLTests {
 
         var strictLimits = SecurityLimits.standard
         strictLimits.maxCompressionRatio = 50
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try ZIPArchive(data: archiveBytes, limits: strictLimits)
         }
 
         let traversal = ZIPArchive(entries: [
             ZIPEntry(path: "../evil.xml", data: Data("x".utf8), compress: false)
         ])
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try traversal.serialize()
         }
 
@@ -66,7 +68,7 @@ struct ArchiveAndXMLTests {
         while let range = tamperedBytes.range(of: needle) {
             tamperedBytes.replaceSubrange(range, with: replacement)
         }
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try ZIPArchive(data: tamperedBytes)
         }
     }
@@ -101,12 +103,12 @@ struct ArchiveAndXMLTests {
         <!DOCTYPE lolz [<!ENTITY lol "lol">]>
         <root>&lol;</root>
         """
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try XMLTreeParser.parse(xxe)
         }
 
         let illegal = XMLDocument(root: XMLElement("a:t", text: "bad\u{0007}char"))
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try XMLWriter.serialize(illegal)
         }
     }

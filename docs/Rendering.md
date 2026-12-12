@@ -1,6 +1,6 @@
 # Rendering and exporting slides
 
-Use the existing `SwiftPPTX` product. No Keynote, Office installation, network connection, external process or third-party runtime is required. Pass a local file URL or use `Presentation(data:)` with bytes already in memory. A document picker may require the host app to obtain security-scoped access before reading the file.
+Use `SwiftPPTX` or `SwiftOffice`. See [SwiftOffice](SwiftOffice.md) for Word and Excel. No Keynote, Office installation, network connection, external process or third-party runtime is required. Pass a local file URL or use `Presentation(data:)` with bytes already in memory. A document picker may require the host app to obtain security-scoped access before reading the file.
 
 ## Choosing an API
 
@@ -38,13 +38,13 @@ func preview(_ deck: Presentation, index: Int) async throws -> SlidePreview {
 }
 ```
 
-For a complete command-line conversion example, add [Convert.swift](../Examples/Convert.swift) to a macOS executable target linked against SwiftPPTX and pass an input file and output directory.
+For a complete command-line conversion example, add [Convert.swift](../Examples/Convert.swift) to a macOS executable target linked against SwiftOffice and pass an input file and output directory.
 
 ## Behavior and limits
 
 - The Apple drawing APIs require Core Graphics, Core Text and ImageIO. SVG, HTML, Markdown, text and JSON use Foundation. Existing package deployment targets are unchanged.
 - Bitmap dimensions are rounded to whole pixels. A render must be at least one pixel on both axes, at most 16,384 pixels per edge and at most 32 million pixels total. Thumbnails draw at the requested resolution. For large decks, use per-slide output to bound memory. HTML, JSON and multipage PDF outputs are assembled in memory.
-- `SlideExportError` distinguishes invalid slide indices, empty presentations, formats requiring one slide, invalid slide or image dimensions, invalid JPEG quality, excessive scene complexity, encoding failures and nonlocal output directories. XML, JSON and filesystem errors can also propagate.
+- `OfficeExportError` distinguishes invalid slide indices, empty presentations, formats requiring one slide, invalid slide or image dimensions, invalid JPEG quality, excessive scene complexity, encoding failures and nonlocal output directories. XML, JSON and filesystem errors can also propagate.
 - A rendered slide supports up to 256 columns per table and 32,768 grid positions across tables and charts, counting empty cells and missing series values. Excessive grids and groups deeper than 64 levels throw `sceneTooComplex` before drawing.
 - Markdown and plain text omit notes unless requested. Markdown preserves links and is intended for trusted readers. JSON includes model data such as notes, document properties, links and embedded image bytes. A single-slide JSON export keeps the theme, size and matching section membership. JSON omits the backing package and cannot replace the original PPTX for lossless editing.
 - The static render uses model elements, common placeholder defaults, master and layout artwork, and theme colors. Rendering a slide does not modify its source. Missing fonts fall back to local fonts. Browser font metrics, line wrapping, chart layout, table styles and effects can differ from PowerPoint. Unknown shapes may use rectangles. Preserved XML such as SmartArt, animations, video and active content is not played or interpreted. Unreadable media can be omitted. Links and external images are never fetched by the renderer.

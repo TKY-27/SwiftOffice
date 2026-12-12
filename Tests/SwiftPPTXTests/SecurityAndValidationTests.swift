@@ -90,7 +90,7 @@ struct SecurityAndValidationTests {
         #expect(contents == ["output.pptx"])
 
         let missingDirURL = tempDir.appendingPathComponent("does_not_exist/output.pptx")
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             try deck.write(to: missingDirURL)
         }
     }
@@ -118,7 +118,7 @@ struct SecurityAndValidationTests {
         zipBytes[secondCDRecord + 44] = 0
         zipBytes[secondCDRecord + 45] = 0
 
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try ZIPArchive(data: Data(zipBytes))
         }
 
@@ -220,7 +220,7 @@ struct SecurityAndValidationTests {
         #expect(report.issues.contains { $0.code == "PPTX-CHART-SERIES-LENGTH" && $0.severity == .warning })
 
         let options = WriteOptions(limits: strictLimits)
-        #expect(throws: PPTXError.self) {
+        #expect(throws: OfficeError.self) {
             _ = try deck.data(options: options)
         }
         do {

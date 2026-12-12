@@ -1,3 +1,4 @@
+import struct SwiftOfficeCore.XMLElement
 import Foundation
 import Testing
 @testable import SwiftPPTX
@@ -7,7 +8,7 @@ struct RoundTripAndTemplateTests {
 
     private func fixtureURL(_ name: String) throws -> URL {
         guard let url = Bundle.module.url(forResource: name, withExtension: "pptx", subdirectory: "Fixtures") else {
-            throw PPTXError.ioError("Missing test fixture \(name).pptx")
+            throw OfficeError.ioError("Missing test fixture \(name).pptx")
         }
         return url
     }

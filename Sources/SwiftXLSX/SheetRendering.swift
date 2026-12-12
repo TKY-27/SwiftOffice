@@ -1,0 +1,289 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+extension Workbook: PaginatedDocument {
+    /// Lay out the visible worksheets in workbook order, skipping empty page tiles.
+    /// A sheet can span multiple pages. Formula cells use their cached display values.
+    public func renderedPages() throws -> [OfficePage] {
+        try layout(sheets.lazy.filter { !$0.isHidden })
+    }
+
+    /// Lay out one sheet by zero-based workbook index, including hidden sheets
+    /// when explicitly selected. Charts may still reference other worksheets.
+    public func pages(forSheetAt index: Int) throws -> OfficePages {
+        guard sheets.indices.contains(index) else { throw SpreadsheetError.sheetOutOfRange(index) }
+        return try OfficePages(layout([sheets[index]]))
+    }
+
+    private func layout(_ selected: some Sequence<Worksheet>) throws -> [OfficePage] {
+        var pages: [OfficePage] = []
+        var remaining = SecurityLimits.standard.maxXMLNodeCount
+        let references = WorksheetReferences(sheets: sheets, limits: source?.limits ?? .standard)
+        for sheet in selected {
+            guard sheet.cells.count + sheet.drawings.count <= remaining else { throw SpreadsheetError.outputTooLarge }
+            remaining -= sheet.cells.count + sheet.drawings.count
+            try SheetLayout(sheet: sheet).appendPages(to: &pages, references: references)
+        }
+        return pages
+    }
+}
+
+private struct SheetLayout {
+    let sheet: Worksheet
+
+    private struct Tile: Hashable, Comparable {
+        let row: Int
+        let column: Int
+        static func < (lhs: Tile, rhs: Tile) -> Bool {
+            (lhs.row, lhs.column) < (rhs.row, rhs.column)
+        }
+    }
+
+    /// Only store boundaries used by a cell, an explicit dimension or a merge.
+    /// Coordinates such as XFD1048576 must not allocate a rectangular grid.
+    private struct Axis {
+        let positions: [Int: Double]
+        let spans: [Int: Int]
+
+        init(spans: [Int: Int], ends: Set<Int>, sizes: [Int: Double], hidden: Set<Int>, standard: Double) {
+            self.spans = spans
+            var boundaries = Set(spans.keys)
+            for end in ends { boundaries.insert(end + 1) }
+            boundaries.formUnion(sizes.keys)
+            boundaries.formUnion(hidden)
+            var positions: [Int: Double] = [:]
+            var cursor = 0.0
+            var next = 1
+            for index in boundaries.sorted() where index >= 1 && index <= CellAddress.maxRow + 1 {
+                cursor += Double(index - next) * standard
+                positions[index] = cursor
+                if !hidden.contains(index) { cursor += sizes[index] ?? standard }
+                next = index + 1
+            }
+            self.positions = positions
+        }
+
+        func length(from start: Int, to end: Int) -> Double {
+            (positions[end + 1] ?? 0) - (positions[start] ?? 0)
+        }
+
+        // Break before the longest merged cell beginning at the current index.
+        func bands(limit: Double, drawingSpans: [Int: Double]) -> [Int: (page: Int, offset: Double)] {
+            var page = 0
+            var origin = 0.0
+            var result: [Int: (Int, Double)] = [:]
+            for index in spans.keys.sorted() {
+                guard let start = positions[index], let last = spans[index] else { continue }
+                let needed = max(length(from: index, to: last), drawingSpans[index] ?? 0)
+                if start > origin && start + needed > origin + limit {
+                    origin = start
+                    page += 1
+                }
+                result[index] = (page, start - origin)
+            }
+            return result
+        }
+    }
+
+    func appendPages(to pages: inout [OfficePage], references: WorksheetReferences) throws {
+        let margin = 28.0
+        let heading = 25.0
+        let visible = try visibleCells()
+        var rowEnds: [Int: Int] = [:]
+        var columnEnds: [Int: Int] = [:]
+        let widths = sheet.columnWidths.mapValues { value in
+            // Excel stores the advance in digits, plus five pixels of padding at 96 dpi.
+            value.isFinite ? min(790, max(4, (value * 7 + 5).rounded() * 0.75)) : 48
+        }
+        var heights = sheet.rowHeights.mapValues { value in
+            value.isFinite ? min(410, max(4, value)) : 15
+        }
+        for (address, end) in visible {
+            rowEnds[address.row] = max(rowEnds[address.row] ?? 0, end.row)
+            columnEnds[address.column] = max(columnEnds[address.column] ?? 0, end.column)
+        }
+        var columnBoundaries = Set(visible.map { $0.1.column })
+        var rowBoundaries = Set(visible.map { $0.1.row })
+        for drawing in sheet.drawings {
+            let start = drawing.from
+            rowEnds[start.row] = rowEnds[start.row] ?? start.row
+            columnEnds[start.column] = columnEnds[start.column] ?? start.column
+            rowBoundaries.insert(start.row)
+            columnBoundaries.insert(start.column)
+            if let end = drawing.to {
+                // An end marker is measured from the leading edge of its cell.
+                columnBoundaries.insert(end.column - 1)
+                rowBoundaries.insert(end.row - 1)
+            }
+        }
+        let columns = Axis(spans: columnEnds, ends: columnBoundaries,
+                           sizes: widths, hidden: sheet.hiddenColumns, standard: 48)
+        var right = columnEnds.values.max().flatMap { columns.positions[$0 + 1] } ?? 0
+        var drawingWidths: [Int: Double] = [:]
+        for drawing in sheet.drawings {
+            let start = drawing.from.column
+            let span = drawing.width(columns.positions) + drawing.fromOffset.x.points
+            drawingWidths[start] = max(drawingWidths[start] ?? 0, span)
+            right = max(right, (columns.positions[start] ?? 0) + span)
+        }
+        let wide = right > SlideSize.a4Portrait.width.points - margin * 2
+        let size: SlideSize = wide ? .a4Landscape : .a4Portrait
+        let width = size.width.points - margin * 2
+        let height = size.height.points - margin * 2 - heading
+        let horizontal = columns.bands(limit: width, drawingSpans: drawingWidths)
+        var contents: [CellAddress: TextBody] = [:]
+        for (address, end) in visible {
+            guard let cell = sheet.cells[address] else { continue }
+            let span = min(width, columns.length(from: address.column, to: end.column))
+            let body = cell.renderedBody(width: span)
+            contents[address] = body
+            if sheet.rowHeights[address.row] == nil, address.row == end.row {
+                let base = cell.style.fontSize ?? 11
+                var needed = base * 1.2 + 2
+                if body.wrapsText || body.paragraphs.count > 1 {
+                    let metrics = DefaultTextMeasurer.shared.measure(body, availableWidth: .pt(span), defaultFontSize: 11)
+                    needed = max(needed, metrics.requiredHeight.points + 1)
+                }
+                heights[address.row] = min(height, max(heights[address.row] ?? 15, needed))
+            }
+        }
+        let rows = Axis(spans: rowEnds, ends: rowBoundaries,
+                        sizes: heights, hidden: sheet.hiddenRows, standard: 15)
+        var drawingHeights: [Int: Double] = [:]
+        for drawing in sheet.drawings {
+            let start = drawing.from.row
+            let span = drawing.height(rows.positions) + drawing.fromOffset.y.points
+            drawingHeights[start] = max(drawingHeights[start] ?? 0, span)
+        }
+        let vertical = rows.bands(limit: height, drawingSpans: drawingHeights)
+        let title = TextBody(sheet.name, style: TextStyle(fontSize: 13, isBold: true), insets: .zero)
+        let label = SlideElement.textBox(TextBox(title, frame: .pt(x: margin, y: margin, width: width, height: heading)))
+        var tiles: [Tile: [SlideElement]] = [:]
+        let grid = StrokeStyle(width: .pt(0.5), color: .hex("D4D4D4"))
+        for (address, end) in visible {
+            guard let x = horizontal[address.column], let y = vertical[address.row],
+                  let body = contents[address], let cell = sheet.cells[address] else { continue }
+            let tile = Tile(row: y.page, column: x.page)
+            let frame = SlideFrame.pt(
+                x: margin + x.offset, y: margin + heading + y.offset,
+                width: min(width - x.offset, columns.length(from: address.column, to: end.column)),
+                height: min(height - y.offset, rows.length(from: address.row, to: end.row))
+            )
+            let fill = cell.style.backgroundColor.map { FillStyle.solid(.hex($0)) } ?? .none
+            let box = TextBox(body, frame: frame, fill: fill, stroke: grid, name: address.description)
+            tiles[tile, default: []].append(.textBox(box))
+        }
+        for drawing in sheet.drawings {
+            guard let x = horizontal[drawing.from.column], let y = vertical[drawing.from.row] else { continue }
+            let left = max(0, x.offset + drawing.fromOffset.x.points)
+            let top = max(0, y.offset + drawing.fromOffset.y.points)
+            let w = drawing.width(columns.positions)
+            let h = drawing.height(rows.positions)
+            guard w > 0, h > 0, left < width, top < height else { continue }
+            // Keep oversized embedded objects together and fit them on a single page.
+            let scale = min(1, (width - left) / w, (height - top) / h)
+            let frame = SlideFrame.pt(x: margin + left, y: margin + heading + top, width: w * scale, height: h * scale)
+            let element: SlideElement
+            switch drawing.content {
+            case .picture(let asset):
+                element = .picture(Picture(asset, frame: frame, placement: .stretch, crop: drawing.crop,
+                                           name: drawing.name, altText: drawing.altText))
+            case .chart(let snapshot):
+                let chart = try drawing.chartXML.flatMap { try references.chart($0, on: sheet) } ?? snapshot
+                element = .chart(ChartElement(chart, frame: frame, name: drawing.name, altText: drawing.altText))
+            }
+            tiles[Tile(row: y.page, column: x.page), default: []].append(element)
+        }
+        if tiles.isEmpty { tiles[Tile(row: 0, column: 0)] = [] }
+        guard tiles.count <= SecurityLimits.standard.maxSlideCount - pages.count else {
+            throw SpreadsheetError.outputTooLarge
+        }
+        for key in tiles.keys.sorted() {
+            pages.append(OfficePage(size: size, elements: [label] + (tiles[key] ?? [])))
+        }
+    }
+
+    /// Merged values live at the top-left address. Sweep by row to discard any
+    /// cached or styled cells underneath, without materializing the merged area.
+    private func visibleCells() throws -> [(CellAddress, CellAddress)] {
+        let ranges = sheet.mergedRanges.sorted { $0.start < $1.start }
+        var pending = ranges[...]
+        var coveredUntil: [Int: Int] = [:]
+        var budget = CellAddress.maxRow
+        var cells: [(CellAddress, CellAddress)] = []
+        for address in sheet.cells.keys.sorted() {
+            var end = address
+            while let range = pending.first, range.start <= address {
+                let count = range.end.column - range.start.column + 1
+                guard count <= budget else { throw SpreadsheetError.outputTooLarge }
+                budget -= count
+                if range.start == range.end { pending = pending.dropFirst(); continue }
+                if range.start == address { end = range.end }
+                for column in range.start.column...range.end.column {
+                    coveredUntil[column] = max(coveredUntil[column] ?? 0, range.end.row)
+                }
+                pending = pending.dropFirst()
+            }
+            guard !sheet.hiddenRows.contains(address.row), !sheet.hiddenColumns.contains(address.column),
+                  end != address || address.row > (coveredUntil[address.column] ?? 0) else { continue }
+            cells.append((address, end))
+        }
+        return cells
+    }
+}
+
+private extension Cell {
+    func renderedBody(width: Double) -> TextBody {
+        let alignment: TextAlignment
+        switch style.alignment {
+        case .center: alignment = .center
+        case .left: alignment = .leading
+        case .right: alignment = .trailing
+        case nil:
+            switch value {
+            case .date, .number: alignment = .trailing
+            case .boolean, .error: alignment = .center
+            default: alignment = .leading
+            }
+        }
+        let font = TextStyle(
+            fontSize: min(409, max(1, style.fontSize ?? 11)), isBold: style.isBold, isItalic: style.isItalic,
+            isUnderlined: style.isUnderlined, color: style.fontColor.map(SlideColor.hex) ?? .black,
+            fonts: FontSet(latin: style.fontName)
+        )
+        let text = displayText
+        var body = TextBody(text, style: font, alignment: alignment, verticalAnchor: .bottom,
+                            insets: .symmetric(horizontal: .pt(2), vertical: .pt(1)), autofit: .shrinkText())
+        body.wrapsText = style.wrapsText
+        // A long cached value must not overprint the adjacent cell. Fit moderate
+        // overflow on one line and wrap larger values instead of making them illegible.
+        let available = max(1, width - 4)
+        if !style.wrapsText, Double(text.utf16.count) * (font.fontSize ?? 11) >= available {
+            let measured = DefaultTextMeasurer.shared.measure(body, availableWidth: .pt(width), defaultFontSize: 11)
+            if measured.widestLine.points > available {
+                let scale = Int(100 * available / measured.widestLine.points)
+                if scale >= 70 {
+                    body.autofit = .shrinkText(fontScalePercent: scale)
+                } else {
+                    body.wrapsText = true
+                }
+            }
+        }
+        return body
+    }
+}
+
+private extension WorksheetDrawing {
+    func width(_ positions: [Int: Double]) -> Double {
+        if let size { return size.width.points }
+        guard let to, let first = positions[from.column], let last = positions[to.column] else { return 0 }
+        return last - first + toOffset.x.points - fromOffset.x.points
+    }
+
+    func height(_ positions: [Int: Double]) -> Double {
+        if let size { return size.height.points }
+        guard let to, let first = positions[from.row], let last = positions[to.row] else { return 0 }
+        return last - first + toOffset.y.points - fromOffset.y.points
+    }
+}

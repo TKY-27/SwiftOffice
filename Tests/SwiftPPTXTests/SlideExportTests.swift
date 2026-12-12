@@ -7,7 +7,7 @@ import ImageIO
 #endif
 
 @Suite("Offline slide export")
-struct SlideExportTests {
+struct OfficeExportTests {
     private func imported() throws -> Presentation {
         let deck = Presentation(slides: [
             Slide(title: "東京 & <script>alert(1)</script>", elements: [
@@ -53,9 +53,9 @@ struct SlideExportTests {
         try Data("keep".utf8).write(to: urls[0])
         #expect(throws: CocoaError.self) { try deck.exportSlides(.svg, to: dir) }
         #expect(try Data(contentsOf: urls[0]) == Data("keep".utf8))
-        #expect(throws: SlideExportError.singleSlideRequired) { try deck.export(.svg) }
-        #expect(throws: SlideExportError.slideOutOfRange(-1)) { try deck.export(.html, slideAt: -1) }
-        #expect(throws: SlideExportError.emptyPresentation) { try Presentation().export(.json) }
+        #expect(throws: OfficeExportError.singlePageRequired) { try deck.export(.svg) }
+        #expect(throws: OfficeExportError.pageOutOfRange(-1)) { try deck.export(.html, slideAt: -1) }
+        #expect(throws: OfficeExportError.emptyDocument) { try Presentation().export(.json) }
     }
 
     @Test func tableAndChartContent() throws {
@@ -78,7 +78,7 @@ struct SlideExportTests {
         let table = SlideTable(columnWidths: Array(repeating: .pt(2), count: 200),
                                rows: Array(repeating: TableRow(cells: ["Cell"]), count: 200))
         let deck = Presentation(slides: [Slide(elements: [.table(TableElement(table))])])
-        #expect(throws: SlideExportError.sceneTooComplex) { try deck.export(.svg) }
+        #expect(throws: OfficeExportError.sceneTooComplex) { try deck.export(.svg) }
     }
 
     #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
@@ -123,7 +123,7 @@ struct SlideExportTests {
 
     @Test func imageFormatsAndOrientation() throws {
         let deck = try imported()
-        for (format, type) in [(SlideExportFormat.png(scale: 1), "public.png"),
+        for (format, type) in [(OfficeExportFormat.png(scale: 1), "public.png"),
                                (.jpeg(scale: 1, quality: 0.95), "public.jpeg")] {
             let data = try deck.export(format, slideAt: 0)
             let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
@@ -138,8 +138,8 @@ struct SlideExportTests {
         }
         let thumb = try deck.thumbnail(at: 1)
         #expect(thumb.width == 320 && thumb.height == 180)
-        #expect(throws: SlideExportError.invalidImageSize) { try deck.renderSlide(at: 0, scale: .infinity) }
-        #expect(throws: SlideExportError.invalidQuality) { try deck.export(.jpeg(quality: -1), slideAt: 0) }
+        #expect(throws: OfficeExportError.invalidImageSize) { try deck.renderSlide(at: 0, scale: .infinity) }
+        #expect(throws: OfficeExportError.invalidQuality) { try deck.export(.jpeg(quality: -1), slideAt: 0) }
     }
 
     @Test func pdfPages() throws {

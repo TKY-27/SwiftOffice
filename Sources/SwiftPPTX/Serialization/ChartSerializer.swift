@@ -1,3 +1,8 @@
+import SwiftXLSX
+import struct SwiftOfficeCore.XMLDocument
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 enum ChartSerializer {
@@ -80,141 +85,31 @@ enum ChartSerializer {
         for chart: SlideChart,
         deterministicTimestamps: Bool = true,
         limits: SecurityLimits = .standard
-    ) throws(PPTXError) -> Data {
-        let spreadsheetNS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-
-        let contentTypesDoc = XMLDocument(
-            root: XMLElement(
-                "Types",
-                [("xmlns", OPCNamespaces.contentTypes)],
-                elements: [
-                    XMLElement("Default", [
-                        ("Extension", "rels"),
-                        ("ContentType", OPCContentTypes.relationships)
-                    ]),
-                    XMLElement("Default", [
-                        ("Extension", "xml"),
-                        ("ContentType", "application/xml")
-                    ]),
-                    XMLElement("Override", [
-                        ("PartName", "/xl/workbook.xml"),
-                        ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
-                    ]),
-                    XMLElement("Override", [
-                        ("PartName", "/xl/worksheets/sheet1.xml"),
-                        ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")
-                    ]),
-                    XMLElement("Override", [
-                        ("PartName", "/xl/styles.xml"),
-                        ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")
-                    ])
-                ]
+    ) throws(OfficeError) -> Data {
+        guard chart.series.count < CellAddress.maxColumn,
+              chart.categories.count < CellAddress.maxRow,
+              chart.series.allSatisfy({ $0.values.count < CellAddress.maxRow }) else {
+            throw .securityLimitExceeded("Chart data exceeds the Excel worksheet grid")
+        }
+        var sheet = Worksheet(name: "Sheet1")
+        for (row, category) in chart.categories.enumerated() {
+            sheet[row + 2, 1] = Cell(.text(category))
+        }
+        for (column, series) in chart.series.enumerated() {
+            sheet[1, column + 2] = Cell(.text(series.name))
+            for (row, value) in series.values.enumerated() {
+                sheet[row + 2, column + 2] = Cell(.number(value))
+            }
+        }
+        do {
+            return try Workbook(sheets: [sheet]).data(
+                deterministicTimestamps: deterministicTimestamps, limits: limits
             )
-        )
-
-        let rootRelsDoc = XMLDocument(
-            root: XMLElement(
-                "Relationships",
-                [("xmlns", OPCNamespaces.packageRelationships)],
-                elements: [
-                    XMLElement("Relationship", [
-                        ("Id", "rId1"),
-                        ("Type", OPCRelationshipTypes.officeDocument),
-                        ("Target", "xl/workbook.xml")
-                    ])
-                ]
-            )
-        )
-
-        let workbookDoc = XMLDocument(
-            root: XMLElement(
-                "workbook",
-                [
-                    ("xmlns", spreadsheetNS),
-                    ("xmlns:r", OPCNamespaces.relationships)
-                ],
-                elements: [
-                    XMLElement("sheets", [], elements: [
-                        XMLElement("sheet", [
-                            ("name", "Sheet1"),
-                            ("sheetId", "1"),
-                            ("r:id", "rId1")
-                        ])
-                    ])
-                ]
-            )
-        )
-
-        let workbookRelsDoc = XMLDocument(
-            root: XMLElement(
-                "Relationships",
-                [("xmlns", OPCNamespaces.packageRelationships)],
-                elements: [
-                    XMLElement("Relationship", [
-                        ("Id", "rId1"),
-                        ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"),
-                        ("Target", "worksheets/sheet1.xml")
-                    ]),
-                    XMLElement("Relationship", [
-                        ("Id", "rId2"),
-                        ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"),
-                        ("Target", "styles.xml")
-                    ])
-                ]
-            )
-        )
-
-        let stylesDoc = XMLDocument(
-            root: XMLElement(
-                "styleSheet",
-                [("xmlns", spreadsheetNS)],
-                elements: [
-                    XMLElement("fonts", [("count", "1")], elements: [
-                        XMLElement("font", [], elements: [
-                            XMLElement("sz", [("val", "11")]),
-                            XMLElement("name", [("val", "Calibri")])
-                        ])
-                    ]),
-                    XMLElement("fills", [("count", "2")], elements: [
-                        XMLElement("fill", [], elements: [
-                            XMLElement("patternFill", [("patternType", "none")])
-                        ]),
-                        XMLElement("fill", [], elements: [
-                            XMLElement("patternFill", [("patternType", "gray125")])
-                        ])
-                    ]),
-                    XMLElement("borders", [("count", "1")], elements: [
-                        XMLElement("border", [], elements: [
-                            XMLElement("left"),
-                            XMLElement("right"),
-                            XMLElement("top"),
-                            XMLElement("bottom"),
-                            XMLElement("diagonal")
-                        ])
-                    ]),
-                    XMLElement("cellStyleXfs", [("count", "1")], elements: [
-                        XMLElement("xf", [("numFmtId", "0"), ("fontId", "0"), ("fillId", "0"), ("borderId", "0")])
-                    ]),
-                    XMLElement("cellXfs", [("count", "1")], elements: [
-                        XMLElement("xf", [("numFmtId", "0"), ("fontId", "0"), ("fillId", "0"), ("borderId", "0"), ("xfId", "0")])
-                    ])
-                ]
-            )
-        )
-
-        let sheetDoc = buildWorksheetDocument(for: chart, namespace: spreadsheetNS)
-
-        let entries: [ZIPEntry] = [
-            ZIPEntry(path: "[Content_Types].xml", data: try XMLWriter.serialize(contentTypesDoc)),
-            ZIPEntry(path: "_rels/.rels", data: try XMLWriter.serialize(rootRelsDoc)),
-            ZIPEntry(path: "xl/workbook.xml", data: try XMLWriter.serialize(workbookDoc)),
-            ZIPEntry(path: "xl/_rels/workbook.xml.rels", data: try XMLWriter.serialize(workbookRelsDoc)),
-            ZIPEntry(path: "xl/styles.xml", data: try XMLWriter.serialize(stylesDoc)),
-            ZIPEntry(path: "xl/worksheets/sheet1.xml", data: try XMLWriter.serialize(sheetDoc))
-        ]
-
-        let archive = ZIPArchive(entries: entries)
-        return try archive.serialize(deterministicTimestamps: deterministicTimestamps, limits: limits)
+        } catch let error as OfficeError {
+            throw error
+        } catch {
+            throw .invalidArchive("Cannot encode chart workbook: \(error)")
+        }
     }
 
     // MARK: - Private Chart XML Builders
@@ -546,51 +441,6 @@ enum ChartSerializer {
             XMLElement("c:crosses", [("val", "autoZero")]),
             XMLElement("c:crossBetween", [("val", isArea ? "midCat" : "between")])
         ])
-    }
-
-    private static func buildWorksheetDocument(for chart: SlideChart, namespace: String) -> XMLDocument {
-        func inlineStringCell(ref: String, value: String) -> XMLElement {
-            XMLElement("c", [("r", ref), ("t", "inlineStr")], elements: [
-                XMLElement("is", [], elements: [
-                    DrawingMLXML.textElement("t", text: value)
-                ])
-            ])
-        }
-
-        var headerCells: [XMLElement] = [inlineStringCell(ref: "A1", value: "")]
-        for (sIdx, series) in chart.series.enumerated() {
-            let col = excelColumnName(for: sIdx + 1)
-            headerCells.append(inlineStringCell(ref: "\(col)1", value: series.name))
-        }
-
-        var rows: [XMLElement] = [
-            XMLElement("row", [("r", "1")], elements: headerCells)
-        ]
-
-        let maxDataRows = max(chart.categories.count, chart.series.map(\.values.count).max() ?? 0)
-        for rowOffset in 0..<maxDataRows {
-            let excelRow = rowOffset + 2
-            var rowCells: [XMLElement] = []
-            let catText = rowOffset < chart.categories.count ? chart.categories[rowOffset] : ""
-            rowCells.append(inlineStringCell(ref: "A\(excelRow)", value: catText))
-
-            for (sIdx, series) in chart.series.enumerated() where rowOffset < series.values.count {
-                let col = excelColumnName(for: sIdx + 1)
-                rowCells.append(
-                    XMLElement("c", [("r", "\(col)\(excelRow)")], elements: [
-                        XMLElement("v", text: formatNumericValue(series.values[rowOffset]))
-                    ])
-                )
-            }
-            rows.append(XMLElement("row", [("r", String(excelRow))], elements: rowCells))
-        }
-
-        let root = XMLElement(
-            "worksheet",
-            [("xmlns", namespace)],
-            elements: [XMLElement("sheetData", [], elements: rows)]
-        )
-        return XMLDocument(root: root)
     }
 
     private static func formatNumericValue(_ value: Double) -> String {

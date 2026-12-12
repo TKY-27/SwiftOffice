@@ -1,6 +1,7 @@
 * text=auto eol=lf
 
 *.pptx binary
+*.docx binary
 *.xlsx binary
 *.zip binary
 *.png binary

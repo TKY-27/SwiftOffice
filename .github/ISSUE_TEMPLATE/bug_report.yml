@@ -1,5 +1,5 @@
 name: Bug report / 不具合報告
-description: Report a reproducible problem with SwiftPPTX. 日本語でも報告できます。
+description: Report a reproducible problem with SwiftOffice. 日本語でも報告できます。
 labels: [bug]
 body:
   - type: markdown
@@ -22,7 +22,7 @@ body:
     attributes:
       label: Environment / 環境
       placeholder: |
-        SwiftPPTX version or commit
+        SwiftOffice version or commit
         Swift version and OS
         Viewer and version, if applicable
     validations:

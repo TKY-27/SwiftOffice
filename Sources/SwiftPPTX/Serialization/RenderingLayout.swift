@@ -1,3 +1,6 @@
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 extension Presentation {

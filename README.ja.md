@@ -1,39 +1,93 @@
-# SwiftPPTX
+# SwiftOffice
 
 [English](README.md)
 
-SwiftでPowerPointファイル（`.pptx`）を作成・読み込み・編集できるライブラリです。Appleの各プラットフォームとLinuxで動作し、外部のSwiftパッケージには依存しません。
+SwiftでWord（DOCX）、Excel（XLSX）、PowerPoint（PPTX）を読み込み、作成・編集・変換できます。iOS・iPadOS・macOSでオフライン動作し、Officeアプリや外部サービス、追加のSwiftパッケージは不要です。
 
-## インストール
+## 導入
 
-`Package.swift` の依存関係にSwiftPPTXを追加し、利用するターゲットに指定します。
+Swift 6.0以降、iOS・iPadOS 17以降、macOS 14以降に対応します。Linuxではシステムのzlib開発パッケージが必要です。Xcodeの「パッケージの依存関係を追加」でこのリポジトリのURLを入力し、ブランチ `main` と製品 `SwiftOffice` を選択してください。旧版タグ `0.1.0` はPowerPoint専用です。
+
+SwiftPMでは `repository` にGitHub上のリポジトリ名を指定します。改名前は `SwiftPPTX`、改名後は `SwiftOffice` です。
 
 ```swift
-dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", .upToNextMinor(from: "0.1.0"))
-],
-targets: [
-    .target(name: "YourTarget", dependencies: ["SwiftPPTX"])
-]
+// swift-tools-version: 6.0
+import PackageDescription
+
+let repository = "SwiftOffice"
+let package = Package(
+    name: "YourApp",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    dependencies: [
+        .package(url: "https://github.com/TKY-27/\(repository).git", branch: "main")
+    ],
+    targets: [
+        .target(name: "YourApp", dependencies: [
+            .product(name: "SwiftOffice", package: repository)
+        ])
+    ]
+)
 ```
 
-Swift 6.0以降とシステムのzlibが必要です。対応するOSの最低バージョンはmacOS 14、iOS 17、tvOS 17、watchOS 10、visionOS 1です。DebianやUbuntuでは `zlib1g-dev` をインストールしてください。
+形式別に `SwiftDOCX`、`SwiftXLSX`、`SwiftPPTX` だけを選択することもできます。描画は `SwiftOfficeRender`、ZIP・XML・OPC処理は `SwiftOfficeCore` が担当します。
 
-## オフライン描画と変換
+## ファイルの判定と変換
 
-iOS・iPadOS・macOSではCGImageによる画面表示、サムネイル生成、複数ページのPDFとPNG・JPEGの書き出しに対応します。SVG・単体で開けるHTML・Markdown・プレーンテキスト・JSONはAppleの描画フレームワークがない環境でも利用できます。[APIガイド](docs/Rendering.md)と[変換サンプル](Examples/Convert.swift)を参照してください。
+`OfficeDocument` はファイル内部の情報で形式を判定します。ページ番号は0始まりです。ページ送りや一括変換では `pages()` の結果を再利用できます。
 
 ```swift
 import Foundation
-import SwiftPPTX
+import SwiftOffice
 
-let deck = try Presentation(contentsOf: URL(fileURLWithPath: "report.pptx"))
-let image = try deck.renderSlide(at: 0)
-let thumbnail = try deck.thumbnail(at: 0, maxPixelSize: 240)
-let pdf = try deck.export(.pdf)
-let firstSlide = try deck.export(.png(scale: 2), slideAt: 0)
-try deck.exportSlides(.svg, to: URL(fileURLWithPath: "pages"))
+let document = try OfficeDocument(contentsOf: inputURL)
+let pages = try document.pages()
+let markdown = try document.export(.markdown())
+let html = try document.export(.html)
+let json = try document.export(.json)
+try pages.exportPages(.svg, to: outputDirectory)
+
+#if canImport(CoreGraphics)
+let thumbnail = try pages.page(at: 0).thumbnail(maxPixelSize: 320)
+let pdf = try pages.export(.pdf)
+let firstPage = try pages.page(at: 0).export(.png(scale: 2))
+#endif
 ```
+
+Apple環境ではPDF・PNG・JPEGと画面表示用のCGImageに、Linuxを含む環境ではSVG・HTML・Markdown・テキスト・JSONに変換できます。WordとExcelの `document.export(.html)` は文書構造、`pages.export(.html)` は印刷レイアウトを出力します。
+
+[変換サンプル](Examples/Convert.swift)はリポジトリ直下から実行できます。出力先には新しいフォルダ名を指定してください。
+
+```sh
+swift run --package-path Examples Convert report.docx output
+```
+
+## Word
+
+```swift
+import SwiftOffice
+
+var report = WordDocument(blocks: [
+    .heading("Library visits"),
+    .paragraph("Branch: {{branch}}"),
+    .table(WordTable([["Month", "Visits"], ["May", "1840"]]))
+])
+report.replaceText("{{branch}}", with: "Central")
+try report.write(to: wordURL)
+```
+
+## Excel
+
+```swift
+import SwiftOffice
+
+var sheet = Worksheet(name: "Visits", rows: [["Month", "Visits"], ["May", 1840]])
+try sheet.set(Cell(.number(3680), formula: "B2*2"), at: "C2")
+let book = Workbook(sheets: [sheet])
+try book.write(to: workbookURL)
+let csv = try sheet.csv()
+```
+
+数式は式と保存済みの計算結果を保持します。再計算はExcelなどの表計算アプリが行います。複雑な文書では元のアプリと改ページや書式が異なり、モデル外の要素が編集時に失われる場合があります。詳しくは[共通APIと制約](docs/SwiftOffice.md)、[描画ガイド](docs/Rendering.md)、[セキュリティポリシー](SECURITY.md)を参照してください。
 
 ## スライドの作成
 

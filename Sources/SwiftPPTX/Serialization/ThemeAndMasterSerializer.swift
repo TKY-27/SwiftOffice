@@ -1,3 +1,7 @@
+import struct SwiftOfficeCore.XMLDocument
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 // MARK: - Shared DrawingML Primitives
@@ -1115,7 +1119,7 @@ enum ThemeAndMasterSerializer {
             formatName = "Custom"
         }
 
-        let appName = generatorName.isEmpty ? "SwiftPPTX" : generatorName
+        let appName = generatorName.isEmpty ? "SwiftOffice" : generatorName
         var children: [XMLElement] = [
             XMLElement("TotalTime", text: "0"),
             XMLElement("Words", text: String(wordCount)),

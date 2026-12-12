@@ -1,27 +1,39 @@
 import Foundation
-import SwiftPPTX
+import SwiftOffice
 
-/// macOS command-line example. Pass a local .pptx path and a new output directory.
+/// Pass a local OOXML file and a fresh output directory.
 @main
 struct Convert {
     static func main() throws {
         guard CommandLine.arguments.count == 3 else {
-            print("Usage: Convert input.pptx output-directory")
+            print("Usage: Convert input.{docx,xlsx,pptx} output-directory")
             return
         }
         let input = URL(fileURLWithPath: CommandLine.arguments[1])
         let output = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
-        let deck = try Presentation(contentsOf: input)
+        let document = try OfficeDocument(contentsOf: input)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        for format: SlideExportFormat in [.pdf, .html, .markdown(), .json, .plainText()] {
-            let file = output.appendingPathComponent("presentation." + format.fileExtension)
-            try deck.export(format).write(to: file, options: .withoutOverwriting)
+        func save(_ data: Data, _ name: String) throws {
+            try data.write(to: output.appendingPathComponent(name), options: .withoutOverwriting)
         }
-        for format: SlideExportFormat in [.png(), .jpeg(quality: 0.85), .svg] {
-            try deck.exportSlides(format, to: output.appendingPathComponent(format.fileExtension))
+        for format: OfficeExportFormat in [.html, .markdown(), .json, .plainText()] {
+            try save(document.export(format), "document." + format.fileExtension)
         }
-        try deck.export(.pdf, slideAt: 0).write(
-            to: output.appendingPathComponent("first.pdf"), options: .withoutOverwriting
-        )
+        if case .spreadsheet(let book) = document {
+            for (index, sheet) in book.sheets.enumerated() where !sheet.isHidden {
+                try save(Data(sheet.csv().utf8), "sheet-\(index + 1).csv")
+            }
+        }
+        let pages = try document.pages()
+        try save(pages.export(.html), "layout.html")
+        try pages.exportPages(.svg, to: output.appendingPathComponent("svg"))
+        #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+        try save(pages.export(.pdf), "document.pdf")
+        try save(pages.page(at: 0).export(.pdf), "first.pdf")
+        for format: OfficeExportFormat in [.png(), .jpeg(quality: 0.85)] {
+            try pages.exportPages(format, to: output.appendingPathComponent(format.fileExtension))
+        }
+        #endif
+        print("Converted \(document.format.rawValue.uppercased()) — \(pages.count) \(pages.count == 1 ? "page" : "pages")")
     }
 }

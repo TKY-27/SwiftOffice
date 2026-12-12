@@ -1,0 +1,182 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+import struct SwiftOfficeCore.XMLElement
+
+/// An imported DrawingML object. Its anchor is relative to the top-left corner
+/// of a one-based cell. A two-cell anchor has an end marker instead of a fixed size.
+public struct WorksheetDrawing: Sendable, Codable {
+    public enum Content: Sendable, Codable {
+        case picture(ImageAsset)
+        case chart(SlideChart)
+    }
+
+    public let from: CellAddress
+    public let fromOffset: SlidePoint
+    public let to: CellAddress?
+    public let toOffset: SlidePoint
+    public let size: SlideSize?
+    public let name: String?
+    public let altText: String?
+    public let crop: ImageCrop
+    /// Chart snapshot at load time. Rendering resolves referenced values again after edits.
+    public let content: Content
+    var chartXML: XMLElement?
+
+    enum CodingKeys: CodingKey {
+        case from, fromOffset, to, toOffset, size, name, altText, crop, content
+    }
+}
+
+/// Share a bounded lookup budget across all charts, including repeated references
+/// to the same range. Only literal A1 addresses are resolved, never expressions.
+final class WorksheetReferences {
+    private let sheets: [String: Worksheet]
+    private var remaining: Int
+    private var textBytes: Int
+    private var exceeded = false
+
+    init(sheets: [Worksheet], limits: SecurityLimits) {
+        self.sheets = Dictionary(sheets.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        remaining = limits.maxXMLNodeCount
+        textBytes = limits.maxEntryUncompressedSize
+    }
+
+    func chart(_ xml: XMLElement, on sheet: Worksheet) throws -> SlideChart? {
+        let chart = DrawingMLChartReader.read(xml) { self.values($0, on: sheet) }
+        guard !exceeded else { throw OfficeError.securityLimitExceeded("Chart reference budget exceeded") }
+        return chart
+    }
+
+    private func values(_ expression: String, on sheet: Worksheet) -> [String] {
+        guard !exceeded, expression.utf8.count <= 1024 else { return [] }
+        var range = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if range.hasPrefix("=") { range.removeFirst() }
+        var target = sheet
+        if let separator = range.lastIndex(of: "!") {
+            var name = String(range[..<separator])
+            if name.hasPrefix("'"), name.hasSuffix("'") {
+                name = String(name.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            // A bracketed workbook prefix is external, even if its sheet name matches.
+            guard !name.contains("["), let found = sheets[name.lowercased()] else { return [] }
+            target = found
+            range = String(range[range.index(after: separator)...])
+        }
+        let endpoints = range.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(endpoints.count),
+              let first = try? CellAddress(String(endpoints[0])),
+              let last = try? CellAddress(String(endpoints[endpoints.count - 1])),
+              first.column <= last.column, first.row <= last.row else { return [] }
+        let count = (last.row - first.row + 1) * (last.column - first.column + 1)
+        guard count <= remaining else { exceeded = true; return [] }
+        remaining -= count
+        var result = [String]()
+        result.reserveCapacity(count)
+        for row in first.row...last.row {
+            for col in first.column...last.column {
+                let cell = target[row, col] ?? Cell()
+                let value: String
+                switch cell.value {
+                case .number(let number): value = SpreadsheetFormat.general(number)
+                case .blank: value = ""
+                default: value = cell.displayText
+                }
+                guard value.utf8.count <= textBytes else { exceeded = true; return [] }
+                textBytes -= value.utf8.count
+                result.append(value)
+            }
+        }
+        return result
+    }
+}
+
+extension Worksheet {
+    mutating func readDrawings(id: String, package: OPCPackage, references: WorksheetReferences,
+                               limits: SecurityLimits, remaining: inout Int) throws {
+        guard let sourcePath, let drawing = package.relationships(for: sourcePath).first(where: {
+            $0.id == id && $0.type.hasSuffix("/drawing")
+        }) else { throw SpreadsheetError.invalidWorkbook("Missing worksheet drawing") }
+        let path = try SpreadsheetXML.path(drawing, from: sourcePath)
+        let root = try SpreadsheetXML.part(package, path, limits)
+        let links = Dictionary(package.relationships(for: path).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        func resource(_ id: String, kind: String) throws -> (String, Data) {
+            guard let rel = links[id], rel.type.hasSuffix("/" + kind) else {
+                throw SpreadsheetError.invalidWorkbook("Invalid drawing relationship \(id)")
+            }
+            let part = try SpreadsheetXML.path(rel, from: path)
+            guard let bytes = package.partData(part) else { throw OfficeError.missingRequiredPart(part) }
+            guard bytes.count <= remaining else { throw OfficeError.securityLimitExceeded("Repeated drawing resources") }
+            remaining -= bytes.count
+            return (part, bytes)
+        }
+        for anchor in root.elementChildren where ["oneCellAnchor", "twoCellAnchor"].contains(anchor.localName) {
+            guard drawings.count < limits.maxElementsPerSlide else {
+                throw OfficeError.securityLimitExceeded("Too many worksheet drawings")
+            }
+            let start = try Self.marker(anchor.firstChild(localName: "from"))
+            var end: (CellAddress, SlidePoint)?
+            var size: SlideSize?
+            if anchor.localName == "twoCellAnchor" {
+                end = try Self.marker(anchor.firstChild(localName: "to"))
+            } else if let extent = anchor.firstChild(localName: "ext"),
+                      let width = extent[attribute: "cx"].flatMap(Int64.init),
+                      let height = extent[attribute: "cy"].flatMap(Int64.init), width > 0, height > 0 {
+                size = SlideSize(width: .emu(width), height: .emu(height))
+            } else { continue }
+
+            var metadata: XMLElement?
+            var chartXML: XMLElement?
+            var crop = ImageCrop.none
+            let content: WorksheetDrawing.Content
+            if let picture = anchor.firstChild(localName: "pic"),
+               let fill = picture.firstChild(localName: "blipFill"),
+               let blip = fill.firstChild(localName: "blip") {
+                guard let id = blip.attribute(localName: "embed") else {
+                    if blip.attribute(localName: "link") != nil {
+                        throw SpreadsheetError.invalidWorkbook("External picture links are not supported")
+                    }
+                    continue
+                }
+                let (part, data) = try resource(id, kind: "image")
+                let asset = ImageAsset(data: data, suggestedFileName: part.split(separator: "/").last.map(String.init))
+                if let rect = fill.firstChild(localName: "srcRect") {
+                    func percent(_ name: String) -> Double {
+                        (rect[attribute: name].flatMap(Double.init) ?? 0) / 1000
+                    }
+                    crop = ImageCrop(leadingPercent: percent("l"), topPercent: percent("t"),
+                                     trailingPercent: percent("r"), bottomPercent: percent("b"))
+                }
+                metadata = picture.firstChild(localName: "nvPicPr")?.firstChild(localName: "cNvPr")
+                content = .picture(asset)
+            } else if let frame = anchor.firstChild(localName: "graphicFrame"),
+                      let chart = frame.firstChild(localName: "graphic")?.firstChild(localName: "graphicData")?
+                        .firstChild(localName: "chart"), let id = chart.attribute(localName: "id") {
+                let (part, data) = try resource(id, kind: "chart")
+                let xml = try XMLTreeParser.parse(data, partName: part, limits: limits).root
+                guard let model = try references.chart(xml, on: self) else { continue }
+                metadata = frame.firstChild(localName: "nvGraphicFramePr")?.firstChild(localName: "cNvPr")
+                chartXML = xml
+                content = .chart(model)
+            } else { continue }
+            if SpreadsheetXML.flag(metadata?[attribute: "hidden"]) { continue }
+            drawings.append(WorksheetDrawing(
+                from: start.0, fromOffset: start.1, to: end?.0, toOffset: end?.1 ?? .zero, size: size,
+                name: metadata?[attribute: "name"], altText: metadata?[attribute: "descr"],
+                crop: crop, content: content, chartXML: chartXML
+            ))
+        }
+    }
+
+    private static func marker(_ node: XMLElement?) throws -> (CellAddress, SlidePoint) {
+        func value(_ key: String) -> Int? {
+            node?.firstChild(localName: key).flatMap { Int($0.textContent.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        guard let row = value("row"), let column = value("col"),
+              (0..<CellAddress.maxRow).contains(row), (0..<CellAddress.maxColumn).contains(column) else {
+            throw SpreadsheetError.invalidWorkbook("Invalid worksheet drawing anchor")
+        }
+        let point = SlidePoint(x: .emu(Int64(value("colOff") ?? 0)), y: .emu(Int64(value("rowOff") ?? 0)))
+        return (try CellAddress(row: row + 1, column: column + 1), point)
+    }
+}

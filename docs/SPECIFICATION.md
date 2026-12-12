@@ -6,12 +6,12 @@ SwiftPPTX reads and writes Office Open XML Transitional presentations (`.pptx`).
 
 | Source | Responsibility |
 |---|---|
-| [Core](../Sources/SwiftPPTX/Core) and [Model](../Sources/SwiftPPTX/Model) | Presentation, slide and element values, units, themes, styles, and media |
-| [Layout](../Sources/SwiftPPTX/Layout) | Result builders, container layout, and text measurement |
+| [Core](../Sources/SwiftOfficeRender/Core) and [Model](../Sources/SwiftPPTX/Model) | Presentation, slide and element values, units, themes, styles, and media |
+| [Layout](../Sources/SwiftPPTX/Layout) | Result builders, container layout, and PowerPoint layout |
 | [Serialization](../Sources/SwiftPPTX/Serialization) | PresentationML, charts, embedded workbooks, template replacement, and validation |
-| [Rendering](../Sources/SwiftPPTX/Rendering) | [Static slide rendering and conversion](Rendering.md), SVG, Core Graphics, Core Text and ImageIO |
-| [XML](../Sources/SwiftPPTX/XML) | UTF-8 XML parsing and serialization |
-| [Archive](../Sources/SwiftPPTX/Archive) | OPC parts, content types, relationships, and ZIP compression using system zlib |
+| [Rendering](../Sources/SwiftOfficeRender) | [Static slide rendering and conversion](Rendering.md), SVG, Core Graphics, Core Text and ImageIO |
+| [XML](../Sources/SwiftOfficeCore/XML) | UTF-8 XML parsing and serialization |
+| [Archive](../Sources/SwiftOfficeCore/Archive) | OPC parts, content types, relationships, and ZIP compression using system zlib |
 
 ## Coordinates and layout
 

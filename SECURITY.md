@@ -6,9 +6,9 @@ Please [report vulnerabilities privately](https://github.com/TKY-27/SwiftPPTX/se
 
 ## Handling untrusted files
 
-SwiftPPTX reads ZIP entries in memory and parses XML without resolving external entities. It does not run embedded code. Editing a presentation can carry forward embedded objects, external links, and XML that the library does not interpret. Review these before distributing a document.
+SwiftOffice reads ZIP entries in memory and parses XML without resolving external entities. It does not run embedded code. Editing a document can carry forward embedded objects, external links, and XML that the library does not interpret. Review these before distributing a document.
 
-Use trusted local file URLs for `Presentation(contentsOf:)` and `ImageAsset(contentsOf:)`. These initializers load the input into memory. For uploads, enforce a size limit while receiving the data and pass the bounded bytes to `Presentation(data:limits:)`.
+Use trusted local file URLs for `OfficeDocument(contentsOf:)`, the format-specific readers and `ImageAsset(contentsOf:)`. These initializers load the input into memory. For uploads, enforce a size limit while receiving the data and pass the bounded bytes to `OfficeDocument(data:limits:)`.
 
 ### Default limits
 
@@ -26,4 +26,6 @@ Use trusted local file URLs for `Presentation(contentsOf:)` and `ImageAsset(cont
 
 ### Writing files
 
-Validation is optional. Use `WriteOptions(validateBeforeWrite: true)` to reject model errors before writing. The validator permits `http`, `https`, `mailto`, and `file` hyperlinks. Apply your own destination policy if you accept links from other users.
+Keep a copy of the original. Native Office saves can retain unmodeled data, including deleted text, embedded files and comments. Text and JSON may expose hidden sheets, notes and external links. Do not treat conversion as redaction. CSV export escapes text resembling spreadsheet formulas by default. Only disable this for trusted data.
+
+For presentations, validation is optional. Use `WriteOptions(validateBeforeWrite: true)` to reject model errors before writing. The validator permits `http`, `https`, `mailto`, and `file` hyperlinks. Apply your own destination policy if you accept links from other users.

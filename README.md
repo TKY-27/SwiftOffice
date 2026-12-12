@@ -1,39 +1,93 @@
-# SwiftPPTX
+# SwiftOffice
 
 [日本語](README.ja.md)
 
-Create, inspect, and edit PowerPoint presentations (`.pptx`) in Swift. SwiftPPTX runs on Apple platforms and Linux with no external Swift package dependencies.
+Read, create, edit and convert Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) files in Swift. All processing runs locally. No Office installation, web service or third-party Swift package is required.
 
 ## Installation
 
-Add SwiftPPTX to your package dependencies and link it to your target.
+Requires Swift 6.0+, iOS or iPadOS 17+, or macOS 14+. On Linux install the system zlib development package. In Xcode, add this repository as a package dependency, select the `main` branch and choose the `SwiftOffice` product. The older `0.1.0` tag only contains PowerPoint support.
+
+For SwiftPM, set `repository` to the last component of the GitHub repository name, currently `SwiftPPTX` or `SwiftOffice` after renaming.
 
 ```swift
-dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftPPTX.git", .upToNextMinor(from: "0.1.0"))
-],
-targets: [
-    .target(name: "YourTarget", dependencies: ["SwiftPPTX"])
-]
+// swift-tools-version: 6.0
+import PackageDescription
+
+let repository = "SwiftOffice"
+let package = Package(
+    name: "YourApp",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    dependencies: [
+        .package(url: "https://github.com/TKY-27/\(repository).git", branch: "main")
+    ],
+    targets: [
+        .target(name: "YourApp", dependencies: [
+            .product(name: "SwiftOffice", package: repository)
+        ])
+    ]
+)
 ```
 
-Requires Swift 6.0 or later and system zlib. The minimum deployment targets are macOS 14, iOS 17, tvOS 17, watchOS 10, and visionOS 1. On Debian or Ubuntu, install `zlib1g-dev`.
+You can also link `SwiftDOCX`, `SwiftXLSX` or `SwiftPPTX` individually. `SwiftOfficeRender` provides page drawing and `SwiftOfficeCore` handles ZIP, XML and OPC.
 
-## Offline rendering and conversion
+## Open and convert a file
 
-On iOS, iPadOS and macOS, render a slide as a CGImage, create thumbnails, export a multipage PDF or save PNG and JPEG files. SVG, self-contained HTML, Markdown, plain text and JSON also work without Apple graphics frameworks. See the [API guide](docs/Rendering.md) and [conversion example](Examples/Convert.swift).
+`OfficeDocument` detects the format from the package contents. Page indices start at zero. Keep the result of `pages()` for browsing or batch conversion.
 
 ```swift
 import Foundation
-import SwiftPPTX
+import SwiftOffice
 
-let deck = try Presentation(contentsOf: URL(fileURLWithPath: "report.pptx"))
-let image = try deck.renderSlide(at: 0)
-let thumbnail = try deck.thumbnail(at: 0, maxPixelSize: 240)
-let pdf = try deck.export(.pdf)
-let firstSlide = try deck.export(.png(scale: 2), slideAt: 0)
-try deck.exportSlides(.svg, to: URL(fileURLWithPath: "pages"))
+let document = try OfficeDocument(contentsOf: inputURL)
+let pages = try document.pages()
+let markdown = try document.export(.markdown())
+let html = try document.export(.html)
+let json = try document.export(.json)
+try pages.exportPages(.svg, to: outputDirectory)
+
+#if canImport(CoreGraphics)
+let thumbnail = try pages.page(at: 0).thumbnail(maxPixelSize: 320)
+let pdf = try pages.export(.pdf)
+let firstPage = try pages.page(at: 0).export(.png(scale: 2))
+#endif
 ```
+
+On Apple platforms you can export PDF, PNG, JPEG and CGImage previews. SVG, HTML, Markdown, plain text and JSON are available on Linux as well. For Word and Excel, `document.export(.html)` produces semantic content and `pages.export(.html)` preserves page positions.
+
+Run the [conversion example](Examples/Convert.swift) from the repository root with a local input file and a fresh output directory.
+
+```sh
+swift run --package-path Examples Convert report.docx output
+```
+
+## Word
+
+```swift
+import SwiftOffice
+
+var report = WordDocument(blocks: [
+    .heading("Library visits"),
+    .paragraph("Branch: {{branch}}"),
+    .table(WordTable([["Month", "Visits"], ["May", "1840"]]))
+])
+report.replaceText("{{branch}}", with: "Central")
+try report.write(to: wordURL)
+```
+
+## Excel
+
+```swift
+import SwiftOffice
+
+var sheet = Worksheet(name: "Visits", rows: [["Month", "Visits"], ["May", 1840]])
+try sheet.set(Cell(.number(3680), formula: "B2*2"), at: "C2")
+let book = Workbook(sheets: [sheet])
+try book.write(to: workbookURL)
+let csv = try sheet.csv()
+```
+
+Formulas retain their expressions and cached results. Recalculation is left to a spreadsheet application. Pagination and styling can differ from Office. Editing may discard unsupported content. Read the [API and limits](docs/SwiftOffice.md), [rendering guide](docs/Rendering.md) and [security policy](SECURITY.md).
 
 ## Create a presentation
 

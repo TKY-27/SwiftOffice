@@ -1,23 +1,19 @@
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 extension Presentation {
-    public init(contentsOf url: URL, limits: SecurityLimits = .standard) throws(PPTXError) {
-        let loaded: Data
-        do {
-            loaded = try Data(contentsOf: url)
-        } catch {
-            throw .ioError("Failed to read PPTX at \(url.path): \(error.localizedDescription)")
-        }
-        if loaded.count > limits.maxArchiveSize {
-            throw .securityLimitExceeded(
-                "Archive size (\(loaded.count) bytes) exceeds limit of \(limits.maxArchiveSize) bytes"
-            )
-        }
-        try self.init(data: loaded, limits: limits)
+    public init(contentsOf url: URL, limits: SecurityLimits = .standard) throws(OfficeError) {
+        try self.init(data: limits.readLocalFile(url), limits: limits)
     }
 
-    public init(data: Data, limits: SecurityLimits = .standard) throws(PPTXError) {
-        self = try PackageReader.read(data: data, limits: limits)
+    public init(data: Data, limits: SecurityLimits = .standard) throws(OfficeError) {
+        try self.init(package: OPCPackage(data: data, limits: limits), limits: limits)
+    }
+
+    package init(package: OPCPackage, limits: SecurityLimits) throws(OfficeError) {
+        self = try PackageReader.read(package: package, limits: limits)
     }
 }
 
@@ -41,9 +37,7 @@ enum PackageReader {
         var elementCount: Int = 0
     }
 
-    static func read(data: Data, limits: SecurityLimits) throws(PPTXError) -> Presentation {
-        let package = try OPCPackage(data: data, limits: limits)
-
+    static func read(package: OPCPackage, limits: SecurityLimits) throws(OfficeError) -> Presentation {
         let rootRels = relationshipsFromRoot(in: package)
         let presPath: String
         if let officeRel = rootRels.first(where: { isRelType($0.type, matching: OPCRelationshipTypes.officeDocument, suffix: "/officeDocument") }),
@@ -57,6 +51,9 @@ enum PackageReader {
             throw .missingRequiredPart(presPath)
         }
 
+        guard presDoc.root.localName == "presentation" else {
+            throw .malformedXML(part: presPath, reason: "Expected a PresentationML presentation")
+        }
         let (properties, consumedDocPropParts) = try readDocumentProperties(
             package: package,
             rootRels: rootRels,
@@ -187,7 +184,7 @@ extension PackageReader {
         package: OPCPackage,
         rootRels: [OPCRelationship],
         limits: SecurityLimits
-    ) throws(PPTXError) -> (DocumentProperties, Set<String>) {
+    ) throws(OfficeError) -> (DocumentProperties, Set<String>) {
         var props = DocumentProperties()
         var consumed: Set<String> = []
 
@@ -248,7 +245,7 @@ extension PackageReader {
         presPath: String,
         presRels: [OPCRelationship],
         limits: SecurityLimits
-    ) throws(PPTXError) -> Theme {
+    ) throws(OfficeError) -> Theme {
         var masterPath: String?
         if let masterRel = presRels.first(where: { isRelType($0.type, matching: OPCRelationshipTypes.slideMaster, suffix: "/slideMaster") }),
            !masterRel.isExternal {
@@ -291,18 +288,18 @@ extension PackageReader {
 
         if let themeElements = themeRoot.firstChild(localName: "themeElements") {
             if let clrScheme = themeElements.firstChild(localName: "clrScheme") {
-                if let c = clrScheme.firstChild(localName: "dk1").flatMap(parseColorContainer) { palette.dark1 = c }
-                if let c = clrScheme.firstChild(localName: "lt1").flatMap(parseColorContainer) { palette.light1 = c }
-                if let c = clrScheme.firstChild(localName: "dk2").flatMap(parseColorContainer) { palette.dark2 = c }
-                if let c = clrScheme.firstChild(localName: "lt2").flatMap(parseColorContainer) { palette.light2 = c }
-                if let c = clrScheme.firstChild(localName: "accent1").flatMap(parseColorContainer) { palette.accent1 = c }
-                if let c = clrScheme.firstChild(localName: "accent2").flatMap(parseColorContainer) { palette.accent2 = c }
-                if let c = clrScheme.firstChild(localName: "accent3").flatMap(parseColorContainer) { palette.accent3 = c }
-                if let c = clrScheme.firstChild(localName: "accent4").flatMap(parseColorContainer) { palette.accent4 = c }
-                if let c = clrScheme.firstChild(localName: "accent5").flatMap(parseColorContainer) { palette.accent5 = c }
-                if let c = clrScheme.firstChild(localName: "accent6").flatMap(parseColorContainer) { palette.accent6 = c }
-                if let c = clrScheme.firstChild(localName: "hlink").flatMap(parseColorContainer) { palette.hyperlink = c }
-                if let c = clrScheme.firstChild(localName: "folHlink").flatMap(parseColorContainer) { palette.followedHyperlink = c }
+                if let c = clrScheme.firstChild(localName: "dk1").flatMap(DrawingMLColorReader.read) { palette.dark1 = c }
+                if let c = clrScheme.firstChild(localName: "lt1").flatMap(DrawingMLColorReader.read) { palette.light1 = c }
+                if let c = clrScheme.firstChild(localName: "dk2").flatMap(DrawingMLColorReader.read) { palette.dark2 = c }
+                if let c = clrScheme.firstChild(localName: "lt2").flatMap(DrawingMLColorReader.read) { palette.light2 = c }
+                if let c = clrScheme.firstChild(localName: "accent1").flatMap(DrawingMLColorReader.read) { palette.accent1 = c }
+                if let c = clrScheme.firstChild(localName: "accent2").flatMap(DrawingMLColorReader.read) { palette.accent2 = c }
+                if let c = clrScheme.firstChild(localName: "accent3").flatMap(DrawingMLColorReader.read) { palette.accent3 = c }
+                if let c = clrScheme.firstChild(localName: "accent4").flatMap(DrawingMLColorReader.read) { palette.accent4 = c }
+                if let c = clrScheme.firstChild(localName: "accent5").flatMap(DrawingMLColorReader.read) { palette.accent5 = c }
+                if let c = clrScheme.firstChild(localName: "accent6").flatMap(DrawingMLColorReader.read) { palette.accent6 = c }
+                if let c = clrScheme.firstChild(localName: "hlink").flatMap(DrawingMLColorReader.read) { palette.hyperlink = c }
+                if let c = clrScheme.firstChild(localName: "folHlink").flatMap(DrawingMLColorReader.read) { palette.followedHyperlink = c }
             }
 
             if let fontScheme = themeElements.firstChild(localName: "fontScheme") {
@@ -413,7 +410,7 @@ extension PackageReader {
         slideSize: SlideSize,
         slideIDByPartPath: [String: SlideID],
         limits: SecurityLimits
-    ) throws(PPTXError) -> SlideReadResult {
+    ) throws(OfficeError) -> SlideReadResult {
         guard let slideDoc = try package.xmlPart(entry.partPath, limits: limits) else {
             throw .missingRequiredPart(entry.partPath)
         }
@@ -581,10 +578,10 @@ extension PackageReader {
     static func parseBackground(
         _ bgEl: XMLElement,
         context: inout SlideReadContext
-    ) throws(PPTXError) -> Slide.Background? {
+    ) throws(OfficeError) -> Slide.Background? {
         if let bgPr = bgEl.firstChild(localName: "bgPr") {
             if let solid = bgPr.firstChild(localName: "solidFill"),
-               let color = parseColorContainer(solid) {
+               let color = DrawingMLColorReader.read(solid) {
                 return .solid(color)
             }
             if let grad = bgPr.firstChild(localName: "gradFill"),
@@ -600,7 +597,7 @@ extension PackageReader {
         if let bgRef = bgEl.firstChild(localName: "bgRef"),
            let idx = bgRef.attribute(localName: "idx"),
            idx != "0",
-           let color = parseColorContainer(bgRef) {
+           let color = DrawingMLColorReader.read(bgRef) {
             return .solid(color)
         }
         return nil
@@ -660,7 +657,7 @@ extension PackageReader {
         package: OPCPackage,
         slideIDByPartPath: [String: SlideID],
         limits: SecurityLimits
-    ) throws(PPTXError) -> SpeakerNotes? {
+    ) throws(OfficeError) -> SpeakerNotes? {
         guard let notesDoc = try package.xmlPart(notesPath, limits: limits),
               let spTree = notesDoc.root.firstChild(localName: "cSld")?.firstChild(localName: "spTree") else {
             return nil
@@ -701,7 +698,7 @@ extension PackageReader {
 // MARK: - Shape Tree Parsing
 
 extension PackageReader {
-    private static func incrementElementCount(in context: inout SlideReadContext) throws(PPTXError) {
+    private static func incrementElementCount(in context: inout SlideReadContext) throws(OfficeError) {
         context.elementCount += 1
         if context.elementCount > context.limits.maxElementsPerSlide {
             throw .securityLimitExceeded(
@@ -715,7 +712,7 @@ extension PackageReader {
         slide: inout Slide,
         context: inout SlideReadContext,
         isTopLevel: Bool
-    ) throws(PPTXError) -> [SlideElement] {
+    ) throws(OfficeError) -> [SlideElement] {
         var elements: [SlideElement] = []
 
         for child in container.elementChildren {
@@ -921,7 +918,7 @@ extension PackageReader {
     private static func parsePicture(
         _ pic: XMLElement,
         context: inout SlideReadContext
-    ) throws(PPTXError) -> SlideElement {
+    ) throws(OfficeError) -> SlideElement {
         let nvPicPr = pic.firstChild(localName: "nvPicPr")
         let cNvPr = nvPicPr?.firstChild(localName: "cNvPr")
         let nvPr = nvPicPr?.firstChild(localName: "nvPr")
@@ -1002,7 +999,7 @@ extension PackageReader {
     private static func resolveImageAsset(
         from blip: XMLElement,
         context: inout SlideReadContext
-    ) throws(PPTXError) -> ImageAsset? {
+    ) throws(OfficeError) -> ImageAsset? {
         guard let embedId = relIdAttribute("embed", on: blip),
               let rel = context.relsById[embedId],
               !rel.isExternal else {
@@ -1048,7 +1045,7 @@ extension PackageReader {
     private static func parseGraphicFrame(
         _ gf: XMLElement,
         context: inout SlideReadContext
-    ) throws(PPTXError) -> SlideElement {
+    ) throws(OfficeError) -> SlideElement {
         let cNvPr = gf.firstChild(localName: "nvGraphicFramePr")?.firstChild(localName: "cNvPr")
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
         let altText = nonEmpty(cNvPr?.attribute(localName: "descr"))
@@ -1066,7 +1063,7 @@ extension PackageReader {
            !rel.isExternal {
             let chartPath = OPCPackage.resolveTarget(rel.target, relativeTo: context.slidePath)
             if let chartDoc = try context.package.xmlPart(chartPath, limits: context.limits),
-               let parsedChart = parseChartDocument(chartDoc.root) {
+               let parsedChart = DrawingMLChartReader.read(chartDoc.root) {
                 context.consumedRelIds.insert(rId)
                 context.consumedChartParts.insert(chartPath)
                 for chartRel in context.package.relationships(for: chartPath)
@@ -1133,7 +1130,7 @@ extension PackageReader {
                     if tcPr.firstChild(localName: "noFill") != nil {
                         cellFill = FillStyle.none
                     } else if let solid = tcPr.firstChild(localName: "solidFill"),
-                              let color = parseColorContainer(solid) {
+                              let color = DrawingMLColorReader.read(solid) {
                         cellFill = .solid(color)
                     } else if let grad = tcPr.firstChild(localName: "gradFill") {
                         cellFill = parseGradientFill(grad)
@@ -1180,212 +1177,6 @@ extension PackageReader {
         )
     }
 
-    private static func parseChartDocument(_ chartSpaceRoot: XMLElement) -> SlideChart? {
-        guard let chartEl = chartSpaceRoot.firstChild(localName: "chart"),
-              let plotArea = chartEl.firstChild(localName: "plotArea") else {
-            return nil
-        }
-
-        let ignoredPlotChildren: Set<String> = [
-            "layout", "catAx", "valAx", "dateAx", "serAx", "spPr", "dTable", "extLst"
-        ]
-        let plotCharts = plotArea.elementChildren.filter { !ignoredPlotChildren.contains($0.localName) }
-        guard plotCharts.count == 1, let plotEl = plotCharts.first else {
-            return nil
-        }
-
-        let kind: ChartKind
-        switch plotEl.localName {
-        case "barChart", "bar3DChart":
-            let dir = plotEl.firstChild(localName: "barDir")?.attribute(localName: "val") ?? "col"
-            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "clustered"
-            let isStacked = grouping == "stacked" || grouping == "percentStacked"
-            if dir == "bar" {
-                kind = isStacked ? .barStacked : .barClustered
-            } else {
-                kind = isStacked ? .columnStacked : .columnClustered
-            }
-        case "lineChart", "line3DChart":
-            kind = .line
-        case "areaChart", "area3DChart":
-            kind = .area
-        case "pieChart", "pie3DChart":
-            kind = .pie
-        case "doughnutChart":
-            kind = .doughnut
-        default:
-            return nil
-        }
-
-        let title = parseChartTitle(chartEl.firstChild(localName: "title"))
-        let legendPosition: ChartLegendPosition
-        if let legendEl = chartEl.firstChild(localName: "legend") {
-            let rawPos = legendEl.firstChild(localName: "legendPos")?.attribute(localName: "val") ?? "b"
-            if rawPos == "tr" {
-                legendPosition = .right
-            } else {
-                legendPosition = ChartLegendPosition(rawValue: rawPos) ?? .bottom
-            }
-        } else {
-            legendPosition = .none
-        }
-
-        var showsDataLabels = false
-        if let dLbls = plotEl.firstChild(localName: "dLbls") {
-            let flags = ["showVal", "showPercent", "showCatName", "showSerName"]
-            for flag in flags where parseOptionalBool(dLbls.firstChild(localName: flag)?.attribute(localName: "val")) == true {
-                showsDataLabels = true
-                break
-            }
-        }
-
-        var categories: [String] = []
-        var series: [ChartSeries] = []
-        var numberFormat = "General"
-
-        for serEl in plotEl.children(localName: "ser") {
-            let serName = parseChartSeriesName(serEl.firstChild(localName: "tx")) ?? ""
-            let serColor = serEl.firstChild(localName: "spPr")?
-                .firstChild(localName: "solidFill")
-                .flatMap(parseColorContainer)
-
-            if categories.isEmpty, let catEl = serEl.firstChild(localName: "cat") {
-                categories = parseChartStringPoints(catEl)
-            }
-
-            let (vals, fmt) = parseChartNumericPoints(serEl.firstChild(localName: "val"))
-            if let fmt, numberFormat == "General" {
-                numberFormat = fmt
-            }
-            series.append(ChartSeries(name: serName, values: vals, color: serColor))
-        }
-
-        if categories.isEmpty, let maxLen = series.map({ $0.values.count }).max(), maxLen > 0 {
-            categories = (1...maxLen).map { "\($0)" }
-        }
-
-        return SlideChart(
-            kind,
-            title: title,
-            categories: categories,
-            series: series,
-            legendPosition: legendPosition,
-            showsDataLabels: showsDataLabels,
-            numberFormat: numberFormat
-        )
-    }
-
-    private static func parseChartTitle(_ titleEl: XMLElement?) -> String? {
-        guard let titleEl, let txEl = titleEl.firstChild(localName: "tx") else { return nil }
-        if let rich = txEl.firstChild(localName: "rich") {
-            let paras = rich.children(localName: "p").map { p in
-                p.elementChildren.compactMap { child -> String? in
-                    if child.localName == "r" || child.localName == "fld" {
-                        return child.firstChild(localName: "t")?.textContent
-                    }
-                    if child.localName == "br" {
-                        return "\n"
-                    }
-                    return nil
-                }.joined()
-            }
-            return nonEmpty(paras.joined(separator: "\n"))
-        }
-        if let strRef = txEl.firstChild(localName: "strRef") {
-            let pts = extractCachedStringPoints(from: strRef.firstChild(localName: "strCache"))
-            return nonEmpty(pts.joined(separator: " "))
-        }
-        return nonEmptyElementText(txEl.firstChild(localName: "v"))
-    }
-
-    private static func parseChartSeriesName(_ txEl: XMLElement?) -> String? {
-        guard let txEl else { return nil }
-        if let v = nonEmptyElementText(txEl.firstChild(localName: "v")) {
-            return v
-        }
-        if let strRef = txEl.firstChild(localName: "strRef") {
-            return extractCachedStringPoints(from: strRef.firstChild(localName: "strCache")).first
-        }
-        return nil
-    }
-
-    private static func parseChartStringPoints(_ catEl: XMLElement) -> [String] {
-        if let strCache = catEl.firstChild(localName: "strRef")?.firstChild(localName: "strCache")
-            ?? catEl.firstChild(localName: "strLit") {
-            return extractCachedStringPoints(from: strCache)
-        }
-        if let numCache = catEl.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
-            ?? catEl.firstChild(localName: "numLit") {
-            return extractCachedStringPoints(from: numCache)
-        }
-        return []
-    }
-
-    private static func extractCachedStringPoints(from cacheEl: XMLElement?) -> [String] {
-        guard let cacheEl else { return [] }
-        let ptEls = cacheEl.children(localName: "pt")
-        guard !ptEls.isEmpty else { return [] }
-        let maxAllowedPoints = min(max(ptEls.count, 1) * 16, 100_000)
-        let rawDeclaredCount = cacheEl.firstChild(localName: "ptCount")?
-            .attribute(localName: "val")
-            .flatMap(Int.init) ?? 0
-        let declaredCount = min(max(rawDeclaredCount, 0), maxAllowedPoints)
-
-        var indexed: [(Int, String)] = []
-        var maxIdx = -1
-        for (fallbackIdx, pt) in ptEls.enumerated() {
-            let idx = pt.attribute(localName: "idx").flatMap(Int.init) ?? fallbackIdx
-            if idx < 0 || idx >= maxAllowedPoints {
-                continue
-            }
-            let val = pt.firstChild(localName: "v")?.textContent ?? ""
-            indexed.append((idx, val))
-            if idx > maxIdx { maxIdx = idx }
-        }
-        let count = min(max(declaredCount, maxIdx + 1), maxAllowedPoints)
-        guard count > 0 else { return [] }
-        var result = Array(repeating: "", count: count)
-        for (idx, val) in indexed where idx >= 0 && idx < count {
-            result[idx] = val
-        }
-        return result
-    }
-
-    private static func parseChartNumericPoints(_ valEl: XMLElement?) -> ([Double], String?) {
-        guard let valEl,
-              let cacheEl = valEl.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
-                ?? valEl.firstChild(localName: "numLit") else {
-            return ([], nil)
-        }
-        let fmt = nonEmptyElementText(cacheEl.firstChild(localName: "formatCode"))
-        let ptEls = cacheEl.children(localName: "pt")
-        guard !ptEls.isEmpty else { return ([], fmt) }
-        let maxAllowedPoints = min(max(ptEls.count, 1) * 16, 100_000)
-        let rawDeclaredCount = cacheEl.firstChild(localName: "ptCount")?
-            .attribute(localName: "val")
-            .flatMap(Int.init) ?? 0
-        let declaredCount = min(max(rawDeclaredCount, 0), maxAllowedPoints)
-
-        var indexed: [(Int, Double)] = []
-        var maxIdx = -1
-        for (fallbackIdx, pt) in ptEls.enumerated() {
-            let idx = pt.attribute(localName: "idx").flatMap(Int.init) ?? fallbackIdx
-            if idx < 0 || idx >= maxAllowedPoints {
-                continue
-            }
-            let val = Double(pt.firstChild(localName: "v")?.textContent ?? "0") ?? 0.0
-            indexed.append((idx, val.isFinite ? val : 0.0))
-            if idx > maxIdx { maxIdx = idx }
-        }
-        let count = min(max(declaredCount, maxIdx + 1), maxAllowedPoints)
-        guard count > 0 else { return ([], fmt) }
-        var result = Array(repeating: 0.0, count: count)
-        for (idx, val) in indexed where idx >= 0 && idx < count {
-            result[idx] = val
-        }
-        return (result, fmt)
-    }
-
     private static func parseConnector(_ cxn: XMLElement, context: inout SlideReadContext) -> Connector {
         let cNvPr = cxn.firstChild(localName: "nvCxnSpPr")?.firstChild(localName: "cNvPr")
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
@@ -1408,7 +1199,7 @@ extension PackageReader {
         _ grp: XMLElement,
         slide: inout Slide,
         context: inout SlideReadContext
-    ) throws(PPTXError) -> ShapeGroup {
+    ) throws(OfficeError) -> ShapeGroup {
         let cNvPr = grp.firstChild(localName: "nvGrpSpPr")?.firstChild(localName: "cNvPr")
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
         let altText = nonEmpty(cNvPr?.attribute(localName: "descr"))
@@ -1617,8 +1408,8 @@ extension PackageReader {
         let isKumimoji = parseOptionalBool(rPr.attribute(localName: "kumimoji")) == true
         let language = nonEmpty(rPr.attribute(localName: "lang"))
 
-        let color = rPr.firstChild(localName: "solidFill").flatMap(parseColorContainer)
-        let highlight = rPr.firstChild(localName: "highlight").flatMap(parseColorContainer)
+        let color = rPr.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
+        let highlight = rPr.firstChild(localName: "highlight").flatMap(DrawingMLColorReader.read)
 
         let fonts = FontSet(
             latin: nonEmpty(rPr.firstChild(localName: "latin")?.attribute(localName: "typeface")),
@@ -1763,7 +1554,7 @@ extension PackageReader {
                 return .none
             }
             if let solid = spPr.firstChild(localName: "solidFill"),
-               let color = parseColorContainer(solid) {
+               let color = DrawingMLColorReader.read(solid) {
                 return .solid(color)
             }
             if let grad = spPr.firstChild(localName: "gradFill") {
@@ -1773,7 +1564,7 @@ extension PackageReader {
         if let fillRef = styleEl?.firstChild(localName: "fillRef"),
            let idx = fillRef.attribute(localName: "idx"),
            idx != "0",
-           let color = parseColorContainer(fillRef) {
+           let color = DrawingMLColorReader.read(fillRef) {
             return .solid(color)
         }
         return .none
@@ -1784,7 +1575,7 @@ extension PackageReader {
         if let gsLst = gradEl.firstChild(localName: "gsLst") {
             for gs in gsLst.children(localName: "gs") {
                 let posRaw = Double(gs.attribute(localName: "pos") ?? "0") ?? 0
-                if let color = parseColorContainer(gs) {
+                if let color = DrawingMLColorReader.read(gs) {
                     stops.append(GradientStop(position: posRaw / 100_000.0, color: color))
                 }
             }
@@ -1801,8 +1592,8 @@ extension PackageReader {
                 return nil
             }
             let width = lnEl.attribute(localName: "w").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(1)
-            let color = lnEl.firstChild(localName: "solidFill").flatMap(parseColorContainer)
-                ?? styleEl?.firstChild(localName: "lnRef").flatMap(parseColorContainer)
+            let color = lnEl.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
+                ?? styleEl?.firstChild(localName: "lnRef").flatMap(DrawingMLColorReader.read)
                 ?? .scheme(.tx1)
             let dash = lnEl.firstChild(localName: "prstDash")?
                 .attribute(localName: "val")
@@ -1818,7 +1609,7 @@ extension PackageReader {
         if let lnRef = styleEl?.firstChild(localName: "lnRef"),
            let idx = lnRef.attribute(localName: "idx"),
            idx != "0",
-           let color = parseColorContainer(lnRef) {
+           let color = DrawingMLColorReader.read(lnRef) {
             return StrokeStyle(width: .pt(1), color: color)
         }
         return nil
@@ -1829,7 +1620,7 @@ extension PackageReader {
         let blur = outer.attribute(localName: "blurRad").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(4)
         let dist = outer.attribute(localName: "dist").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(2)
         let dirRaw = outer.attribute(localName: "dir").flatMap(Double.init) ?? 5_400_000.0
-        let parsedColor = parseColorContainer(outer) ?? .black
+        let parsedColor = DrawingMLColorReader.read(outer) ?? .black
 
         var baseColor = parsedColor
         var opacity = 100.0
@@ -1852,74 +1643,6 @@ extension PackageReader {
             color: baseColor,
             opacityPercent: opacity
         )
-    }
-
-    static func parseColorContainer(_ container: XMLElement) -> SlideColor? {
-        for child in container.elementChildren {
-            if let parsed = parseColorElement(child) {
-                return parsed
-            }
-        }
-        return nil
-    }
-
-    static func parseColorElement(_ el: XMLElement) -> SlideColor? {
-        let base: SlideColor
-        switch el.localName {
-        case "srgbClr":
-            guard let val = nonEmpty(el.attribute(localName: "val")), val.count == 6 else { return nil }
-            base = .hex(val)
-        case "sysClr":
-            guard let name = nonEmpty(el.attribute(localName: "val")) else { return nil }
-            let fallbackHex = name.lowercased().contains("window") && !name.lowercased().contains("text")
-                ? "FFFFFF"
-                : "000000"
-            let last = nonEmpty(el.attribute(localName: "lastClr")) ?? fallbackHex
-            base = .system(name: name, lastRGB: last.uppercased())
-        case "schemeClr":
-            guard let raw = nonEmpty(el.attribute(localName: "val")),
-                  let sc = SchemeColor(rawValue: raw) else {
-                return nil
-            }
-            base = .scheme(sc)
-        case "prstClr":
-            guard let name = nonEmpty(el.attribute(localName: "val")) else { return nil }
-            base = .preset(name)
-        case "scrgbClr":
-            let rRaw = Double(el.attribute(localName: "r") ?? "0") ?? 0
-            let gRaw = Double(el.attribute(localName: "g") ?? "0") ?? 0
-            let bRaw = Double(el.attribute(localName: "b") ?? "0") ?? 0
-            let r = UInt8(clampedInt((rRaw / 100_000.0) * 255.0, min: 0, max: 255))
-            let g = UInt8(clampedInt((gRaw / 100_000.0) * 255.0, min: 0, max: 255))
-            let b = UInt8(clampedInt((bRaw / 100_000.0) * 255.0, min: 0, max: 255))
-            base = .rgb(r, g, b)
-        default:
-            return nil
-        }
-
-        let transforms = parseColorTransforms(in: el)
-        return transforms.isEmpty ? base : .modified(base, transforms)
-    }
-
-    private static func parseColorTransforms(in colorEl: XMLElement) -> [ColorTransform] {
-        var list: [ColorTransform] = []
-        for child in colorEl.elementChildren {
-            guard let valStr = child.attribute(localName: "val"),
-                  let raw = Double(valStr) else {
-                continue
-            }
-            let pct = raw / 1_000.0
-            switch child.localName {
-            case "alpha": list.append(.alpha(pct))
-            case "tint": list.append(.tint(pct))
-            case "shade": list.append(.shade(pct))
-            case "lumMod": list.append(.luminanceModulation(pct))
-            case "lumOff": list.append(.luminanceOffset(pct))
-            case "satMod": list.append(.saturationModulation(pct))
-            default: break
-            }
-        }
-        return list
     }
 
     static func collectRelationships(

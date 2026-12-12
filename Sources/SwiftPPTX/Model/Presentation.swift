@@ -1,3 +1,5 @@
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 public struct DocumentProperties: Sendable, Hashable, Codable {

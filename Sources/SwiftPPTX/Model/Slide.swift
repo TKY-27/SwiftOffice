@@ -1,3 +1,6 @@
+import struct SwiftOfficeCore.XMLElement
+import SwiftOfficeRender
+import SwiftOfficeCore
 import Foundation
 
 public struct SpeakerNotes: Sendable, Hashable, Codable, ExpressibleByStringLiteral {

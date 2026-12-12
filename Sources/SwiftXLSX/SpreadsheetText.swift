@@ -1,0 +1,170 @@
+import Foundation
+
+extension Worksheet {
+    /// Read RFC 4180-style CSV as literal text. Quoted newlines, blank fields and a UTF-8 BOM are accepted.
+    /// No field is implicitly interpreted as an Excel expression or converted to a number.
+    public init(csv: String, name: String = "Sheet1") throws {
+        self.init(name: name)
+        var input = csv.utf8[...]
+        if input.starts(with: [0xef, 0xbb, 0xbf]) { input = input.dropFirst(3) }
+        var row = 1
+        var column = 1
+        var field = [UInt8]()
+        var quoted = false
+        var closed = false
+        var pending = false
+        func appendField(_ sheet: inout Worksheet) throws {
+            let address = try CellAddress(row: row, column: column)
+            sheet.cells[address] = Cell(.text(String(decoding: field, as: UTF8.self)))
+            field.removeAll(keepingCapacity: true)
+            column += 1
+            closed = false
+        }
+        while let byte = input.popFirst() {
+            pending = true
+            if quoted {
+                if byte == 34 {
+                    if input.first == 34 {
+                        input.removeFirst()
+                        field.append(34)
+                    } else {
+                        quoted = false
+                        closed = true
+                    }
+                } else {
+                    field.append(byte)
+                }
+                continue
+            }
+            switch byte {
+            case 34:
+                guard field.isEmpty, !closed else { throw SpreadsheetError.invalidCSV }
+                quoted = true
+            case 44:
+                try appendField(&self)
+            case 10, 13:
+                if byte == 13, input.first == 10 { input.removeFirst() }
+                try appendField(&self)
+                pending = false
+                row += 1
+                column = 1
+            default:
+                guard !closed else { throw SpreadsheetError.invalidCSV }
+                field.append(byte)
+            }
+        }
+        guard !quoted else { throw SpreadsheetError.invalidCSV }
+        if pending { try appendField(&self) }
+    }
+
+    /// Export values with CRLF row separators. Potential spreadsheet expressions in text fields
+    /// are prefixed with an apostrophe by default. Disable only for trusted, literal-text round trips.
+    public func csv(escapeFormulas: Bool = true) throws -> String {
+        guard let bounds = rectangularBounds else { throw SpreadsheetError.outputTooLarge }
+        guard bounds.rows > 0 else { return "" }
+        var lines = [String]()
+        for row in 1...bounds.rows {
+            var fields = [String]()
+            for column in 1...bounds.columns {
+                let cell = self[row, column] ?? Cell()
+                var text: String
+                switch cell.value {
+                case .number(let value): text = SpreadsheetFormat.general(value)
+                case .date(let date): text = ISO8601DateFormatter().string(from: date)
+                default:
+                    text = cell.displayText
+                    if escapeFormulas, Self.needsEscape(text) { text = "'" + text }
+                }
+                if text.isEmpty || text.utf8.contains(where: { [34, 44, 10, 13].contains($0) }) {
+                    text = "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                }
+                fields.append(text)
+            }
+            lines.append(fields.joined(separator: ","))
+        }
+        return lines.joined(separator: "\r\n")
+    }
+
+    private static func needsEscape(_ text: String) -> Bool {
+        if let byte = text.utf8.first, [9, 10, 13].contains(byte) { return true }
+        let first = text.unicodeScalars.first { !$0.properties.isWhitespace && $0.value != 0xFEFF }
+        return first.map { "=+-@＝＋－＠".unicodeScalars.contains($0) } ?? false
+    }
+
+    private var rectangularBounds: (rows: Int, columns: Int)? {
+        let rows = cells.keys.map(\.row).max() ?? 0
+        let columns = cells.keys.map(\.column).max() ?? 0
+        return rows * columns <= 1_000_000 ? (rows, columns) : nil
+    }
+
+    /// Large sparse sheets use address/value rows instead of materializing the entire grid.
+    fileprivate func forEachTextRow(_ body: ([String]) -> Void) {
+        if let bounds = rectangularBounds {
+            if bounds.rows > 0 {
+                for row in 1...bounds.rows {
+                    body((1...bounds.columns).map { self[row, $0]?.displayText ?? "" })
+                }
+            }
+        } else {
+            body(["Cell", "Value"])
+            for address in cells.keys.sorted() { body([address.description, cells[address]?.displayText ?? ""]) }
+        }
+    }
+}
+
+extension Workbook {
+    /// Includes hidden sheets, columns and rows. Formula cells expose the cached value, or the expression if absent.
+    public func extractPlainText() -> String {
+        sheets.map { sheet in
+            var result = sheet.name
+            sheet.forEachTextRow { result += "\n" + $0.joined(separator: "\t") }
+            return result
+        }.joined(separator: "\n\n")
+    }
+
+    public func extractMarkdown() -> String {
+        func escape(_ text: String) -> String {
+            Self.htmlEscape(text)
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "|", with: "\\|")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "\r\n", with: "<br>")
+                .replacingOccurrences(of: "\r", with: "<br>")
+                .replacingOccurrences(of: "\n", with: "<br>")
+        }
+        return sheets.map { sheet in
+            var result = "## " + escape(sheet.name) + "\n"
+            var first = true
+            sheet.forEachTextRow { row in
+                result += "\n| " + row.map(escape).joined(separator: " | ") + " |"
+                if first {
+                    result += "\n|" + String(repeating: " --- |", count: row.count)
+                    first = false
+                }
+            }
+            return result
+        }.joined(separator: "\n\n")
+    }
+
+    public func html() -> String {
+        var result = """
+        <!doctype html><html><head><meta charset="utf-8"><title>Workbook</title>
+        <style>table{border-collapse:collapse}td{border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
+        </head><body>
+        """
+        for sheet in sheets {
+            result += "<table><caption>" + Self.htmlEscape(sheet.name) + "</caption><tbody>"
+            sheet.forEachTextRow { row in
+                result += "<tr>" + row.map { "<td>" + Self.htmlEscape($0) + "</td>" }.joined() + "</tr>"
+            }
+            result += "</tbody></table>"
+        }
+        return result + "</body></html>"
+    }
+
+    private static func htmlEscape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+}

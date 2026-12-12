@@ -1,7 +1,7 @@
 .DS_Store
 /.cursor/
 /.phase0-input/
-/.build
+.build/
 /Packages
 xcuserdata/
 DerivedData/
