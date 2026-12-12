@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+*.pptx binary
+*.xlsx binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.heic binary
+*.webp binary

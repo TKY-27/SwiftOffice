@@ -1,0 +1,19 @@
+excluded:
+  - .build
+  - .swiftpm
+
+disabled_rules:
+  - identifier_name
+  - inclusive_language
+  - file_length
+  - type_body_length
+  - function_body_length
+  - cyclomatic_complexity
+  - function_parameter_count
+  - large_tuple
+  - nesting
+  - optional_data_string_conversion
+
+line_length:
+  warning: 160
+  error: 220

@@ -1,0 +1,2643 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+public struct WriteOptions: Sendable, Hashable {
+    public var validateBeforeWrite: Bool
+    public var normalizeImages: Bool
+    public var deterministicTimestamps: Bool
+    public var generatorName: String
+    public var limits: SecurityLimits
+
+    public init(
+        validateBeforeWrite: Bool = false,
+        normalizeImages: Bool = true,
+        deterministicTimestamps: Bool = true,
+        generatorName: String = "SwiftPPTX",
+        limits: SecurityLimits = .standard
+    ) {
+        self.validateBeforeWrite = validateBeforeWrite
+        self.normalizeImages = normalizeImages
+        self.deterministicTimestamps = deterministicTimestamps
+        self.generatorName = generatorName
+        self.limits = limits
+    }
+}
+
+extension Presentation {
+    public func data(options: WriteOptions = WriteOptions()) throws(PPTXError) -> Data {
+        if options.validateBeforeWrite {
+            let report = validate(limits: options.limits)
+            if report.hasErrors {
+                throw .validationFailed(report)
+            }
+        }
+        var serializer = PackageSerializer(presentation: self, options: options)
+        return try serializer.serialize()
+    }
+
+    public func write(to url: URL, options: WriteOptions = WriteOptions()) throws(PPTXError) {
+        guard url.isFileURL else {
+            throw .ioError("Destination URL must be a file URL: \(url.absoluteString)")
+        }
+        let destinationURL = url.standardizedFileURL
+        let parentDirectory = destinationURL.deletingLastPathComponent()
+
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: parentDirectory.path, isDirectory: &isDirectory)
+        guard exists, isDirectory.boolValue else {
+            throw .ioError("Parent directory does not exist: \(parentDirectory.path)")
+        }
+
+        let archiveData = try data(options: options)
+        try AtomicFileWriter.write(archiveData, to: destinationURL, in: parentDirectory)
+    }
+}
+
+// MARK: - Atomic POSIX File Writer
+
+private enum AtomicFileWriter {
+    static func write(_ data: Data, to destinationURL: URL, in parentDirectory: URL) throws(PPTXError) {
+        let tempFileName = ".\(destinationURL.lastPathComponent).\(UUID().uuidString.lowercased()).tmp"
+        let tempURL = parentDirectory.appendingPathComponent(tempFileName)
+        let tempPath = tempURL.path
+        let destinationPath = destinationURL.path
+
+        let fd = tempPath.withCString { cPath in
+            open(cPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o644))
+        }
+        guard fd >= 0 else {
+            let err = errno
+            throw .ioError("Failed to create temporary file at \(tempPath): \(DarwinOrLibc.describeErrno(err))")
+        }
+
+        var isClosed = false
+        func cleanupOnFailure() {
+            if !isClosed {
+                _ = close(fd)
+                isClosed = true
+            }
+            _ = tempPath.withCString { unlink($0) }
+        }
+
+        do throws(PPTXError) {
+            try data.withTypedUnsafeBytes { rawBuffer throws(PPTXError) in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                var totalWritten = 0
+                let totalCount = rawBuffer.count
+                while totalWritten < totalCount {
+                    let remaining = totalCount - totalWritten
+                    let written = DarwinOrLibc.writeBytes(fd: fd, buffer: baseAddress.advanced(by: totalWritten), count: remaining)
+                    if written < 0 {
+                        let err = errno
+                        if err == EINTR { continue }
+                        throw .ioError("Failed writing data to \(tempPath): \(DarwinOrLibc.describeErrno(err))")
+                    }
+                    totalWritten += written
+                }
+            }
+
+            if fsync(fd) != 0 {
+                let err = errno
+                throw .ioError("Failed syncing temporary file \(tempPath): \(DarwinOrLibc.describeErrno(err))")
+            }
+
+            if close(fd) != 0 {
+                let err = errno
+                isClosed = true
+                throw .ioError("Failed closing temporary file \(tempPath): \(DarwinOrLibc.describeErrno(err))")
+            }
+            isClosed = true
+
+            let renameResult = tempPath.withCString { src in
+                destinationPath.withCString { dst in
+                    rename(src, dst)
+                }
+            }
+            if renameResult != 0 {
+                let err = errno
+                throw .ioError("Failed moving temporary file into place at \(destinationPath): \(DarwinOrLibc.describeErrno(err))")
+            }
+        } catch {
+            cleanupOnFailure()
+            throw error
+        }
+    }
+}
+
+private enum DarwinOrLibc {
+    static func writeBytes(fd: Int32, buffer: UnsafeRawPointer, count: Int) -> Int {
+        #if canImport(Darwin)
+        return Darwin.write(fd, buffer, count)
+        #elseif canImport(Glibc)
+        return Glibc.write(fd, buffer, count)
+        #elseif canImport(Musl)
+        return Musl.write(fd, buffer, count)
+        #endif
+    }
+
+    static func describeErrno(_ err: Int32) -> String {
+        if let code = POSIXErrorCode(rawValue: err) {
+            return "POSIX error \(code.rawValue) (errno \(err))"
+        }
+        return "errno \(err)"
+    }
+}
+
+// MARK: - Package Serializer
+
+private struct PackageSerializer {
+    private struct CachedMedia {
+        let partPath: String
+        let metadata: ImageMetadata
+    }
+
+    private let presentation: Presentation
+    private let options: WriteOptions
+    private let defaultLanguage: String
+    private let slideIndexByID: [SlideID: Int]
+
+    private var package = OPCPackage()
+    private var mediaByInputHash: [String: CachedMedia] = [:]
+    private var mediaPartByNormalizedKey: [String: CachedMedia] = [:]
+    private var preservedMediaPathByHash: [String: String] = [:]
+
+    private var nextImageIndex = 1
+    private var nextChartIndex = 1
+    private var nextWorkbookIndex = 1
+    private var nextThemeIndex = 2
+
+    init(presentation: Presentation, options: WriteOptions) {
+        self.presentation = presentation
+        self.options = options
+        let trimmedLang = presentation.defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.defaultLanguage = trimmedLang.isEmpty ? "en-US" : trimmedLang
+
+        var map: [SlideID: Int] = [:]
+        for (idx, slide) in presentation.slides.enumerated() where map[slide.id] == nil {
+            map[slide.id] = idx
+        }
+        self.slideIndexByID = map
+    }
+
+    mutating func serialize() throws(PPTXError) -> Data {
+        try enforceSecurityLimits()
+
+        let hasAnyNotes = presentation.slides.contains { $0.notes != nil }
+        let presentationPart = "ppt/presentation.xml"
+
+        var slideMasterRelIds: [String] = []
+        var notesMasterRelId: String?
+        var notesMasterPartPath = "ppt/notesMasters/notesMaster1.xml"
+
+        if let store = presentation.preservedStore {
+            let outcome = try hydratePreservedStore(store, hasAnyNotes: hasAnyNotes)
+            slideMasterRelIds = outcome.slideMasterRelIds
+            notesMasterRelId = outcome.notesMasterRelId
+            if let existingNotesMasterPath = outcome.notesMasterPartPath {
+                notesMasterPartPath = existingNotesMasterPath
+            }
+        } else {
+            let masterRelId = try emitStandardThemeMasterAndLayouts(into: presentationPart)
+            slideMasterRelIds = [masterRelId]
+        }
+
+        if hasAnyNotes && notesMasterRelId == nil {
+            let notesThemePath = "ppt/theme/theme\(nextThemeIndex).xml"
+            nextThemeIndex += 1
+            let notesTheme = Theme(
+                name: "Office Theme",
+                palette: ThemePalette(),
+                fonts: presentation.theme.fonts,
+                usesDarkMasterBackground: false
+            )
+            try package.setXMLPart(
+                notesThemePath,
+                contentType: OPCContentTypes.theme,
+                document: ThemeAndMasterSerializer.buildThemeDocument(notesTheme)
+            )
+            try package.setXMLPart(
+                notesMasterPartPath,
+                contentType: OPCContentTypes.notesMaster,
+                document: ThemeAndMasterSerializer.buildNotesMasterDocument(defaultLanguage: defaultLanguage)
+            )
+            let relToNotesTheme = OPCPackage.relativeTarget(to: notesThemePath, from: notesMasterPartPath)
+            package.addRelationship(
+                from: notesMasterPartPath,
+                type: OPCRelationshipTypes.theme,
+                target: relToNotesTheme,
+                preferredId: "rId1"
+            )
+            let relToNotesMaster = OPCPackage.relativeTarget(to: notesMasterPartPath, from: presentationPart)
+            notesMasterRelId = package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.notesMaster,
+                target: relToNotesMaster
+            )
+        }
+
+        // Serialize slides and speaker notes
+        var slideRelIds: [String] = []
+        var nextNotesIndex = 1
+        for (index, slide) in presentation.slides.enumerated() {
+            let slidePartPath = "ppt/slides/slide\(index + 1).xml"
+            let slideRelTarget = OPCPackage.relativeTarget(to: slidePartPath, from: presentationPart)
+            let sldRelId = package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.slide,
+                target: slideRelTarget
+            )
+            slideRelIds.append(sldRelId)
+
+            var notesPartPath: String?
+            if slide.notes != nil {
+                notesPartPath = "ppt/notesSlides/notesSlide\(nextNotesIndex).xml"
+                nextNotesIndex += 1
+            }
+
+            try serializeSlide(
+                slide,
+                index: index,
+                slidePartPath: slidePartPath,
+                notesPartPath: notesPartPath,
+                notesMasterPartPath: notesMasterPartPath
+            )
+        }
+
+        try ensureStandardPresentationSupportParts(presentationPart: presentationPart)
+
+        // Emit ppt/presentation.xml
+        let presentationDoc = buildPresentationDocument(
+            slideMasterRelIds: slideMasterRelIds,
+            notesMasterRelId: notesMasterRelId,
+            slideRelIds: slideRelIds
+        )
+        try package.setXMLPart(
+            presentationPart,
+            contentType: OPCContentTypes.presentation,
+            document: presentationDoc
+        )
+
+        // Emit docProps/core.xml and docProps/app.xml
+        let coreDoc = ThemeAndMasterSerializer.buildCorePropertiesDocument(
+            properties: presentation.properties,
+            generatorName: options.generatorName,
+            deterministicTimestamps: options.deterministicTimestamps
+        )
+        try package.setXMLPart("docProps/core.xml", contentType: OPCContentTypes.coreProperties, document: coreDoc)
+
+        let appDoc = ThemeAndMasterSerializer.buildExtendedPropertiesDocument(
+            presentation: presentation,
+            generatorName: options.generatorName
+        )
+        try package.setXMLPart("docProps/app.xml", contentType: OPCContentTypes.extendedProperties, document: appDoc)
+
+        // Package root relationships (_rels/.rels)
+        package.addRelationship(
+            from: "",
+            type: OPCRelationshipTypes.officeDocument,
+            target: presentationPart,
+            preferredId: "rId1"
+        )
+        package.addRelationship(
+            from: "",
+            type: OPCRelationshipTypes.coreProperties,
+            target: "docProps/core.xml",
+            preferredId: "rId2"
+        )
+        package.addRelationship(
+            from: "",
+            type: OPCRelationshipTypes.extendedProperties,
+            target: "docProps/app.xml",
+            preferredId: "rId3"
+        )
+
+        if let store = presentation.preservedStore {
+            for rel in store.rootRelationships {
+                if rel.type == OPCRelationshipTypes.officeDocument
+                    || rel.type == OPCRelationshipTypes.coreProperties
+                    || rel.type == OPCRelationshipTypes.extendedProperties {
+                    continue
+                }
+                if !rel.isExternal {
+                    let targetPart = OPCPackage.normalizePartPath(rel.target)
+                    guard package.partData(targetPart) != nil else { continue }
+                }
+                package.addRelationship(
+                    from: "",
+                    type: rel.type,
+                    target: rel.target,
+                    isExternal: rel.isExternal,
+                    preferredId: rel.oldId
+                )
+            }
+        }
+
+        return try package.serialize(
+            deterministicTimestamps: options.deterministicTimestamps,
+            limits: options.limits
+        )
+    }
+
+    // MARK: - Security Limits
+
+    private func enforceSecurityLimits() throws(PPTXError) {
+        if presentation.slides.count > options.limits.maxSlideCount {
+            throw .securityLimitExceeded(
+                "Slide count \(presentation.slides.count) exceeds limit \(options.limits.maxSlideCount)."
+            )
+        }
+        for (idx, slide) in presentation.slides.enumerated() {
+            let count = try Self.countElements(
+                in: slide.elements,
+                depth: 0,
+                maxDepth: options.limits.maxXMLDepth
+            )
+            if count > options.limits.maxElementsPerSlide {
+                throw .securityLimitExceeded(
+                    "Slide \(idx + 1) element count \(count) exceeds limit \(options.limits.maxElementsPerSlide)."
+                )
+            }
+        }
+    }
+
+    private static func countElements(
+        in elements: [SlideElement],
+        depth: Int,
+        maxDepth: Int
+    ) throws(PPTXError) -> Int {
+        var total = 0
+        for el in elements {
+            total += 1
+            if case .group(let grp) = el {
+                let nextDepth = depth + 1
+                if nextDepth > maxDepth {
+                    throw .securityLimitExceeded(
+                        "Nested ShapeGroup depth (\(nextDepth)) exceeds limit of \(maxDepth)."
+                    )
+                }
+                total += try countElements(in: grp.elements, depth: nextDepth, maxDepth: maxDepth)
+            }
+        }
+        return total
+    }
+
+    // MARK: - Standard Master & Preserved Store Hydration
+
+    private mutating func emitStandardThemeMasterAndLayouts(into presentationPart: String) throws(PPTXError) -> String {
+        let themePath = "ppt/theme/theme1.xml"
+        let masterPath = "ppt/slideMasters/slideMaster1.xml"
+
+        try package.setXMLPart(
+            themePath,
+            contentType: OPCContentTypes.theme,
+            document: ThemeAndMasterSerializer.buildThemeDocument(presentation.theme)
+        )
+
+        var layoutRelIds: [String] = []
+        for kind in SlideLayoutKind.allCases {
+            let layoutPath = "ppt/slideLayouts/slideLayout\(kind.rawValue).xml"
+            let layoutDoc = ThemeAndMasterSerializer.buildSlideLayoutDocument(
+                kind: kind,
+                slideSize: presentation.slideSize,
+                defaultLanguage: defaultLanguage
+            )
+            try package.setXMLPart(layoutPath, contentType: OPCContentTypes.slideLayout, document: layoutDoc)
+
+            let relToMaster = OPCPackage.relativeTarget(to: masterPath, from: layoutPath)
+            package.addRelationship(
+                from: layoutPath,
+                type: OPCRelationshipTypes.slideMaster,
+                target: relToMaster,
+                preferredId: "rId1"
+            )
+
+            let relToLayout = OPCPackage.relativeTarget(to: layoutPath, from: masterPath)
+            let rId = package.addRelationship(
+                from: masterPath,
+                type: OPCRelationshipTypes.slideLayout,
+                target: relToLayout,
+                preferredId: "rId\(kind.rawValue)"
+            )
+            layoutRelIds.append(rId)
+        }
+
+        let relToTheme = OPCPackage.relativeTarget(to: themePath, from: masterPath)
+        package.addRelationship(
+            from: masterPath,
+            type: OPCRelationshipTypes.theme,
+            target: relToTheme,
+            preferredId: "rId12"
+        )
+
+        let masterDoc = ThemeAndMasterSerializer.buildSlideMasterDocument(
+            theme: presentation.theme,
+            slideSize: presentation.slideSize,
+            layoutRelIds: layoutRelIds,
+            defaultLanguage: defaultLanguage
+        )
+        try package.setXMLPart(masterPath, contentType: OPCContentTypes.slideMaster, document: masterDoc)
+
+        let relToMasterFromPres = OPCPackage.relativeTarget(to: masterPath, from: presentationPart)
+        return package.addRelationship(
+            from: presentationPart,
+            type: OPCRelationshipTypes.slideMaster,
+            target: relToMasterFromPres,
+            preferredId: "rId1"
+        )
+    }
+
+    private mutating func hydratePreservedStore(
+        _ store: PreservedPackageStore,
+        hasAnyNotes: Bool
+    ) throws(PPTXError) -> (slideMasterRelIds: [String], notesMasterRelId: String?, notesMasterPartPath: String?) {
+        let presentationPart = "ppt/presentation.xml"
+
+        // Identify all targets referenced directly by PreservedElement instances so we never drop them
+        var preservedElementTargets: Set<String> = []
+        let maxGroupDepth = options.limits.maxXMLDepth
+        func collectPreservedTargets(in elements: [SlideElement], sourceSlide: String, depth: Int) {
+            guard depth <= maxGroupDepth else { return }
+            for el in elements {
+                switch el {
+                case .preserved(let p):
+                    for rel in p.relationships where !rel.isExternal {
+                        let resolved: String
+                        if rel.target.hasPrefix("/") || rel.target.hasPrefix("ppt/") || rel.target.hasPrefix("customXml/") {
+                            resolved = OPCPackage.normalizePartPath(rel.target)
+                        } else {
+                            resolved = OPCPackage.resolveTarget(rel.target, relativeTo: sourceSlide)
+                        }
+                        preservedElementTargets.insert(resolved)
+                    }
+                case .group(let g):
+                    collectPreservedTargets(in: g.elements, sourceSlide: sourceSlide, depth: depth + 1)
+                default:
+                    break
+                }
+            }
+        }
+        for (idx, slide) in presentation.slides.enumerated() {
+            let src = OPCPackage.normalizePartPath(slide.sourcePartPath ?? "ppt/slides/slide\(idx + 1).xml")
+            collectPreservedTargets(in: slide.elements, sourceSlide: src, depth: 0)
+        }
+
+        for (ext, mime) in store.defaultExtensions {
+            let cleanExt = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanExt.isEmpty, !cleanExt.contains("printersettings") {
+                package.defaultContentTypes[cleanExt] = mime
+            }
+        }
+
+        for rawKey in store.rawParts.keys.sorted() {
+            guard let partData = store.rawParts[rawKey] else { continue }
+            let norm = OPCPackage.normalizePartPath(rawKey)
+            let rel = norm.hasPrefix("/") ? String(norm.dropFirst()) : norm
+            guard !rel.isEmpty, !rel.hasSuffix(".rels") else { continue }
+            if rel.caseInsensitiveCompare("[Content_Types].xml") == .orderedSame { continue }
+            if rel == "_rels/.rels" { continue }
+            if rel == "ppt/presentation.xml" || rel == "ppt/_rels/presentation.xml.rels" { continue }
+            if rel == "docProps/core.xml" || rel == "docProps/app.xml" { continue }
+            if rel.hasPrefix("ppt/printerSettings/") { continue }
+            if Self.isIndexedPartOrRels(rel, directory: "ppt/slides", prefix: "slide", ext: ".xml") { continue }
+            if Self.isIndexedPartOrRels(rel, directory: "ppt/notesSlides", prefix: "notesSlide", ext: ".xml") { continue }
+            if let chartOwner = Self.indexedPartOwner(rel, directory: "ppt/charts", prefix: "chart", ext: ".xml"),
+               !preservedElementTargets.contains(OPCPackage.normalizePartPath(chartOwner)) {
+                continue
+            }
+
+            let contentType = store.contentTypesByPart[norm] ?? store.contentTypesByPart[rel]
+            package.setBinaryPart(norm, contentType: contentType, data: partData)
+
+            if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/media/", prefix: "image") {
+                nextImageIndex = max(nextImageIndex, idx + 1)
+            }
+            if rel.hasPrefix("ppt/media/") {
+                let sha = ImageAsset(data: partData).sha256Hex
+                if preservedMediaPathByHash[sha] == nil {
+                    preservedMediaPathByHash[sha] = norm
+                }
+            }
+            if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/charts/", prefix: "chart") {
+                nextChartIndex = max(nextChartIndex, idx + 1)
+            }
+            if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/embeddings/", prefix: "Microsoft_Excel_Worksheet") {
+                nextWorkbookIndex = max(nextWorkbookIndex, idx + 1)
+            }
+            if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/theme/", prefix: "theme") {
+                nextThemeIndex = max(nextThemeIndex, idx + 1)
+            }
+        }
+
+        for sourceKey in store.preservedRelationshipsByPart.keys.sorted() {
+            guard let rels = store.preservedRelationshipsByPart[sourceKey], !rels.isEmpty else { continue }
+            let normSource = OPCPackage.normalizePartPath(sourceKey)
+            guard normSource != "/", package.partData(normSource) != nil else { continue }
+            var existing = package.relationshipsByPart[normSource] ?? []
+            var seenIds = Set(existing.map(\.id))
+            for rel in rels where seenIds.insert(rel.id).inserted {
+                existing.append(rel)
+            }
+            package.relationshipsByPart[normSource] = existing
+        }
+
+        var slideMasterRelIds: [String] = []
+        var notesMasterRelId: String?
+        var notesMasterPartPath: String?
+
+        for rel in store.presentationRelationships {
+            if rel.type == OPCRelationshipTypes.slide { continue }
+            if rel.type.lowercased().contains("printersettings") || rel.target.lowercased().contains("printersettings") {
+                continue
+            }
+
+            if !rel.isExternal {
+                let resolvedTarget = OPCPackage.resolveTarget(rel.target, relativeTo: presentationPart)
+                guard package.partData(resolvedTarget) != nil else { continue }
+
+                if rel.type == OPCRelationshipTypes.notesMaster {
+                    let rId = package.addRelationship(
+                        from: presentationPart,
+                        type: rel.type,
+                        target: rel.target,
+                        preferredId: rel.oldId
+                    )
+                    notesMasterRelId = rId
+                    notesMasterPartPath = resolvedTarget
+                    continue
+                }
+
+                let rId = package.addRelationship(
+                    from: presentationPart,
+                    type: rel.type,
+                    target: rel.target,
+                    preferredId: rel.oldId
+                )
+                if rel.type == OPCRelationshipTypes.slideMaster {
+                    slideMasterRelIds.append(rId)
+                }
+            } else {
+                package.addRelationship(
+                    from: presentationPart,
+                    type: rel.type,
+                    target: rel.target,
+                    isExternal: true,
+                    preferredId: rel.oldId
+                )
+            }
+        }
+
+        if slideMasterRelIds.isEmpty {
+            let masterRelId = try emitStandardThemeMasterAndLayouts(into: presentationPart)
+            slideMasterRelIds = [masterRelId]
+        }
+
+        return (slideMasterRelIds, notesMasterRelId, notesMasterPartPath)
+    }
+
+    private mutating func ensureStandardPresentationSupportParts(presentationPart: String) throws(PPTXError) {
+        let existingRels = package.relationships(for: presentationPart)
+        let hasType: (String) -> Bool = { targetType in
+            existingRels.contains { $0.type == targetType }
+        }
+
+        if !hasType(OPCRelationshipTypes.presProps) {
+            let path = "ppt/presProps.xml"
+            if package.partData(path) == nil {
+                try package.setXMLPart(
+                    path,
+                    contentType: OPCContentTypes.presProps,
+                    document: ThemeAndMasterSerializer.buildPresentationPropertiesDocument()
+                )
+            }
+            package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.presProps,
+                target: OPCPackage.relativeTarget(to: path, from: presentationPart)
+            )
+        }
+
+        if !hasType(OPCRelationshipTypes.viewProps) {
+            let path = "ppt/viewProps.xml"
+            if package.partData(path) == nil {
+                try package.setXMLPart(
+                    path,
+                    contentType: OPCContentTypes.viewProps,
+                    document: ThemeAndMasterSerializer.buildViewPropertiesDocument()
+                )
+            }
+            package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.viewProps,
+                target: OPCPackage.relativeTarget(to: path, from: presentationPart)
+            )
+        }
+
+        if !hasType(OPCRelationshipTypes.tableStyles) {
+            let path = "ppt/tableStyles.xml"
+            if package.partData(path) == nil {
+                try package.setXMLPart(
+                    path,
+                    contentType: OPCContentTypes.tableStyles,
+                    document: ThemeAndMasterSerializer.buildTableStylesDocument()
+                )
+            }
+            package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.tableStyles,
+                target: OPCPackage.relativeTarget(to: path, from: presentationPart)
+            )
+        }
+
+        if !hasType(OPCRelationshipTypes.theme) {
+            let path = "ppt/theme/theme1.xml"
+            if package.partData(path) == nil {
+                try package.setXMLPart(
+                    path,
+                    contentType: OPCContentTypes.theme,
+                    document: ThemeAndMasterSerializer.buildThemeDocument(presentation.theme)
+                )
+            }
+            package.addRelationship(
+                from: presentationPart,
+                type: OPCRelationshipTypes.theme,
+                target: OPCPackage.relativeTarget(to: path, from: presentationPart)
+            )
+        }
+    }
+
+    // MARK: - Presentation XML (ppt/presentation.xml)
+
+    private func buildPresentationDocument(
+        slideMasterRelIds: [String],
+        notesMasterRelId: String?,
+        slideRelIds: [String]
+    ) -> XMLDocument {
+        var children: [XMLElement] = []
+
+        let sldMasterEntries = slideMasterRelIds.enumerated().map { idx, relId in
+            XMLElement("p:sldMasterId", [("id", String(UInt64(2_147_483_648) + UInt64(idx))), ("r:id", relId)])
+        }
+        children.append(XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
+
+        // Critical Keynote requirement: <p:notesMasterIdLst> immediately after <p:sldMasterIdLst>
+        if let notesMasterRelId {
+            children.append(
+                XMLElement("p:notesMasterIdLst", [], elements: [
+                    XMLElement("p:notesMasterId", [("r:id", notesMasterRelId)])
+                ])
+            )
+        }
+
+        if !slideRelIds.isEmpty {
+            let sldEntries = slideRelIds.enumerated().map { idx, relId in
+                XMLElement("p:sldId", [("id", String(256 + idx)), ("r:id", relId)])
+            }
+            children.append(XMLElement("p:sldIdLst", [], elements: sldEntries))
+        }
+
+        // Critical Keynote requirement: NO `type` attribute on <p:sldSz>
+        children.append(
+            XMLElement("p:sldSz", [
+                ("cx", String(max(0, presentation.slideSize.width.emu))),
+                ("cy", String(max(0, presentation.slideSize.height.emu)))
+            ])
+        )
+        children.append(XMLElement("p:notesSz", [("cx", "6858000"), ("cy", "9144000")]))
+        children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
+
+        if !presentation.sections.isEmpty {
+            let sectionElements = presentation.sections.enumerated().map { secIdx, section -> XMLElement in
+                let sectionGUID = options.deterministicTimestamps
+                    ? String(format: "{10000000-0000-4000-8000-%012X}", secIdx + 1)
+                    : "{\(UUID().uuidString.uppercased())}"
+                let sldIdElements = section.slideIDs.compactMap { id -> XMLElement? in
+                    guard let sldIdx = slideIndexByID[id] else { return nil }
+                    return XMLElement("p14:sldId", [("id", String(256 + sldIdx))])
+                }
+                return XMLElement(
+                    "p14:section",
+                    [("name", section.name), ("id", sectionGUID)],
+                    elements: [XMLElement("p14:sldIdLst", [], elements: sldIdElements)]
+                )
+            }
+
+            let sectionLst = XMLElement(
+                "p14:sectionLst",
+                [("xmlns:p14", OPCNamespaces.p14)],
+                elements: sectionElements
+            )
+            children.append(
+                XMLElement("p:extLst", [], elements: [
+                    XMLElement(
+                        "p:ext",
+                        [("uri", "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}")],
+                        elements: [sectionLst]
+                    )
+                ])
+            )
+        }
+
+        let root = XMLElement(
+            "p:presentation",
+            [
+                ("xmlns:a", OPCNamespaces.drawingML),
+                ("xmlns:r", OPCNamespaces.relationships),
+                ("xmlns:p", OPCNamespaces.presentationML),
+                ("saveSubsetFonts", "1"),
+                ("autoCompressPictures", "0")
+            ],
+            elements: children
+        )
+        return XMLDocument(root: root)
+    }
+
+    // MARK: - Slide & Notes Serialization
+
+    private mutating func serializeSlide(
+        _ slide: Slide,
+        index: Int,
+        slidePartPath: String,
+        notesPartPath: String?,
+        notesMasterPartPath: String
+    ) throws(PPTXError) {
+        let layoutTargetPath = try resolveLayoutPartPath(for: slide)
+        package.addRelationship(
+            from: slidePartPath,
+            type: OPCRelationshipTypes.slideLayout,
+            target: OPCPackage.relativeTarget(to: layoutTargetPath, from: slidePartPath),
+            preferredId: "rId1"
+        )
+
+        var shapeElements: [XMLElement] = [
+            ThemeAndMasterSerializer.rootGroupNonVisualProps(),
+            ThemeAndMasterSerializer.rootGroupShapeProps()
+        ]
+        var nextShapeId = 2
+
+        // Convenience title placeholder if slide.title != nil and not already represented in slide.elements
+        if let titleText = slide.title, !Self.hasTitlePlaceholder(in: slide.elements) {
+            let phType = (slide.layout == .titleSlide) ? "ctrTitle" : "title"
+            let titleFrame = slide.layout.defaultTitleFrame(for: presentation.slideSize)
+            let inheritsGeometry = slide.layout != .blank
+            let titleShape = serializePlaceholderConvenienceShape(
+                id: nextShapeId,
+                name: "Title 1",
+                placeholder: PlaceholderDescriptor(type: phType),
+                frame: titleFrame,
+                plainText: titleText,
+                inheritsLayoutGeometry: inheritsGeometry,
+                suppressBullets: false,
+                slidePartPath: slidePartPath
+            )
+            shapeElements.append(titleShape)
+            nextShapeId += 1
+        }
+
+        // Convenience subtitle/body placeholder if slide.subtitle != nil and not already represented
+        if let subtitleText = slide.subtitle, !Self.hasSubtitlePlaceholder(in: slide.elements) {
+            let phType = (slide.layout == .titleSlide) ? "subTitle" : "body"
+            let subFrame = slide.layout.defaultContentFrame(for: presentation.slideSize)
+            let inheritsGeometry = slide.layout != .blank && slide.layout != .titleOnly
+            let subShape = serializePlaceholderConvenienceShape(
+                id: nextShapeId,
+                name: (phType == "subTitle") ? "Subtitle 2" : "Content Placeholder 2",
+                placeholder: PlaceholderDescriptor(type: phType, index: 1),
+                frame: subFrame,
+                plainText: subtitleText,
+                inheritsLayoutGeometry: inheritsGeometry,
+                suppressBullets: phType == "body",
+                slidePartPath: slidePartPath
+            )
+            shapeElements.append(subShape)
+            nextShapeId += 1
+        }
+
+        for element in slide.elements {
+            let xml = try serializeElement(
+                element,
+                nextShapeId: &nextShapeId,
+                slidePartPath: slidePartPath,
+                sourceSlidePartPath: slide.sourcePartPath
+            )
+            shapeElements.append(xml)
+        }
+
+        var cSldChildren: [XMLElement] = []
+        if let background = slide.background {
+            cSldChildren.append(try serializeSlideBackground(background, slidePartPath: slidePartPath))
+        }
+        cSldChildren.append(XMLElement("p:spTree", [], elements: shapeElements))
+
+        var slideChildren: [XMLElement] = [
+            XMLElement("p:cSld", [], elements: cSldChildren),
+            XMLElement("p:clrMapOvr", [], elements: [XMLElement("a:masterClrMapping")])
+        ]
+
+        var usesP14TransitionAttr = false
+        if let transition = slide.transition,
+           let transitionNode = serializeTransition(transition, usesP14Dur: &usesP14TransitionAttr) {
+            slideChildren.append(transitionNode)
+        }
+
+        // Carry forward any slide-level extra relationships and preserved nodes (e.g. <p:timing>, <p:extLst>)
+        var slideLevelRelRemap: [String: String] = [:]
+        if let store = presentation.preservedStore, let srcPath = slide.sourcePartPath {
+            let normSrc = OPCPackage.normalizePartPath(srcPath)
+            let extraRels = store.slideExtraRelationships[normSrc]
+                ?? store.slideExtraRelationships[srcPath]
+                ?? []
+            for rel in extraRels {
+                if rel.type == OPCRelationshipTypes.slideLayout || rel.type == OPCRelationshipTypes.notesSlide {
+                    continue
+                }
+                if rel.type.lowercased().contains("printersettings") || rel.target.lowercased().contains("printersettings") {
+                    continue
+                }
+                let finalTarget: String
+                if rel.isExternal {
+                    finalTarget = rel.target
+                } else {
+                    let absTarget = OPCPackage.resolveTarget(rel.target, relativeTo: normSrc)
+                    guard package.partData(absTarget) != nil else { continue }
+                    finalTarget = OPCPackage.relativeTarget(to: absTarget, from: slidePartPath)
+                }
+                let newId = package.addRelationship(
+                    from: slidePartPath,
+                    type: rel.type,
+                    target: finalTarget,
+                    isExternal: rel.isExternal,
+                    preferredId: rel.oldId
+                )
+                slideLevelRelRemap[rel.oldId] = newId
+            }
+        }
+
+        if !slide.preservedSlideNodes.isEmpty {
+            let filtered = slide.preservedSlideNodes.filter { node in
+                let local = node.localName
+                if local == "cSld" || local == "clrMapOvr" { return false }
+                if slide.transition != nil && Self.isTransitionPreservedNode(node) { return false }
+                return true
+            }.map { Self.remapRelationshipAttributes(in: $0, using: slideLevelRelRemap) }
+
+            // Maintain ECMA-376 CT_Slide sequence: transition -> timing -> extLst
+            if slide.transition == nil {
+                for node in filtered where Self.isTransitionPreservedNode(node) {
+                    slideChildren.append(node)
+                }
+            }
+            for node in filtered where node.localName == "timing" {
+                slideChildren.append(node)
+            }
+            for node in filtered where !Self.isTransitionPreservedNode(node) && node.localName != "timing" && node.localName != "extLst" {
+                slideChildren.append(node)
+            }
+            for node in filtered where node.localName == "extLst" {
+                slideChildren.append(node)
+            }
+        }
+
+        var slideAttrs: [(String, String)] = [
+            ("xmlns:a", OPCNamespaces.drawingML),
+            ("xmlns:r", OPCNamespaces.relationships),
+            ("xmlns:p", OPCNamespaces.presentationML)
+        ]
+        if usesP14TransitionAttr {
+            slideAttrs.append(("xmlns:mc", OPCNamespaces.markupCompatibility))
+            slideAttrs.append(("xmlns:p14", OPCNamespaces.p14))
+            slideAttrs.append(("mc:Ignorable", "p14"))
+        }
+        if slide.isHidden {
+            slideAttrs.append(("show", "0"))
+        }
+        if !slide.showsMasterShapes {
+            slideAttrs.append(("showMasterSp", "0"))
+        }
+
+        let slideDoc = XMLDocument(root: XMLElement("p:sld", slideAttrs, elements: slideChildren))
+        try package.setXMLPart(slidePartPath, contentType: OPCContentTypes.slide, document: slideDoc)
+
+        if let notes = slide.notes, let notesPartPath {
+            package.addRelationship(
+                from: slidePartPath,
+                type: OPCRelationshipTypes.notesSlide,
+                target: OPCPackage.relativeTarget(to: notesPartPath, from: slidePartPath)
+            )
+            try serializeNotesSlide(
+                notes,
+                slideNumber: index + 1,
+                slidePartPath: slidePartPath,
+                notesPartPath: notesPartPath,
+                notesMasterPartPath: notesMasterPartPath
+            )
+        }
+    }
+
+    private mutating func serializeNotesSlide(
+        _ notes: SpeakerNotes,
+        slideNumber: Int,
+        slidePartPath: String,
+        notesPartPath: String,
+        notesMasterPartPath: String
+    ) throws(PPTXError) {
+        package.addRelationship(
+            from: notesPartPath,
+            type: OPCRelationshipTypes.notesMaster,
+            target: OPCPackage.relativeTarget(to: notesMasterPartPath, from: notesPartPath),
+            preferredId: "rId1"
+        )
+        package.addRelationship(
+            from: notesPartPath,
+            type: OPCRelationshipTypes.slide,
+            target: OPCPackage.relativeTarget(to: slidePartPath, from: notesPartPath),
+            preferredId: "rId2"
+        )
+
+        let sldImgPlaceholder = XMLElement("p:sp", [], elements: [
+            XMLElement("p:nvSpPr", [], elements: [
+                XMLElement("p:cNvPr", [("id", "2"), ("name", "Slide Image Placeholder 1")]),
+                XMLElement("p:cNvSpPr", [], elements: [
+                    XMLElement("a:spLocks", [("noGrp", "1"), ("noRot", "1"), ("noChangeAspect", "1")])
+                ]),
+                XMLElement("p:nvPr", [], elements: [
+                    XMLElement("p:ph", [("type", "sldImg"), ("idx", "2")])
+                ])
+            ]),
+            XMLElement("p:spPr")
+        ])
+
+        let notesBodyElement = serializeTextBody(
+            notes.body,
+            tagName: "p:txBody",
+            partPath: notesPartPath
+        )
+        let notesTextPlaceholder = XMLElement("p:sp", [], elements: [
+            XMLElement("p:nvSpPr", [], elements: [
+                XMLElement("p:cNvPr", [("id", "3"), ("name", "Notes Placeholder 2")]),
+                XMLElement("p:cNvSpPr", [], elements: [
+                    XMLElement("a:spLocks", [("noGrp", "1")])
+                ]),
+                XMLElement("p:nvPr", [], elements: [
+                    XMLElement("p:ph", [("type", "body"), ("idx", "3"), ("sz", "quarter")])
+                ])
+            ]),
+            XMLElement("p:spPr"),
+            notesBodyElement
+        ])
+
+        let slideNumPlaceholder = XMLElement("p:sp", [], elements: [
+            XMLElement("p:nvSpPr", [], elements: [
+                XMLElement("p:cNvPr", [("id", "4"), ("name", "Slide Number Placeholder 3")]),
+                XMLElement("p:cNvSpPr", [], elements: [
+                    XMLElement("a:spLocks", [("noGrp", "1")])
+                ]),
+                XMLElement("p:nvPr", [], elements: [
+                    XMLElement("p:ph", [("type", "sldNum"), ("idx", "5"), ("sz", "quarter")])
+                ])
+            ]),
+            XMLElement("p:spPr"),
+            XMLElement("p:txBody", [], elements: [
+                XMLElement("a:bodyPr"),
+                XMLElement("a:lstStyle"),
+                XMLElement("a:p", [], elements: [
+                    XMLElement(
+                        "a:fld",
+                        [("id", "{CF27C6D7-9666-7C43-ADF2-B63D97DB3ABE}"), ("type", "slidenum")],
+                        elements: [
+                            XMLElement("a:rPr", [("lang", defaultLanguage), ("smtClean", "0")]),
+                            XMLElement("a:t", text: String(slideNumber))
+                        ]
+                    ),
+                    XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+                ])
+            ])
+        ])
+
+        let spTree = XMLElement("p:spTree", [], elements: [
+            ThemeAndMasterSerializer.rootGroupNonVisualProps(),
+            ThemeAndMasterSerializer.rootGroupShapeProps(),
+            sldImgPlaceholder,
+            notesTextPlaceholder,
+            slideNumPlaceholder
+        ])
+
+        let root = XMLElement(
+            "p:notes",
+            [
+                ("xmlns:a", OPCNamespaces.drawingML),
+                ("xmlns:r", OPCNamespaces.relationships),
+                ("xmlns:p", OPCNamespaces.presentationML)
+            ],
+            elements: [
+                XMLElement("p:cSld", [], elements: [spTree]),
+                XMLElement("p:clrMapOvr", [], elements: [XMLElement("a:masterClrMapping")])
+            ]
+        )
+        try package.setXMLPart(notesPartPath, contentType: OPCContentTypes.notesSlide, document: XMLDocument(root: root))
+    }
+
+    private mutating func resolveLayoutPartPath(for slide: Slide) throws(PPTXError) -> String {
+        if let custom = slide.customLayoutPartPath {
+            let norm = OPCPackage.normalizePartPath(custom)
+            if package.partData(norm) != nil {
+                return norm
+            }
+        }
+
+        let standardPath = "ppt/slideLayouts/slideLayout\(slide.layout.rawValue).xml"
+        if package.partData(standardPath) != nil {
+            return standardPath
+        }
+
+        if let firstLayout = package.parts.keys.sorted().first(where: {
+            $0.hasPrefix("/ppt/slideLayouts/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
+        }) {
+            return firstLayout
+        }
+
+        let fallbackDoc = ThemeAndMasterSerializer.buildSlideLayoutDocument(
+            kind: slide.layout,
+            slideSize: presentation.slideSize,
+            defaultLanguage: defaultLanguage
+        )
+        try package.setXMLPart(standardPath, contentType: OPCContentTypes.slideLayout, document: fallbackDoc)
+
+        let activeMasterPath = package.parts.keys.sorted().first(where: {
+            $0.hasPrefix("/ppt/slideMasters/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
+        }) ?? "ppt/slideMasters/slideMaster1.xml"
+        package.addRelationship(
+            from: standardPath,
+            type: OPCRelationshipTypes.slideMaster,
+            target: OPCPackage.relativeTarget(to: activeMasterPath, from: standardPath),
+            preferredId: "rId1"
+        )
+        if package.partData(activeMasterPath) != nil {
+            let normStandard = OPCPackage.normalizePartPath(standardPath)
+            let alreadyLinked = package.relationships(for: activeMasterPath).contains {
+                !$0.isExternal && OPCPackage.resolveTarget($0.target, relativeTo: activeMasterPath) == normStandard
+            }
+            if !alreadyLinked {
+                package.addRelationship(
+                    from: activeMasterPath,
+                    type: OPCRelationshipTypes.slideLayout,
+                    target: OPCPackage.relativeTarget(to: standardPath, from: activeMasterPath)
+                )
+            }
+        }
+        return standardPath
+    }
+
+    // MARK: - Slide Background & Transitions
+
+    private mutating func serializeSlideBackground(
+        _ background: Slide.Background,
+        slidePartPath: String
+    ) throws(PPTXError) -> XMLElement {
+        let fillElement: XMLElement
+        switch background {
+        case .solid(let color):
+            fillElement = XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)])
+        case .linearGradient(let stops, let angleDegrees):
+            fillElement = DrawingMLXML.gradientFill(stops: stops, angleDegrees: angleDegrees)
+        case .picture(let asset):
+            let cached = try embedImage(asset)
+            let relId = package.addRelationship(
+                from: slidePartPath,
+                type: OPCRelationshipTypes.image,
+                target: OPCPackage.relativeTarget(to: cached.partPath, from: slidePartPath)
+            )
+            fillElement = XMLElement("a:blipFill", [("dpi", "0"), ("rotWithShape", "1")], elements: [
+                XMLElement("a:blip", [("r:embed", relId)]),
+                XMLElement("a:stretch", [], elements: [XMLElement("a:fillRect")])
+            ])
+        }
+
+        return XMLElement("p:bg", [], elements: [
+            XMLElement("p:bgPr", [], elements: [
+                fillElement,
+                XMLElement("a:effectLst")
+            ])
+        ])
+    }
+
+    private func serializeTransition(
+        _ transition: Slide.Transition,
+        usesP14Dur: inout Bool
+    ) -> XMLElement? {
+        if transition.effect == .none && transition.advanceOnClick && transition.advanceAfterMilliseconds == nil {
+            return nil
+        }
+
+        let speed: String
+        if transition.durationMilliseconds <= 300 {
+            speed = "fast"
+        } else if transition.durationMilliseconds <= 750 {
+            speed = "med"
+        } else {
+            speed = "slow"
+        }
+
+        func baseAttrs(includeP14Dur: Bool, extraNS: [(String, String)] = []) -> [(String, String)] {
+            var attrs = extraNS
+            attrs.append(("spd", speed))
+            if includeP14Dur {
+                attrs.append(("p14:dur", String(max(0, transition.durationMilliseconds))))
+            }
+            attrs.append(("advClick", transition.advanceOnClick ? "1" : "0"))
+            if let advTm = transition.advanceAfterMilliseconds {
+                attrs.append(("advTm", String(max(0, advTm))))
+            }
+            return attrs
+        }
+
+        if transition.effect == .morph {
+            usesP14Dur = true
+            let choiceTransition = XMLElement(
+                "p:transition",
+                baseAttrs(includeP14Dur: true),
+                elements: [XMLElement("p159:morph", [("option", "byObject")])]
+            )
+            let fallbackTransition = XMLElement(
+                "p:transition",
+                baseAttrs(includeP14Dur: false),
+                elements: [XMLElement("p:fade")]
+            )
+            return XMLElement(
+                "mc:AlternateContent",
+                [
+                    ("xmlns:mc", OPCNamespaces.markupCompatibility),
+                    ("xmlns:p159", OPCNamespaces.p159)
+                ],
+                elements: [
+                    XMLElement("mc:Choice", [("Requires", "p159")], elements: [choiceTransition]),
+                    XMLElement("mc:Fallback", [], elements: [fallbackTransition])
+                ]
+            )
+        }
+
+        usesP14Dur = true
+        var effectChildren: [XMLElement] = []
+        switch transition.effect {
+        case .none:
+            break
+        case .fade:
+            effectChildren.append(XMLElement("p:fade"))
+        case .cut:
+            effectChildren.append(XMLElement("p:cut"))
+        case .push:
+            effectChildren.append(XMLElement("p:push"))
+        case .wipe:
+            effectChildren.append(XMLElement("p:wipe"))
+        case .split:
+            effectChildren.append(XMLElement("p:split"))
+        case .dissolve:
+            effectChildren.append(XMLElement("p:dissolve"))
+        case .morph:
+            break
+        }
+        return XMLElement("p:transition", baseAttrs(includeP14Dur: true), elements: effectChildren)
+    }
+
+    // MARK: - Slide Elements Serialization
+
+    private mutating func serializePlaceholderConvenienceShape(
+        id: Int,
+        name: String,
+        placeholder: PlaceholderDescriptor,
+        frame: SlideFrame,
+        plainText: String,
+        inheritsLayoutGeometry: Bool,
+        suppressBullets: Bool,
+        slidePartPath: String
+    ) -> XMLElement {
+        let paragraph = TextParagraph(
+            runs: plainText.isEmpty ? [] : [TextRun(plainText)],
+            style: ParagraphStyle(bullet: suppressBullets ? .none : .inherited)
+        )
+        if inheritsLayoutGeometry {
+            let cNvPr = buildNonVisualDrawingProps(
+                id: id,
+                name: name,
+                altText: nil,
+                isDecorative: false,
+                hyperlink: nil,
+                partPath: slidePartPath
+            )
+            let cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [
+                XMLElement("a:spLocks", [("noGrp", "1")])
+            ])
+            let nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(placeholder)])
+            let paragraphEl = serializeParagraph(paragraph, partPath: slidePartPath)
+            let txBody = XMLElement("p:txBody", [], elements: [
+                XMLElement("a:bodyPr"),
+                XMLElement("a:lstStyle"),
+                paragraphEl
+            ])
+            return XMLElement("p:sp", [], elements: [
+                XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+                XMLElement("p:spPr"),
+                txBody
+            ])
+        }
+
+        let body = TextBody(paragraphs: [paragraph], insets: .defaultText, autofit: .none)
+        let box = TextBox(
+            body,
+            frame: frame,
+            fill: .none,
+            name: name,
+            placeholder: placeholder
+        )
+        return serializeTextBox(box, id: id, slidePartPath: slidePartPath)
+    }
+
+    private mutating func serializeElement(
+        _ element: SlideElement,
+        nextShapeId: inout Int,
+        slidePartPath: String,
+        sourceSlidePartPath: String?,
+        groupDepth: Int = 0
+    ) throws(PPTXError) -> XMLElement {
+        switch element {
+        case .textBox(let tb):
+            let id = nextShapeId
+            nextShapeId += 1
+            return serializeTextBox(tb, id: id, slidePartPath: slidePartPath)
+
+        case .shape(let shape):
+            let id = nextShapeId
+            nextShapeId += 1
+            return serializeAutoShape(shape, id: id, slidePartPath: slidePartPath)
+
+        case .picture(let pic):
+            let id = nextShapeId
+            nextShapeId += 1
+            return try serializePicture(pic, id: id, slidePartPath: slidePartPath)
+
+        case .connector(let cxn):
+            let id = nextShapeId
+            nextShapeId += 1
+            return serializeConnector(cxn, id: id)
+
+        case .table(let tbl):
+            let id = nextShapeId
+            nextShapeId += 1
+            return serializeTable(tbl, id: id, slidePartPath: slidePartPath)
+
+        case .chart(let chartEl):
+            let id = nextShapeId
+            nextShapeId += 1
+            return try serializeChart(chartEl, id: id, slidePartPath: slidePartPath)
+
+        case .group(let grp):
+            let nextDepth = groupDepth + 1
+            if nextDepth > options.limits.maxXMLDepth {
+                throw .securityLimitExceeded(
+                    "Nested ShapeGroup depth (\(nextDepth)) exceeds limit of \(options.limits.maxXMLDepth)."
+                )
+            }
+            let groupId = nextShapeId
+            nextShapeId += 1
+            return try serializeGroup(
+                grp,
+                id: groupId,
+                nextShapeId: &nextShapeId,
+                slidePartPath: slidePartPath,
+                sourceSlidePartPath: sourceSlidePartPath,
+                groupDepth: nextDepth
+            )
+
+        case .preserved(let preserved):
+            return serializePreservedElement(
+                preserved,
+                nextShapeId: &nextShapeId,
+                slidePartPath: slidePartPath,
+                sourceSlidePartPath: sourceSlidePartPath
+            )
+        }
+    }
+
+    private mutating func serializeTextBox(
+        _ tb: TextBox,
+        id: Int,
+        slidePartPath: String
+    ) -> XMLElement {
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: tb.name ?? "TextBox \(id)",
+            altText: tb.altText,
+            isDecorative: false,
+            hyperlink: tb.hyperlink,
+            partPath: slidePartPath
+        )
+
+        let cNvSpPr: XMLElement
+        let nvPr: XMLElement
+        if let ph = tb.placeholder {
+            cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [XMLElement("a:spLocks", [("noGrp", "1")])])
+            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+        } else {
+            cNvSpPr = XMLElement("p:cNvSpPr", [("txBox", "1")])
+            nvPr = XMLElement("p:nvPr")
+        }
+
+        var spPrChildren: [XMLElement] = [
+            buildTransform2D(frame: tb.frame, rotation: tb.rotation),
+            XMLElement("a:prstGeom", [("prst", "rect")], elements: [XMLElement("a:avLst")]),
+            DrawingMLXML.fill(tb.fill)
+        ]
+        if let stroke = tb.stroke {
+            spPrChildren.append(DrawingMLXML.line(stroke))
+        }
+
+        return XMLElement("p:sp", [], elements: [
+            XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+            XMLElement("p:spPr", [], elements: spPrChildren),
+            serializeTextBody(tb.text, tagName: "p:txBody", partPath: slidePartPath)
+        ])
+    }
+
+    private mutating func serializeAutoShape(
+        _ shape: AutoShape,
+        id: Int,
+        slidePartPath: String
+    ) -> XMLElement {
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: shape.name ?? "Shape \(id)",
+            altText: shape.altText,
+            isDecorative: shape.isDecorative,
+            hyperlink: shape.hyperlink,
+            partPath: slidePartPath
+        )
+
+        let cNvSpPr: XMLElement
+        let nvPr: XMLElement
+        if let ph = shape.placeholder {
+            cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [XMLElement("a:spLocks", [("noGrp", "1")])])
+            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+        } else {
+            cNvSpPr = XMLElement("p:cNvSpPr")
+            nvPr = XMLElement("p:nvPr")
+        }
+
+        let avElements = shape.adjustments.keys.sorted().compactMap { key -> XMLElement? in
+            guard let val = shape.adjustments[key] else { return nil }
+            return XMLElement("a:gd", [("name", key), ("fmla", "val \(val)")])
+        }
+        let geomName = shape.geometry.ooxmlName.isEmpty ? "rect" : shape.geometry.ooxmlName
+
+        var spPrChildren: [XMLElement] = [
+            buildTransform2D(
+                frame: shape.frame,
+                rotation: shape.rotation,
+                flipH: shape.isFlippedHorizontally,
+                flipV: shape.isFlippedVertically
+            ),
+            XMLElement("a:prstGeom", [("prst", geomName)], elements: [
+                XMLElement("a:avLst", [], elements: avElements)
+            ]),
+            DrawingMLXML.fill(shape.fill)
+        ]
+        if let stroke = shape.stroke {
+            spPrChildren.append(DrawingMLXML.line(stroke))
+        }
+        if let shadow = shape.shadow {
+            spPrChildren.append(XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
+        }
+
+        let txBodyElement: XMLElement
+        if let body = shape.text {
+            txBodyElement = serializeTextBody(body, tagName: "p:txBody", partPath: slidePartPath)
+        } else {
+            txBodyElement = XMLElement("p:txBody", [], elements: [
+                XMLElement("a:bodyPr", [("rtlCol", "0"), ("anchor", "ctr")]),
+                XMLElement("a:lstStyle"),
+                XMLElement("a:p", [], elements: [
+                    XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+                ])
+            ])
+        }
+
+        return XMLElement("p:sp", [], elements: [
+            XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+            XMLElement("p:spPr", [], elements: spPrChildren),
+            txBodyElement
+        ])
+    }
+
+    private mutating func serializePicture(
+        _ picture: Picture,
+        id: Int,
+        slidePartPath: String
+    ) throws(PPTXError) -> XMLElement {
+        let cached = try embedImage(picture.image)
+        let metadata = cached.metadata
+        let orientedSize = (5...8).contains(metadata.exifOrientation)
+            ? (width: metadata.pixelHeight, height: metadata.pixelWidth)
+            : (width: metadata.pixelWidth, height: metadata.pixelHeight)
+
+        let (placedFrame, computedCrop) = ImageAsset.computePlacement(
+            imageSize: orientedSize,
+            dpi: (x: metadata.dpiX, y: metadata.dpiY),
+            targetFrame: picture.frame,
+            placement: picture.placement,
+            manualCrop: picture.crop
+        )
+
+        let relTarget = OPCPackage.relativeTarget(to: cached.partPath, from: slidePartPath)
+        let embedRelId = package.addRelationship(
+            from: slidePartPath,
+            type: OPCRelationshipTypes.image,
+            target: relTarget
+        )
+
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: picture.name ?? "Picture \(id)",
+            altText: picture.altText,
+            isDecorative: picture.isDecorative,
+            hyperlink: picture.hyperlink,
+            partPath: slidePartPath
+        )
+
+        let nvPr: XMLElement
+        if let ph = picture.placeholder {
+            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+        } else {
+            nvPr = XMLElement("p:nvPr")
+        }
+
+        var blipChildren: [XMLElement] = []
+        if picture.opacityPercent < 100 {
+            let amt = min(max(Int((picture.opacityPercent * 1_000.0).rounded()), 0), 100_000)
+            blipChildren.append(XMLElement("a:alphaModFix", [("amt", String(amt))]))
+        }
+
+        var blipFillChildren: [XMLElement] = [
+            XMLElement("a:blip", [("r:embed", embedRelId)], elements: blipChildren)
+        ]
+
+        if !computedCrop.isZero {
+            var cropAttrs: [(String, String)] = []
+            let l = Int((computedCrop.leadingPercent * 1_000.0).rounded())
+            let t = Int((computedCrop.topPercent * 1_000.0).rounded())
+            let r = Int((computedCrop.trailingPercent * 1_000.0).rounded())
+            let b = Int((computedCrop.bottomPercent * 1_000.0).rounded())
+            if l != 0 { cropAttrs.append(("l", String(l))) }
+            if t != 0 { cropAttrs.append(("t", String(t))) }
+            if r != 0 { cropAttrs.append(("r", String(r))) }
+            if b != 0 { cropAttrs.append(("b", String(b))) }
+            if !cropAttrs.isEmpty {
+                blipFillChildren.append(XMLElement("a:srcRect", cropAttrs))
+            }
+        }
+        blipFillChildren.append(XMLElement("a:stretch", [], elements: [XMLElement("a:fillRect")]))
+
+        let maskGeom = picture.maskGeometry.ooxmlName.isEmpty ? "rect" : picture.maskGeometry.ooxmlName
+        var spPrChildren: [XMLElement] = [
+            buildTransform2D(frame: placedFrame, rotation: picture.rotation),
+            XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [XMLElement("a:avLst")])
+        ]
+        if let stroke = picture.stroke {
+            spPrChildren.append(DrawingMLXML.line(stroke))
+        }
+        if let shadow = picture.shadow {
+            spPrChildren.append(XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
+        }
+
+        return XMLElement("p:pic", [], elements: [
+            XMLElement("p:nvPicPr", [], elements: [
+                cNvPr,
+                XMLElement("p:cNvPicPr", [], elements: [XMLElement("a:picLocks", [("noChangeAspect", "1")])]),
+                nvPr
+            ]),
+            XMLElement("p:blipFill", [], elements: blipFillChildren),
+            XMLElement("p:spPr", [], elements: spPrChildren)
+        ])
+    }
+
+    private func serializeConnector(_ cxn: Connector, id: Int) -> XMLElement {
+        let geom = cxn.presetGeometry.isEmpty ? "line" : cxn.presetGeometry
+        return XMLElement("p:cxnSp", [], elements: [
+            XMLElement("p:nvCxnSpPr", [], elements: [
+                XMLElement("p:cNvPr", [("id", String(id)), ("name", cxn.name ?? "Connector \(id)")]),
+                XMLElement("p:cNvCxnSpPr"),
+                XMLElement("p:nvPr")
+            ]),
+            XMLElement("p:spPr", [], elements: [
+                buildTransform2D(
+                    frame: cxn.frame,
+                    rotation: .zero,
+                    flipH: cxn.isFlippedHorizontally,
+                    flipV: cxn.isFlippedVertically
+                ),
+                XMLElement("a:prstGeom", [("prst", geom)], elements: [XMLElement("a:avLst")]),
+                DrawingMLXML.line(cxn.stroke)
+            ])
+        ])
+    }
+
+    private mutating func serializeGroup(
+        _ group: ShapeGroup,
+        id: Int,
+        nextShapeId: inout Int,
+        slidePartPath: String,
+        sourceSlidePartPath: String?,
+        groupDepth: Int
+    ) throws(PPTXError) -> XMLElement {
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: group.name ?? "Group \(id)",
+            altText: group.altText,
+            isDecorative: false,
+            hyperlink: nil,
+            partPath: slidePartPath
+        )
+
+        let childSpace = group.childCoordinateFrame ?? group.frame
+        var xfrmAttrs: [(String, String)] = []
+        if group.rotation.sixtiethsOfDegree != 0 {
+            xfrmAttrs.append(("rot", String(group.rotation.sixtiethsOfDegree)))
+        }
+        let xfrm = XMLElement("a:xfrm", xfrmAttrs, elements: [
+            XMLElement("a:off", [("x", String(group.frame.x.emu)), ("y", String(group.frame.y.emu))]),
+            XMLElement("a:ext", [("cx", String(max(0, group.frame.width.emu))), ("cy", String(max(0, group.frame.height.emu)))]),
+            XMLElement("a:chOff", [("x", String(childSpace.x.emu)), ("y", String(childSpace.y.emu))]),
+            XMLElement("a:chExt", [("cx", String(max(0, childSpace.width.emu))), ("cy", String(max(0, childSpace.height.emu)))])
+        ])
+
+        var children: [XMLElement] = [
+            XMLElement("p:nvGrpSpPr", [], elements: [
+                cNvPr,
+                XMLElement("p:cNvGrpSpPr"),
+                XMLElement("p:nvPr")
+            ]),
+            XMLElement("p:grpSpPr", [], elements: [xfrm])
+        ]
+
+        for child in group.elements {
+            children.append(
+                try serializeElement(
+                    child,
+                    nextShapeId: &nextShapeId,
+                    slidePartPath: slidePartPath,
+                    sourceSlidePartPath: sourceSlidePartPath,
+                    groupDepth: groupDepth
+                )
+            )
+        }
+
+        return XMLElement("p:grpSp", [], elements: children)
+    }
+
+    // MARK: - Table Serialization
+
+    private mutating func serializeTable(
+        _ tableElement: TableElement,
+        id: Int,
+        slidePartPath: String
+    ) -> XMLElement {
+        let table = tableElement.table
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: tableElement.name ?? "Table \(id)",
+            altText: tableElement.altText,
+            isDecorative: false,
+            hyperlink: nil,
+            partPath: slidePartPath
+        )
+
+        let inferredCols = max(
+            1,
+            table.columnWidths.count,
+            table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 1
+        )
+        let resolvedWidths: [Length]
+        if table.columnWidths.count >= inferredCols {
+            resolvedWidths = Array(table.columnWidths.prefix(inferredCols))
+        } else if table.columnWidths.isEmpty {
+            let fallbackTotal = tableElement.frame.width.emu > 0 ? tableElement.frame.width : .inches(10)
+            resolvedWidths = SlideTable.distributeWidth(fallbackTotal, across: inferredCols)
+        } else {
+            var padded = table.columnWidths
+            let extraWidth = padded.last ?? .inches(1.5)
+            while padded.count < inferredCols {
+                padded.append(extraWidth)
+            }
+            resolvedWidths = padded
+        }
+
+        let colCount = resolvedWidths.count
+        let rowCount = table.rows.count
+
+        // Build 2D merged cell occupancy grid supporting both compact and pre-padded TableRow cells
+        enum CellSlot {
+            case empty
+            case origin(TableCell, colSpan: Int, rowSpan: Int)
+            case continuation(hMerge: Bool, vMerge: Bool, originCell: TableCell)
+        }
+
+        var grid = Array(repeating: Array(repeating: CellSlot.empty, count: colCount), count: rowCount)
+
+        for r in 0..<rowCount {
+            let inputCells = table.rows[r].cells
+            var cursor = 0
+            for c in 0..<colCount {
+                switch grid[r][c] {
+                case .continuation:
+                    let remainingEmpty = grid[r][c..<colCount].reduce(0) { acc, slot in
+                        if case .empty = slot { return acc + 1 }
+                        return acc
+                    }
+                    if cursor < inputCells.count,
+                       (inputCells.count - cursor) > remainingEmpty,
+                       inputCells[cursor].text.plainText.isEmpty,
+                       inputCells[cursor].columnSpan == 1,
+                       inputCells[cursor].rowSpan == 1 {
+                        cursor += 1
+                    }
+
+                case .origin:
+                    break
+
+                case .empty:
+                    let cell = cursor < inputCells.count ? inputCells[cursor] : TableCell("")
+                    cursor += 1
+
+                    var maxAllowedColSpan = 1
+                    while (c + maxAllowedColSpan) < colCount {
+                        if case .empty = grid[r][c + maxAllowedColSpan] {
+                            maxAllowedColSpan += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let cSpan = min(max(1, cell.columnSpan), maxAllowedColSpan)
+                    let rSpan = min(max(1, cell.rowSpan), rowCount - r)
+
+                    grid[r][c] = .origin(cell, colSpan: cSpan, rowSpan: rSpan)
+                    for dr in 0..<rSpan {
+                        for dc in 0..<cSpan {
+                            if dr == 0 && dc == 0 { continue }
+                            grid[r + dr][c + dc] = .continuation(
+                                hMerge: dc > 0,
+                                vMerge: dr > 0,
+                                originCell: cell
+                            )
+                        }
+                    }
+
+                    if cSpan > 1 {
+                        let remainingEmptyAfter = ((c + 1)..<colCount).reduce(0) { acc, colIdx in
+                            if case .empty = grid[r][colIdx] { return acc + 1 }
+                            return acc
+                        }
+                        while cursor < inputCells.count,
+                              (inputCells.count - cursor) > remainingEmptyAfter,
+                              inputCells[cursor].text.plainText.isEmpty,
+                              inputCells[cursor].columnSpan == 1,
+                              inputCells[cursor].rowSpan == 1 {
+                            cursor += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        var tblPrAttrs: [(String, String)] = []
+        if table.hasHeaderRow { tblPrAttrs.append(("firstRow", "1")) }
+        if table.hasBandedRows { tblPrAttrs.append(("bandRow", "1")) }
+        if table.hasBandedColumns { tblPrAttrs.append(("bandCol", "1")) }
+
+        var tblPrChildren: [XMLElement] = []
+        if let styleGUID = table.styleGUID, !styleGUID.isEmpty {
+            tblPrChildren.append(XMLElement("a:tableStyleId", text: styleGUID))
+        }
+        let tblPr = XMLElement("a:tblPr", tblPrAttrs, elements: tblPrChildren)
+
+        let tblGrid = XMLElement(
+            "a:tblGrid",
+            [],
+            elements: resolvedWidths.map { XMLElement("a:gridCol", [("w", String(max(0, $0.emu)))]) }
+        )
+
+        var trElements: [XMLElement] = []
+        for r in 0..<rowCount {
+            let rowHeight = max(0, table.rows[r].height.emu)
+            var tcElements: [XMLElement] = []
+            let isHeaderRow = table.hasHeaderRow && r == 0
+
+            for c in 0..<colCount {
+                switch grid[r][c] {
+                case .origin(let cell, let cSpan, let rSpan):
+                    var tcAttrs: [(String, String)] = []
+                    if rSpan > 1 { tcAttrs.append(("rowSpan", String(rSpan))) }
+                    if cSpan > 1 { tcAttrs.append(("gridSpan", String(cSpan))) }
+
+                    var adjustedBody = cell.text
+                    if isHeaderRow, let hdrTextColor = table.headerTextColor {
+                        for pIdx in adjustedBody.paragraphs.indices {
+                            for rIdx in adjustedBody.paragraphs[pIdx].runs.indices
+                            where adjustedBody.paragraphs[pIdx].runs[rIdx].style.color == nil {
+                                adjustedBody.paragraphs[pIdx].runs[rIdx].style.color = hdrTextColor
+                            }
+                        }
+                    }
+
+                    let txBody = serializeTextBody(adjustedBody, tagName: "a:txBody", partPath: slidePartPath)
+                    let tcPr = buildTableCellProperties(cell: cell, rowIndex: r, table: table)
+                    tcElements.append(XMLElement("a:tc", tcAttrs, elements: [txBody, tcPr]))
+
+                case .continuation(let hMerge, let vMerge, let originCell):
+                    var tcAttrs: [(String, String)] = []
+                    if hMerge { tcAttrs.append(("hMerge", "1")) }
+                    if vMerge { tcAttrs.append(("vMerge", "1")) }
+                    let emptyTxBody = XMLElement("a:txBody", [], elements: [
+                        XMLElement("a:bodyPr"),
+                        XMLElement("a:lstStyle"),
+                        XMLElement("a:p", [], elements: [
+                            XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+                        ])
+                    ])
+                    let tcPr = buildTableCellProperties(cell: originCell, rowIndex: r, table: table)
+                    tcElements.append(XMLElement("a:tc", tcAttrs, elements: [emptyTxBody, tcPr]))
+
+                case .empty:
+                    let emptyCell = TableCell("")
+                    let txBody = serializeTextBody(emptyCell.text, tagName: "a:txBody", partPath: slidePartPath)
+                    let tcPr = buildTableCellProperties(cell: emptyCell, rowIndex: r, table: table)
+                    tcElements.append(XMLElement("a:tc", [], elements: [txBody, tcPr]))
+                }
+            }
+
+            trElements.append(XMLElement("a:tr", [("h", String(rowHeight))], elements: tcElements))
+        }
+
+        let totalWidthEmu = tableElement.frame.width.emu > 0
+            ? tableElement.frame.width.emu
+            : resolvedWidths.reduce(Int64(0)) { $0 + max(0, $1.emu) }
+        let totalHeightEmu = tableElement.frame.height.emu > 0
+            ? tableElement.frame.height.emu
+            : table.totalHeight.emu
+
+        let xfrm = XMLElement("p:xfrm", [], elements: [
+            XMLElement("a:off", [("x", String(tableElement.frame.x.emu)), ("y", String(tableElement.frame.y.emu))]),
+            XMLElement("a:ext", [("cx", String(max(0, totalWidthEmu))), ("cy", String(max(0, totalHeightEmu)))])
+        ])
+
+        let tbl = XMLElement("a:tbl", [], elements: [tblPr, tblGrid] + trElements)
+
+        return XMLElement("p:graphicFrame", [], elements: [
+            XMLElement("p:nvGraphicFramePr", [], elements: [
+                cNvPr,
+                XMLElement("p:cNvGraphicFramePr", [], elements: [
+                    XMLElement("a:graphicFrameLocks", [("noGrp", "1")])
+                ]),
+                XMLElement("p:nvPr")
+            ]),
+            xfrm,
+            XMLElement("a:graphic", [], elements: [
+                XMLElement("a:graphicData", [("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")], elements: [tbl])
+            ])
+        ])
+    }
+
+    private func buildTableCellProperties(
+        cell: TableCell,
+        rowIndex: Int,
+        table: SlideTable
+    ) -> XMLElement {
+        let attrs: [(String, String)] = [
+            ("marL", String(cell.insets.leading.emu)),
+            ("marR", String(cell.insets.trailing.emu)),
+            ("marT", String(cell.insets.top.emu)),
+            ("marB", String(cell.insets.bottom.emu)),
+            ("anchor", cell.verticalAnchor.rawValue)
+        ]
+
+        // Strict ECMA-376 CT_TableCellProperties child sequence: lnL -> lnR -> lnT -> lnB -> Fill
+        var children: [XMLElement] = []
+        if let left = cell.borders.leading ?? table.gridBorder {
+            children.append(DrawingMLXML.line(left, tagName: "a:lnL"))
+        }
+        if let right = cell.borders.trailing ?? table.gridBorder {
+            children.append(DrawingMLXML.line(right, tagName: "a:lnR"))
+        }
+        if let top = cell.borders.top ?? table.gridBorder {
+            children.append(DrawingMLXML.line(top, tagName: "a:lnT"))
+        }
+        if let bottom = cell.borders.bottom ?? table.gridBorder {
+            children.append(DrawingMLXML.line(bottom, tagName: "a:lnB"))
+        }
+
+        if let explicitFill = cell.fill {
+            children.append(DrawingMLXML.fill(explicitFill))
+        } else if table.hasHeaderRow && rowIndex == 0, let headerFill = table.headerFill {
+            children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(headerFill)]))
+        } else if table.hasBandedRows, let bandedFill = table.bandedRowFill {
+            let isBandedRow = (table.hasHeaderRow ? rowIndex : rowIndex + 1) % 2 == 1
+            if isBandedRow {
+                children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(bandedFill)]))
+            }
+        }
+
+        return XMLElement("a:tcPr", attrs, elements: children)
+    }
+
+    // MARK: - Chart Element Serialization
+
+    private mutating func serializeChart(
+        _ chartElement: ChartElement,
+        id: Int,
+        slidePartPath: String
+    ) throws(PPTXError) -> XMLElement {
+        let chartPartPath = allocateAvailablePartPath(
+            directory: "ppt/charts",
+            prefix: "chart",
+            ext: "xml",
+            counter: &nextChartIndex
+        )
+        let workbookPartPath = allocateAvailablePartPath(
+            directory: "ppt/embeddings",
+            prefix: "Microsoft_Excel_Worksheet",
+            ext: "xlsx",
+            counter: &nextWorkbookIndex
+        )
+
+        let workbookData = try ChartSerializer.buildEmbeddedWorkbook(
+            for: chartElement.chart,
+            deterministicTimestamps: options.deterministicTimestamps,
+            limits: options.limits
+        )
+        package.setBinaryPart(
+            workbookPartPath,
+            defaultExtensionType: (ext: "xlsx", mime: OPCContentTypes.xlsx),
+            data: workbookData
+        )
+
+        let workbookRelId = package.addRelationship(
+            from: chartPartPath,
+            type: OPCRelationshipTypes.package,
+            target: OPCPackage.relativeTarget(to: workbookPartPath, from: chartPartPath),
+            preferredId: "rId1"
+        )
+
+        let chartDoc = ChartSerializer.buildChartDocument(
+            for: chartElement.chart,
+            workbookRelId: workbookRelId,
+            defaultLanguage: defaultLanguage
+        )
+        try package.setXMLPart(chartPartPath, contentType: OPCContentTypes.chart, document: chartDoc)
+
+        let slideChartRelId = package.addRelationship(
+            from: slidePartPath,
+            type: OPCRelationshipTypes.chart,
+            target: OPCPackage.relativeTarget(to: chartPartPath, from: slidePartPath)
+        )
+
+        let cNvPr = buildNonVisualDrawingProps(
+            id: id,
+            name: chartElement.name ?? "Chart \(id)",
+            altText: chartElement.altText,
+            isDecorative: false,
+            hyperlink: nil,
+            partPath: slidePartPath
+        )
+
+        let widthEmu = chartElement.frame.width.emu > 0 ? chartElement.frame.width.emu : Length.inches(6).emu
+        let heightEmu = chartElement.frame.height.emu > 0 ? chartElement.frame.height.emu : Length.inches(4).emu
+
+        return XMLElement("p:graphicFrame", [], elements: [
+            XMLElement("p:nvGraphicFramePr", [], elements: [
+                cNvPr,
+                XMLElement("p:cNvGraphicFramePr"),
+                XMLElement("p:nvPr")
+            ]),
+            XMLElement("p:xfrm", [], elements: [
+                XMLElement("a:off", [("x", String(chartElement.frame.x.emu)), ("y", String(chartElement.frame.y.emu))]),
+                XMLElement("a:ext", [("cx", String(max(0, widthEmu))), ("cy", String(max(0, heightEmu)))])
+            ]),
+            XMLElement("a:graphic", [], elements: [
+                XMLElement("a:graphicData", [("uri", OPCNamespaces.chartML)], elements: [
+                    XMLElement(
+                        "c:chart",
+                        [
+                            ("xmlns:c", OPCNamespaces.chartML),
+                            ("xmlns:r", OPCNamespaces.relationships),
+                            ("r:id", slideChartRelId)
+                        ]
+                    )
+                ])
+            ])
+        ])
+    }
+
+    // MARK: - Preserved Element Serialization
+
+    private mutating func serializePreservedElement(
+        _ preserved: PreservedElement,
+        nextShapeId: inout Int,
+        slidePartPath: String,
+        sourceSlidePartPath: String?
+    ) -> XMLElement {
+        var relMap: [String: String] = [:]
+        let baseSlide = OPCPackage.normalizePartPath(sourceSlidePartPath ?? slidePartPath)
+
+        for rel in preserved.relationships {
+            let finalTarget: String
+            if rel.isExternal {
+                finalTarget = rel.target
+            } else {
+                let absTarget: String
+                if rel.target.hasPrefix("/") || rel.target.hasPrefix("ppt/") || rel.target.hasPrefix("customXml/") {
+                    absTarget = OPCPackage.normalizePartPath(rel.target)
+                } else {
+                    absTarget = OPCPackage.resolveTarget(rel.target, relativeTo: baseSlide)
+                }
+                finalTarget = OPCPackage.relativeTarget(to: absTarget, from: slidePartPath)
+            }
+            let newId = package.addRelationship(
+                from: slidePartPath,
+                type: rel.type,
+                target: finalTarget,
+                isExternal: rel.isExternal
+            )
+            relMap[rel.oldId] = newId
+        }
+
+        var element = Self.remapRelationshipAttributes(in: preserved.xml, using: relMap)
+        Self.reassignShapeIDs(in: &element, nextShapeId: &nextShapeId, overrideTopName: preserved.name)
+        if let frame = preserved.frame {
+            Self.applyTopLevelFrame(frame, to: &element)
+        }
+        return element
+    }
+
+    // MARK: - DrawingML Text Serialization
+
+    private mutating func serializeTextBody(
+        _ body: TextBody,
+        tagName: String,
+        partPath: String
+    ) -> XMLElement {
+        var bodyPrAttrs: [(String, String)] = [
+            ("vert", body.direction.rawValue),
+            ("lIns", String(body.insets.leading.emu)),
+            ("tIns", String(body.insets.top.emu)),
+            ("rIns", String(body.insets.trailing.emu)),
+            ("bIns", String(body.insets.bottom.emu)),
+            ("wrap", body.wrapsText ? "square" : "none")
+        ]
+        if body.columnCount > 1 {
+            bodyPrAttrs.append(("numCol", String(body.columnCount)))
+            if body.columnSpacing.emu > 0 {
+                bodyPrAttrs.append(("spcCol", String(body.columnSpacing.emu)))
+            }
+        }
+        bodyPrAttrs.append(("rtlCol", "0"))
+        bodyPrAttrs.append(("anchor", body.verticalAnchor.rawValue))
+
+        let autofitElement: XMLElement
+        switch body.autofit {
+        case .none:
+            autofitElement = XMLElement("a:noAutofit")
+        case .shrinkText(let scalePct, let reductionPct):
+            var autofitAttrs: [(String, String)] = []
+            let clampedScale = min(max(scalePct, 1), 100)
+            let clampedReduction = min(max(reductionPct, 0), 99)
+            if clampedScale != 100 {
+                autofitAttrs.append(("fontScale", String(clampedScale * 1_000)))
+            }
+            if clampedReduction != 0 {
+                autofitAttrs.append(("lnSpcReduction", String(clampedReduction * 1_000)))
+            }
+            autofitElement = XMLElement("a:normAutofit", autofitAttrs)
+        case .resizeShapeToFitText:
+            autofitElement = XMLElement("a:spAutoFit")
+        }
+
+        let sourceParagraphs = body.paragraphs.isEmpty ? [TextParagraph(runs: [])] : body.paragraphs
+        let paragraphElements = sourceParagraphs.map { p in
+            serializeParagraph(p, partPath: partPath)
+        }
+
+        let children: [XMLElement] = [
+            XMLElement("a:bodyPr", bodyPrAttrs, elements: [autofitElement]),
+            XMLElement("a:lstStyle")
+        ] + paragraphElements
+
+        return XMLElement(tagName, [], elements: children)
+    }
+
+    private mutating func serializeParagraph(
+        _ paragraph: TextParagraph,
+        partPath: String
+    ) -> XMLElement {
+        var children: [XMLElement] = []
+
+        if let pPr = buildParagraphProperties(paragraph.style) {
+            children.append(pPr)
+        }
+
+        for run in paragraph.runs {
+            switch run.content {
+            case .text(let rawText):
+                let normalized = rawText
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                if normalized.contains("\n") {
+                    let segments = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                    for (segIdx, seg) in segments.enumerated() {
+                        if segIdx > 0 {
+                            let brPr = serializeRunProperties(
+                                tagName: "a:rPr",
+                                style: run.style,
+                                hyperlink: nil,
+                                partPath: partPath
+                            )
+                            children.append(XMLElement("a:br", [], elements: [brPr]))
+                        }
+                        if !seg.isEmpty {
+                            let rPr = serializeRunProperties(
+                                tagName: "a:rPr",
+                                style: run.style,
+                                hyperlink: run.hyperlink,
+                                partPath: partPath
+                            )
+                            children.append(XMLElement("a:r", [], elements: [
+                                rPr,
+                                DrawingMLXML.textElement("a:t", text: seg)
+                            ]))
+                        }
+                    }
+                } else {
+                    let rPr = serializeRunProperties(
+                        tagName: "a:rPr",
+                        style: run.style,
+                        hyperlink: run.hyperlink,
+                        partPath: partPath
+                    )
+                    children.append(XMLElement("a:r", [], elements: [
+                        rPr,
+                        DrawingMLXML.textElement("a:t", text: normalized)
+                    ]))
+                }
+
+            case .lineBreak:
+                let brPr = serializeRunProperties(
+                    tagName: "a:rPr",
+                    style: run.style,
+                    hyperlink: nil,
+                    partPath: partPath
+                )
+                children.append(XMLElement("a:br", [], elements: [brPr]))
+
+            case .field(let kind, let fieldId, let displayText):
+                let rPr = serializeRunProperties(
+                    tagName: "a:rPr",
+                    style: run.style,
+                    hyperlink: run.hyperlink,
+                    partPath: partPath
+                )
+                let guid = fieldId.isEmpty ? "{CF27C6D7-9666-7C43-ADF2-B63D97DB3ABE}" : fieldId
+                children.append(XMLElement(
+                    "a:fld",
+                    [("id", guid), ("type", kind.ooxmlType)],
+                    elements: [
+                        rPr,
+                        DrawingMLXML.textElement("a:t", text: displayText)
+                    ]
+                ))
+            }
+        }
+
+        let endStyle = paragraph.endParagraphStyle ?? paragraph.runs.last?.style ?? TextStyle()
+        children.append(
+            serializeRunProperties(
+                tagName: "a:endParaRPr",
+                style: endStyle,
+                hyperlink: nil,
+                partPath: partPath
+            )
+        )
+
+        return XMLElement("a:p", [], elements: children)
+    }
+
+    private func buildParagraphProperties(_ style: ParagraphStyle) -> XMLElement? {
+        var attrs: [(String, String)] = []
+        let clampedLevel = min(max(style.indentLevel, 0), 8)
+
+        switch style.bullet {
+        case .character, .numbered:
+            let hanging: Int64 = 228_600
+            let step: Int64 = 342_900
+            attrs.append(("marL", String(hanging + Int64(clampedLevel) * step)))
+            attrs.append(("indent", String(-hanging)))
+            if clampedLevel > 0 {
+                attrs.append(("lvl", String(clampedLevel)))
+            }
+        case .none:
+            if clampedLevel > 0 {
+                attrs.append(("marL", String(Int64(clampedLevel) * 342_900)))
+                attrs.append(("lvl", String(clampedLevel)))
+            }
+        case .inherited:
+            if clampedLevel > 0 {
+                attrs.append(("lvl", String(clampedLevel)))
+            }
+        }
+
+        if let alignment = style.alignment {
+            attrs.append(("algn", alignment.rawValue))
+        }
+        if style.isRightToLeft {
+            attrs.append(("rtl", "1"))
+        }
+
+        // Strict ECMA-376 CT_TextParagraphProperties sequence: lnSpc -> spcBef -> spcAft -> buFont -> buNone/buChar/buAutoNum
+        var children: [XMLElement] = []
+        if let lineMult = style.lineSpacingMultiple, lineMult.isFinite, lineMult > 0 {
+            let pct = clampedInt(lineMult * 100_000.0, min: 1, max: 13_200_000, fallback: 100_000)
+            children.append(XMLElement("a:lnSpc", [], elements: [
+                XMLElement("a:spcPct", [("val", String(pct))])
+            ]))
+        }
+        if let bef = style.spaceBeforePoints, bef.isFinite, bef >= 0 {
+            let pts = clampedInt(bef * 100.0, min: 0, max: 158_400)
+            children.append(XMLElement("a:spcBef", [], elements: [
+                XMLElement("a:spcPts", [("val", String(pts))])
+            ]))
+        }
+        if let aft = style.spaceAfterPoints, aft.isFinite, aft >= 0 {
+            let pts = clampedInt(aft * 100.0, min: 0, max: 158_400)
+            children.append(XMLElement("a:spcAft", [], elements: [
+                XMLElement("a:spcPts", [("val", String(pts))])
+            ]))
+        }
+
+        switch style.bullet {
+        case .inherited:
+            break
+        case .none:
+            children.append(XMLElement("a:buNone"))
+        case .character(let ch, let font):
+            if let font, !font.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                children.append(XMLElement("a:buFont", [("typeface", font)]))
+            }
+            let scalarChar = ch.isEmpty ? "•" : String(ch.prefix(1))
+            children.append(XMLElement("a:buChar", [("char", scalarChar)]))
+        case .numbered(let scheme, let startAt):
+            let cleanScheme = scheme.isEmpty ? "arabicPeriod" : scheme
+            var numAttrs: [(String, String)] = [("type", cleanScheme)]
+            if startAt > 1 {
+                numAttrs.append(("startAt", String(startAt)))
+            }
+            children.append(XMLElement("a:buAutoNum", numAttrs))
+        }
+
+        guard !attrs.isEmpty || !children.isEmpty else {
+            return nil
+        }
+        return XMLElement("a:pPr", attrs, elements: children)
+    }
+
+    private mutating func serializeRunProperties(
+        tagName: String,
+        style: TextStyle,
+        hyperlink: SlideHyperlink?,
+        partPath: String
+    ) -> XMLElement {
+        var attrs: [(String, String)] = []
+        if style.isKumimoji {
+            attrs.append(("kumimoji", "1"))
+        }
+        let lang = (style.language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultLanguage
+        attrs.append(("lang", lang))
+
+        if let fontSize = style.fontSize, fontSize.isFinite, fontSize > 0 {
+            let hundredths = clampedInt(fontSize * 100.0, min: 100, max: 400_000, fallback: 1_800)
+            attrs.append(("sz", String(hundredths)))
+        }
+        if let isBold = style.isBold {
+            attrs.append(("b", isBold ? "1" : "0"))
+        }
+        if let isItalic = style.isItalic {
+            attrs.append(("i", isItalic ? "1" : "0"))
+        }
+        if let isUnderlined = style.isUnderlined {
+            attrs.append(("u", isUnderlined ? "sng" : "none"))
+        }
+        if let isStrikethrough = style.isStrikethrough {
+            attrs.append(("strike", isStrikethrough ? "sngStrike" : "noStrike"))
+        }
+        if let spc = style.characterSpacingPoints, spc.isFinite {
+            attrs.append(("spc", String(clampedInt(spc * 100.0, min: -400_000, max: 400_000))))
+        }
+        if let baseline = style.baselineOffsetPercent, baseline.isFinite, baseline != 0 {
+            let baseVal = clampedInt(baseline * 1_000.0, min: -100_000, max: 100_000)
+            if baseVal != 0 {
+                attrs.append(("baseline", String(baseVal)))
+            }
+        }
+        attrs.append(("dirty", "0"))
+
+        // Strict ECMA-376 CT_TextCharacterProperties sequence:
+        // ln -> fill -> effects -> highlight -> underline -> latin -> ea -> cs -> sym -> hlinkClick
+        var children: [XMLElement] = []
+        if let color = style.color {
+            children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)]))
+        }
+        if let highlight = style.highlight {
+            children.append(XMLElement("a:highlight", [], elements: [DrawingMLXML.color(highlight)]))
+        }
+
+        // CRITICAL: Emit a:latin / a:ea / a:cs / a:sym ONLY when non-empty typeface is present!
+        if let latin = style.fonts.latin?.trimmingCharacters(in: .whitespacesAndNewlines), !latin.isEmpty {
+            children.append(XMLElement("a:latin", [("typeface", latin)]))
+        }
+        if let ea = style.fonts.eastAsian?.trimmingCharacters(in: .whitespacesAndNewlines), !ea.isEmpty {
+            children.append(XMLElement("a:ea", [("typeface", ea)]))
+        }
+        if let cs = style.fonts.complexScript?.trimmingCharacters(in: .whitespacesAndNewlines), !cs.isEmpty {
+            children.append(XMLElement("a:cs", [("typeface", cs)]))
+        }
+        if let sym = style.fonts.symbol?.trimmingCharacters(in: .whitespacesAndNewlines), !sym.isEmpty {
+            children.append(XMLElement("a:sym", [("typeface", sym)]))
+        }
+
+        if let hyperlink, let hlinkElement = serializeHyperlink(hyperlink, from: partPath) {
+            children.append(hlinkElement)
+        }
+
+        return XMLElement(tagName, attrs, elements: children)
+    }
+
+    // MARK: - Media Deduplication & Common Shape Helpers
+
+    private mutating func embedImage(_ asset: ImageAsset) throws(PPTXError) -> CachedMedia {
+        let inputHash = asset.sha256Hex
+        if let existing = mediaByInputHash[inputHash] {
+            return existing
+        }
+
+        let embeddedAsset: ImageAsset
+        let metadata: ImageMetadata
+        if options.normalizeImages {
+            let normalized = try asset.normalizedForEmbedding(limits: options.limits)
+            embeddedAsset = normalized.asset
+            metadata = normalized.metadata
+        } else {
+            metadata = try asset.inspectMetadata(limits: options.limits)
+            embeddedAsset = asset
+        }
+
+        let normalizedHash = embeddedAsset.sha256Hex
+        let dedupKey = "\(normalizedHash):\(metadata.format.rawValue)"
+        if let deduplicated = mediaPartByNormalizedKey[dedupKey] {
+            mediaByInputHash[inputHash] = deduplicated
+            return deduplicated
+        }
+
+        if let preservedPath = preservedMediaPathByHash[normalizedHash],
+           package.partData(preservedPath) != nil {
+            let cached = CachedMedia(partPath: preservedPath, metadata: metadata)
+            mediaByInputHash[inputHash] = cached
+            mediaPartByNormalizedKey[dedupKey] = cached
+            return cached
+        }
+
+        let ext = metadata.format.fileExtension
+        let mediaPartPath = allocateAvailablePartPath(
+            directory: "ppt/media",
+            prefix: "image",
+            ext: ext,
+            counter: &nextImageIndex
+        )
+        package.setBinaryPart(
+            mediaPartPath,
+            defaultExtensionType: (ext: ext, mime: metadata.format.mimeType),
+            data: embeddedAsset.data
+        )
+
+        let cached = CachedMedia(partPath: mediaPartPath, metadata: metadata)
+        mediaByInputHash[inputHash] = cached
+        mediaPartByNormalizedKey[dedupKey] = cached
+        return cached
+    }
+
+    private func allocateAvailablePartPath(
+        directory: String,
+        prefix: String,
+        ext: String,
+        counter: inout Int
+    ) -> String {
+        while true {
+            let candidate = "\(directory)/\(prefix)\(counter).\(ext)"
+            counter += 1
+            if package.partData(candidate) == nil {
+                return candidate
+            }
+        }
+    }
+
+    private mutating func buildNonVisualDrawingProps(
+        id: Int,
+        name: String,
+        altText: String?,
+        isDecorative: Bool,
+        hyperlink: SlideHyperlink?,
+        partPath: String
+    ) -> XMLElement {
+        var attrs: [(String, String)] = [
+            ("id", String(id)),
+            ("name", name)
+        ]
+        if let altText, !altText.isEmpty {
+            attrs.append(("descr", altText))
+        }
+
+        var children: [XMLElement] = []
+        if let hyperlink, let hlinkElement = serializeHyperlink(hyperlink, from: partPath) {
+            children.append(hlinkElement)
+        }
+        if isDecorative {
+            children.append(
+                XMLElement("a:extLst", [], elements: [
+                    XMLElement("a:ext", [("uri", "{C183D7F6-B498-43B3-948B-1728B52AA6E4}")], elements: [
+                        XMLElement(
+                            "adec:decorative",
+                            [("xmlns:adec", OPCNamespaces.adec), ("val", "1")]
+                        )
+                    ])
+                ])
+            )
+        }
+
+        return XMLElement("p:cNvPr", attrs, elements: children)
+    }
+
+    private mutating func serializeHyperlink(
+        _ hyperlink: SlideHyperlink,
+        from partPath: String
+    ) -> XMLElement? {
+        func makeClick(rId: String?, action: String?, tooltip: String?) -> XMLElement {
+            var attrs: [(String, String)] = []
+            if let rId {
+                attrs.append(("r:id", rId))
+            }
+            if let action {
+                attrs.append(("action", action))
+            }
+            if let tooltip, !tooltip.isEmpty {
+                attrs.append(("tooltip", tooltip))
+            }
+            return XMLElement("a:hlinkClick", attrs)
+        }
+
+        switch hyperlink {
+        case .url(let urlString, let tooltip):
+            guard !urlString.isEmpty else { return nil }
+            let rId = package.addRelationship(
+                from: partPath,
+                type: OPCRelationshipTypes.hyperlink,
+                target: urlString,
+                isExternal: true
+            )
+            return makeClick(rId: rId, action: nil, tooltip: tooltip)
+
+        case .slide(let targetSlideID, let tooltip):
+            guard let targetIdx = slideIndexByID[targetSlideID] else { return nil }
+            let targetPart = "ppt/slides/slide\(targetIdx + 1).xml"
+            let relTarget = OPCPackage.relativeTarget(to: targetPart, from: partPath)
+            let rId = package.addRelationship(
+                from: partPath,
+                type: OPCRelationshipTypes.slide,
+                target: relTarget
+            )
+            return makeClick(rId: rId, action: "ppaction://hlinksldjump", tooltip: tooltip)
+
+        case .nextSlide(let tooltip):
+            return makeClick(rId: nil, action: "ppaction://hlinkshowjump?jump=nextslide", tooltip: tooltip)
+        case .previousSlide(let tooltip):
+            return makeClick(rId: nil, action: "ppaction://hlinkshowjump?jump=previousslide", tooltip: tooltip)
+        case .firstSlide(let tooltip):
+            return makeClick(rId: nil, action: "ppaction://hlinkshowjump?jump=firstslide", tooltip: tooltip)
+        case .lastSlide(let tooltip):
+            return makeClick(rId: nil, action: "ppaction://hlinkshowjump?jump=lastslide", tooltip: tooltip)
+        }
+    }
+
+    private func buildTransform2D(
+        frame: SlideFrame,
+        rotation: RotationAngle,
+        flipH: Bool = false,
+        flipV: Bool = false
+    ) -> XMLElement {
+        var attrs: [(String, String)] = []
+        if rotation.sixtiethsOfDegree != 0 {
+            attrs.append(("rot", String(rotation.sixtiethsOfDegree)))
+        }
+        if flipH {
+            attrs.append(("flipH", "1"))
+        }
+        if flipV {
+            attrs.append(("flipV", "1"))
+        }
+        return XMLElement("a:xfrm", attrs, elements: [
+            XMLElement("a:off", [("x", String(frame.x.emu)), ("y", String(frame.y.emu))]),
+            XMLElement("a:ext", [("cx", String(max(0, frame.width.emu))), ("cy", String(max(0, frame.height.emu)))])
+        ])
+    }
+
+    private func serializePlaceholder(_ ph: PlaceholderDescriptor) -> XMLElement {
+        var attrs: [(String, String)] = []
+        if let type = ph.type, !type.isEmpty {
+            attrs.append(("type", type))
+        }
+        if let orient = ph.orientation, !orient.isEmpty {
+            attrs.append(("orient", orient))
+        }
+        if let sz = ph.size, !sz.isEmpty {
+            attrs.append(("sz", sz))
+        }
+        if let idx = ph.index {
+            attrs.append(("idx", String(idx)))
+        }
+        return XMLElement("p:ph", attrs)
+    }
+
+    // MARK: - Preserved XML Helpers
+
+    private static func isTransitionPreservedNode(_ node: XMLElement) -> Bool {
+        if node.localName == "transition" {
+            return true
+        }
+        if node.localName == "AlternateContent" {
+            let choiceHasTransition = node.firstChild(localName: "Choice")?.firstChild(localName: "transition") != nil
+            let fallbackHasTransition = node.firstChild(localName: "Fallback")?.firstChild(localName: "transition") != nil
+            return choiceHasTransition || fallbackHasTransition
+        }
+        return false
+    }
+
+    private static func hasTitlePlaceholder(in elements: [SlideElement]) -> Bool {
+        for element in elements {
+            let ph: PlaceholderDescriptor?
+            switch element {
+            case .textBox(let v): ph = v.placeholder
+            case .shape(let v): ph = v.placeholder
+            case .picture(let v): ph = v.placeholder
+            default: ph = nil
+            }
+            if let type = ph?.type, type == "title" || type == "ctrTitle" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasSubtitlePlaceholder(in elements: [SlideElement]) -> Bool {
+        for element in elements {
+            let ph: PlaceholderDescriptor?
+            switch element {
+            case .textBox(let v): ph = v.placeholder
+            case .shape(let v): ph = v.placeholder
+            case .picture(let v): ph = v.placeholder
+            default: ph = nil
+            }
+            if ph?.index == 1 || ph?.type == "subTitle" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func remapRelationshipAttributes(
+        in element: XMLElement,
+        using map: [String: String]
+    ) -> XMLElement {
+        guard !map.isEmpty else { return element }
+        var updated = element
+        for idx in updated.attributes.indices {
+            let attr = updated.attributes[idx]
+            if attr.prefix == "r", let replacement = map[attr.value] {
+                updated.attributes[idx].value = replacement
+            }
+        }
+        updated.children = updated.children.map { child in
+            switch child {
+            case .text(let s):
+                return .text(s)
+            case .element(let el):
+                return .element(remapRelationshipAttributes(in: el, using: map))
+            }
+        }
+        return updated
+    }
+
+    private static func reassignShapeIDs(
+        in element: inout XMLElement,
+        nextShapeId: inout Int,
+        overrideTopName: String?
+    ) {
+        var didAssignTop = false
+        func visit(_ el: inout XMLElement) {
+            if el.localName == "cNvPr" {
+                let assignedId = nextShapeId
+                nextShapeId += 1
+                el[attribute: "id"] = String(assignedId)
+                if !didAssignTop {
+                    didAssignTop = true
+                    if let overrideTopName {
+                        el[attribute: "name"] = overrideTopName
+                    }
+                }
+            }
+            for idx in el.children.indices {
+                if case .element(var child) = el.children[idx] {
+                    visit(&child)
+                    el.children[idx] = .element(child)
+                }
+            }
+        }
+        visit(&element)
+    }
+
+    private static func applyTopLevelFrame(_ frame: SlideFrame, to element: inout XMLElement) {
+        func updateXfrm(_ xfrm: inout XMLElement) {
+            for idx in xfrm.children.indices {
+                if case .element(var child) = xfrm.children[idx] {
+                    if child.localName == "off" {
+                        child[attribute: "x"] = String(frame.x.emu)
+                        child[attribute: "y"] = String(frame.y.emu)
+                        xfrm.children[idx] = .element(child)
+                    } else if child.localName == "ext" {
+                        child[attribute: "cx"] = String(max(0, frame.width.emu))
+                        child[attribute: "cy"] = String(max(0, frame.height.emu))
+                        xfrm.children[idx] = .element(child)
+                    }
+                }
+            }
+        }
+
+        for idx in element.children.indices {
+            if case .element(var child) = element.children[idx] {
+                if child.localName == "xfrm" {
+                    updateXfrm(&child)
+                    element.children[idx] = .element(child)
+                    return
+                }
+                if child.localName == "spPr" || child.localName == "grpSpPr" {
+                    for subIdx in child.children.indices {
+                        if case .element(var sub) = child.children[subIdx], sub.localName == "xfrm" {
+                            updateXfrm(&sub)
+                            child.children[subIdx] = .element(sub)
+                            element.children[idx] = .element(child)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func isIndexedPartOrRels(_ path: String, directory: String, prefix: String, ext: String) -> Bool {
+        indexedPartOwner(path, directory: directory, prefix: prefix, ext: ext) != nil
+    }
+
+    private static func indexedPartOwner(_ path: String, directory: String, prefix: String, ext: String) -> String? {
+        let directPrefix = "\(directory)/\(prefix)"
+        if path.hasPrefix(directPrefix), path.hasSuffix(ext) {
+            let middle = path.dropFirst(directPrefix.count).dropLast(ext.count)
+            if !middle.isEmpty, middle.allSatisfy(\.isNumber) {
+                return path
+            }
+        }
+        let relsPrefix = "\(directory)/_rels/\(prefix)"
+        let relsSuffix = "\(ext).rels"
+        if path.hasPrefix(relsPrefix), path.hasSuffix(relsSuffix) {
+            let middle = path.dropFirst(relsPrefix.count).dropLast(relsSuffix.count)
+            if !middle.isEmpty, middle.allSatisfy(\.isNumber) {
+                return "\(directory)/\(prefix)\(middle)\(ext)"
+            }
+        }
+        return nil
+    }
+
+    private static func extractTrailingNumber(in path: String, directory: String, prefix: String) -> Int? {
+        let fullPrefix = "\(directory)\(prefix)"
+        guard path.hasPrefix(fullPrefix) else { return nil }
+        let remainder = path.dropFirst(fullPrefix.count)
+        let digits = remainder.prefix(while: \.isNumber)
+        guard !digits.isEmpty else { return nil }
+        return Int(digits)
+    }
+}

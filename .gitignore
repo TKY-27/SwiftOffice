@@ -1,0 +1,11 @@
+.DS_Store
+/.cursor/
+/.phase0-input/
+/.build
+/Packages
+xcuserdata/
+DerivedData/
+.swiftpm/
+*.xcodeproj
+Package.resolved
+/showcase.pptx
