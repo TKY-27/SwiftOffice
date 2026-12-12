@@ -9,6 +9,7 @@ SwiftPPTX reads and writes Office Open XML Transitional presentations (`.pptx`).
 | [Core](../Sources/SwiftPPTX/Core) and [Model](../Sources/SwiftPPTX/Model) | Presentation, slide and element values, units, themes, styles, and media |
 | [Layout](../Sources/SwiftPPTX/Layout) | Result builders, container layout, and text measurement |
 | [Serialization](../Sources/SwiftPPTX/Serialization) | PresentationML, charts, embedded workbooks, template replacement, and validation |
+| [Rendering](../Sources/SwiftPPTX/Rendering) | [Static slide rendering and conversion](Rendering.md), SVG, Core Graphics, Core Text and ImageIO |
 | [XML](../Sources/SwiftPPTX/XML) | UTF-8 XML parsing and serialization |
 | [Archive](../Sources/SwiftPPTX/Archive) | OPC parts, content types, relationships, and ZIP compression using system zlib |
 

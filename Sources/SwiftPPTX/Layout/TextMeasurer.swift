@@ -563,7 +563,7 @@ public struct HeuristicTextMeasurer: TextMeasuring, Sendable {
         "W", "M", "@", "%"
     ]
 
-    private static func characterWidthFactor(_ ch: Character) -> Double {
+    static func characterWidthFactor(_ ch: Character) -> Double {
         if ch == "\t" {
             return 0.28 * 4.0
         }

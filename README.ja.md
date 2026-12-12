@@ -19,6 +19,22 @@ targets: [
 
 Swift 6.0以降とシステムのzlibが必要です。対応するOSの最低バージョンはmacOS 14、iOS 17、tvOS 17、watchOS 10、visionOS 1です。DebianやUbuntuでは `zlib1g-dev` をインストールしてください。
 
+## オフライン描画と変換
+
+iOS・iPadOS・macOSではCGImageによる画面表示、サムネイル生成、複数ページのPDFとPNG・JPEGの書き出しに対応します。SVG・単体で開けるHTML・Markdown・プレーンテキスト・JSONはAppleの描画フレームワークがない環境でも利用できます。[APIガイド](docs/Rendering.md)と[変換サンプル](Examples/Convert.swift)を参照してください。
+
+```swift
+import Foundation
+import SwiftPPTX
+
+let deck = try Presentation(contentsOf: URL(fileURLWithPath: "report.pptx"))
+let image = try deck.renderSlide(at: 0)
+let thumbnail = try deck.thumbnail(at: 0, maxPixelSize: 240)
+let pdf = try deck.export(.pdf)
+let firstSlide = try deck.export(.png(scale: 2), slideAt: 0)
+try deck.exportSlides(.svg, to: URL(fileURLWithPath: "pages"))
+```
+
 ## スライドの作成
 
 発表者ノート付きの資料を2枚のスライドで作成します。`Row` はスライドの幅に合わせてカードを横に並べます。

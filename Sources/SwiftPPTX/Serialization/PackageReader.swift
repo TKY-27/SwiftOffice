@@ -21,7 +21,7 @@ extension Presentation {
     }
 }
 
-private enum PackageReader {
+enum PackageReader {
     struct SlideEntry {
         var slideID: SlideID
         var xmlNumericID: String?
@@ -578,7 +578,7 @@ extension PackageReader {
         return .blank
     }
 
-    private static func parseBackground(
+    static func parseBackground(
         _ bgEl: XMLElement,
         context: inout SlideReadContext
     ) throws(PPTXError) -> Slide.Background? {
@@ -1601,7 +1601,7 @@ extension PackageReader {
         return val / 100.0
     }
 
-    private static func parseRunProperties(
+    static func parseRunProperties(
         _ rPr: XMLElement?,
         context: inout SlideReadContext
     ) -> (TextStyle, SlideHyperlink?) {

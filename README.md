@@ -19,6 +19,22 @@ targets: [
 
 Requires Swift 6.0 or later and system zlib. The minimum deployment targets are macOS 14, iOS 17, tvOS 17, watchOS 10, and visionOS 1. On Debian or Ubuntu, install `zlib1g-dev`.
 
+## Offline rendering and conversion
+
+On iOS, iPadOS and macOS, render a slide as a CGImage, create thumbnails, export a multipage PDF or save PNG and JPEG files. SVG, self-contained HTML, Markdown, plain text and JSON also work without Apple graphics frameworks. See the [API guide](docs/Rendering.md) and [conversion example](Examples/Convert.swift).
+
+```swift
+import Foundation
+import SwiftPPTX
+
+let deck = try Presentation(contentsOf: URL(fileURLWithPath: "report.pptx"))
+let image = try deck.renderSlide(at: 0)
+let thumbnail = try deck.thumbnail(at: 0, maxPixelSize: 240)
+let pdf = try deck.export(.pdf)
+let firstSlide = try deck.export(.png(scale: 2), slideAt: 0)
+try deck.exportSlides(.svg, to: URL(fileURLWithPath: "pages"))
+```
+
 ## Create a presentation
 
 This example writes a two-slide presentation with speaker notes. `Row` arranges the cards side by side and sizes them to fit the slide.
