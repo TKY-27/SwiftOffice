@@ -5,8 +5,10 @@ struct SpreadsheetSource: Sendable {
     let package: OPCPackage
     let workbookPath: String
     let stylePath: String?
+    let sharedStringsPath: String?
     let themePalette: [String]
     let originals: [String: Worksheet]
+    let hiddenDefinedNames: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)]
     let epoch1904: Bool
     let limits: SecurityLimits
 }
@@ -14,9 +16,14 @@ struct SpreadsheetSource: Sendable {
 enum SpreadsheetXML {
     static let namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     static let drawingNamespace = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+    static let dynamicArrayNamespace = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"
     static let content = "application/vnd.openxmlformats-officedocument.spreadsheetml."
 
-    static func flag(_ value: String?) -> Bool { value == "1" || value == "true" }
+    static func flag(_ value: String?) -> Bool {
+        guard let value else { return false }
+        if value == "1" { return true }
+        return value.caseInsensitiveCompare("true") == .orderedSame
+    }
 
     static func part(_ package: OPCPackage, _ path: String, _ limits: SecurityLimits) throws -> SwiftOfficeCore.XMLElement {
         guard let doc = try package.xmlPart(path, limits: limits) else { throw OfficeError.missingRequiredPart(path) }
@@ -39,10 +46,22 @@ enum SpreadsheetXML {
         return unescape(text)
     }
 
+    static func needsPreserveSpace(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if let first = text.unicodeScalars.first, first == " " || first == "\t" || first == "\n" || first == "\r" {
+            return true
+        }
+        if let last = text.unicodeScalars.last, last == " " || last == "\t" || last == "\n" || last == "\r" {
+            return true
+        }
+        return text.utf8.contains { $0 == 10 || $0 == 13 || $0 == 9 }
+    }
+
     // SpreadsheetML uses literal _xHHHH_ escapes for characters XML cannot represent.
     static func unescape(_ text: String) -> String {
         guard text.contains("_x") else { return text }
         var utf16 = [UInt16]()
+        utf16.reserveCapacity(text.utf16.count)
         var input = text.utf16[...]
         while !input.isEmpty {
             let token = input.prefix(7)
@@ -58,20 +77,64 @@ enum SpreadsheetXML {
     }
 
     static func escape(_ text: String) -> String {
-        let literal = text.contains("_x") ? text.replacingOccurrences(
-            of: "_(?=x[0-9A-Fa-f]{4}_)", with: "_x005F_", options: .regularExpression) : text
+        let scalars = Array(text.unicodeScalars)
         var result = ""
-        for scalar in literal.unicodeScalars {
-            if scalar.value == 13 || !XMLWriter.isValidXMLScalar(scalar.value) {
-                result += String(format: "_x%04X_", scalar.value)
-            } else {
-                result.unicodeScalars.append(scalar)
+        result.reserveCapacity(scalars.count + 8)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            // Literal `_xHHHH_` sequence in user text must be escaped as `_x005F_xHHHH_`
+            if s.value == 95 && i + 6 < scalars.count &&
+               scalars[i + 1].value == 120 &&
+               isASCIIHex(scalars[i + 2].value) &&
+               isASCIIHex(scalars[i + 3].value) &&
+               isASCIIHex(scalars[i + 4].value) &&
+               isASCIIHex(scalars[i + 5].value) &&
+               scalars[i + 6].value == 95 {
+                result += "_x005F_"
+                i += 1
+                continue
             }
+            if s.value == 13 || !XMLWriter.isValidXMLScalar(s.value) {
+                let hex = String(s.value, radix: 16, uppercase: true)
+                let pad = max(0, 4 - hex.count)
+                result += "_x" + String(repeating: "0", count: pad) + hex + "_"
+            } else {
+                result.unicodeScalars.append(s)
+            }
+            i += 1
         }
         return result
     }
 
-    /// Translate relative A1 cell references in a shared formula from `anchor` to `target`.
+    private static func isASCIIHex(_ v: UInt32) -> Bool {
+        (v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102)
+    }
+
+    /// Parse space-separated `sqref` attribute into `[CellRange]` (accepting both `A1:B5` and single-cell `A1`).
+    static func parseSqref(_ raw: String?) -> [CellRange] {
+        guard let raw, !raw.isEmpty else { return [] }
+        var ranges: [CellRange] = []
+        for token in raw.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" }) {
+            let part = String(token)
+            if let r = try? CellRange(part) {
+                ranges.append(r)
+            } else if let a = try? CellAddress(part) {
+                ranges.append(CellRange(uncheckedStart: a, end: a))
+            }
+        }
+        return ranges
+    }
+
+    static func formatSqref(_ ranges: [CellRange]) -> String {
+        ranges.map { r in
+            let norm = r.normalized
+            return norm.start == norm.end ? norm.start.description : norm.description
+        }.joined(separator: " ")
+    }
+
+    /// Translate relative A1 cell, column-range (`A:C`), and row-range (`1:5`) references in a shared formula
+    /// from `anchor` to `target`, skipping string literals, quoted sheet names, and `[...]` structured references.
     static func shiftSharedFormula(_ formula: String, from anchor: CellAddress, to target: CellAddress) -> String {
         let dRow = target.row - anchor.row
         let dCol = target.column - anchor.column
@@ -81,89 +144,117 @@ enum SpreadsheetXML {
         var out = ""
         out.reserveCapacity(n + 8)
         var i = 0
+
         while i < n {
             let ch = chars[i]
             if ch == "\"" {
-                out.append(ch)
-                i += 1
+                out.append(ch); i += 1
                 while i < n {
                     out.append(chars[i])
                     if chars[i] == "\"" {
                         if i + 1 < n && chars[i + 1] == "\"" {
-                            out.append(chars[i + 1])
-                            i += 2
-                            continue
+                            out.append(chars[i + 1]); i += 2; continue
                         }
-                        i += 1
-                        break
+                        i += 1; break
                     }
                     i += 1
                 }
                 continue
             }
             if ch == "'" {
-                out.append(ch)
-                i += 1
+                out.append(ch); i += 1
                 while i < n {
                     out.append(chars[i])
                     if chars[i] == "'" {
                         if i + 1 < n && chars[i + 1] == "'" {
-                            out.append(chars[i + 1])
-                            i += 2
-                            continue
+                            out.append(chars[i + 1]); i += 2; continue
                         }
-                        i += 1
-                        break
+                        i += 1; break
                     }
                     i += 1
                 }
                 continue
             }
+            // Structured table reference `[Amount]` or `[[#This Row],[Q1]]`: never shift column names inside `[...]`!
+            if ch == "[" {
+                var depth = 0
+                while i < n {
+                    let c = chars[i]
+                    if c == "'" && i + 1 < n {
+                        out.append(c); out.append(chars[i + 1]); i += 2; continue
+                    }
+                    out.append(c)
+                    if c == "[" { depth += 1 } else if c == "]" {
+                        depth -= 1
+                        if depth <= 0 { i += 1; break }
+                    }
+                    i += 1
+                }
+                continue
+            }
+
             let prevIsIdent: Bool = {
                 guard i > 0 else { return false }
                 let p = chars[i - 1]
-                return p.isLetter || p.isNumber || p == "_" || p == "." || p == "\\"
+                return p.isLetter || p.isNumber || p == "_" || p == "." || p == "\\" || p == "?"
             }()
-            if !prevIsIdent && (ch == "$" || ch.isASCII && ch.isLetter) {
-                var j = i
-                var colAbs = false
-                if chars[j] == "$" {
-                    colAbs = true
-                    j += 1
-                }
-                let colStart = j
-                while j < n && chars[j].isASCII && chars[j].isLetter {
-                    j += 1
-                }
-                let colLen = j - colStart
-                if (1...3).contains(colLen), j < n {
-                    var rowAbs = false
-                    let beforeRowDollar = j
-                    if chars[j] == "$" {
-                        rowAbs = true
-                        j += 1
-                    }
-                    let rowStart = j
-                    while j < n && chars[j].isASCII && chars[j].isNumber {
-                        j += 1
-                    }
-                    let rowLen = j - rowStart
-                    let nextChar: Character? = j < n ? chars[j] : nil
-                    let validEnd = nextChar == nil
-                        || !(nextChar!.isLetter || nextChar!.isNumber || nextChar == "_" || nextChar == "(" || nextChar == "!")
-                    if rowLen > 0, chars[rowStart] != "0", validEnd,
-                       let colIdx = CellAddress.columnIndex(from: Substring(String(chars[colStart..<beforeRowDollar]))),
-                       let rowIdx = Int(String(chars[rowStart..<j])), (1...CellAddress.maxRow).contains(rowIdx) {
-                        let newCol = colAbs ? colIdx : colIdx + dCol
-                        let newRow = rowAbs ? rowIdx : rowIdx + dRow
-                        if (1...CellAddress.maxColumn).contains(newCol), (1...CellAddress.maxRow).contains(newRow) {
-                            let shifted = CellAddress(uncheckedRow: newRow, column: newCol)
-                            out += shifted.formattedA1(columnAbsolute: colAbs, rowAbsolute: rowAbs)
-                        } else {
-                            out += "#REF!"
-                        }
-                        i = j
+
+            if !prevIsIdent {
+                // 1. Check row range `1:5` or `$1:$5`
+                if ch == "$" || (ch.isASCII && ch.isNumber) {
+                    if let (shiftedRowRange, nextIdx) = tryShiftRowRange(chars, from: i, dRow: dRow) {
+                        out += shiftedRowRange
+                        i = nextIdx
                         continue
+                    }
+                }
+                // 2. Check column range `A:C` or `$A:$C`
+                if ch == "$" || (ch.isASCII && ch.isLetter) {
+                    if let (shiftedColRange, nextIdx) = tryShiftColumnRange(chars, from: i, dCol: dCol) {
+                        out += shiftedColRange
+                        i = nextIdx
+                        continue
+                    }
+                }
+                // 3. Check A1 cell reference `A1`, `$A1`, `A$1`, `$A$1`
+                if ch == "$" || (ch.isASCII && ch.isLetter) {
+                    var j = i
+                    var colAbs = false
+                    if chars[j] == "$" { colAbs = true; j += 1 }
+                    let colStart = j
+                    while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+                    let colLen = j - colStart
+                    if (1...3).contains(colLen), j < n {
+                        var rowAbs = false
+                        let beforeRowDollar = j
+                        if chars[j] == "$" { rowAbs = true; j += 1 }
+                        let rowStart = j
+                        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+                        let rowLen = j - rowStart
+                        let validEnd: Bool
+                        if j < n {
+                            let nc = chars[j]
+                            validEnd = !(
+                                nc.isLetter || nc.isNumber || nc == "_" ||
+                                nc == "." || nc == "(" || nc == "!" || nc == "["
+                            )
+                        } else {
+                            validEnd = true
+                        }
+                        if rowLen > 0, chars[rowStart] != "0", validEnd,
+                           let colIdx = CellAddress.columnIndex(from: Substring(String(chars[colStart..<beforeRowDollar]))),
+                           let rowIdx = Int(String(chars[rowStart..<j])), (1...CellAddress.maxRow).contains(rowIdx) {
+                            let newCol = colAbs ? colIdx : colIdx + dCol
+                            let newRow = rowAbs ? rowIdx : rowIdx + dRow
+                            if (1...CellAddress.maxColumn).contains(newCol), (1...CellAddress.maxRow).contains(newRow) {
+                                let shifted = CellAddress(uncheckedRow: newRow, column: newCol)
+                                out += shifted.formattedA1(columnAbsolute: colAbs, rowAbsolute: rowAbs)
+                            } else {
+                                out += "#REF!"
+                            }
+                            i = j
+                            continue
+                        }
                     }
                 }
             }
@@ -172,16 +263,100 @@ enum SpreadsheetXML {
         }
         return out
     }
+
+    private static func tryShiftColumnRange(_ chars: [Character], from start: Int, dCol: Int) -> (String, Int)? {
+        let n = chars.count
+        var j = start
+        var abs1 = false
+        if j < n && chars[j] == "$" { abs1 = true; j += 1 }
+        let c1Start = j
+        while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+        guard (1...3).contains(j - c1Start), j < n, chars[j] == ":" else { return nil }
+        let c1End = j
+        j += 1
+        var abs2 = false
+        if j < n && chars[j] == "$" { abs2 = true; j += 1 }
+        let c2Start = j
+        while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+        guard (1...3).contains(j - c2Start) else { return nil }
+        if j < n {
+            let nc = chars[j]
+            if nc.isLetter || nc.isNumber || nc == "_" || nc == "$" || nc == "!" || nc == "(" || nc == "[" {
+                return nil
+            }
+        }
+        guard let col1 = CellAddress.columnIndex(from: Substring(String(chars[c1Start..<c1End]))),
+              let col2 = CellAddress.columnIndex(from: Substring(String(chars[c2Start..<j]))) else {
+            return nil
+        }
+        let nc1 = abs1 ? col1 : col1 + dCol
+        let nc2 = abs2 ? col2 : col2 + dCol
+        guard (1...CellAddress.maxColumn).contains(nc1), (1...CellAddress.maxColumn).contains(nc2) else {
+            return ("#REF!", j)
+        }
+        let s1 = (abs1 ? "$" : "") + CellAddress.columnName(for: nc1)
+        let s2 = (abs2 ? "$" : "") + CellAddress.columnName(for: nc2)
+        return ("\(s1):\(s2)", j)
+    }
+
+    private static func tryShiftRowRange(_ chars: [Character], from start: Int, dRow: Int) -> (String, Int)? {
+        let n = chars.count
+        var j = start
+        var abs1 = false
+        if j < n && chars[j] == "$" { abs1 = true; j += 1 }
+        let r1Start = j
+        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+        guard j > r1Start, chars[r1Start] != "0", j < n, chars[j] == ":" else { return nil }
+        let r1End = j
+        j += 1
+        var abs2 = false
+        if j < n && chars[j] == "$" { abs2 = true; j += 1 }
+        let r2Start = j
+        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+        guard j > r2Start, chars[r2Start] != "0" else { return nil }
+        if j < n {
+            let nc = chars[j]
+            if nc.isLetter || nc.isNumber || nc == "_" || nc == "." || nc == "!" {
+                return nil
+            }
+        }
+        guard let row1 = Int(String(chars[r1Start..<r1End])),
+              let row2 = Int(String(chars[r2Start..<j])),
+              (1...CellAddress.maxRow).contains(row1), (1...CellAddress.maxRow).contains(row2) else {
+            return nil
+        }
+        let nr1 = abs1 ? row1 : row1 + dRow
+        let nr2 = abs2 ? row2 : row2 + dRow
+        guard (1...CellAddress.maxRow).contains(nr1), (1...CellAddress.maxRow).contains(nr2) else {
+            return ("#REF!", j)
+        }
+        let s1 = (abs1 ? "$" : "") + String(nr1)
+        let s2 = (abs2 ? "$" : "") + String(nr2)
+        return ("\(s1):\(s2)", j)
+    }
 }
 
 extension Workbook {
-    public init(data: Data, limits: SecurityLimits = .standard) throws {
-        try self.init(package: OPCPackage(data: data, limits: limits), limits: limits)
+    public init(
+        data: Data,
+        limits: SecurityLimits = .standard,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws {
+        try self.init(
+            package: OPCPackage(data: data, limits: limits),
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
     }
 
-    package init(package: OPCPackage, limits: SecurityLimits) throws {
-        let format = try package.officeFormat(allowMacroAndTemplateVariants: false)
+    package init(
+        package: OPCPackage,
+        limits: SecurityLimits,
+        allowMacroAndTemplateVariants: Bool = true
+    ) throws {
+        let format = try package.officeFormat(allowMacroAndTemplateVariants: allowMacroAndTemplateVariants)
         guard format == .xlsx else { throw SpreadsheetError.invalidWorkbook("Expected XLSX") }
+        self.variant = (try? package.officeVariant()) ?? .xlsx
         guard let main = package.relationships(for: "/").first(where: { $0.type.hasSuffix("/officeDocument") })
         else { throw OfficeError.missingRequiredPart("officeDocument") }
         let path = try SpreadsheetXML.path(main, from: "/")
@@ -202,8 +377,12 @@ extension Workbook {
         let stylePath = try target("styles")
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits) }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
+        let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
+        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, themePalette: themePalette)
+
+        let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
-        if let stringPath = try target("sharedStrings") {
+        if let stringPath = sharedStringsPath {
             let sst = try SpreadsheetXML.part(package, stringPath, limits)
             strings = sst.children(localName: "si").map(SpreadsheetXML.richString)
         }
@@ -231,6 +410,8 @@ extension Workbook {
                 sheetPath: sheetPath,
                 package: package,
                 styles: styles,
+                isDateStyles: isDateStyles,
+                dxfStyles: dxfStyles,
                 themePalette: themePalette,
                 strings: strings,
                 epoch1904: uses1904DateSystem,
@@ -246,15 +427,20 @@ extension Workbook {
         }
         guard !sheets.isEmpty else { throw SpreadsheetError.invalidWorkbook("No worksheets") }
 
+        var hiddenDefinedNames: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)] = []
         if let namesContainer = root.firstChild(localName: "definedNames") {
             for item in namesContainer.children(localName: "definedName") {
-                guard !SpreadsheetXML.flag(item[attribute: "hidden"]),
-                      let rawName = item[attribute: "name"], !rawName.isEmpty else { continue }
+                guard let rawName = item[attribute: "name"], !rawName.isEmpty else { continue }
+                let localID = item[attribute: "localSheetId"].flatMap(Int.init)
+                let sheetName = localID.flatMap { sheets.indices.contains($0) ? sheets[$0].name : nil }
+                if SpreadsheetXML.flag(item[attribute: "hidden"]) || rawName.hasPrefix("_xlnm.") {
+                    hiddenDefinedNames.append((sheetName, item))
+                    continue
+                }
                 var expr = item.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
                 if expr.hasPrefix("=") { expr.removeFirst() }
                 guard !expr.isEmpty else { continue }
-                if let localID = item[attribute: "localSheetId"].flatMap(Int.init),
-                   sheets.indices.contains(localID) {
+                if let localID, sheets.indices.contains(localID) {
                     sheets[localID].definedNames[rawName] = expr
                 } else {
                     definedNames[rawName] = expr
@@ -278,8 +464,10 @@ extension Workbook {
             package: package,
             workbookPath: path,
             stylePath: stylePath,
+            sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
             originals: originals,
+            hiddenDefinedNames: hiddenDefinedNames,
             epoch1904: uses1904DateSystem,
             limits: limits
         )
@@ -293,6 +481,8 @@ extension Worksheet {
         sheetPath: String,
         package: OPCPackage,
         styles: [CellStyle],
+        isDateStyles: [Bool],
+        dxfStyles: [CellStyle],
         themePalette: [String],
         strings: [String],
         epoch1904: Bool,
@@ -338,6 +528,7 @@ extension Worksheet {
         }
 
         var sharedFormulas: [Int: (anchor: CellAddress, expression: String)] = [:]
+        var activeSpillRanges: [CellRange] = []
         var previous = 0
         for row in data.children(localName: "row") {
             let index = row[attribute: "r"].flatMap(Int.init) ?? previous + 1
@@ -361,8 +552,9 @@ extension Worksheet {
                 }
                 let style = styles[id]
                 var formula: String?
+                var spillRange: CellRange?
                 if let fNode = cell.firstChild(localName: "f") {
-                    let rawFormula = fNode.textContent
+                    let rawFormula = ExcelNameNormalizer.stripXMLQualification(fNode.textContent)
                     if fNode[attribute: "t"] == "shared", let si = fNode[attribute: "si"].flatMap(Int.init) {
                         if !rawFormula.isEmpty {
                             sharedFormulas[si] = (address, rawFormula)
@@ -372,14 +564,32 @@ extension Worksheet {
                                 master.expression, from: master.anchor, to: address
                             )
                         }
+                    } else if fNode[attribute: "t"] == "array" {
+                        if !rawFormula.isEmpty {
+                            formula = rawFormula
+                            if let refAttr = fNode[attribute: "ref"],
+                               let parsedRange = try? CellRange(refAttr),
+                               parsedRange.start == address,
+                               parsedRange.rowCount > 1 || parsedRange.columnCount > 1 {
+                                spillRange = parsedRange
+                                activeSpillRanges.append(parsedRange)
+                            }
+                        }
                     } else if !rawFormula.isEmpty {
                         formula = rawFormula
                     }
                 }
-                let value = try cellValue(cell, strings: strings, style: style, epoch1904: epoch1904)
+                let value = try cellValue(
+                    cell, strings: strings, isDateStyle: isDateStyles[id], epoch1904: epoch1904
+                )
                 if case .text(let string) = value { remaining -= string.utf8.count }
                 guard remaining >= 0 else { throw OfficeError.securityLimitExceeded("Expanded spreadsheet strings") }
-                result.cells[address] = Cell(value, style: style, formula: formula)
+                var builtCell = Cell(value, style: style, formula: formula)
+                builtCell.spillTargetRange = spillRange
+                if formula == nil && !activeSpillRanges.isEmpty && activeSpillRanges.contains(where: { $0.contains(address) }) {
+                    builtCell.isSpilledValue = true
+                }
+                result.cells[address] = builtCell
             }
         }
 
@@ -389,6 +599,10 @@ extension Worksheet {
             }
         }
 
+        result.conditionalFormats = readConditionalFormats(root, dxfStyles: dxfStyles, theme: themePalette)
+        result.dataValidations = readDataValidations(root)
+        result.pageSetup = readPageSetup(root)
+
         let sheetRels = Dictionary(
             package.relationships(for: sheetPath).map { ($0.id, $0) },
             uniquingKeysWith: { a, _ in a }
@@ -396,7 +610,22 @@ extension Worksheet {
 
         if let hyperlinksNode = root.firstChild(localName: "hyperlinks") {
             for linkNode in hyperlinksNode.children(localName: "hyperlink") {
-                guard let ref = linkNode[attribute: "ref"], let addr = try? CellAddress(ref) else { continue }
+                guard let ref = linkNode[attribute: "ref"] else { continue }
+                let targetAddrs: [CellAddress]
+                if let single = try? CellAddress(ref) {
+                    targetAddrs = [single]
+                } else if let range = try? CellRange(ref),
+                          range.rowCount * range.columnCount <= 4096 {
+                    var addrs: [CellAddress] = []
+                    for r in range.start.row...range.end.row {
+                        for c in range.start.column...range.end.column {
+                            addrs.append(CellAddress(uncheckedRow: r, column: c))
+                        }
+                    }
+                    targetAddrs = addrs
+                } else {
+                    continue
+                }
                 var target: String?
                 if let rid = linkNode.attribute(localName: "id"), let rel = sheetRels[rid] {
                     target = rel.target
@@ -407,9 +636,11 @@ extension Worksheet {
                     target = loc
                 }
                 if let target, !target.isEmpty {
-                    var existing = result.cells[addr] ?? Cell()
-                    existing.hyperlink = target
-                    result.cells[addr] = existing
+                    for addr in targetAddrs {
+                        var existing = result.cells[addr] ?? Cell()
+                        existing.hyperlink = target
+                        result.cells[addr] = existing
+                    }
                 }
             }
         }
@@ -460,10 +691,116 @@ extension Worksheet {
         return result
     }
 
+    private static func readPageSetup(_ root: SwiftOfficeCore.XMLElement) -> WorksheetPageSetup? {
+        let marginsNode = root.firstChild(localName: "pageMargins")
+        let setupNode = root.firstChild(localName: "pageSetup")
+        guard marginsNode != nil || setupNode != nil else { return nil }
+
+        var margins: WorksheetPageMargins?
+        if let m = marginsNode {
+            func dbl(_ key: String, fallback: Double) -> Double {
+                m[attribute: key].flatMap(Double.init) ?? fallback
+            }
+            margins = WorksheetPageMargins(
+                left: dbl("left", fallback: 0.7),
+                right: dbl("right", fallback: 0.7),
+                top: dbl("top", fallback: 0.75),
+                bottom: dbl("bottom", fallback: 0.75),
+                header: dbl("header", fallback: 0.3),
+                footer: dbl("footer", fallback: 0.3)
+            )
+        }
+
+        let orient = setupNode?[attribute: "orientation"]
+            .flatMap(WorksheetPageSetup.Orientation.init(rawValue:)) ?? .default
+        let paper = setupNode?[attribute: "paperSize"].flatMap(Int.init)
+        let scale = setupNode?[attribute: "scale"].flatMap(Int.init)
+        let fitW = setupNode?[attribute: "fitToWidth"].flatMap(Int.init)
+        let fitH = setupNode?[attribute: "fitToHeight"].flatMap(Int.init)
+        return WorksheetPageSetup(
+            orientation: orient,
+            paperSize: paper,
+            scale: scale,
+            fitToWidth: fitW,
+            fitToHeight: fitH,
+            margins: margins
+        )
+    }
+
+    private static func readDataValidations(_ root: SwiftOfficeCore.XMLElement) -> [DataValidation] {
+        guard let container = root.firstChild(localName: "dataValidations") else { return [] }
+        return container.children(localName: "dataValidation").compactMap { node in
+            let ranges = SpreadsheetXML.parseSqref(node[attribute: "sqref"])
+            guard !ranges.isEmpty else { return nil }
+            let vType = node[attribute: "type"]
+                .flatMap(DataValidation.ValidationType.init(rawValue:)) ?? .none
+            let op = node[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
+            let allowBlank = node[attribute: "allowBlank"].map(SpreadsheetXML.flag) ?? true
+            let showInput = node[attribute: "showInputMessage"].map(SpreadsheetXML.flag) ?? true
+            let showError = node[attribute: "showErrorMessage"].map(SpreadsheetXML.flag) ?? true
+            let errStyle = node[attribute: "errorStyle"]
+                .flatMap(DataValidation.ErrorStyle.init(rawValue:)) ?? .stop
+            return DataValidation(
+                ranges: ranges,
+                type: vType,
+                operator: op,
+                allowBlank: allowBlank,
+                showInputMessage: showInput,
+                showErrorMessage: showError,
+                errorStyle: errStyle,
+                formula1: node.firstChild(localName: "formula1")?.textContent,
+                formula2: node.firstChild(localName: "formula2")?.textContent,
+                promptTitle: node[attribute: "promptTitle"],
+                prompt: node[attribute: "prompt"],
+                errorTitle: node[attribute: "errorTitle"],
+                error: node[attribute: "error"]
+            )
+        }
+    }
+
+    private static func readConditionalFormats(
+        _ root: SwiftOfficeCore.XMLElement,
+        dxfStyles: [CellStyle],
+        theme: [String]
+    ) -> [ConditionalFormatRule] {
+        var rules: [ConditionalFormatRule] = []
+        for cfNode in root.children(localName: "conditionalFormatting") {
+            let ranges = SpreadsheetXML.parseSqref(cfNode[attribute: "sqref"])
+            guard !ranges.isEmpty else { continue }
+            for ruleNode in cfNode.children(localName: "cfRule") {
+                guard let rawType = ruleNode[attribute: "type"],
+                      let rType = ConditionalFormatRule.RuleType(rawValue: rawType) else { continue }
+                let priority = ruleNode[attribute: "priority"].flatMap(Int.init) ?? (rules.count + 1)
+                let op = ruleNode[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
+                let formulas = ruleNode.children(localName: "formula").map(\.textContent)
+                let dxfStyle = ruleNode[attribute: "dxfId"].flatMap(Int.init).flatMap {
+                    dxfStyles.indices.contains($0) ? dxfStyles[$0] : nil
+                }
+                let colors = ruleNode.firstChild(localName: "colorScale")?
+                    .children(localName: "color")
+                    .compactMap { SpreadsheetStyles.resolveColor($0, theme: theme) } ?? []
+                rules.append(ConditionalFormatRule(
+                    ranges: ranges,
+                    type: rType,
+                    priority: priority,
+                    operator: op,
+                    formulas: formulas,
+                    text: ruleNode[attribute: "text"],
+                    rank: ruleNode[attribute: "rank"].flatMap(Int.init),
+                    percent: SpreadsheetXML.flag(ruleNode[attribute: "percent"]),
+                    bottom: SpreadsheetXML.flag(ruleNode[attribute: "bottom"]),
+                    style: dxfStyle,
+                    colorScaleColors: colors
+                ))
+            }
+        }
+        return rules
+    }
+
     private static func cellValue(
         _ node: SwiftOfficeCore.XMLElement,
         strings: [String],
-        style: CellStyle,
+        isDateStyle: Bool,
         epoch1904: Bool
     ) throws -> CellValue {
         let value = node.firstChild(localName: "v")?.textContent ?? ""
@@ -477,27 +814,20 @@ extension Worksheet {
         case "str":
             return .text(SpreadsheetXML.unescape(value))
         case "b":
-            guard ["0", "1", "true", "false"].contains(value) else { throw invalid }
-            return .boolean(SpreadsheetXML.flag(value))
+            let lower = value.lowercased()
+            guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else { throw invalid }
+            return .boolean(lower == "1" || lower == "true")
         case "e":
             return .error(value)
         case "d":
-            let formatter = ISO8601DateFormatter()
-            var timestamp = value
-            if value.utf8.count == 10 {
-                formatter.formatOptions = .withFullDate
-            } else {
-                let time = value.dropFirst(10)
-                if !time.contains(where: { "Z+-".contains($0) }) { timestamp += "Z" }
-                if time.contains(".") { formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds] }
-            }
-            guard let date = formatter.date(from: timestamp) else { throw invalid }
+            guard let date = ExcelDateEngine.parseISO8601Date(value) else { throw invalid }
             return .date(date)
         case "n":
             guard !value.isEmpty else { return .blank }
             guard let number = Double(value), number.isFinite else { throw invalid }
-            if SpreadsheetFormat.isDate(style.numberFormat),
-               let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) { return .date(date) }
+            if isDateStyle, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+                return .date(date)
+            }
             return .number(number)
         default:
             throw invalid

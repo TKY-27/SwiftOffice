@@ -154,9 +154,24 @@ private enum DarwinOrLibc {
 // MARK: - Package Serializer
 
 private struct PackageSerializer {
+    private static let commentAuthorsRelType =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentAuthors"
+    private static let commentsRelType =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+    private static let commentAuthorsContentType =
+        "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"
+    private static let commentsContentType =
+        "application/vnd.openxmlformats-officedocument.presentationml.comments+xml"
+    private static let deterministicEpochDate = Date(timeIntervalSince1970: 315_532_800)
+
     private struct CachedMedia {
         let partPath: String
         let metadata: ImageMetadata
+    }
+
+    private struct AuthorKey: Hashable {
+        let name: String
+        let initials: String
     }
 
     private let presentation: Presentation
@@ -167,7 +182,9 @@ private struct PackageSerializer {
     private var package = OPCPackage()
     private var mediaByInputHash: [String: CachedMedia] = [:]
     private var mediaPartByNormalizedKey: [String: CachedMedia] = [:]
+    private var preservedMediaPaths: [String] = []
     private var preservedMediaPathByHash: [String: String] = [:]
+    private var didHashPreservedMedia = false
 
     private var nextImageIndex = 1
     private var nextChartIndex = 1
@@ -196,11 +213,13 @@ private struct PackageSerializer {
         var slideMasterRelIds: [String] = []
         var notesMasterRelId: String?
         var notesMasterPartPath = "ppt/notesMasters/notesMaster1.xml"
+        var handoutMasterRelId: String?
 
         if let store = presentation.preservedStore {
             let outcome = try hydratePreservedStore(store, hasAnyNotes: hasAnyNotes)
             slideMasterRelIds = outcome.slideMasterRelIds
             notesMasterRelId = outcome.notesMasterRelId
+            handoutMasterRelId = outcome.handoutMasterRelId
             if let existingNotesMasterPath = outcome.notesMasterPartPath {
                 notesMasterPartPath = existingNotesMasterPath
             }
@@ -243,9 +262,24 @@ private struct PackageSerializer {
             )
         }
 
-        // Serialize slides and speaker notes
+        // Pre-index comment authors if any slide carries comments
+        var authorIDByKey: [AuthorKey: Int] = [:]
+        var orderedAuthors: [(id: Int, name: String, initials: String, lastIdx: Int)] = []
+        for slide in presentation.slides {
+            for comment in slide.comments {
+                let key = AuthorKey(name: comment.authorName, initials: comment.authorInitials)
+                if authorIDByKey[key] == nil {
+                    let id = orderedAuthors.count
+                    authorIDByKey[key] = id
+                    orderedAuthors.append((id: id, name: comment.authorName, initials: comment.authorInitials, lastIdx: 0))
+                }
+            }
+        }
+
+        // Serialize slides, speaker notes, and comments
         var slideRelIds: [String] = []
         var nextNotesIndex = 1
+        var nextCommentsIndex = 1
         for (index, slide) in presentation.slides.enumerated() {
             let slidePartPath = "ppt/slides/slide\(index + 1).xml"
             let slideRelTarget = OPCPackage.relativeTarget(to: slidePartPath, from: presentationPart)
@@ -262,44 +296,70 @@ private struct PackageSerializer {
                 nextNotesIndex += 1
             }
 
+            var commentsPartPath: String?
+            if !slide.comments.isEmpty {
+                commentsPartPath = "ppt/comments/comment\(nextCommentsIndex).xml"
+                nextCommentsIndex += 1
+            }
+
             try serializeSlide(
                 slide,
                 index: index,
                 slidePartPath: slidePartPath,
                 notesPartPath: notesPartPath,
-                notesMasterPartPath: notesMasterPartPath
+                notesMasterPartPath: notesMasterPartPath,
+                commentsPartPath: commentsPartPath,
+                authorIDByKey: authorIDByKey,
+                orderedAuthors: &orderedAuthors
+            )
+        }
+
+        if !orderedAuthors.isEmpty {
+            let authorsPath = "ppt/commentAuthors.xml"
+            let authorEls = orderedAuthors.map { entry in
+                SwiftOfficeCore.XMLElement("p:cmAuthor", [
+                    ("id", String(entry.id)),
+                    ("name", entry.name),
+                    ("initials", entry.initials),
+                    ("lastIdx", String(max(1, entry.lastIdx))),
+                    ("clrIdx", String(entry.id))
+                ])
+            }
+            let authorsDoc = SwiftOfficeCore.XMLDocument(
+                root: SwiftOfficeCore.XMLElement(
+                    "p:cmAuthorLst",
+                    [
+                        ("xmlns:a", OPCNamespaces.drawingML),
+                        ("xmlns:r", OPCNamespaces.relationships),
+                        ("xmlns:p", OPCNamespaces.presentationML)
+                    ],
+                    elements: authorEls
+                )
+            )
+            try package.setXMLPart(authorsPath, contentType: Self.commentAuthorsContentType, document: authorsDoc)
+            package.addRelationship(
+                from: presentationPart,
+                type: Self.commentAuthorsRelType,
+                target: OPCPackage.relativeTarget(to: authorsPath, from: presentationPart)
             )
         }
 
         try ensureStandardPresentationSupportParts(presentationPart: presentationPart)
 
-        // Emit ppt/presentation.xml
+        // Emit ppt/presentation.xml with variant-appropriate main content type
         let presentationDoc = buildPresentationDocument(
             slideMasterRelIds: slideMasterRelIds,
             notesMasterRelId: notesMasterRelId,
+            handoutMasterRelId: handoutMasterRelId,
             slideRelIds: slideRelIds
         )
         try package.setXMLPart(
             presentationPart,
-            contentType: OPCContentTypes.presentation,
+            contentType: Self.mainPresentationContentType(for: presentation.variant),
             document: presentationDoc
         )
 
-        // Emit docProps/core.xml and docProps/app.xml
-        let coreDoc = ThemeAndMasterSerializer.buildCorePropertiesDocument(
-            properties: presentation.properties,
-            generatorName: options.generatorName,
-            deterministicTimestamps: options.deterministicTimestamps
-        )
-        try package.setXMLPart("docProps/core.xml", contentType: OPCContentTypes.coreProperties, document: coreDoc)
-
-        let appDoc = ThemeAndMasterSerializer.buildExtendedPropertiesDocument(
-            presentation: presentation,
-            generatorName: options.generatorName
-        )
-        try package.setXMLPart("docProps/app.xml", contentType: OPCContentTypes.extendedProperties, document: appDoc)
-
-        // Package root relationships (_rels/.rels)
+        // Root relationships & unified document properties (`docProps/core.xml`, `docProps/app.xml`, `docProps/custom.xml`)
         package.addRelationship(
             from: "",
             type: OPCRelationshipTypes.officeDocument,
@@ -319,25 +379,40 @@ private struct PackageSerializer {
             preferredId: "rId3"
         )
 
-        if !presentation.properties.customProperties.isEmpty {
-            var customHolder = OPCPackage()
-            var customOnly = DocumentProperties()
-            customOnly.customProperties = presentation.properties.customProperties
-            try customHolder.writeDocumentProperties(customOnly)
-            if let customData = customHolder.partData("/docProps/custom.xml") {
-                package.setBinaryPart(
-                    "docProps/custom.xml",
-                    contentType: OPCPackage.customPropertiesContentType,
-                    data: customData
-                )
-                package.addRelationship(
-                    from: "",
-                    type: OPCPackage.customPropertiesRelType,
-                    target: "docProps/custom.xml",
-                    preferredId: "rId4"
-                )
-            }
+        let appName = options.generatorName.isEmpty ? "SwiftOffice" : options.generatorName
+        let appDoc = ThemeAndMasterSerializer.buildExtendedPropertiesDocument(
+            presentation: presentation,
+            generatorName: appName
+        )
+        try package.setXMLPart("docProps/app.xml", contentType: OPCContentTypes.extendedProperties, document: appDoc)
+
+        var effectiveProps = presentation.properties
+        if effectiveProps.author == nil {
+            effectiveProps.author = appName
         }
+        if effectiveProps.revision == nil {
+            effectiveProps.revision = 1
+        }
+        if effectiveProps.lastModifiedBy == nil {
+            effectiveProps.lastModifiedBy = effectiveProps.author ?? appName
+        }
+        if options.deterministicTimestamps {
+            let fallbackCreated = effectiveProps.created ?? Self.deterministicEpochDate
+            effectiveProps.created = fallbackCreated
+            effectiveProps.modified = effectiveProps.modified ?? fallbackCreated
+        } else {
+            let now = Date()
+            effectiveProps.created = effectiveProps.created ?? now
+            effectiveProps.modified = now
+        }
+        if effectiveProps.application == nil {
+            effectiveProps.application = appName
+        }
+        try package.writeDocumentProperties(
+            effectiveProps,
+            defaultApplication: appName,
+            limits: options.limits
+        )
 
         if let store = presentation.preservedStore {
             for rel in store.rootRelationships {
@@ -349,7 +424,7 @@ private struct PackageSerializer {
                 }
                 if !rel.isExternal {
                     let targetPart = OPCPackage.normalizePartPath(rel.target)
-                    guard package.partData(targetPart) != nil else { continue }
+                    guard package.hasPart(targetPart) else { continue }
                 }
                 package.addRelationship(
                     from: "",
@@ -365,6 +440,23 @@ private struct PackageSerializer {
             deterministicTimestamps: options.deterministicTimestamps,
             limits: options.limits
         )
+    }
+
+    private static func mainPresentationContentType(for variant: OfficePackageVariant) -> String {
+        switch variant {
+        case .potx:
+            return "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
+        case .ppsx:
+            return "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"
+        case .pptm:
+            return "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+        case .potm:
+            return "application/vnd.ms-powerpoint.template.macroEnabled.main+xml"
+        case .ppsm:
+            return "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml"
+        default:
+            return OPCContentTypes.presentation
+        }
     }
 
     // MARK: - Security Limits
@@ -478,7 +570,12 @@ private struct PackageSerializer {
     private mutating func hydratePreservedStore(
         _ store: PreservedPackageStore,
         hasAnyNotes: Bool
-    ) throws(OfficeError) -> (slideMasterRelIds: [String], notesMasterRelId: String?, notesMasterPartPath: String?) {
+    ) throws(OfficeError) -> (
+        slideMasterRelIds: [String],
+        notesMasterRelId: String?,
+        notesMasterPartPath: String?,
+        handoutMasterRelId: String?
+    ) {
         let presentationPart = "ppt/presentation.xml"
 
         // Identify all targets referenced directly by PreservedElement instances so we never drop them
@@ -517,8 +614,7 @@ private struct PackageSerializer {
             }
         }
 
-        for rawKey in store.rawParts.keys.sorted() {
-            guard let partData = store.rawParts[rawKey] else { continue }
+        for rawKey in store.allPreservedPartPaths.sorted() {
             let norm = OPCPackage.normalizePartPath(rawKey)
             let rel = norm.hasPrefix("/") ? String(norm.dropFirst()) : norm
             guard !rel.isEmpty, !rel.hasSuffix(".rels") else { continue }
@@ -527,6 +623,7 @@ private struct PackageSerializer {
             if rel == "ppt/presentation.xml" || rel == "ppt/_rels/presentation.xml.rels" { continue }
             if rel == "docProps/core.xml" || rel == "docProps/app.xml" || rel == "docProps/custom.xml" { continue }
             if rel.hasPrefix("ppt/printerSettings/") { continue }
+            if rel.hasPrefix("ppt/comments/") || rel == "ppt/commentAuthors.xml" { continue }
             if Self.isIndexedPartOrRels(rel, directory: "ppt/slides", prefix: "slide", ext: ".xml") { continue }
             if Self.isIndexedPartOrRels(rel, directory: "ppt/notesSlides", prefix: "notesSlide", ext: ".xml") { continue }
             if let chartOwner = Self.indexedPartOwner(rel, directory: "ppt/charts", prefix: "chart", ext: ".xml"),
@@ -534,17 +631,15 @@ private struct PackageSerializer {
                 continue
             }
 
+            guard let payload = store.entryPayload(for: norm) else { continue }
             let contentType = store.contentTypesByPart[norm] ?? store.contentTypesByPart[rel]
-            package.setBinaryPart(norm, contentType: contentType, data: partData)
+            package.setEntryPayload(payload, for: norm, contentType: contentType)
 
             if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/media/", prefix: "image") {
                 nextImageIndex = max(nextImageIndex, idx + 1)
             }
             if rel.hasPrefix("ppt/media/") {
-                let sha = ImageAsset(data: partData).sha256Hex
-                if preservedMediaPathByHash[sha] == nil {
-                    preservedMediaPathByHash[sha] = norm
-                }
+                preservedMediaPaths.append(norm)
             }
             if let idx = Self.extractTrailingNumber(in: rel, directory: "ppt/charts/", prefix: "chart") {
                 nextChartIndex = max(nextChartIndex, idx + 1)
@@ -560,7 +655,7 @@ private struct PackageSerializer {
         for sourceKey in store.preservedRelationshipsByPart.keys.sorted() {
             guard let rels = store.preservedRelationshipsByPart[sourceKey], !rels.isEmpty else { continue }
             let normSource = OPCPackage.normalizePartPath(sourceKey)
-            guard normSource != "/", package.partData(normSource) != nil else { continue }
+            guard normSource != "/", package.hasPart(normSource) else { continue }
             var existing = package.relationshipsByPart[normSource] ?? []
             var seenIds = Set(existing.map(\.id))
             for rel in rels where seenIds.insert(rel.id).inserted {
@@ -572,16 +667,17 @@ private struct PackageSerializer {
         var slideMasterRelIds: [String] = []
         var notesMasterRelId: String?
         var notesMasterPartPath: String?
+        var handoutMasterRelId: String?
 
         for rel in store.presentationRelationships {
-            if rel.type == OPCRelationshipTypes.slide { continue }
+            if rel.type == OPCRelationshipTypes.slide || rel.type == Self.commentAuthorsRelType { continue }
             if rel.type.lowercased().contains("printersettings") || rel.target.lowercased().contains("printersettings") {
                 continue
             }
 
             if !rel.isExternal {
                 let resolvedTarget = OPCPackage.resolveTarget(rel.target, relativeTo: presentationPart)
-                guard package.partData(resolvedTarget) != nil else { continue }
+                guard package.hasPart(resolvedTarget) else { continue }
 
                 if rel.type == OPCRelationshipTypes.notesMaster {
                     let rId = package.addRelationship(
@@ -603,6 +699,8 @@ private struct PackageSerializer {
                 )
                 if rel.type == OPCRelationshipTypes.slideMaster {
                     slideMasterRelIds.append(rId)
+                } else if rel.type.hasSuffix("/handoutMaster") {
+                    handoutMasterRelId = rId
                 }
             } else {
                 package.addRelationship(
@@ -620,7 +718,7 @@ private struct PackageSerializer {
             slideMasterRelIds = [masterRelId]
         }
 
-        return (slideMasterRelIds, notesMasterRelId, notesMasterPartPath)
+        return (slideMasterRelIds, notesMasterRelId, notesMasterPartPath, handoutMasterRelId)
     }
 
     private mutating func ensureStandardPresentationSupportParts(presentationPart: String) throws(OfficeError) {
@@ -631,7 +729,7 @@ private struct PackageSerializer {
 
         if !hasType(OPCRelationshipTypes.presProps) {
             let path = "ppt/presProps.xml"
-            if package.partData(path) == nil {
+            if !package.hasPart(path) {
                 try package.setXMLPart(
                     path,
                     contentType: OPCContentTypes.presProps,
@@ -647,7 +745,7 @@ private struct PackageSerializer {
 
         if !hasType(OPCRelationshipTypes.viewProps) {
             let path = "ppt/viewProps.xml"
-            if package.partData(path) == nil {
+            if !package.hasPart(path) {
                 try package.setXMLPart(
                     path,
                     contentType: OPCContentTypes.viewProps,
@@ -663,7 +761,7 @@ private struct PackageSerializer {
 
         if !hasType(OPCRelationshipTypes.tableStyles) {
             let path = "ppt/tableStyles.xml"
-            if package.partData(path) == nil {
+            if !package.hasPart(path) {
                 try package.setXMLPart(
                     path,
                     contentType: OPCContentTypes.tableStyles,
@@ -679,7 +777,7 @@ private struct PackageSerializer {
 
         if !hasType(OPCRelationshipTypes.theme) {
             let path = "ppt/theme/theme1.xml"
-            if package.partData(path) == nil {
+            if !package.hasPart(path) {
                 try package.setXMLPart(
                     path,
                     contentType: OPCContentTypes.theme,
@@ -699,16 +797,21 @@ private struct PackageSerializer {
     private func buildPresentationDocument(
         slideMasterRelIds: [String],
         notesMasterRelId: String?,
+        handoutMasterRelId: String?,
         slideRelIds: [String]
     ) -> SwiftOfficeCore.XMLDocument {
         var children: [SwiftOfficeCore.XMLElement] = []
 
+        // 1. sldMasterIdLst
         let sldMasterEntries = slideMasterRelIds.enumerated().map { idx, relId in
-            SwiftOfficeCore.XMLElement("p:sldMasterId", [("id", String(UInt64(2_147_483_648) + UInt64(idx))), ("r:id", relId)])
+            SwiftOfficeCore.XMLElement(
+                "p:sldMasterId",
+                [("id", String(UInt64(2_147_483_648) + UInt64(idx))), ("r:id", relId)]
+            )
         }
         children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
-        // Critical Keynote requirement: <p:notesMasterIdLst> immediately after <p:sldMasterIdLst>
+        // 2. notesMasterIdLst (immediately after <p:sldMasterIdLst> per ECMA-376 CT_Presentation & Keynote)
         if let notesMasterRelId {
             children.append(
                 SwiftOfficeCore.XMLElement("p:notesMasterIdLst", [], elements: [
@@ -717,6 +820,23 @@ private struct PackageSerializer {
             )
         }
 
+        // 3. handoutMasterIdLst (preserved when target part exists)
+        if let handoutMasterRelId {
+            if let preservedHandout = presentation.preservedStore?.preservedHandoutMasterIdLst,
+               let firstChild = preservedHandout.firstChild(localName: "handoutMasterId") {
+                var idNode = firstChild
+                idNode[attribute: "r:id"] = handoutMasterRelId
+                children.append(SwiftOfficeCore.XMLElement("p:handoutMasterIdLst", [], elements: [idNode]))
+            } else {
+                children.append(
+                    SwiftOfficeCore.XMLElement("p:handoutMasterIdLst", [], elements: [
+                        SwiftOfficeCore.XMLElement("p:handoutMasterId", [("r:id", handoutMasterRelId)])
+                    ])
+                )
+            }
+        }
+
+        // 4. sldIdLst
         if !slideRelIds.isEmpty {
             let sldEntries = slideRelIds.enumerated().map { idx, relId in
                 SwiftOfficeCore.XMLElement("p:sldId", [("id", String(256 + idx)), ("r:id", relId)])
@@ -724,15 +844,43 @@ private struct PackageSerializer {
             children.append(SwiftOfficeCore.XMLElement("p:sldIdLst", [], elements: sldEntries))
         }
 
-        // Critical Keynote requirement: NO `type` attribute on <p:sldSz>
+        // 5. sldSz (NO `type` attribute per Keynote compatibility)
         children.append(
             SwiftOfficeCore.XMLElement("p:sldSz", [
                 ("cx", String(max(0, presentation.slideSize.width.emu))),
                 ("cy", String(max(0, presentation.slideSize.height.emu)))
             ])
         )
+        // 6. notesSz
         children.append(SwiftOfficeCore.XMLElement("p:notesSz", [("cx", "6858000"), ("cy", "9144000")]))
-        children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
+
+        // 7. Preserved CT_Presentation children in strict ECMA-376 XSD order:
+        // smartTags -> embeddedFontLst -> custShowLst -> photoAlbum -> custDataLst -> kinsoku -> defaultTextStyle -> modifyVerifier -> extLst
+        let preservedNodes = presentation.preservedStore?.preservedPresentationNodes ?? []
+        let preStyleOrder = ["smartTags", "embeddedFontLst", "custShowLst", "photoAlbum", "custDataLst", "kinsoku"]
+        for tagName in preStyleOrder {
+            for node in preservedNodes where node.localName == tagName {
+                children.append(node)
+            }
+        }
+
+        if let preservedDefaultStyle = preservedNodes.first(where: { $0.localName == "defaultTextStyle" }) {
+            children.append(preservedDefaultStyle)
+        } else {
+            children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
+        }
+
+        for node in preservedNodes where node.localName == "modifyVerifier" {
+            children.append(node)
+        }
+
+        var extChildren: [SwiftOfficeCore.XMLElement] = []
+        let sectionExtURI = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
+        for node in preservedNodes where node.localName == "extLst" {
+            for ext in node.children(localName: "ext") where ext.attribute(localName: "uri") != sectionExtURI {
+                extChildren.append(ext)
+            }
+        }
 
         if !presentation.sections.isEmpty {
             let sectionElements = presentation.sections.enumerated().map { secIdx, section -> SwiftOfficeCore.XMLElement in
@@ -755,15 +903,17 @@ private struct PackageSerializer {
                 [("xmlns:p14", OPCNamespaces.p14)],
                 elements: sectionElements
             )
-            children.append(
-                SwiftOfficeCore.XMLElement("p:extLst", [], elements: [
-                    SwiftOfficeCore.XMLElement(
-                        "p:ext",
-                        [("uri", "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}")],
-                        elements: [sectionLst]
-                    )
-                ])
+            extChildren.append(
+                SwiftOfficeCore.XMLElement(
+                    "p:ext",
+                    [("uri", sectionExtURI)],
+                    elements: [sectionLst]
+                )
             )
+        }
+
+        if !extChildren.isEmpty {
+            children.append(SwiftOfficeCore.XMLElement("p:extLst", [], elements: extChildren))
         }
 
         let root = SwiftOfficeCore.XMLElement(
@@ -787,7 +937,10 @@ private struct PackageSerializer {
         index: Int,
         slidePartPath: String,
         notesPartPath: String?,
-        notesMasterPartPath: String
+        notesMasterPartPath: String,
+        commentsPartPath: String?,
+        authorIDByKey: [AuthorKey: Int],
+        orderedAuthors: inout [(id: Int, name: String, initials: String, lastIdx: Int)]
     ) throws(OfficeError) {
         let layoutTargetPath = try resolveLayoutPartPath(for: slide)
         package.addRelationship(
@@ -876,7 +1029,9 @@ private struct PackageSerializer {
                 ?? store.slideExtraRelationships[srcPath]
                 ?? []
             for rel in extraRels {
-                if rel.type == OPCRelationshipTypes.slideLayout || rel.type == OPCRelationshipTypes.notesSlide {
+                if rel.type == OPCRelationshipTypes.slideLayout
+                    || rel.type == OPCRelationshipTypes.notesSlide
+                    || rel.type == Self.commentsRelType {
                     continue
                 }
                 if rel.type.lowercased().contains("printersettings") || rel.target.lowercased().contains("printersettings") {
@@ -887,7 +1042,7 @@ private struct PackageSerializer {
                     finalTarget = rel.target
                 } else {
                     let absTarget = OPCPackage.resolveTarget(rel.target, relativeTo: normSrc)
-                    guard package.partData(absTarget) != nil else { continue }
+                    guard package.hasPart(absTarget) else { continue }
                     finalTarget = OPCPackage.relativeTarget(to: absTarget, from: slidePartPath)
                 }
                 let newId = package.addRelationship(
@@ -960,6 +1115,71 @@ private struct PackageSerializer {
                 notesMasterPartPath: notesMasterPartPath
             )
         }
+
+        if !slide.comments.isEmpty, let commentsPartPath {
+            package.addRelationship(
+                from: slidePartPath,
+                type: Self.commentsRelType,
+                target: OPCPackage.relativeTarget(to: commentsPartPath, from: slidePartPath)
+            )
+            try serializeCommentsSlide(
+                slide.comments,
+                commentsPartPath: commentsPartPath,
+                authorIDByKey: authorIDByKey,
+                orderedAuthors: &orderedAuthors
+            )
+        }
+    }
+
+    private mutating func serializeCommentsSlide(
+        _ comments: [SlideComment],
+        commentsPartPath: String,
+        authorIDByKey: [AuthorKey: Int],
+        orderedAuthors: inout [(id: Int, name: String, initials: String, lastIdx: Int)]
+    ) throws(OfficeError) {
+        let fallbackDT = options.deterministicTimestamps
+            ? "1980-01-01T00:00:00.000"
+            : "2026-01-01T00:00:00.000"
+        var cmElements: [SwiftOfficeCore.XMLElement] = []
+        cmElements.reserveCapacity(comments.count)
+
+        for comment in comments {
+            let key = AuthorKey(name: comment.authorName, initials: comment.authorInitials)
+            let authorID = authorIDByKey[key] ?? 0
+            var commentIdx = 1
+            if authorID >= 0 && authorID < orderedAuthors.count {
+                orderedAuthors[authorID].lastIdx += 1
+                commentIdx = orderedAuthors[authorID].lastIdx
+            }
+            let posX = Int((comment.position.x.points * 8.0).rounded())
+            let posY = Int((comment.position.y.points * 8.0).rounded())
+            let dt = comment.createdAt ?? fallbackDT
+            cmElements.append(
+                SwiftOfficeCore.XMLElement(
+                    "p:cm",
+                    [("authorId", String(authorID)), ("dt", dt), ("idx", String(commentIdx))],
+                    elements: [
+                        SwiftOfficeCore.XMLElement("p:pos", [("x", String(posX)), ("y", String(posY))]),
+                        DrawingMLXML.textElement("p:text", text: comment.text)
+                    ]
+                )
+            )
+        }
+
+        let root = SwiftOfficeCore.XMLElement(
+            "p:cmLst",
+            [
+                ("xmlns:a", OPCNamespaces.drawingML),
+                ("xmlns:r", OPCNamespaces.relationships),
+                ("xmlns:p", OPCNamespaces.presentationML)
+            ],
+            elements: cmElements
+        )
+        try package.setXMLPart(
+            commentsPartPath,
+            contentType: Self.commentsContentType,
+            document: SwiftOfficeCore.XMLDocument(root: root)
+        )
     }
 
     private mutating func serializeNotesSlide(
@@ -1068,17 +1288,17 @@ private struct PackageSerializer {
     private mutating func resolveLayoutPartPath(for slide: Slide) throws(OfficeError) -> String {
         if let custom = slide.customLayoutPartPath {
             let norm = OPCPackage.normalizePartPath(custom)
-            if package.partData(norm) != nil {
+            if package.hasPart(norm) {
                 return norm
             }
         }
 
         let standardPath = "ppt/slideLayouts/slideLayout\(slide.layout.rawValue).xml"
-        if package.partData(standardPath) != nil {
+        if package.hasPart(standardPath) {
             return standardPath
         }
 
-        if let firstLayout = package.parts.keys.sorted().first(where: {
+        if let firstLayout = package.partPaths.sorted().first(where: {
             $0.hasPrefix("/ppt/slideLayouts/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
         }) {
             return firstLayout
@@ -1091,7 +1311,7 @@ private struct PackageSerializer {
         )
         try package.setXMLPart(standardPath, contentType: OPCContentTypes.slideLayout, document: fallbackDoc)
 
-        let activeMasterPath = package.parts.keys.sorted().first(where: {
+        let activeMasterPath = package.partPaths.sorted().first(where: {
             $0.hasPrefix("/ppt/slideMasters/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
         }) ?? "ppt/slideMasters/slideMaster1.xml"
         package.addRelationship(
@@ -1100,7 +1320,7 @@ private struct PackageSerializer {
             target: OPCPackage.relativeTarget(to: activeMasterPath, from: standardPath),
             preferredId: "rId1"
         )
-        if package.partData(activeMasterPath) != nil {
+        if package.hasPart(activeMasterPath) {
             let normStandard = OPCPackage.normalizePartPath(standardPath)
             let alreadyLinked = package.relationships(for: activeMasterPath).contains {
                 !$0.isExternal && OPCPackage.resolveTarget($0.target, relativeTo: activeMasterPath) == normStandard
@@ -1183,10 +1403,11 @@ private struct PackageSerializer {
 
         if transition.effect == .morph {
             usesP14Dur = true
+            let optVal = (transition.morphOption ?? .byObject).rawValue
             let choiceTransition = SwiftOfficeCore.XMLElement(
                 "p:transition",
                 baseAttrs(includeP14Dur: true),
-                elements: [SwiftOfficeCore.XMLElement("p159:morph", [("option", "byObject")])]
+                elements: [SwiftOfficeCore.XMLElement("p159:morph", [("option", optVal)])]
             )
             let fallbackTransition = SwiftOfficeCore.XMLElement(
                 "p:transition",
@@ -1212,15 +1433,22 @@ private struct PackageSerializer {
         case .none:
             break
         case .fade:
-            effectChildren.append(SwiftOfficeCore.XMLElement("p:fade"))
+            let attrs: [(String, String)] = transition.throughBlack ? [("thruBlk", "1")] : []
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:fade", attrs))
         case .cut:
-            effectChildren.append(SwiftOfficeCore.XMLElement("p:cut"))
+            let attrs: [(String, String)] = transition.throughBlack ? [("thruBlk", "1")] : []
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:cut", attrs))
         case .push:
-            effectChildren.append(SwiftOfficeCore.XMLElement("p:push"))
+            let attrs: [(String, String)] = transition.direction.map { [("dir", $0.rawValue)] } ?? []
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:push", attrs))
         case .wipe:
-            effectChildren.append(SwiftOfficeCore.XMLElement("p:wipe"))
+            let attrs: [(String, String)] = transition.direction.map { [("dir", $0.rawValue)] } ?? []
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:wipe", attrs))
         case .split:
-            effectChildren.append(SwiftOfficeCore.XMLElement("p:split"))
+            var attrs: [(String, String)] = []
+            if let orient = transition.orientation { attrs.append(("orient", orient.rawValue)) }
+            if let dir = transition.splitDirection { attrs.append(("dir", dir.rawValue)) }
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:split", attrs))
         case .dissolve:
             effectChildren.append(SwiftOfficeCore.XMLElement("p:dissolve"))
         case .morph:
@@ -1398,11 +1626,17 @@ private struct PackageSerializer {
             nvPr = SwiftOfficeCore.XMLElement("p:nvPr")
         }
 
-        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
-            buildTransform2D(frame: tb.frame, rotation: tb.rotation),
-            SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", "rect")], elements: [SwiftOfficeCore.XMLElement("a:avLst")]),
-            try serializeFill(tb.fill, partPath: slidePartPath)
-        ]
+        let inheritsPlaceholderXfrm = tb.placeholder != nil && tb.frame == .zero && tb.rotation == .zero
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = []
+        if !inheritsPlaceholderXfrm {
+            spPrChildren.append(buildTransform2D(frame: tb.frame, rotation: tb.rotation))
+            spPrChildren.append(
+                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", "rect")], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
+            )
+            spPrChildren.append(try serializeFill(tb.fill, partPath: slidePartPath))
+        } else if tb.fill != .none {
+            spPrChildren.append(try serializeFill(tb.fill, partPath: slidePartPath))
+        }
         if let stroke = tb.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
@@ -1466,16 +1700,32 @@ private struct PackageSerializer {
             ])
         }
 
-        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
-            buildTransform2D(
-                frame: shape.frame,
-                rotation: shape.rotation,
-                flipH: shape.isFlippedHorizontally,
-                flipV: shape.isFlippedVertically
-            ),
-            geomElement,
-            try serializeFill(shape.fill, partPath: slidePartPath)
-        ]
+        let inheritsPlaceholderXfrm = shape.placeholder != nil
+            && shape.frame == .zero
+            && shape.rotation == .zero
+            && !shape.isFlippedHorizontally
+            && !shape.isFlippedVertically
+
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = []
+        if !inheritsPlaceholderXfrm {
+            spPrChildren.append(
+                buildTransform2D(
+                    frame: shape.frame,
+                    rotation: shape.rotation,
+                    flipH: shape.isFlippedHorizontally,
+                    flipV: shape.isFlippedVertically
+                )
+            )
+            spPrChildren.append(geomElement)
+            spPrChildren.append(try serializeFill(shape.fill, partPath: slidePartPath))
+        } else {
+            if shape.customGeometry != nil || geomName != "rect" || !shape.adjustments.isEmpty {
+                spPrChildren.append(geomElement)
+            }
+            if shape.fill != .none {
+                spPrChildren.append(try serializeFill(shape.fill, partPath: slidePartPath))
+            }
+        }
         if let stroke = shape.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
@@ -1510,17 +1760,27 @@ private struct PackageSerializer {
     ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let cached = try embedImage(picture.image)
         let metadata = cached.metadata
-        let orientedSize = (5...8).contains(metadata.exifOrientation)
-            ? (width: metadata.pixelHeight, height: metadata.pixelWidth)
-            : (width: metadata.pixelWidth, height: metadata.pixelHeight)
+        let inheritsPlaceholderXfrm = picture.placeholder != nil
+            && picture.frame == .zero
+            && picture.rotation == .zero
 
-        let (placedFrame, computedCrop) = ImageAsset.computePlacement(
-            imageSize: orientedSize,
-            dpi: (x: metadata.dpiX, y: metadata.dpiY),
-            targetFrame: picture.frame,
-            placement: picture.placement,
-            manualCrop: picture.crop
-        )
+        let placedFrame: SlideFrame
+        let computedCrop: ImageCrop
+        if inheritsPlaceholderXfrm {
+            placedFrame = .zero
+            computedCrop = picture.crop
+        } else {
+            let orientedSize = (5...8).contains(metadata.exifOrientation)
+                ? (width: metadata.pixelHeight, height: metadata.pixelWidth)
+                : (width: metadata.pixelWidth, height: metadata.pixelHeight)
+            (placedFrame, computedCrop) = ImageAsset.computePlacement(
+                imageSize: orientedSize,
+                dpi: (x: metadata.dpiX, y: metadata.dpiY),
+                targetFrame: picture.frame,
+                placement: picture.placement,
+                manualCrop: picture.crop
+            )
+        }
 
         let relTarget = OPCPackage.relativeTarget(to: cached.partPath, from: slidePartPath)
         let embedRelId = package.addRelationship(
@@ -1572,10 +1832,17 @@ private struct PackageSerializer {
         blipFillChildren.append(SwiftOfficeCore.XMLElement("a:stretch", [], elements: [SwiftOfficeCore.XMLElement("a:fillRect")]))
 
         let maskGeom = picture.maskGeometry.ooxmlName.isEmpty ? "rect" : picture.maskGeometry.ooxmlName
-        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
-            buildTransform2D(frame: placedFrame, rotation: picture.rotation),
-            SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
-        ]
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = []
+        if !inheritsPlaceholderXfrm {
+            spPrChildren.append(buildTransform2D(frame: placedFrame, rotation: picture.rotation))
+            spPrChildren.append(
+                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
+            )
+        } else if maskGeom != "rect" {
+            spPrChildren.append(
+                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
+            )
+        }
         if let stroke = picture.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
@@ -1596,6 +1863,10 @@ private struct PackageSerializer {
 
     private func serializeConnector(_ cxn: Connector, id: Int) -> SwiftOfficeCore.XMLElement {
         let geom = cxn.presetGeometry.isEmpty ? "line" : cxn.presetGeometry
+        let avElements = cxn.adjustments.keys.sorted().compactMap { key -> SwiftOfficeCore.XMLElement? in
+            guard let val = cxn.adjustments[key] else { return nil }
+            return SwiftOfficeCore.XMLElement("a:gd", [("name", key), ("fmla", "val \(val)")])
+        }
         return SwiftOfficeCore.XMLElement("p:cxnSp", [], elements: [
             SwiftOfficeCore.XMLElement("p:nvCxnSpPr", [], elements: [
                 SwiftOfficeCore.XMLElement("p:cNvPr", [("id", String(id)), ("name", cxn.name ?? "Connector \(id)")]),
@@ -1605,11 +1876,13 @@ private struct PackageSerializer {
             SwiftOfficeCore.XMLElement("p:spPr", [], elements: [
                 buildTransform2D(
                     frame: cxn.frame,
-                    rotation: .zero,
+                    rotation: cxn.rotation,
                     flipH: cxn.isFlippedHorizontally,
                     flipV: cxn.isFlippedVertically
                 ),
-                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", geom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")]),
+                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", geom)], elements: [
+                    SwiftOfficeCore.XMLElement("a:avLst", [], elements: avElements)
+                ]),
                 DrawingMLXML.line(cxn.stroke)
             ])
         ])
@@ -1637,11 +1910,23 @@ private struct PackageSerializer {
         if group.rotation.sixtiethsOfDegree != 0 {
             xfrmAttrs.append(("rot", String(group.rotation.sixtiethsOfDegree)))
         }
+        if group.isFlippedHorizontally {
+            xfrmAttrs.append(("flipH", "1"))
+        }
+        if group.isFlippedVertically {
+            xfrmAttrs.append(("flipV", "1"))
+        }
         let xfrm = SwiftOfficeCore.XMLElement("a:xfrm", xfrmAttrs, elements: [
             SwiftOfficeCore.XMLElement("a:off", [("x", String(group.frame.x.emu)), ("y", String(group.frame.y.emu))]),
-            SwiftOfficeCore.XMLElement("a:ext", [("cx", String(max(0, group.frame.width.emu))), ("cy", String(max(0, group.frame.height.emu)))]),
+            SwiftOfficeCore.XMLElement(
+                "a:ext",
+                [("cx", String(max(0, group.frame.width.emu))), ("cy", String(max(0, group.frame.height.emu)))]
+            ),
             SwiftOfficeCore.XMLElement("a:chOff", [("x", String(childSpace.x.emu)), ("y", String(childSpace.y.emu))]),
-            SwiftOfficeCore.XMLElement("a:chExt", [("cx", String(max(0, childSpace.width.emu))), ("cy", String(max(0, childSpace.height.emu)))])
+            SwiftOfficeCore.XMLElement(
+                "a:chExt",
+                [("cx", String(max(0, childSpace.width.emu))), ("cy", String(max(0, childSpace.height.emu)))]
+            )
         ])
 
         var children: [SwiftOfficeCore.XMLElement] = [
@@ -1685,11 +1970,8 @@ private struct PackageSerializer {
             partPath: slidePartPath
         )
 
-        let inferredCols = max(
-            1,
-            table.columnWidths.count,
-            table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 1
-        )
+        let gridModel = ResolvedTableGrid(table: table, maxColumns: 1_024)
+        let inferredCols = max(1, gridModel.colCount)
         let resolvedWidths: [Length]
         if table.columnWidths.count >= inferredCols {
             resolvedWidths = Array(table.columnWidths.prefix(inferredCols))
@@ -1706,81 +1988,7 @@ private struct PackageSerializer {
         }
 
         let colCount = resolvedWidths.count
-        let rowCount = table.rows.count
-
-        // Build 2D merged cell occupancy grid supporting both compact and pre-padded TableRow cells
-        enum CellSlot {
-            case empty
-            case origin(TableCell, colSpan: Int, rowSpan: Int)
-            case continuation(hMerge: Bool, vMerge: Bool, originCell: TableCell)
-        }
-
-        var grid = Array(repeating: Array(repeating: CellSlot.empty, count: colCount), count: rowCount)
-
-        for r in 0..<rowCount {
-            let inputCells = table.rows[r].cells
-            var cursor = 0
-            for c in 0..<colCount {
-                switch grid[r][c] {
-                case .continuation:
-                    let remainingEmpty = grid[r][c..<colCount].reduce(0) { acc, slot in
-                        if case .empty = slot { return acc + 1 }
-                        return acc
-                    }
-                    if cursor < inputCells.count,
-                       (inputCells.count - cursor) > remainingEmpty,
-                       inputCells[cursor].text.plainText.isEmpty,
-                       inputCells[cursor].columnSpan == 1,
-                       inputCells[cursor].rowSpan == 1 {
-                        cursor += 1
-                    }
-
-                case .origin:
-                    break
-
-                case .empty:
-                    let cell = cursor < inputCells.count ? inputCells[cursor] : TableCell("")
-                    cursor += 1
-
-                    var maxAllowedColSpan = 1
-                    while (c + maxAllowedColSpan) < colCount {
-                        if case .empty = grid[r][c + maxAllowedColSpan] {
-                            maxAllowedColSpan += 1
-                        } else {
-                            break
-                        }
-                    }
-                    let cSpan = min(max(1, cell.columnSpan), maxAllowedColSpan)
-                    let rSpan = min(max(1, cell.rowSpan), rowCount - r)
-
-                    grid[r][c] = .origin(cell, colSpan: cSpan, rowSpan: rSpan)
-                    for dr in 0..<rSpan {
-                        for dc in 0..<cSpan {
-                            if dr == 0 && dc == 0 { continue }
-                            grid[r + dr][c + dc] = .continuation(
-                                hMerge: dc > 0,
-                                vMerge: dr > 0,
-                                originCell: cell
-                            )
-                        }
-                    }
-
-                    if cSpan > 1 {
-                        let remainingEmptyAfter = ((c + 1)..<colCount).reduce(0) { acc, colIdx in
-                            if case .empty = grid[r][colIdx] { return acc + 1 }
-                            return acc
-                        }
-                        while cursor < inputCells.count,
-                              (inputCells.count - cursor) > remainingEmptyAfter,
-                              inputCells[cursor].text.plainText.isEmpty,
-                              inputCells[cursor].columnSpan == 1,
-                              inputCells[cursor].rowSpan == 1 {
-                            cursor += 1
-                        }
-                    }
-                }
-            }
-        }
+        let rowCount = gridModel.rowCount
 
         var tblPrAttrs: [(String, String)] = []
         if table.hasHeaderRow { tblPrAttrs.append(("firstRow", "1")) }
@@ -1806,7 +2014,8 @@ private struct PackageSerializer {
             let isHeaderRow = table.hasHeaderRow && r == 0
 
             for c in 0..<colCount {
-                switch grid[r][c] {
+                let slot: ResolvedTableGrid.Slot = c < gridModel.colCount ? gridModel.slots[r][c] : .empty
+                switch slot {
                 case .origin(let cell, let cSpan, let rSpan):
                     var tcAttrs: [(String, String)] = []
                     if rSpan > 1 { tcAttrs.append(("rowSpan", String(rSpan))) }
@@ -1942,7 +2151,7 @@ private struct PackageSerializer {
             counter: &nextWorkbookIndex
         )
 
-        let workbookData = try ChartSerializer.buildEmbeddedWorkbook(
+        let workbookData = try DrawingMLChartWorkbookCodec.buildWorkbookData(
             for: chartElement.chart,
             deterministicTimestamps: options.deterministicTimestamps,
             limits: options.limits
@@ -1960,7 +2169,7 @@ private struct PackageSerializer {
             preferredId: "rId1"
         )
 
-        let chartDoc = ChartSerializer.buildChartDocument(
+        let chartDoc = DrawingMLChartWriter.buildChartDocument(
             for: chartElement.chart,
             workbookRelId: workbookRelId,
             defaultLanguage: defaultLanguage
@@ -2370,15 +2579,32 @@ private struct PackageSerializer {
             embeddedAsset = asset
         }
 
-        let normalizedHash = embeddedAsset.sha256Hex
+        let normalizedHash: String
+        if !options.normalizeImages || embeddedAsset.data == asset.data {
+            normalizedHash = inputHash
+        } else {
+            normalizedHash = embeddedAsset.sha256Hex
+        }
         let dedupKey = "\(normalizedHash):\(metadata.format.rawValue)"
         if let deduplicated = mediaPartByNormalizedKey[dedupKey] {
             mediaByInputHash[inputHash] = deduplicated
             return deduplicated
         }
 
+        if !didHashPreservedMedia && !preservedMediaPaths.isEmpty {
+            didHashPreservedMedia = true
+            for path in preservedMediaPaths where package.hasPart(path) {
+                if let bytes = package.partData(path) {
+                    let sha = SHA256Hasher.hashHex(bytes)
+                    if preservedMediaPathByHash[sha] == nil {
+                        preservedMediaPathByHash[sha] = path
+                    }
+                }
+            }
+        }
+
         if let preservedPath = preservedMediaPathByHash[normalizedHash],
-           package.partData(preservedPath) != nil {
+           package.hasPart(preservedPath) {
             let cached = CachedMedia(partPath: preservedPath, metadata: metadata)
             mediaByInputHash[inputHash] = cached
             mediaPartByNormalizedKey[dedupKey] = cached
@@ -2413,7 +2639,7 @@ private struct PackageSerializer {
         while true {
             let candidate = "\(directory)/\(prefix)\(counter).\(ext)"
             counter += 1
-            if package.partData(candidate) == nil {
+            if !package.hasPart(candidate) {
                 return candidate
             }
         }

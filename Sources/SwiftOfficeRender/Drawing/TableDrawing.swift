@@ -6,30 +6,20 @@ extension VisualElements {
 
     // MARK: - Table Lowering
 
-    private enum TableCellSlot {
-        case empty
-        case origin(TableCell, colSpan: Int, rowSpan: Int)
-        case continuation
-    }
-
     static func expandTable(_ tableElement: TableElement, theme: Theme, remaining: inout Int) throws -> [SlideElement] {
         let table = tableElement.table
-        let rowCount = table.rows.count
+        let grid = ResolvedTableGrid(table: table, maxColumns: maxTableColumns + 1)
+        let rowCount = grid.rowCount
+        let colCount = grid.colCount
         guard rowCount > 0 else { return [] }
         guard tableElement.frame.width >= .zero, tableElement.frame.height >= .zero else { return [] }
-
-        let maxRowSpanSum = table.rows.reduce(0) { best, row in
-            let sum = row.cells.reduce(0) { acc, cell in
-                min(maxTableColumns + 1, acc + max(1, min(cell.columnSpan, maxTableColumns + 1)))
-            }
-            return max(best, sum)
-        }
-        let colCount = max(table.columnWidths.count, maxRowSpanSum)
         guard colCount <= maxTableColumns, colCount <= remaining / rowCount else {
             throw OfficeExportError.sceneTooComplex
         }
         remaining -= colCount * rowCount
         guard colCount > 0 else { return [] }
+
+        let builtInStyle = table.customStylePalette ?? BuiltInTableStyles.lookup(table.styleGUID)
 
         // Resolve column widths and scale to tableElement.frame.width when positive.
         let rawWidths = resolveTableColumnWidths(
@@ -74,89 +64,16 @@ extension VisualElements {
             targetTotal: targetHeight
         )
 
-        // Build non-overlapping 2D occupancy grid supporting compact and pre-padded rows.
-        var grid = Array(
-            repeating: Array(repeating: TableCellSlot.empty, count: colCount),
-            count: rowCount
-        )
-
-        for r in 0..<rowCount {
-            let inputCells = table.rows[r].cells
-            var cursor = 0
-            for c in 0..<colCount {
-                switch grid[r][c] {
-                case .continuation:
-                    let remainingEmpty = grid[r][c..<colCount].reduce(0) { acc, slot in
-                        if case .empty = slot { return acc + 1 }
-                        return acc
-                    }
-                    if cursor < inputCells.count,
-                       (inputCells.count - cursor) > remainingEmpty,
-                       inputCells[cursor].text.plainText.isEmpty,
-                       inputCells[cursor].columnSpan <= 1,
-                       inputCells[cursor].rowSpan <= 1 {
-                        cursor += 1
-                    }
-
-                case .origin:
-                    break
-
-                case .empty:
-                    let cell = cursor < inputCells.count ? inputCells[cursor] : TableCell("")
-                    cursor += 1
-
-                    var maxAllowedColSpan = 1
-                    while maxAllowedColSpan < cell.columnSpan, (c + maxAllowedColSpan) < colCount {
-                        if case .empty = grid[r][c + maxAllowedColSpan] {
-                            maxAllowedColSpan += 1
-                        } else {
-                            break
-                        }
-                    }
-                    let cSpan = min(max(1, cell.columnSpan), maxAllowedColSpan)
-
-                    var maxAllowedRowSpan = 1
-                    while maxAllowedRowSpan < cell.rowSpan, (r + maxAllowedRowSpan) < rowCount {
-                        let rowClear = (c..<(c + cSpan)).allSatisfy { colIdx in
-                            if case .empty = grid[r + maxAllowedRowSpan][colIdx] { return true }
-                            return false
-                        }
-                        if rowClear {
-                            maxAllowedRowSpan += 1
-                        } else {
-                            break
-                        }
-                    }
-                    let rSpan = min(max(1, cell.rowSpan), maxAllowedRowSpan)
-
-                    grid[r][c] = .origin(cell, colSpan: cSpan, rowSpan: rSpan)
-                    for dr in 0..<rSpan {
-                        for dc in 0..<cSpan where !(dr == 0 && dc == 0) {
-                            grid[r + dr][c + dc] = .continuation
-                        }
-                    }
-
-                    if cSpan > 1 {
-                        let remainingEmptyAfter = ((c + 1)..<colCount).reduce(0) { acc, colIdx in
-                            if case .empty = grid[r][colIdx] { return acc + 1 }
-                            return acc
-                        }
-                        while cursor < inputCells.count,
-                              (inputCells.count - cursor) > remainingEmptyAfter,
-                              inputCells[cursor].text.plainText.isEmpty,
-                              inputCells[cursor].columnSpan <= 1,
-                              inputCells[cursor].rowSpan <= 1 {
-                            cursor += 1
-                        }
-                    }
-                }
-            }
+        let effectiveGridBorder: StrokeStyle?
+        if let explicitBorder = table.gridBorder {
+            effectiveGridBorder = explicitBorder
+        } else if let builtInStyle {
+            effectiveGridBorder = builtInStyle.gridBorder
+        } else if table.styleGUID != nil {
+            effectiveGridBorder = StrokeStyle(width: .pt(0.75), color: subtleGridColor(theme: theme))
+        } else {
+            effectiveGridBorder = nil
         }
-
-        let effectiveGridBorder: StrokeStyle? = table.gridBorder
-            ?? (table.styleGUID != nil
-                ? StrokeStyle(width: .pt(0.75), color: subtleGridColor(theme: theme))
-                : nil)
 
         var fillElements: [SlideElement] = []
         var fallbackBorderElements: [SlideElement] = []
@@ -169,7 +86,7 @@ extension VisualElements {
                 let cell: TableCell
                 let cSpan: Int
                 let rSpan: Int
-                switch grid[r][c] {
+                switch grid.slots[r][c] {
                 case .origin(let originCell, let cs, let rs):
                     cell = originCell
                     cSpan = cs
@@ -194,6 +111,7 @@ extension VisualElements {
                     row: r,
                     column: c,
                     table: table,
+                    builtInStyle: builtInStyle,
                     theme: theme
                 )
                 if resolvedFill != .none {
@@ -206,8 +124,6 @@ extension VisualElements {
                     )))
                 }
 
-                // Borders around outer perimeter of cell (merged cells have no interior dividers).
-                // Emit fallback grid borders before explicit per-cell borders so explicit overrides win.
                 func appendBorder(
                     explicit: StrokeStyle?,
                     from start: SlidePoint,
@@ -270,7 +186,7 @@ extension VisualElements {
 
                     let fallbackColor: SlideColor?
                     if isHeaderRow {
-                        if let explicitHeaderText = table.headerTextColor {
+                        if let explicitHeaderText = table.headerTextColor ?? builtInStyle?.headerTextColor {
                             fallbackColor = explicitHeaderText
                         } else if usedHeaderFallback, case .solid(let bg) = resolvedFill {
                             fallbackColor = contrastingTextColor(on: bg, theme: theme)
@@ -372,13 +288,17 @@ extension VisualElements {
         row: Int,
         column: Int,
         table: SlideTable,
+        builtInStyle: ResolvedTableStylePalette?,
         theme: Theme
     ) -> (FillStyle, Bool) {
         if let explicit = cell.fill {
             return (explicit, false)
         }
         if table.hasHeaderRow && row == 0 {
-            if let headerFill = table.headerFill {
+            if let headerFill = table.headerFill ?? builtInStyle?.headerFill {
+                if headerFill == .noneColorPlaceholder {
+                    return (.none, false)
+                }
                 return (.solid(headerFill), true)
             }
             if table.styleGUID != nil {
@@ -389,7 +309,7 @@ extension VisualElements {
         if table.hasBandedRows {
             let isBandedRow = (table.hasHeaderRow ? row : row + 1) % 2 == 1
             if isBandedRow {
-                if let bandedFill = table.bandedRowFill {
+                if let bandedFill = table.bandedRowFill ?? builtInStyle?.bandedFill {
                     return (.solid(bandedFill), false)
                 }
                 if table.styleGUID != nil {
@@ -398,12 +318,15 @@ extension VisualElements {
             }
         }
         if table.hasBandedColumns && (column % 2 == 1) {
-            if let bandedFill = table.bandedRowFill {
+            if let bandedFill = table.bandedRowFill ?? builtInStyle?.bandedFill {
                 return (.solid(bandedFill), false)
             }
             if table.styleGUID != nil {
                 return (.solid(defaultBandedFill(theme: theme)), false)
             }
+        }
+        if let wholeFill = builtInStyle?.wholeFill {
+            return (.solid(wholeFill), false)
         }
         return (.none, false)
     }

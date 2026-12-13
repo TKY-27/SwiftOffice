@@ -19,7 +19,9 @@ extension Workbook: PaginatedDocument {
     private func layout(_ selected: some Sequence<Worksheet>) throws -> [OfficePage] {
         var pages: [OfficePage] = []
         var remaining = SecurityLimits.standard.maxXMLNodeCount
-        let references = WorksheetReferences(sheets: sheets, limits: source?.limits ?? .standard)
+        let references = WorksheetReferences(
+            sheets: sheets, limits: source?.limits ?? .standard, epoch1904: uses1904DateSystem
+        )
         for sheet in selected {
             guard sheet.cells.count + sheet.drawings.count <= remaining else {
                 throw SpreadsheetError.outputTooLarge
@@ -72,7 +74,6 @@ private struct SheetLayout {
             (positions[end + 1] ?? 0) - (positions[start] ?? 0)
         }
 
-        // Break before the longest merged cell beginning at the current index.
         func bands(limit: Double, drawingSpans: [Int: Double]) -> [Int: (page: Int, offset: Double)] {
             var page = 0
             var origin = 0.0
@@ -90,8 +91,45 @@ private struct SheetLayout {
         }
     }
 
+    private func resolvedPageMetrics(
+        contentRight: Double
+    ) -> (size: SlideSize, leftMargin: Double, topMargin: Double, rightMargin: Double, bottomMargin: Double) {
+        let ps = sheet.pageSetup
+        let portraitBase: SlideSize
+        if ps?.paperSize == 1 {
+            portraitBase = .pt(width: 612, height: 792) // US Letter
+        } else {
+            portraitBase = .a4Portrait
+        }
+        let landscapeBase = SlideSize(width: portraitBase.height, height: portraitBase.width)
+
+        let leftM: Double
+        let rightM: Double
+        let topM: Double
+        let bottomM: Double
+        if let m = ps?.margins {
+            leftM = max(4, min(144, m.left * 72.0))
+            rightM = max(4, min(144, m.right * 72.0))
+            topM = max(4, min(144, m.top * 72.0))
+            bottomM = max(4, min(144, m.bottom * 72.0))
+        } else {
+            leftM = 28.0; rightM = 28.0; topM = 28.0; bottomM = 28.0
+        }
+
+        let size: SlideSize
+        switch ps?.orientation ?? .default {
+        case .portrait:
+            size = portraitBase
+        case .landscape:
+            size = landscapeBase
+        case .default:
+            let wide = contentRight > portraitBase.width.points - leftM - rightM
+            size = wide ? landscapeBase : portraitBase
+        }
+        return (size, leftM, topM, rightM, bottomM)
+    }
+
     func appendPages(to pages: inout [OfficePage], references: WorksheetReferences) throws {
-        let margin = 28.0
         let heading = 25.0
         let visible = try visibleCells()
         var rowEnds: [Int: Int] = [:]
@@ -130,10 +168,12 @@ private struct SheetLayout {
             drawingWidths[start] = max(drawingWidths[start] ?? 0, span)
             right = max(right, (columns.positions[start] ?? 0) + span)
         }
-        let wide = right > SlideSize.a4Portrait.width.points - margin * 2
-        let size: SlideSize = wide ? .a4Landscape : .a4Portrait
-        let width = size.width.points - margin * 2
-        let height = size.height.points - margin * 2 - heading
+        let metrics = resolvedPageMetrics(contentRight: right)
+        let size = metrics.size
+        let leftMargin = metrics.leftMargin
+        let topMargin = metrics.topMargin
+        let width = max(72, size.width.points - leftMargin - metrics.rightMargin)
+        let height = max(72, size.height.points - topMargin - metrics.bottomMargin - heading)
         let horizontal = columns.bands(limit: width, drawingSpans: drawingWidths)
         var contents: [CellAddress: TextBody] = [:]
         for (address, end) in visible {
@@ -163,7 +203,7 @@ private struct SheetLayout {
         let vertical = rows.bands(limit: height, drawingSpans: drawingHeights)
         let title = TextBody(sheet.name, style: TextStyle(fontSize: 13, isBold: true), insets: .zero)
         let label = SlideElement.textBox(
-            TextBox(title, frame: .pt(x: margin, y: margin, width: width, height: heading))
+            TextBox(title, frame: .pt(x: leftMargin, y: topMargin, width: width, height: heading))
         )
         var tiles: [Tile: [SlideElement]] = [:]
         var borderOverlays: [Tile: [SlideElement]] = [:]
@@ -172,8 +212,8 @@ private struct SheetLayout {
             guard let x = horizontal[address.column], let y = vertical[address.row],
                   let body = contents[address], let cell = sheet.cells[address] else { continue }
             let tile = Tile(row: y.page, column: x.page)
-            let cellX = margin + x.offset
-            let cellY = margin + heading + y.offset
+            let cellX = leftMargin + x.offset
+            let cellY = topMargin + heading + y.offset
             let cellW = min(width - x.offset, columns.length(from: address.column, to: end.column))
             let cellH = min(height - y.offset, rows.length(from: address.row, to: end.row))
             let frame = SlideFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
@@ -209,7 +249,7 @@ private struct SheetLayout {
             guard w > 0, h > 0, left < width, top < height else { continue }
             let scale = min(1, (width - left) / w, (height - top) / h)
             let frame = SlideFrame.pt(
-                x: margin + left, y: margin + heading + top, width: w * scale, height: h * scale
+                x: leftMargin + left, y: topMargin + heading + top, width: w * scale, height: h * scale
             )
             let element: SlideElement
             switch drawing.content {

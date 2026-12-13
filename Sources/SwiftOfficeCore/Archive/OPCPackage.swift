@@ -73,18 +73,136 @@ public enum OPCContentTypes {
     public static let xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 }
 
+private final class DecodedSliceCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cached: Data?
+
+    func get() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cached
+    }
+
+    func set(_ data: Data) {
+        lock.lock()
+        cached = data
+        lock.unlock()
+    }
+}
+
 public struct OPCPackage: Sendable, Equatable {
     private static let storedExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "xlsx", "mp4", "m4a"
+        "png", "jpg", "jpeg", "gif", "webp",
+        "xlsx", "docx", "pptx", "zip",
+        "mp4", "m4a", "mov", "avi", "wmv", "mp3", "wav",
+        "woff", "woff2"
     ]
 
-    public var parts: [String: Data]
+    private struct PartRecord: Sendable, Equatable {
+        var originalPath: String
+        var payload: ZIPEntryPayload
+        var cache: DecodedSliceCache?
+
+        init(originalPath: String, payload: ZIPEntryPayload) {
+            self.originalPath = originalPath
+            self.payload = payload
+            switch payload {
+            case .uncompressed:
+                self.cache = nil
+            case .compressed:
+                self.cache = DecodedSliceCache()
+            }
+        }
+
+        func decodedData(limits: SecurityLimits?) throws(OfficeError) -> Data {
+            switch payload {
+            case .uncompressed(let bytes):
+                if let limits, bytes.count > limits.maxEntryUncompressedSize {
+                    throw .securityLimitExceeded(
+                        "Part '\(originalPath)' exceeds limit of \(limits.maxEntryUncompressedSize) bytes"
+                    )
+                }
+                return bytes
+
+            case .compressed(let slice):
+                let maxEntry = limits?.maxEntryUncompressedSize ?? slice.uncompressedSize
+                let maxRatio = limits?.maxCompressionRatio ?? slice.maxCompressionRatio
+                if slice.uncompressedSize > maxEntry {
+                    throw .securityLimitExceeded(
+                        "Part '\(originalPath)' size (\(slice.uncompressedSize) bytes) exceeds limit of \(maxEntry) bytes"
+                    )
+                }
+                if let cached = cache?.get() {
+                    return cached
+                }
+                var effectiveLimits = limits ?? .standard
+                effectiveLimits.maxEntryUncompressedSize = maxEntry
+                effectiveLimits.maxCompressionRatio = maxRatio
+                let entry = ZIPEntry(
+                    path: originalPath,
+                    payload: .compressed(slice),
+                    compress: slice.method == ZIPArchive.methodDeflate
+                )
+                let decoded = try entry.decodedData(limits: effectiveLimits)
+                cache?.set(decoded)
+                return decoded
+            }
+        }
+
+        func decodedOrEmpty() -> Data {
+            (try? decodedData(limits: nil)) ?? Data()
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            if case .compressed(let a) = lhs.payload,
+               case .compressed(let b) = rhs.payload {
+                if a.uncompressedSize != b.uncompressedSize || a.crc32 != b.crc32 {
+                    return false
+                }
+                if a.method == b.method && a.rawCompressed == b.rawCompressed {
+                    return true
+                }
+            }
+            return lhs.decodedOrEmpty() == rhs.decodedOrEmpty()
+        }
+    }
+
+    private var partRecords: [String: PartRecord]
+
     public var defaultContentTypes: [String: String]
     public var overrideContentTypes: [String: String]
     public var relationshipsByPart: [String: [OPCRelationship]]
 
+    /// Materialized view of all package parts.
+    /// Prefer `partData(_:)` / `hasPart(_:)` / `removePart(_:)` / `partPaths` to avoid eager decompression.
+    public var parts: [String: Data] {
+        get {
+            var dict: [String: Data] = [:]
+            dict.reserveCapacity(partRecords.count)
+            for record in partRecords.values {
+                dict[record.originalPath] = record.decodedOrEmpty()
+            }
+            return dict
+        }
+        set {
+            var updated: [String: PartRecord] = [:]
+            updated.reserveCapacity(newValue.count)
+            for (rawKey, newData) in newValue {
+                let norm = Self.normalizePartPath(rawKey)
+                guard norm != "/" else { continue }
+                let canon = Self.canonicalKey(norm)
+                if let existing = partRecords[canon], existing.decodedOrEmpty() == newData {
+                    updated[canon] = existing
+                } else {
+                    updated[canon] = PartRecord(originalPath: norm, payload: .uncompressed(newData))
+                }
+            }
+            partRecords = updated
+        }
+    }
+
     public init() {
-        self.parts = [:]
+        self.partRecords = [:]
         self.defaultContentTypes = [
             "rels": OPCContentTypes.relationships,
             "xml": "application/xml"
@@ -96,7 +214,8 @@ public struct OPCPackage: Sendable, Equatable {
     public init(data: Data, limits: SecurityLimits = .standard) throws(OfficeError) {
         let archive = try ZIPArchive(data: data, limits: limits)
 
-        var parsedParts: [String: Data] = [:]
+        var parsedRecords: [String: PartRecord] = [:]
+        parsedRecords.reserveCapacity(archive.entries.count)
         var parsedDefaults: [String: String] = [:]
         var parsedOverrides: [String: String] = [:]
         var parsedRelationships: [String: [OPCRelationship]] = [:]
@@ -104,38 +223,49 @@ public struct OPCPackage: Sendable, Equatable {
 
         for entry in archive.entries {
             let trimmedPath = ZIPArchive.stripLeadingSlashes(entry.path)
-            if trimmedPath.hasSuffix("/") && entry.data.isEmpty {
+            if (trimmedPath.hasSuffix("/") || trimmedPath.hasSuffix("\\")) && entry.uncompressedSize == 0 {
                 continue
             }
 
             if ZIPArchive.asciiEqualsIgnoreCase(trimmedPath, "[Content_Types].xml") {
                 foundContentTypes = true
-                let doc = try XMLTreeParser.parse(entry.data, partName: "[Content_Types].xml", limits: limits)
+                let ctBytes = try entry.decodedData(limits: limits)
+                let doc = try XMLTreeParser.parse(ctBytes, partName: "[Content_Types].xml", limits: limits)
                 guard doc.root.localName == "Types" else {
                     throw .malformedXML(part: "[Content_Types].xml", reason: "Expected root '<Types>' element")
                 }
                 for child in doc.root.elementChildren {
                     switch child.localName {
                     case "Default":
-                        guard let ext = child.attribute(localName: "Extension"), !ext.isEmpty,
+                        guard let rawExt = child.attribute(localName: "Extension"),
                               let mime = child.attribute(localName: "ContentType"), !mime.isEmpty else {
                             throw .malformedXML(part: "[Content_Types].xml", reason: "Malformed '<Default>' element")
                         }
-                        parsedDefaults[ext.lowercased()] = mime
+                        let cleanExt = Self.stripLeadingDots(rawExt).lowercased()
+                        guard !cleanExt.isEmpty else {
+                            throw .malformedXML(part: "[Content_Types].xml", reason: "Malformed '<Default>' element")
+                        }
+                        parsedDefaults[cleanExt] = mime
 
                     case "Override":
                         guard let partName = child.attribute(localName: "PartName"), !partName.isEmpty,
                               let mime = child.attribute(localName: "ContentType"), !mime.isEmpty else {
                             throw .malformedXML(part: "[Content_Types].xml", reason: "Malformed '<Override>' element")
                         }
-                        parsedOverrides[Self.normalizePartPath(partName)] = mime
+                        let normPart = Self.normalizePartPath(Self.percentDecodePath(partName))
+                        if let existingKey = Self.existingCaseInsensitiveKey(for: normPart, in: parsedOverrides),
+                           existingKey != normPart {
+                            parsedOverrides.removeValue(forKey: existingKey)
+                        }
+                        parsedOverrides[normPart] = mime
 
                     default:
                         break
                     }
                 }
             } else if let sourcePart = Self.sourcePartForRelsEntryPath(trimmedPath) {
-                let doc = try XMLTreeParser.parse(entry.data, partName: trimmedPath, limits: limits)
+                let relBytes = try entry.decodedData(limits: limits)
+                let doc = try XMLTreeParser.parse(relBytes, partName: trimmedPath, limits: limits)
                 guard doc.root.localName == "Relationships" else {
                     throw .malformedXML(part: trimmedPath, reason: "Expected root '<Relationships>' element")
                 }
@@ -150,9 +280,16 @@ public struct OPCPackage: Sendable, Equatable {
                     let isExternal = targetMode.map { ZIPArchive.asciiEqualsIgnoreCase($0, "External") } ?? false
                     rels.append(OPCRelationship(id: id, type: type, target: target, isExternal: isExternal))
                 }
+                if let existingKey = Self.existingCaseInsensitiveKey(for: sourcePart, in: parsedRelationships),
+                   existingKey != sourcePart {
+                    parsedRelationships.removeValue(forKey: existingKey)
+                }
                 parsedRelationships[sourcePart] = rels
             } else {
-                parsedParts[Self.normalizePartPath(trimmedPath)] = entry.data
+                let norm = Self.normalizePartPath(trimmedPath)
+                guard norm != "/" else { continue }
+                let canon = Self.canonicalKey(norm)
+                parsedRecords[canon] = PartRecord(originalPath: norm, payload: entry.payload)
             }
         }
 
@@ -160,14 +297,33 @@ public struct OPCPackage: Sendable, Equatable {
             throw .missingRequiredPart("[Content_Types].xml")
         }
 
-        self.parts = parsedParts
+        // Align override and relationship keys to actual part casing when present
+        var alignedOverrides: [String: String] = [:]
+        alignedOverrides.reserveCapacity(parsedOverrides.count)
+        for (partPath, mime) in parsedOverrides {
+            let displayPath = parsedRecords[Self.canonicalKey(partPath)]?.originalPath ?? partPath
+            alignedOverrides[displayPath] = mime
+        }
+
+        var alignedRels: [String: [OPCRelationship]] = [:]
+        alignedRels.reserveCapacity(parsedRelationships.count)
+        for (sourcePath, rels) in parsedRelationships {
+            let displayPath = sourcePath == "/"
+                ? "/"
+                : (parsedRecords[Self.canonicalKey(sourcePath)]?.originalPath ?? sourcePath)
+            alignedRels[displayPath] = rels
+        }
+
+        self.partRecords = parsedRecords
         self.defaultContentTypes = parsedDefaults
-        self.overrideContentTypes = parsedOverrides
-        self.relationshipsByPart = parsedRelationships
+        self.overrideContentTypes = alignedOverrides
+        self.relationshipsByPart = alignedRels
     }
 
+    // MARK: - Path & URI Normalization
+
     public static func normalizePartPath(_ path: String) -> String {
-        if path.isEmpty || path == "/" {
+        if path.isEmpty || path == "/" || path == "\\" {
             return "/"
         }
         let rawSegments = path.split { $0 == "/" || $0 == "\\" }
@@ -192,13 +348,54 @@ public struct OPCPackage: Sendable, Equatable {
         return "/" + resolved.joined(separator: "/")
     }
 
-    public static func resolveTarget(_ target: String, relativeTo sourcePart: String) -> String {
-        if target.hasPrefix("/") {
-            return normalizePartPath(target)
+    package static func hasURIScheme(_ target: String) -> Bool {
+        let utf8 = target.utf8
+        guard let first = utf8.first,
+              (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) else {
+            return false
         }
+        var idx = utf8.index(after: utf8.startIndex)
+        while idx != utf8.endIndex {
+            let byte = utf8[idx]
+            if byte == 0x3A { // ':'
+                return true
+            }
+            let valid = (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || (byte >= 0x30 && byte <= 0x39)
+                || byte == 0x2B || byte == 0x2D || byte == 0x2E
+            if !valid {
+                return false
+            }
+            utf8.formIndex(after: &idx)
+        }
+        return false
+    }
+
+    public static func resolveTarget(_ target: String, relativeTo sourcePart: String) -> String {
+        if hasURIScheme(target) {
+            return "/"
+        }
+
+        let withoutFragment: String
+        if let hash = target.firstIndex(of: "#") {
+            withoutFragment = String(target[..<hash])
+        } else {
+            withoutFragment = target
+        }
+
+        if withoutFragment.isEmpty {
+            return normalizePartPath(sourcePart)
+        }
+
+        let decodedTarget = percentDecodePath(withoutFragment)
+        if decodedTarget.hasPrefix("/") || decodedTarget.hasPrefix("\\") {
+            return normalizePartPath(decodedTarget)
+        }
+
         let normSource = normalizePartPath(sourcePart)
         if normSource == "/" {
-            return normalizePartPath("/" + target)
+            return normalizePartPath("/" + decodedTarget)
         }
         let sourceDir: String
         if let slash = normSource.lastIndex(of: "/"), slash != normSource.startIndex {
@@ -206,7 +403,7 @@ public struct OPCPackage: Sendable, Equatable {
         } else {
             sourceDir = ""
         }
-        return normalizePartPath(sourceDir + "/" + target)
+        return normalizePartPath(sourceDir + "/" + decodedTarget)
     }
 
     public static func relativeTarget(to destinationPart: String, from sourcePart: String) -> String {
@@ -226,7 +423,8 @@ public struct OPCPackage: Sendable, Equatable {
 
         let maxCommon = min(sourceSegments.count, max(0, destSegments.count - 1))
         var common = 0
-        while common < maxCommon && sourceSegments[common] == destSegments[common] {
+        while common < maxCommon
+            && ZIPArchive.asciiEqualsIgnoreCase(String(sourceSegments[common]), String(destSegments[common])) {
             common += 1
         }
 
@@ -235,10 +433,49 @@ public struct OPCPackage: Sendable, Equatable {
         if upCount > 0 {
             relative.append(contentsOf: repeatElement("..", count: upCount))
         }
-        for i in common..<destSegments.count {
-            relative.append(String(destSegments[i]))
+        for idx in common..<destSegments.count {
+            relative.append(percentEncodeTargetSegment(destSegments[idx]))
         }
         return relative.joined(separator: "/")
+    }
+
+    // MARK: - Part Access & Mutation
+
+    public var partPaths: [String] {
+        partRecords.values.map(\.originalPath)
+    }
+
+    public func hasPart(_ path: String) -> Bool {
+        let norm = Self.normalizePartPath(path)
+        return partRecords[Self.canonicalKey(norm)] != nil
+    }
+
+    public mutating func removePart(_ path: String) {
+        let norm = Self.normalizePartPath(path)
+        partRecords.removeValue(forKey: Self.canonicalKey(norm))
+        if let overrideKey = Self.existingCaseInsensitiveKey(for: norm, in: overrideContentTypes) {
+            overrideContentTypes.removeValue(forKey: overrideKey)
+        }
+    }
+
+    package func entryPayload(for path: String) -> ZIPEntryPayload? {
+        let norm = Self.normalizePartPath(path)
+        return partRecords[Self.canonicalKey(norm)]?.payload
+    }
+
+    package mutating func setEntryPayload(
+        _ payload: ZIPEntryPayload,
+        for path: String,
+        contentType: String? = nil
+    ) {
+        let norm = Self.normalizePartPath(path)
+        guard norm != "/" else { return }
+        let canon = Self.canonicalKey(norm)
+        let displayPath = partRecords[canon]?.originalPath ?? norm
+        partRecords[canon] = PartRecord(originalPath: displayPath, payload: payload)
+        if let contentType {
+            setOverrideContentType(contentType, for: displayPath)
+        }
     }
 
     public mutating func setXMLPart(
@@ -247,9 +484,13 @@ public struct OPCPackage: Sendable, Equatable {
         document: XMLDocument
     ) throws(OfficeError) {
         let norm = Self.normalizePartPath(path)
-        parts[norm] = try XMLWriter.serialize(document)
+        guard norm != "/" else { return }
+        let serialized = try XMLWriter.serialize(document)
+        let canon = Self.canonicalKey(norm)
+        let displayPath = partRecords[canon]?.originalPath ?? norm
+        partRecords[canon] = PartRecord(originalPath: displayPath, payload: .uncompressed(serialized))
         if let contentType {
-            overrideContentTypes[norm] = contentType
+            setOverrideContentType(contentType, for: displayPath)
         }
     }
 
@@ -260,12 +501,18 @@ public struct OPCPackage: Sendable, Equatable {
         data: Data
     ) {
         let norm = Self.normalizePartPath(path)
-        parts[norm] = data
+        guard norm != "/" else { return }
+        let canon = Self.canonicalKey(norm)
+        let displayPath = partRecords[canon]?.originalPath ?? norm
+        partRecords[canon] = PartRecord(originalPath: displayPath, payload: .uncompressed(data))
         if let contentType {
-            overrideContentTypes[norm] = contentType
+            setOverrideContentType(contentType, for: displayPath)
         }
         if let defaultExtensionType {
-            defaultContentTypes[defaultExtensionType.ext.lowercased()] = defaultExtensionType.mime
+            let cleanExt = Self.stripLeadingDots(defaultExtensionType.ext).lowercased()
+            if !cleanExt.isEmpty {
+                defaultContentTypes[cleanExt] = defaultExtensionType.mime
+            }
         }
     }
 
@@ -273,7 +520,7 @@ public struct OPCPackage: Sendable, Equatable {
         _ path: String,
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> XMLDocument? {
-        guard let data = partData(path) else {
+        guard let data = try partData(path, limits: limits) else {
             return nil
         }
         let norm = Self.normalizePartPath(path)
@@ -282,13 +529,18 @@ public struct OPCPackage: Sendable, Equatable {
 
     public func partData(_ path: String) -> Data? {
         let norm = Self.normalizePartPath(path)
-        if let exact = parts[norm] {
-            return exact
+        guard let record = partRecords[Self.canonicalKey(norm)] else {
+            return nil
         }
-        for (key, value) in parts where ZIPArchive.asciiEqualsIgnoreCase(key, norm) {
-            return value
+        return try? record.decodedData(limits: nil)
+    }
+
+    public func partData(_ path: String, limits: SecurityLimits) throws(OfficeError) -> Data? {
+        let norm = Self.normalizePartPath(path)
+        guard let record = partRecords[Self.canonicalKey(norm)] else {
+            return nil
         }
-        return nil
+        return try record.decodedData(limits: limits)
     }
 
     @discardableResult
@@ -300,22 +552,31 @@ public struct OPCPackage: Sendable, Equatable {
         preferredId: String? = nil
     ) -> String {
         let normSource = Self.normalizePartPath(sourcePart)
-        var list = relationshipsByPart[normSource] ?? []
+        let key: String
+        if let existingKey = Self.existingCaseInsensitiveKey(for: normSource, in: relationshipsByPart) {
+            key = existingKey
+        } else if normSource != "/", let partPath = partRecords[Self.canonicalKey(normSource)]?.originalPath {
+            key = partPath
+        } else {
+            key = normSource
+        }
+
+        var list = relationshipsByPart[key] ?? []
         let usedIds = Set(list.map(\.id))
 
         let chosenId: String
         if let preferredId, !preferredId.isEmpty, !usedIds.contains(preferredId) {
             chosenId = preferredId
         } else {
-            var n = 1
-            while usedIds.contains("rId\(n)") {
-                n += 1
+            var num = 1
+            while usedIds.contains("rId\(num)") {
+                num += 1
             }
-            chosenId = "rId\(n)"
+            chosenId = "rId\(num)"
         }
 
         list.append(OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal))
-        relationshipsByPart[normSource] = list
+        relationshipsByPart[key] = list
         return chosenId
     }
 
@@ -324,11 +585,13 @@ public struct OPCPackage: Sendable, Equatable {
         if let exact = relationshipsByPart[normSource] {
             return exact
         }
-        for (key, value) in relationshipsByPart where ZIPArchive.asciiEqualsIgnoreCase(key, normSource) {
-            return value
+        if let key = Self.existingCaseInsensitiveKey(for: normSource, in: relationshipsByPart) {
+            return relationshipsByPart[key] ?? []
         }
         return []
     }
+
+    // MARK: - Serialization
 
     public func serialize(
         deterministicTimestamps: Bool = true,
@@ -339,32 +602,47 @@ public struct OPCPackage: Sendable, Equatable {
         // 1. [Content_Types].xml first
         let contentTypesData = try Self.serializeContentTypes(
             defaults: defaultContentTypes,
-            overrides: overrideContentTypes
+            overrides: overrideContentTypes,
+            partRecords: partRecords
         )
         entries.append(ZIPEntry(path: "[Content_Types].xml", data: contentTypesData, compress: true))
 
         // 2. _rels/.rels second
-        let rootRels = relationshipsByPart["/"] ?? []
+        let rootRels = relationships(for: "/")
         let rootRelsData = try Self.serializeRelationships(rootRels)
         entries.append(ZIPEntry(path: "_rels/.rels", data: rootRelsData, compress: true))
 
-        // 3. Remaining parts and non-empty .rels sorted deterministically by path
+        // 3. Remaining parts (raw passthrough when unmodified!) and non-empty .rels sorted by path
         var bodyEntries: [ZIPEntry] = []
-        bodyEntries.reserveCapacity(parts.count + relationshipsByPart.count)
+        bodyEntries.reserveCapacity(partRecords.count + relationshipsByPart.count)
 
-        for (rawPartPath, partData) in parts {
-            let norm = Self.normalizePartPath(rawPartPath)
+        for record in partRecords.values {
+            let norm = Self.normalizePartPath(record.originalPath)
             guard norm != "/" else { continue }
             let zipPath = ZIPArchive.stripLeadingSlashes(norm)
-            let compress = Self.shouldCompress(path: zipPath)
-            bodyEntries.append(ZIPEntry(path: zipPath, data: partData, compress: compress))
+            let compress: Bool
+            switch record.payload {
+            case .compressed(let slice):
+                compress = slice.method == ZIPArchive.methodDeflate
+            case .uncompressed:
+                compress = Self.shouldCompress(path: zipPath)
+            }
+            bodyEntries.append(ZIPEntry(path: zipPath, payload: record.payload, compress: compress))
         }
 
+        // Deduplicate relationshipsByPart case-insensitively, aligning to actual part display paths
+        var mergedRelsByCanon: [String: (sourcePath: String, rels: [OPCRelationship])] = [:]
         for (rawSource, rels) in relationshipsByPart {
             let normSource = Self.normalizePartPath(rawSource)
             guard normSource != "/", !rels.isEmpty else { continue }
-            let relsZipPath = Self.relsZipEntryPath(forSourcePart: normSource)
-            let relsData = try Self.serializeRelationships(rels)
+            let canon = Self.canonicalKey(normSource)
+            let displaySource = partRecords[canon]?.originalPath ?? normSource
+            mergedRelsByCanon[canon] = (displaySource, rels)
+        }
+
+        for item in mergedRelsByCanon.values {
+            let relsZipPath = Self.relsZipEntryPath(forSourcePart: item.sourcePath)
+            let relsData = try Self.serializeRelationships(item.rels)
             bodyEntries.append(ZIPEntry(path: relsZipPath, data: relsData, compress: true))
         }
 
@@ -375,11 +653,82 @@ public struct OPCPackage: Sendable, Equatable {
         return try archive.serialize(deterministicTimestamps: deterministicTimestamps, limits: limits)
     }
 
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.partRecords == rhs.partRecords else { return false }
+        return Self.canonicalizedDict(lhs.defaultContentTypes, stripDots: true)
+            == Self.canonicalizedDict(rhs.defaultContentTypes, stripDots: true)
+            && Self.canonicalizedDict(lhs.overrideContentTypes, stripDots: false)
+            == Self.canonicalizedDict(rhs.overrideContentTypes, stripDots: false)
+            && Self.canonicalizedRels(lhs.relationshipsByPart)
+            == Self.canonicalizedRels(rhs.relationshipsByPart)
+    }
+
+    // MARK: - Internal Helpers
+
+    package static func canonicalKey(_ normalizedPath: String) -> String {
+        ZIPArchive.asciiLowercased(normalizedPath)
+    }
+
+    package static func existingCaseInsensitiveKey<V>(for norm: String, in dict: [String: V]) -> String? {
+        if dict[norm] != nil {
+            return norm
+        }
+        for key in dict.keys where ZIPArchive.asciiEqualsIgnoreCase(key, norm) {
+            return key
+        }
+        return nil
+    }
+
+    private mutating func setOverrideContentType(_ mime: String, for normPath: String) {
+        if let existingKey = Self.existingCaseInsensitiveKey(for: normPath, in: overrideContentTypes),
+           existingKey != normPath {
+            overrideContentTypes.removeValue(forKey: existingKey)
+        }
+        overrideContentTypes[normPath] = mime
+    }
+
+    package static func stripLeadingDots(_ ext: String) -> String {
+        var idx = ext.startIndex
+        while idx < ext.endIndex && ext[idx] == "." {
+            idx = ext.index(after: idx)
+        }
+        return idx == ext.startIndex ? ext : String(ext[idx...])
+    }
+
+    private static func canonicalizedDict(_ dict: [String: String], stripDots: Bool) -> [String: String] {
+        var out: [String: String] = [:]
+        out.reserveCapacity(dict.count)
+        for (rawKey, val) in dict {
+            let key = stripDots
+                ? stripLeadingDots(rawKey).lowercased()
+                : canonicalKey(normalizePartPath(rawKey))
+            out[key] = val
+        }
+        return out
+    }
+
+    private static func canonicalizedRels(_ dict: [String: [OPCRelationship]]) -> [String: [OPCRelationship]] {
+        var out: [String: [OPCRelationship]] = [:]
+        out.reserveCapacity(dict.count)
+        for (rawKey, val) in dict where !val.isEmpty {
+            let key = canonicalKey(normalizePartPath(rawKey))
+            out[key] = val
+        }
+        return out
+    }
+
     private static func serializeContentTypes(
         defaults: [String: String],
-        overrides: [String: String]
+        overrides: [String: String],
+        partRecords: [String: PartRecord]
     ) throws(OfficeError) -> Data {
-        var mergedDefaults = defaults
+        var mergedDefaults: [String: String] = [:]
+        for (rawExt, mime) in defaults {
+            let clean = stripLeadingDots(rawExt).lowercased()
+            if !clean.isEmpty {
+                mergedDefaults[clean] = mime
+            }
+        }
         if mergedDefaults["rels"] == nil {
             mergedDefaults["rels"] = OPCContentTypes.relationships
         }
@@ -387,19 +736,23 @@ public struct OPCPackage: Sendable, Equatable {
             mergedDefaults["xml"] = "application/xml"
         }
 
+        var mergedOverrides: [String: (partName: String, mime: String)] = [:]
+        for (rawPath, mime) in overrides {
+            let norm = normalizePartPath(rawPath)
+            let canon = canonicalKey(norm)
+            let displayPath = partRecords[canon]?.originalPath ?? norm
+            mergedOverrides[canon] = (displayPath, mime)
+        }
+
         var children: [XMLElement] = []
-        children.reserveCapacity(mergedDefaults.count + overrides.count)
+        children.reserveCapacity(mergedDefaults.count + mergedOverrides.count)
 
         for ext in mergedDefaults.keys.sorted() {
-            if let mime = mergedDefaults[ext] {
-                children.append(XMLElement("Default", [("Extension", ext), ("ContentType", mime)]))
-            }
+            guard let mime = mergedDefaults[ext] else { continue }
+            children.append(XMLElement("Default", [("Extension", ext), ("ContentType", mime)]))
         }
-        for partPath in overrides.keys.sorted() {
-            if let mime = overrides[partPath] {
-                let norm = normalizePartPath(partPath)
-                children.append(XMLElement("Override", [("PartName", norm), ("ContentType", mime)]))
-            }
+        for item in mergedOverrides.values.sorted(by: { $0.partName < $1.partName }) {
+            children.append(XMLElement("Override", [("PartName", item.partName), ("ContentType", item.mime)]))
         }
 
         let root = XMLElement(
@@ -453,10 +806,12 @@ public struct OPCPackage: Sendable, Equatable {
     }
 
     private static func sourcePartForRelsEntryPath(_ zipPath: String) -> String? {
-        if ZIPArchive.asciiEqualsIgnoreCase(zipPath, "_rels/.rels") {
+        let segments = zipPath.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }
+        if segments.count == 2
+            && ZIPArchive.asciiEqualsIgnoreCase(String(segments[0]), "_rels")
+            && ZIPArchive.asciiEqualsIgnoreCase(String(segments[1]), ".rels") {
             return "/"
         }
-        let segments = zipPath.split(separator: "/", omittingEmptySubsequences: false)
         guard segments.count >= 2 else { return nil }
         let parentDir = String(segments[segments.count - 2])
         let fileName = String(segments[segments.count - 1])
@@ -471,5 +826,59 @@ public struct OPCPackage: Sendable, Equatable {
         }
         let dirPrefix = segments.dropLast(2).joined(separator: "/")
         return normalizePartPath("/" + dirPrefix + "/" + baseFile)
+    }
+
+    package static func percentDecodePath(_ raw: String) -> String {
+        guard raw.utf8.contains(0x25) else { return raw }
+        let bytes = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var idx = 0
+        while idx < bytes.count {
+            if bytes[idx] == 0x25, idx + 2 < bytes.count,
+               let hi = hexVal(bytes[idx + 1]),
+               let lo = hexVal(bytes[idx + 2]) {
+                out.append((hi << 4) | lo)
+                idx += 3
+            } else {
+                out.append(bytes[idx])
+                idx += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func percentEncodeTargetSegment(_ segment: Substring) -> String {
+        var needsEncoding = false
+        for byte in segment.utf8 where byte == 0x20 || byte == 0x25 || byte == 0x23 || byte == 0x3F {
+            needsEncoding = true
+            break
+        }
+        if !needsEncoding {
+            return String(segment)
+        }
+        var out: [UInt8] = []
+        out.reserveCapacity(segment.utf8.count + 6)
+        for byte in segment.utf8 {
+            switch byte {
+            case 0x20: out.append(contentsOf: [0x25, 0x32, 0x30]) // %20
+            case 0x25: out.append(contentsOf: [0x25, 0x32, 0x35]) // %25
+            case 0x23: out.append(contentsOf: [0x25, 0x32, 0x33]) // %23
+            case 0x3F: out.append(contentsOf: [0x25, 0x33, 0x46]) // %3F
+            default:
+                out.append(byte)
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func hexVal(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
     }
 }

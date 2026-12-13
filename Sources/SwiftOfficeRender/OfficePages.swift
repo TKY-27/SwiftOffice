@@ -5,11 +5,34 @@ public struct OfficePage: Sendable, Hashable, Codable {
     public var size: SlideSize
     public var elements: [SlideElement]
     public var theme: Theme
+    package var pageID: SlideID?
+
+    private enum CodingKeys: String, CodingKey {
+        case size, elements, theme
+    }
 
     public init(size: SlideSize, elements: [SlideElement], theme: Theme = .office) {
         self.size = size
         self.elements = elements
         self.theme = theme
+        self.pageID = nil
+    }
+
+    package init(size: SlideSize, elements: [SlideElement], theme: Theme = .office, pageID: SlideID?) {
+        self.size = size
+        self.elements = elements
+        self.theme = theme
+        self.pageID = pageID
+    }
+
+    public static func == (lhs: OfficePage, rhs: OfficePage) -> Bool {
+        lhs.size == rhs.size && lhs.elements == rhs.elements && lhs.theme == rhs.theme
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(size)
+        hasher.combine(elements)
+        hasher.combine(theme)
     }
 
     func drawingElements() throws -> [SlideElement] {
@@ -71,13 +94,38 @@ public struct OfficePages: Sendable {
         case .svg:
             guard count == 1 else { throw OfficeExportError.singlePageRequired }
             return Data(try page(at: 0).svg(idPrefix: "page1").utf8)
-        #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
-        case .pdf: return try pdfData()
-        case .png, .jpeg:
+        case .pdf:
+            #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+            return try pdfData()
+            #else
+            let resolvedPages = try (0..<count).map { try page(at: $0) }
+            return try PDFDrawing.render(resolvedPages)
+            #endif
+        case .png(let scale):
             guard count == 1 else { throw OfficeExportError.singlePageRequired }
-            return try page(at: 0).imageData(format: format)
-        #endif
-        case .markdown, .plainText, .json: throw OfficeExportError.unsupportedFormat
+            #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+            return try page(at: 0).imageData(format: .png(scale: scale))
+            #else
+            _ = try page(at: 0).drawingElements()
+            guard scale.isFinite, scale > 0 else { throw OfficeExportError.invalidImageSize }
+            throw OfficeExportError.unsupportedOnPlatform(
+                "Bitmap PNG rasterization requires CoreGraphics; use .pdf or .svg on Linux."
+            )
+            #endif
+        case .jpeg(let scale, let quality):
+            guard count == 1 else { throw OfficeExportError.singlePageRequired }
+            guard (0...1).contains(quality) else { throw OfficeExportError.invalidQuality }
+            #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+            return try page(at: 0).imageData(format: .jpeg(scale: scale, quality: quality))
+            #else
+            _ = try page(at: 0).drawingElements()
+            guard scale.isFinite, scale > 0 else { throw OfficeExportError.invalidImageSize }
+            throw OfficeExportError.unsupportedOnPlatform(
+                "Bitmap JPEG rasterization requires CoreGraphics; use .pdf or .svg on Linux."
+            )
+            #endif
+        case .markdown, .plainText, .json:
+            throw OfficeExportError.unsupportedFormat
         }
     }
 

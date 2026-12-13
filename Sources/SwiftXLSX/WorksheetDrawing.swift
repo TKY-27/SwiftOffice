@@ -4,8 +4,8 @@ import SwiftOfficeRender
 
 /// An imported DrawingML object. Its anchor is relative to the top-left corner
 /// of a one-based cell. A two-cell anchor has an end marker instead of a fixed size.
-public struct WorksheetDrawing: Sendable, Codable {
-    public enum Content: Sendable, Codable {
+public struct WorksheetDrawing: Sendable, Hashable, Codable {
+    public enum Content: Sendable, Hashable, Codable {
         case picture(ImageAsset)
         case chart(SlideChart)
     }
@@ -52,18 +52,44 @@ public struct WorksheetDrawing: Sendable, Codable {
     enum CodingKeys: CodingKey {
         case from, fromOffset, to, toOffset, size, name, altText, crop, content
     }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.from == rhs.from &&
+        lhs.fromOffset == rhs.fromOffset &&
+        lhs.to == rhs.to &&
+        lhs.toOffset == rhs.toOffset &&
+        lhs.size == rhs.size &&
+        lhs.name == rhs.name &&
+        lhs.altText == rhs.altText &&
+        lhs.crop == rhs.crop &&
+        lhs.content == rhs.content
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(from)
+        hasher.combine(fromOffset)
+        hasher.combine(to)
+        hasher.combine(toOffset)
+        hasher.combine(size)
+        hasher.combine(name)
+        hasher.combine(altText)
+        hasher.combine(crop)
+        hasher.combine(content)
+    }
 }
 
 /// Share a bounded lookup budget across all charts, including repeated references
 /// to the same range. Only literal A1 addresses are resolved, never expressions.
 final class WorksheetReferences {
     private let sheets: [String: Worksheet]
+    private let epoch1904: Bool
     private var remaining: Int
     private var textBytes: Int
     private var exceeded = false
 
-    init(sheets: [Worksheet], limits: SecurityLimits) {
+    init(sheets: [Worksheet], limits: SecurityLimits, epoch1904: Bool = false) {
         self.sheets = Dictionary(sheets.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        self.epoch1904 = epoch1904
         remaining = limits.maxXMLNodeCount
         textBytes = limits.maxEntryUncompressedSize
     }
@@ -84,7 +110,6 @@ final class WorksheetReferences {
             if name.hasPrefix("'"), name.hasSuffix("'") {
                 name = String(name.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
             }
-            // A bracketed workbook prefix is external, even if its sheet name matches.
             guard !name.contains("["), let found = sheets[name.lowercased()] else { return [] }
             target = found
             range = String(range[range.index(after: separator)...])
@@ -106,7 +131,7 @@ final class WorksheetReferences {
                 switch cell.value {
                 case .number(let number): value = SpreadsheetFormat.general(number)
                 case .blank: value = ""
-                default: value = cell.displayText
+                default: value = SpreadsheetFormat.display(cell, epoch1904: epoch1904)
                 }
                 guard value.utf8.count <= textBytes else { exceeded = true; return [] }
                 textBytes -= value.utf8.count

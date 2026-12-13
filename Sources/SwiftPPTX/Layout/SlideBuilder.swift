@@ -927,7 +927,9 @@ extension Slide {
         background: Background? = nil,
         transition: Transition? = nil,
         notes: SpeakerNotes? = nil,
+        comments: [SlideComment] = [],
         isHidden: Bool = false,
+        showsMasterShapes: Bool = true,
         slideSize: SlideSize? = nil,
         theme: Theme? = nil,
         measurer: any TextMeasuring = DefaultTextMeasurer.shared,
@@ -948,7 +950,9 @@ extension Slide {
             background: background,
             transition: transition,
             notes: notes,
-            isHidden: isHidden
+            comments: comments,
+            isHidden: isHidden,
+            showsMasterShapes: showsMasterShapes
         )
         if slideSize == nil {
             let capturedLayout = layout

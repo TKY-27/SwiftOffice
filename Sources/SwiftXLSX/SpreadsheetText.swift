@@ -59,20 +59,24 @@ extension Worksheet {
 
     /// Export values with CRLF row separators. Potential spreadsheet expressions in text fields
     /// are prefixed with an apostrophe by default. Disable only for trusted, literal-text round trips.
-    public func csv(escapeFormulas: Bool = true) throws -> String {
+    public func csv(escapeFormulas: Bool = true, epoch1904: Bool = false) throws -> String {
         guard let bounds = rectangularBounds else { throw SpreadsheetError.outputTooLarge }
         guard bounds.rows > 0 else { return "" }
         var lines = [String]()
+        lines.reserveCapacity(bounds.rows)
         for row in 1...bounds.rows {
             var fields = [String]()
+            fields.reserveCapacity(bounds.columns)
             for column in 1...bounds.columns {
                 let cell = self[row, column] ?? Cell()
                 var text: String
                 switch cell.value {
-                case .number(let value): text = SpreadsheetFormat.general(value)
-                case .date(let date): text = ISO8601DateFormatter().string(from: date)
+                case .number(let value):
+                    text = SpreadsheetFormat.general(value)
+                case .date(let date):
+                    text = ExcelDateEngine.formatISO8601UTC(date)
                 default:
-                    text = cell.displayText
+                    text = SpreadsheetFormat.display(cell, epoch1904: epoch1904)
                     if escapeFormulas, Self.needsEscape(text) { text = "'" + text }
                 }
                 if text.isEmpty || text.utf8.contains(where: { [34, 44, 10, 13].contains($0) }) {
@@ -92,22 +96,31 @@ extension Worksheet {
     }
 
     private var rectangularBounds: (rows: Int, columns: Int)? {
-        let rows = cells.keys.map(\.row).max() ?? 0
-        let columns = cells.keys.map(\.column).max() ?? 0
-        return rows * columns <= 1_000_000 ? (rows, columns) : nil
+        var maxR = 0
+        var maxC = 0
+        for addr in cells.keys {
+            if addr.row > maxR { maxR = addr.row }
+            if addr.column > maxC { maxC = addr.column }
+        }
+        return maxR * maxC <= 1_000_000 ? (maxR, maxC) : nil
     }
 
     /// Large sparse sheets use address/value rows instead of materializing the entire grid.
-    fileprivate func forEachTextRow(_ body: ([String]) -> Void) {
+    fileprivate func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
         if let bounds = rectangularBounds {
             if bounds.rows > 0 {
                 for row in 1...bounds.rows {
-                    body((1...bounds.columns).map { self[row, $0]?.displayText ?? "" })
+                    body((1...bounds.columns).map {
+                        self[row, $0].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                    })
                 }
             }
         } else {
             body(["Cell", "Value"])
-            for address in cells.keys.sorted() { body([address.description, cells[address]?.displayText ?? ""]) }
+            for address in cells.keys.sorted() {
+                let text = cells[address].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                body([address.description, text])
+            }
         }
     }
 }
@@ -115,9 +128,10 @@ extension Worksheet {
 extension Workbook {
     /// Includes hidden sheets, columns and rows. Formula cells expose the cached value, or the expression if absent.
     public func extractPlainText() -> String {
-        sheets.map { sheet in
+        let use1904 = uses1904DateSystem
+        return sheets.map { sheet in
             var result = sheet.name
-            sheet.forEachTextRow { result += "\n" + $0.joined(separator: "\t") }
+            sheet.forEachTextRow(epoch1904: use1904) { result += "\n" + $0.joined(separator: "\t") }
             return result
         }.joined(separator: "\n\n")
     }
@@ -132,10 +146,11 @@ extension Workbook {
                 .replacingOccurrences(of: "\r", with: "<br>")
                 .replacingOccurrences(of: "\n", with: "<br>")
         }
+        let use1904 = uses1904DateSystem
         return sheets.map { sheet in
             var result = "## " + escape(sheet.name) + "\n"
             var first = true
-            sheet.forEachTextRow { row in
+            sheet.forEachTextRow(epoch1904: use1904) { row in
                 result += "\n| " + row.map(escape).joined(separator: " | ") + " |"
                 if first {
                     result += "\n|" + String(repeating: " --- |", count: row.count)
@@ -149,12 +164,13 @@ extension Workbook {
     public func html() -> String {
         var result = """
         <!doctype html><html><head><meta charset="utf-8"><title>Workbook</title>
-        <style>table{border-collapse:collapse}td{border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
+        <style>table{border-collapse:collapse}td{border-collapse:collapse;border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
         </head><body>
         """
+        let use1904 = uses1904DateSystem
         for sheet in sheets {
             result += "<table><caption>" + Self.htmlEscape(sheet.name) + "</caption><tbody>"
-            sheet.forEachTextRow { row in
+            sheet.forEachTextRow(epoch1904: use1904) { row in
                 result += "<tr>" + row.map { "<td>" + Self.htmlEscape($0) + "</td>" }.joined() + "</tr>"
             }
             result += "</tbody></table>"

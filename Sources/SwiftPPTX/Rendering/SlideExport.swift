@@ -59,7 +59,7 @@ extension Presentation: OfficeDocumentModel {
     public func page(at index: Int) throws -> OfficePage {
         guard slides.indices.contains(index) else { throw OfficeExportError.pageOutOfRange(index) }
         guard slideSize.width > .zero, slideSize.height > .zero else { throw OfficeExportError.invalidPageSize }
-        let slide = resolvedSlideForRendering(slides[index])
+        let slide = resolvedSlideForRendering(slides[index], slideIndex: index)
         let frame = SlideFrame(origin: .zero, size: slideSize)
         func background(_ fill: FillStyle) -> SlideElement {
             .shape(AutoShape(.rectangle, frame: frame, fill: fill))
@@ -74,6 +74,8 @@ extension Presentation: OfficeDocumentModel {
         case .picture(let image): result.append(.picture(Picture(image, frame: frame, placement: .stretch)))
         case nil: break
         }
-        return OfficePage(size: slideSize, elements: result + slide.elements, theme: theme)
+        var page = OfficePage(size: slideSize, elements: result + slide.elements, theme: theme)
+        page.pageID = slide.id
+        return page
     }
 }

@@ -1,149 +1,5 @@
 import Foundation
 
-// MARK: - SwiftXLSX Prerequisite Models (Standalone Fallback)
-// Compile standalone out-of-the-box, or pass `-DSWIFTXLSX_EXTERNAL_MODELS` when linking against an existing SwiftXLSX target.
-
-// MARK: - CellAddress & CellRange Helpers
-
-extension CellAddress {
-    public struct ParsedA1: Equatable, Sendable {
-        public let address: CellAddress
-        public let columnAbsolute: Bool
-        public let rowAbsolute: Bool
-    }
-
-    public static func columnIndex(from letters: Substring) -> Int? {
-        guard !letters.isEmpty && letters.count <= 3 else { return nil }
-        var result = 0
-        for scalar in letters.unicodeScalars {
-            let upper: UInt32
-            if scalar.value >= 65 && scalar.value <= 90 {
-                upper = scalar.value
-            } else if scalar.value >= 97 && scalar.value <= 122 {
-                upper = scalar.value - 32
-            } else {
-                return nil
-            }
-            result = result * 26 + Int(upper - 64)
-        }
-        guard result >= 1 && result <= Self.maxColumn else { return nil }
-        return result
-    }
-
-    public static func columnName(for index: Int) -> String {
-        guard index >= 1 else { return "" }
-        var n = index
-        var chars: [Character] = []
-        while n > 0 {
-            let rem = (n - 1) % 26
-            chars.append(Character(UnicodeScalar(65 + rem)!))
-            n = (n - 1) / 26
-        }
-        return String(chars.reversed())
-    }
-
-    public static func parseA1Cell(_ text: String) -> ParsedA1? {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return nil }
-        var idx = trimmed.startIndex
-        let end = trimmed.endIndex
-
-        var colAbs = false
-        if idx < end && trimmed[idx] == "$" {
-            colAbs = true
-            idx = trimmed.index(after: idx)
-        }
-
-        let colStart = idx
-        while idx < end, let ascii = trimmed[idx].asciiValue,
-              (ascii >= 65 && ascii <= 90) || (ascii >= 97 && ascii <= 122) {
-            idx = trimmed.index(after: idx)
-        }
-        guard colStart < idx, let col = columnIndex(from: trimmed[colStart..<idx]) else {
-            return nil
-        }
-
-        var rowAbs = false
-        if idx < end && trimmed[idx] == "$" {
-            rowAbs = true
-            idx = trimmed.index(after: idx)
-        }
-
-        let rowStart = idx
-        while idx < end, let ascii = trimmed[idx].asciiValue, ascii >= 48 && ascii <= 57 {
-            idx = trimmed.index(after: idx)
-        }
-        guard rowStart < idx, idx == end else { return nil }
-        // Reject leading zero like A01
-        if trimmed[rowStart] == "0" { return nil }
-        guard let row = Int(trimmed[rowStart..<idx]), row >= 1 && row <= Self.maxRow else {
-            return nil
-        }
-
-        return ParsedA1(
-            address: CellAddress(uncheckedRow: row, column: col),
-            columnAbsolute: colAbs,
-            rowAbsolute: rowAbs
-        )
-    }
-
-    public func formattedA1(columnAbsolute: Bool = false, rowAbsolute: Bool = false) -> String {
-        let colPrefix = columnAbsolute ? "$" : ""
-        let rowPrefix = rowAbsolute ? "$" : ""
-        return "\(colPrefix)\(Self.columnName(for: column))\(rowPrefix)\(row)"
-    }
-}
-
-extension CellRange {
-    public var normalized: CellRange {
-        let minRow = min(start.row, end.row)
-        let maxRow = max(start.row, end.row)
-        let minCol = min(start.column, end.column)
-        let maxCol = max(start.column, end.column)
-        return CellRange(
-            uncheckedStart: CellAddress(uncheckedRow: minRow, column: minCol),
-            end: CellAddress(uncheckedRow: maxRow, column: maxCol)
-        )
-    }
-
-    public var rowCount: Int {
-        abs(end.row - start.row) + 1
-    }
-
-    public var columnCount: Int {
-        abs(end.column - start.column) + 1
-    }
-
-    public func contains(_ address: CellAddress) -> Bool {
-        let norm = normalized
-        return address.row >= norm.start.row && address.row <= norm.end.row &&
-               address.column >= norm.start.column && address.column <= norm.end.column
-    }
-
-    public func intersection(with other: CellRange) -> CellRange? {
-        let a = self.normalized
-        let b = other.normalized
-        let minR = max(a.start.row, b.start.row)
-        let maxR = min(a.end.row, b.end.row)
-        let minC = max(a.start.column, b.start.column)
-        let maxC = min(a.end.column, b.end.column)
-        guard minR <= maxR && minC <= maxC else { return nil }
-        return CellRange(
-            uncheckedStart: CellAddress(uncheckedRow: minR, column: minC),
-            end: CellAddress(uncheckedRow: maxR, column: maxC)
-        )
-    }
-
-    public func boundingUnion(with other: CellRange) -> CellRange {
-        let a = self.normalized
-        let b = other.normalized
-        return CellRange(
-            uncheckedStart: CellAddress(uncheckedRow: min(a.start.row, b.start.row), column: min(a.start.column, b.start.column)),
-            end: CellAddress(uncheckedRow: max(a.end.row, b.end.row), column: max(a.end.column, b.end.column))
-        )
-    }
-}
-
 // MARK: - Excel Error & Parse Error
 
 public enum ExcelError: String, Error, Equatable, Hashable, Sendable, CaseIterable {
@@ -157,6 +13,11 @@ public enum ExcelError: String, Error, Equatable, Hashable, Sendable, CaseIterab
     case gettingData = "#GETTING_DATA"
     case spill = "#SPILL!"
     case calc = "#CALC!"
+    case connect = "#CONNECT!"
+    case blocked = "#BLOCKED!"
+    case unknown = "#UNKNOWN!"
+    case field = "#FIELD!"
+    case python = "#PYTHON!"
 
     public init?(code: String) {
         let upper = code.trimmingCharacters(in: .whitespaces).uppercased()
@@ -178,7 +39,12 @@ public enum ExcelError: String, Error, Equatable, Hashable, Sendable, CaseIterab
         case .na: return 7
         case .gettingData: return 8
         case .spill: return 9
+        case .connect: return 10
+        case .blocked: return 11
+        case .unknown: return 12
+        case .field: return 13
         case .calc: return 14
+        case .python: return 17
         }
     }
 }
@@ -297,6 +163,7 @@ public indirect enum FormulaAST: Equatable, Sendable {
     case structuredReference(StructuredReference)
     case arrayLiteral([[FormulaAST]])
     case spillRange(FormulaAST)
+    case implicitIntersection(FormulaAST)
     case unary(FormulaUnaryOperator, FormulaAST)
     case percent(FormulaAST)
     case binary(FormulaBinaryOperator, FormulaAST, FormulaAST)
@@ -304,10 +171,123 @@ public indirect enum FormulaAST: Equatable, Sendable {
     case invocation(callee: FormulaAST, arguments: [FormulaAST])
 }
 
-// MARK: - Prefix Normalization (_xlfn., _xlws., _xlpm.)
+// MARK: - Prefix Normalization & OOXML `_xlfn.` / `_xlws.` / `_xlpm.` Qualification
 
 public enum ExcelNameNormalizer {
     private static let prefixes: [String] = ["_XLFN.", "_XLWS.", "_XLPM.", "_XLUDF."]
+
+    private static let xlfnXlwsFunctions: Set<String> = ["FILTER", "SORT"]
+
+    private static let dynamicArrayProducerFunctions: Set<String> = [
+        "BYCOL", "BYROW", "CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "FILTER", "GROUPBY",
+        "HSTACK", "MAKEARRAY", "MAP", "MODE.MULT", "MUNIT", "PIVOTBY", "RANDARRAY", "SCAN",
+        "SEQUENCE", "SORT", "SORTBY", "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE",
+        "UNIQUE", "VSTACK", "WRAPCOLS", "WRAPROWS", "XLOOKUP"
+    ]
+
+    public static func containsDynamicArrayFunction(_ raw: String) -> Bool {
+        let chars = Array(raw)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\"" || ch == "'" {
+                let q = ch
+                i += 1
+                while i < chars.count {
+                    if chars[i] == q {
+                        if i + 1 < chars.count && chars[i + 1] == q { i += 2; continue }
+                        i += 1; break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch.isLetter || ch == "_" || ch == "\\" {
+                let start = i
+                while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "." || chars[i] == "\\") {
+                    i += 1
+                }
+                if i < chars.count && chars[i] == "(" {
+                    let norm = normalizeFunctionName(String(chars[start..<i]))
+                    if dynamicArrayProducerFunctions.contains(norm) { return true }
+                }
+                continue
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static let xlfnFunctions: Set<String> = [
+        "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BINOM.DIST", "BITAND",
+        "BITLSHIFT", "BITOR", "BITRSHIFT", "BITXOR", "BYCOL", "BYROW", "CEILING.MATH",
+        "CEILING.PRECISE", "CHOOSECOLS", "CHOOSEROWS", "COMBINA", "CONCAT", "CONFIDENCE.NORM",
+        "COT", "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL",
+        "EXPAND", "EXPON.DIST", "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.LINEAR", "FORMULATEXT",
+        "GROUPBY", "HSTACK", "IFNA", "IFS", "ISFORMULA", "ISOMITTED", "ISOWEEKNUM", "LAMBDA",
+        "LET", "MAKEARRAY", "MAP", "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL", "MUNIT",
+        "NETWORKDAYS.INTL", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE",
+        "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTOF", "PERCENTRANK.EXC",
+        "PERCENTRANK.INC", "PERMUTATIONA", "PIVOTBY", "POISSON.DIST", "QUARTILE.EXC",
+        "QUARTILE.INC", "RANDARRAY", "RANK.AVG", "RANK.EQ", "REDUCE", "REGEXEXTRACT",
+        "REGEXREPLACE", "REGEXTEST", "RRI", "SCAN", "SEC", "SECH", "SEQUENCE", "SHEET",
+        "SHEETS", "SINGLE", "SORTBY", "STDEV.P", "STDEV.S", "SWITCH", "T.INV.2T", "TAKE",
+        "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL", "TOROW", "UNICHAR",
+        "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK", "WORKDAY.INTL",
+        "WRAPCOLS", "WRAPROWS", "XIRR", "XLOOKUP", "XMATCH", "XNPV", "XOR"
+    ]
+
+    /// Strips OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, and `_xludf.` namespace prefixes outside string literals
+    /// so imported Excel 365 formulas expose clean, user-readable expressions.
+    public static func stripXMLQualification(_ raw: String) -> String {
+        guard raw.contains("_") else { return raw }
+        let chars = Array(raw)
+        var out: [Character] = []
+        out.reserveCapacity(chars.count)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\"" || ch == "'" {
+                let quote = ch
+                out.append(ch)
+                i += 1
+                while i < chars.count {
+                    out.append(chars[i])
+                    if chars[i] == quote {
+                        if i + 1 < chars.count && chars[i + 1] == quote {
+                            out.append(chars[i + 1])
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == "_", i == 0 || !(chars[i - 1].isLetter || chars[i - 1].isNumber || chars[i - 1] == "_" || chars[i - 1] == ".") {
+                var strippedAny = false
+                var scanning = true
+                while scanning {
+                    scanning = false
+                    for prefix in prefixes where i + prefix.count < chars.count {
+                        let slice = String(chars[i..<(i + prefix.count)]).uppercased()
+                        if slice == prefix {
+                            i += prefix.count
+                            strippedAny = true
+                            scanning = true
+                            break
+                        }
+                    }
+                }
+                if strippedAny { continue }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return String(out)
+    }
 
     public static func normalizeFunctionName(_ raw: String) -> String {
         var result = raw.trimmingCharacters(in: .whitespaces).uppercased()
@@ -336,6 +316,278 @@ public enum ExcelNameNormalizer {
         }
         return current
     }
+
+    /// Restores OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, and `_xlfn.SINGLE(...)` prefixes for `<f>` serialization
+    /// while leaving legacy formulas (`B2*2`, `SUM(A1:A10)`) character-for-character identical.
+    public static func qualifyFormulaForXML(_ raw: String) -> String {
+        guard needsXMLQualification(raw) else { return raw }
+        guard let ast = try? FormulaParser().parse(raw) else { return raw }
+        return serializeASTForXML(ast, boundParams: [], parentBP: 0)
+    }
+
+    private static func needsXMLQualification(_ raw: String) -> Bool {
+        let chars = Array(raw)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\"" {
+                i += 1
+                while i < chars.count {
+                    if chars[i] == "\"" {
+                        if i + 1 < chars.count && chars[i + 1] == "\"" { i += 2; continue }
+                        i += 1; break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == "'" {
+                i += 1
+                while i < chars.count {
+                    if chars[i] == "'" {
+                        if i + 1 < chars.count && chars[i + 1] == "'" { i += 2; continue }
+                        i += 1; break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == "[" {
+                var depth = 0
+                while i < chars.count {
+                    if chars[i] == "'" && i + 1 < chars.count { i += 2; continue }
+                    if chars[i] == "[" { depth += 1 } else if chars[i] == "]" {
+                        depth -= 1
+                        if depth <= 0 { i += 1; break }
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == "@" { return true }
+            if ch.isLetter || ch == "_" || ch == "\\" {
+                let start = i
+                while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "." || chars[i] == "\\") {
+                    i += 1
+                }
+                if i < chars.count && chars[i] == "(" {
+                    let token = String(chars[start..<i]).uppercased()
+                    if !token.hasPrefix("_XLFN.") &&
+                       (xlfnXlwsFunctions.contains(token) || xlfnFunctions.contains(token)) {
+                        return true
+                    }
+                }
+                continue
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func formatSheetPrefix(_ qual: SheetQualifier) -> String {
+        func quoteIfNeeded(_ name: String) -> String {
+            let needsQuote = name.isEmpty ||
+                name.contains(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "." }) ||
+                (name.first?.isNumber == true) ||
+                CellAddress.parseA1Cell(name) != nil
+            if needsQuote {
+                return "'" + name.replacingOccurrences(of: "'", with: "''") + "'"
+            }
+            return name
+        }
+        switch qual {
+        case .single(let s):
+            return quoteIfNeeded(s) + "!"
+        case .range(let a, let b):
+            let qa = a.contains(" ") || b.contains(" ")
+            if qa {
+                let escA = a.replacingOccurrences(of: "'", with: "''")
+                let escB = b.replacingOccurrences(of: "'", with: "''")
+                return "'\(escA)': '\(escB)'!".replacingOccurrences(of: "': '", with: "':'")
+            }
+            return "\(quoteIfNeeded(a)):\(quoteIfNeeded(b))!"
+        }
+    }
+
+    private static func formatStructuredRef(_ sref: StructuredReference) -> String {
+        let prefix = sref.tableName ?? ""
+        if sref.items == [.thisRow], let c1 = sref.startColumn {
+            if let c2 = sref.endColumn, c2 != c1 {
+                return "\(prefix)[@[\(c1)]:[\(c2)]]"
+            }
+            let needsInner = c1.contains(where: { !$0.isLetter && !$0.isNumber && $0 != "_" })
+            return needsInner ? "\(prefix)[@[\(c1)]]" : "\(prefix)[@\(c1)]"
+        }
+        if sref.items.isEmpty, let c1 = sref.startColumn {
+            if let c2 = sref.endColumn, c2 != c1 {
+                return "\(prefix)[[\(c1)]:[\(c2)]]"
+            }
+            return "\(prefix)[\(c1)]"
+        }
+        var parts: [String] = sref.items.map { "[\($0.rawValue.capitalized)]".replacingOccurrences(of: "#This row", with: "#This Row") }
+        if let c1 = sref.startColumn {
+            if let c2 = sref.endColumn, c2 != c1 {
+                parts.append("[\(c1)]:[\(c2)]")
+            } else {
+                parts.append("[\(c1)]")
+            }
+        }
+        if parts.count == 1 && sref.startColumn == nil {
+            return "\(prefix)\(parts[0])"
+        }
+        return "\(prefix)[\(parts.joined(separator: ","))]"
+    }
+
+    private static func serializeASTForXML(_ ast: FormulaAST, boundParams: Set<String>, parentBP: Int) -> String {
+        switch ast {
+        case .omitted:
+            return ""
+        case .number(let n):
+            return SpreadsheetFormat.canonicalNumberString(n)
+        case .string(let s):
+            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        case .boolean(let b):
+            return b ? "TRUE" : "FALSE"
+        case .error(let e):
+            return e.rawValue
+        case .cell(let sheet, let addr, let colAbs, let rowAbs):
+            let sp = sheet.map(formatSheetPrefix) ?? ""
+            return sp + addr.formattedA1(columnAbsolute: colAbs, rowAbsolute: rowAbs)
+        case .columnRange(let sheet, let c1, let a1, let c2, let a2):
+            let sp = sheet.map(formatSheetPrefix) ?? ""
+            let s1 = (a1 ? "$" : "") + CellAddress.columnName(for: c1)
+            let s2 = (a2 ? "$" : "") + CellAddress.columnName(for: c2)
+            return "\(sp)\(s1):\(s2)"
+        case .rowRange(let sheet, let r1, let a1, let r2, let a2):
+            let sp = sheet.map(formatSheetPrefix) ?? ""
+            return "\(sp)\(a1 ? "$" : "")\(r1):\(a2 ? "$" : "")\(r2)"
+        case .named(let sheet, let name):
+            if let sheet {
+                return formatSheetPrefix(sheet) + name
+            }
+            let clean = normalizeIdentifier(name)
+            if boundParams.contains(clean.uppercased()) {
+                return "_xlpm." + clean
+            }
+            return clean
+        case .structuredReference(let sref):
+            return formatStructuredRef(sref)
+        case .arrayLiteral(let rows):
+            let rowStrings = rows.map { row in
+                row.map { serializeASTForXML($0, boundParams: boundParams, parentBP: 0) }.joined(separator: ",")
+            }
+            return "{" + rowStrings.joined(separator: ";") + "}"
+        case .spillRange(let inner):
+            return serializeASTForXML(inner, boundParams: boundParams, parentBP: 100) + "#"
+        case .implicitIntersection(let inner):
+            return "_xlfn.SINGLE(" + serializeASTForXML(inner, boundParams: boundParams, parentBP: 0) + ")"
+        case .unary(let op, let inner):
+            let s = op.rawValue + serializeASTForXML(inner, boundParams: boundParams, parentBP: 60)
+            return parentBP > 60 ? "(\(s))" : s
+        case .percent(let inner):
+            return serializeASTForXML(inner, boundParams: boundParams, parentBP: 55) + "%"
+        case .binary(let op, let lhs, let rhs):
+            let bp: Int
+            switch op {
+            case .range: bp = 90
+            case .intersect: bp = 80
+            case .union: bp = 70
+            case .power: bp = 50
+            case .multiply, .divide: bp = 40
+            case .add, .subtract: bp = 30
+            case .concat: bp = 20
+            default: bp = 10
+            }
+            let lStr = serializeASTForXML(lhs, boundParams: boundParams, parentBP: bp)
+            let rStr = (op == .range)
+                ? serializeRangeRHS(lhs: lhs, rhs: rhs, boundParams: boundParams, bp: bp + 1)
+                : serializeASTForXML(rhs, boundParams: boundParams, parentBP: bp + 1)
+            let combined = "\(lStr)\(op.rawValue)\(rStr)"
+            return (op == .union || parentBP > bp) ? "(\(combined))" : combined
+        case .functionCall(let rawName, let args):
+            let norm = normalizeFunctionName(rawName)
+            let xmlName: String
+            if xlfnXlwsFunctions.contains(norm) {
+                xmlName = "_xlfn._xlws." + norm
+            } else if xlfnFunctions.contains(norm) {
+                xmlName = "_xlfn." + norm
+            } else if boundParams.contains(norm) {
+                xmlName = "_xlpm." + norm
+            } else {
+                xmlName = norm
+            }
+
+            if norm == "LET" && args.count >= 3 && args.count % 2 == 1 {
+                var currentBound = boundParams
+                var serializedArgs: [String] = []
+                for idx in stride(from: 0, to: args.count - 1, by: 2) {
+                    if case .named(nil, let pRaw) = args[idx] {
+                        let pClean = normalizeIdentifier(pRaw)
+                        serializedArgs.append("_xlpm." + pClean)
+                        serializedArgs.append(serializeASTForXML(args[idx + 1], boundParams: currentBound, parentBP: 0))
+                        currentBound.insert(pClean.uppercased())
+                    } else {
+                        serializedArgs.append(serializeASTForXML(args[idx], boundParams: currentBound, parentBP: 0))
+                        serializedArgs.append(serializeASTForXML(args[idx + 1], boundParams: currentBound, parentBP: 0))
+                    }
+                }
+                serializedArgs.append(serializeASTForXML(args[args.count - 1], boundParams: currentBound, parentBP: 0))
+                return "\(xmlName)(\(serializedArgs.joined(separator: ",")))"
+            }
+
+            if norm == "LAMBDA" && !args.isEmpty {
+                var lambdaBound = boundParams
+                var serializedArgs: [String] = []
+                for idx in 0..<(args.count - 1) {
+                    if case .named(nil, let pRaw) = args[idx] {
+                        let pClean = normalizeIdentifier(pRaw)
+                        serializedArgs.append("_xlpm." + pClean)
+                        lambdaBound.insert(pClean.uppercased())
+                    } else {
+                        serializedArgs.append(serializeASTForXML(args[idx], boundParams: boundParams, parentBP: 0))
+                    }
+                }
+                serializedArgs.append(serializeASTForXML(args[args.count - 1], boundParams: lambdaBound, parentBP: 0))
+                return "\(xmlName)(\(serializedArgs.joined(separator: ",")))"
+            }
+
+            let argList = args.map { serializeASTForXML($0, boundParams: boundParams, parentBP: 0) }.joined(separator: ",")
+            return "\(xmlName)(\(argList))"
+
+        case .invocation(let callee, let args):
+            let calleeStr = serializeASTForXML(callee, boundParams: boundParams, parentBP: 105)
+            let argList = args.map { serializeASTForXML($0, boundParams: boundParams, parentBP: 0) }.joined(separator: ",")
+            return "\(calleeStr)(\(argList))"
+        }
+    }
+
+    private static func serializeRangeRHS(
+        lhs: FormulaAST,
+        rhs: FormulaAST,
+        boundParams: Set<String>,
+        bp: Int
+    ) -> String {
+        let lhsSheet: SheetQualifier?
+        switch lhs {
+        case .cell(let s, _, _, _), .columnRange(let s, _, _, _, _), .rowRange(let s, _, _, _, _):
+            lhsSheet = s
+        default:
+            lhsSheet = nil
+        }
+        guard let lhsSheet else {
+            return serializeASTForXML(rhs, boundParams: boundParams, parentBP: bp)
+        }
+        switch rhs {
+        case .cell(let s, let addr, let ca, let ra) where s == lhsSheet:
+            return addr.formattedA1(columnAbsolute: ca, rowAbsolute: ra)
+        case .columnRange(let s, let c1, let a1, let c2, let a2) where s == lhsSheet:
+            return "\((a1 ? "$" : "") + CellAddress.columnName(for: c1)):\((a2 ? "$" : "") + CellAddress.columnName(for: c2))"
+        case .rowRange(let s, let r1, let a1, let r2, let a2) where s == lhsSheet:
+            return "\(a1 ? "$" : "")\(r1):\(a2 ? "$" : "")\(r2)"
+        default:
+            return serializeASTForXML(rhs, boundParams: boundParams, parentBP: bp)
+        }
+    }
 }
 
 // MARK: - Formula Token
@@ -361,6 +613,7 @@ public enum FormulaToken: Equatable, Sendable {
     case colon
     case intersect
     case spillHash
+    case atSign
     case percent
     case caret
     case star
@@ -387,7 +640,7 @@ public enum FormulaToken: Equatable, Sendable {
 
     var canStartReference: Bool {
         switch self {
-        case .sheetPrefix, .cellRef, .columnRange, .rowRange, .identifier, .structuredRef, .leftParen:
+        case .sheetPrefix, .cellRef, .columnRange, .rowRange, .identifier, .structuredRef, .leftParen, .atSign:
             return true
         default:
             return false
@@ -405,12 +658,8 @@ public struct FormulaLexer: Sendable {
         var i = 0
         let count = chars.count
 
-        while i < count && chars[i].isWhitespace {
-            i += 1
-        }
-        if i < count && chars[i] == "=" {
-            i += 1
-        }
+        while i < count && chars[i].isWhitespace { i += 1 }
+        if i < count && chars[i] == "=" { i += 1 }
 
         var rawTokens: [(token: FormulaToken, hadLeadingWhitespace: Bool)] = []
         var sawWhitespace = false
@@ -436,21 +685,15 @@ public struct FormulaLexer: Sendable {
                 while i < count {
                     if chars[i] == "\"" {
                         if i + 1 < count && chars[i + 1] == "\"" {
-                            buf.append("\"")
-                            i += 2
+                            buf.append("\""); i += 2
                         } else {
-                            i += 1
-                            closed = true
-                            break
+                            i += 1; closed = true; break
                         }
                     } else {
-                        buf.append(chars[i])
-                        i += 1
+                        buf.append(chars[i]); i += 1
                     }
                 }
-                if !closed {
-                    throw FormulaParseError.unterminatedString(position: startPos)
-                }
+                if !closed { throw FormulaParseError.unterminatedString(position: startPos) }
                 rawTokens.append((.string(buf), leadingWS))
                 continue
             }
@@ -477,8 +720,13 @@ public struct FormulaLexer: Sendable {
                 }
             }
 
-            // 3. Unqualified structured reference starting with `[`
+            // 3. External workbook prefix (`[1]Sheet1!A1`, `[Book.xlsx]Sheet1!A1`) vs Unqualified structured ref (`[Amount]`)
             if ch == "[" {
+                if braceDepth == 0, let (extQual, afterBang) = Self.tryScanExternalWorkbookSheetPrefix(chars, from: i) {
+                    i = afterBang
+                    rawTokens.append((.sheetPrefix(extQual), leadingWS))
+                    continue
+                }
                 let (sref, nextIdx) = try Self.scanStructuredReference(chars, from: i, tableName: nil)
                 i = nextIdx
                 rawTokens.append((.structuredRef(sref), leadingWS))
@@ -488,7 +736,7 @@ public struct FormulaLexer: Sendable {
             // 4. Spill operator `#` vs Error literal `#DIV/0!`, `#N/A`, etc.
             if ch == "#" {
                 let prevCanSpill = (braceDepth == 0) && (rawTokens.last?.token.canEndReference ?? false) && !leadingWS
-                if prevCanSpill && !Self.matchesErrorLiteral(chars, from: i) {
+                if prevCanSpill && Self.scanErrorLiteral(chars, from: i) == nil {
                     i += 1
                     rawTokens.append((.spillHash, leadingWS))
                     continue
@@ -507,54 +755,47 @@ public struct FormulaLexer: Sendable {
                 throw FormulaParseError.invalidErrorLiteral(snippet, position: i)
             }
 
-            // 5. Row range (`1:5`, `$1:$5`, `1:$5`, `$1:5`) or Column range (`A:A`, `$A:$C`) or `$A$1`
+            // 5. Implicit intersection `@`
+            if ch == "@" && braceDepth == 0 {
+                i += 1
+                rawTokens.append((.atSign, leadingWS))
+                continue
+            }
+
+            // 6. Row range (`1:5`), Column range (`A:A`), or `$A$1`
             if braceDepth == 0 {
                 if let (rowTok, nextIdx) = Self.tryScanRowRange(chars, from: i) {
-                    i = nextIdx
-                    rawTokens.append((rowTok, leadingWS))
-                    continue
+                    i = nextIdx; rawTokens.append((rowTok, leadingWS)); continue
                 }
                 if let (colTok, nextIdx) = Self.tryScanColumnRange(chars, from: i) {
-                    i = nextIdx
-                    rawTokens.append((colTok, leadingWS))
-                    continue
+                    i = nextIdx; rawTokens.append((colTok, leadingWS)); continue
                 }
                 if ch == "$" {
                     if let (cellTok, nextIdx) = Self.tryScanCellReference(chars, from: i) {
-                        i = nextIdx
-                        rawTokens.append((cellTok, leadingWS))
-                        continue
+                        i = nextIdx; rawTokens.append((cellTok, leadingWS)); continue
                     }
                     throw FormulaParseError.unexpectedCharacter(ch, position: i)
                 }
             }
 
-            // 6. Number literal (digits or leading `.` followed by digit)
+            // 7. Number literal
             if Self.isASCIIDigit(ch) || (ch == "." && i + 1 < count && Self.isASCIIDigit(chars[i + 1])) {
                 let startPos = i
-                while i < count && Self.isASCIIDigit(chars[i]) {
-                    i += 1
-                }
+                while i < count && Self.isASCIIDigit(chars[i]) { i += 1 }
                 if i < count && chars[i] == "." {
                     i += 1
-                    while i < count && Self.isASCIIDigit(chars[i]) {
-                        i += 1
-                    }
+                    while i < count && Self.isASCIIDigit(chars[i]) { i += 1 }
                 }
                 if i < count && (chars[i] == "e" || chars[i] == "E") {
                     let expCheck = i + 1
                     if expCheck < count && (chars[expCheck] == "+" || chars[expCheck] == "-") {
                         if expCheck + 1 < count && Self.isASCIIDigit(chars[expCheck + 1]) {
                             i = expCheck + 1
-                            while i < count && Self.isASCIIDigit(chars[i]) {
-                                i += 1
-                            }
+                            while i < count && Self.isASCIIDigit(chars[i]) { i += 1 }
                         }
                     } else if expCheck < count && Self.isASCIIDigit(chars[expCheck]) {
                         i = expCheck
-                        while i < count && Self.isASCIIDigit(chars[i]) {
-                            i += 1
-                        }
+                        while i < count && Self.isASCIIDigit(chars[i]) { i += 1 }
                     }
                 }
                 let numStr = String(chars[startPos..<i])
@@ -565,108 +806,52 @@ public struct FormulaLexer: Sendable {
                 continue
             }
 
-            // 7. Punctuation & Operators
+            // 8. Punctuation & Operators
             switch ch {
-            case "(":
-                i += 1
-                rawTokens.append((.leftParen, leadingWS))
-                continue
-            case ")":
-                i += 1
-                rawTokens.append((.rightParen, leadingWS))
-                continue
-            case "{":
-                braceDepth += 1
-                i += 1
-                rawTokens.append((.leftBrace, leadingWS))
-                continue
-            case "}":
-                braceDepth = max(0, braceDepth - 1)
-                i += 1
-                rawTokens.append((.rightBrace, leadingWS))
-                continue
-            case ";":
-                i += 1
-                rawTokens.append((.semicolon, leadingWS))
-                continue
-            case ",":
-                i += 1
-                rawTokens.append((.comma, leadingWS))
-                continue
-            case ":":
-                i += 1
-                rawTokens.append((.colon, leadingWS))
-                continue
-            case "%":
-                i += 1
-                rawTokens.append((.percent, leadingWS))
-                continue
-            case "^":
-                i += 1
-                rawTokens.append((.caret, leadingWS))
-                continue
-            case "*":
-                i += 1
-                rawTokens.append((.star, leadingWS))
-                continue
-            case "/":
-                i += 1
-                rawTokens.append((.slash, leadingWS))
-                continue
-            case "+":
-                i += 1
-                rawTokens.append((.plus, leadingWS))
-                continue
-            case "-":
-                i += 1
-                rawTokens.append((.minus, leadingWS))
-                continue
-            case "&":
-                i += 1
-                rawTokens.append((.ampersand, leadingWS))
-                continue
-            case "=":
-                i += 1
-                rawTokens.append((.equal, leadingWS))
-                continue
+            case "(": i += 1; rawTokens.append((.leftParen, leadingWS)); continue
+            case ")": i += 1; rawTokens.append((.rightParen, leadingWS)); continue
+            case "{": braceDepth += 1; i += 1; rawTokens.append((.leftBrace, leadingWS)); continue
+            case "}": braceDepth = max(0, braceDepth - 1); i += 1; rawTokens.append((.rightBrace, leadingWS)); continue
+            case ";": i += 1; rawTokens.append((.semicolon, leadingWS)); continue
+            case ",": i += 1; rawTokens.append((.comma, leadingWS)); continue
+            case ":": i += 1; rawTokens.append((.colon, leadingWS)); continue
+            case "%": i += 1; rawTokens.append((.percent, leadingWS)); continue
+            case "^": i += 1; rawTokens.append((.caret, leadingWS)); continue
+            case "*": i += 1; rawTokens.append((.star, leadingWS)); continue
+            case "/": i += 1; rawTokens.append((.slash, leadingWS)); continue
+            case "+": i += 1; rawTokens.append((.plus, leadingWS)); continue
+            case "-": i += 1; rawTokens.append((.minus, leadingWS)); continue
+            case "&": i += 1; rawTokens.append((.ampersand, leadingWS)); continue
+            case "=": i += 1; rawTokens.append((.equal, leadingWS)); continue
             case "<":
                 if i + 1 < count && chars[i + 1] == ">" {
-                    i += 2
-                    rawTokens.append((.notEqual, leadingWS))
+                    i += 2; rawTokens.append((.notEqual, leadingWS))
                 } else if i + 1 < count && chars[i + 1] == "=" {
-                    i += 2
-                    rawTokens.append((.lessOrEqual, leadingWS))
+                    i += 2; rawTokens.append((.lessOrEqual, leadingWS))
                 } else {
-                    i += 1
-                    rawTokens.append((.lessThan, leadingWS))
+                    i += 1; rawTokens.append((.lessThan, leadingWS))
                 }
                 continue
             case ">":
                 if i + 1 < count && chars[i + 1] == "=" {
-                    i += 2
-                    rawTokens.append((.greaterOrEqual, leadingWS))
+                    i += 2; rawTokens.append((.greaterOrEqual, leadingWS))
                 } else {
-                    i += 1
-                    rawTokens.append((.greaterThan, leadingWS))
+                    i += 1; rawTokens.append((.greaterThan, leadingWS))
                 }
                 continue
             default:
                 break
             }
 
-            // 8. Identifier, Unquoted Sheet Prefix, Structured Ref (`Table1[...]`), Function Call, Boolean, or Cell Ref
+            // 9. Identifier, Unquoted Sheet Prefix, Structured Ref, Function Call, Boolean, or Cell Ref
             if Self.isIdentifierStart(ch) {
-                // First check unquoted sheet prefix: `Sheet1!` or `Sheet1:Sheet3!`
                 if braceDepth == 0, let (sheetQual, afterBang) = Self.tryScanUnquotedSheetPrefix(chars, from: i) {
                     i = afterBang
                     rawTokens.append((.sheetPrefix(sheetQual), leadingWS))
                     continue
                 }
 
-                // Check cell reference with `$` inside like `A$1` before generic identifier scan
                 let idEnd = Self.scanIdentifierEnd(chars, from: i)
-
-                // If `A$1` (contains `$` right after column letters)
                 if braceDepth == 0 && idEnd < count && chars[idEnd] == "$" {
                     if let (cellTok, nextIdx) = Self.tryScanCellReference(chars, from: i) {
                         i = nextIdx
@@ -678,7 +863,6 @@ public struct FormulaLexer: Sendable {
                 let word = String(chars[i..<idEnd])
                 i = idEnd
 
-                // Structured reference `Table1[...]` (immediately followed by `[`)
                 if braceDepth == 0 && i < count && chars[i] == "[" {
                     let normTable = ExcelNameNormalizer.normalizeIdentifier(word)
                     let (sref, nextIdx) = try Self.scanStructuredReference(chars, from: i, tableName: normTable)
@@ -687,25 +871,16 @@ public struct FormulaLexer: Sendable {
                     continue
                 }
 
-                // Function call `FUNC(` (immediately followed by `(`; TRUE( / FALSE( are also functions!)
                 if braceDepth == 0 && i < count && chars[i] == "(" {
                     let normalized = ExcelNameNormalizer.normalizeFunctionName(word)
                     rawTokens.append((.functionName(normalized), leadingWS))
                     continue
                 }
 
-                // Boolean literal `TRUE` / `FALSE`
                 let upper = word.uppercased()
-                if upper == "TRUE" {
-                    rawTokens.append((.boolean(true), leadingWS))
-                    continue
-                }
-                if upper == "FALSE" {
-                    rawTokens.append((.boolean(false), leadingWS))
-                    continue
-                }
+                if upper == "TRUE" { rawTokens.append((.boolean(true), leadingWS)); continue }
+                if upper == "FALSE" { rawTokens.append((.boolean(false), leadingWS)); continue }
 
-                // Valid A1 cell reference (`A1`, `XFD1048576`)
                 if braceDepth == 0, let parsed = CellAddress.parseA1Cell(word) {
                     rawTokens.append((
                         .cellRef(
@@ -718,7 +893,6 @@ public struct FormulaLexer: Sendable {
                     continue
                 }
 
-                // Named range / LET variable identifier (normalize `_xlpm.`)
                 let normIdent = ExcelNameNormalizer.normalizeIdentifier(word)
                 rawTokens.append((.identifier(normIdent), leadingWS))
                 continue
@@ -727,7 +901,6 @@ public struct FormulaLexer: Sendable {
             throw FormulaParseError.unexpectedCharacter(ch, position: i)
         }
 
-        // Synthesize intersection tokens (` `) where whitespace separates two reference expressions
         var finalTokens: [FormulaToken] = []
         finalTokens.reserveCapacity(rawTokens.count + 2)
         for entry in rawTokens {
@@ -757,7 +930,6 @@ public struct FormulaLexer: Sendable {
     private static func isIdentifierStart(_ ch: Character) -> Bool {
         if ch == "_" || ch == "\\" { return true }
         if isASCIILetter(ch) { return true }
-        // Support Unicode letters (e.g. Japanese sheet/named ranges `売上`, `消費税率`)
         return ch.isLetter
     }
 
@@ -770,30 +942,43 @@ public struct FormulaLexer: Sendable {
 
     private static func scanIdentifierEnd(_ chars: [Character], from start: Int) -> Int {
         var idx = start
-        while idx < chars.count && isIdentifierContinue(chars[idx]) {
-            idx += 1
-        }
+        while idx < chars.count && isIdentifierContinue(chars[idx]) { idx += 1 }
         return idx
     }
 
     private static func scanQuotedSheetName(_ chars: [Character], from start: Int) throws -> (String, Int) {
-        var idx = start + 1 // skip opening `'`
+        var idx = start + 1
         var name = ""
         while idx < chars.count {
             if chars[idx] == "'" {
                 if idx + 1 < chars.count && chars[idx + 1] == "'" {
-                    name.append("'")
-                    idx += 2
+                    name.append("'"); idx += 2
                 } else {
-                    idx += 1
-                    return (name, idx)
+                    idx += 1; return (name, idx)
                 }
             } else {
-                name.append(chars[idx])
-                idx += 1
+                name.append(chars[idx]); idx += 1
             }
         }
         throw FormulaParseError.unterminatedSheetQuote(position: start)
+    }
+
+    /// Scans unquoted external workbook sheet qualifier `[1]Sheet1!` or `[Budget.xlsx]Sales:Summary!`.
+    private static func tryScanExternalWorkbookSheetPrefix(_ chars: [Character], from start: Int) -> (SheetQualifier, Int)? {
+        guard start < chars.count && chars[start] == "[" else { return nil }
+        var idx = start + 1
+        while idx < chars.count && chars[idx] != "]" && chars[idx] != "[" {
+            idx += 1
+        }
+        guard idx < chars.count && chars[idx] == "]" else { return nil }
+        idx += 1
+        let sheetStart = idx
+        let sheetEnd = scanSheetNameToken(chars, from: sheetStart)
+        guard sheetEnd > sheetStart && sheetEnd < chars.count else { return nil }
+        if chars[sheetEnd] == "!" {
+            return (.single(String(chars[start..<sheetEnd])), sheetEnd + 1)
+        }
+        return nil
     }
 
     private static func tryScanUnquotedSheetPrefix(_ chars: [Character], from start: Int) -> (SheetQualifier, Int)? {
@@ -817,36 +1002,38 @@ public struct FormulaLexer: Sendable {
     private static func scanSheetNameToken(_ chars: [Character], from start: Int) -> Int {
         guard start < chars.count && isIdentifierStart(chars[start]) else { return start }
         var idx = start
-        while idx < chars.count && (isIdentifierContinue(chars[idx]) || chars[idx] == "$") {
-            idx += 1
-        }
+        while idx < chars.count && (isIdentifierContinue(chars[idx]) || chars[idx] == "$") { idx += 1 }
         return idx
     }
 
-    private static func matchesErrorLiteral(_ chars: [Character], from start: Int) -> Bool {
-        scanErrorLiteral(chars, from: start) != nil
-    }
+    private static let errorCandidates: [([UInt8], ExcelError)] = [
+        (Array("#GETTING_DATA".utf8), .gettingData),
+        (Array("#CONNECT!".utf8), .connect),
+        (Array("#BLOCKED!".utf8), .blocked),
+        (Array("#UNKNOWN!".utf8), .unknown),
+        (Array("#PYTHON!".utf8), .python),
+        (Array("#DIV/0!".utf8), .div0),
+        (Array("#VALUE!".utf8), .value),
+        (Array("#SPILL!".utf8), .spill),
+        (Array("#FIELD!".utf8), .field),
+        (Array("#NAME?".utf8), .name),
+        (Array("#NULL!".utf8), .null),
+        (Array("#CALC!".utf8), .calc),
+        (Array("#NUM!".utf8), .num),
+        (Array("#REF!".utf8), .ref),
+        (Array("#N/A".utf8), .na)
+    ]
 
     private static func scanErrorLiteral(_ chars: [Character], from start: Int) -> (ExcelError, Int)? {
-        // Order longest prefixes first where prefixes overlap (`#NAME?` / `#N/A` / `#NULL!` / `#NUM!`)
-        let candidates: [(String, ExcelError)] = [
-            ("#GETTING_DATA", .gettingData),
-            ("#DIV/0!", .div0),
-            ("#VALUE!", .value),
-            ("#SPILL!", .spill),
-            ("#NAME?", .name),
-            ("#NULL!", .null),
-            ("#CALC!", .calc),
-            ("#NUM!", .num),
-            ("#REF!", .ref),
-            ("#N/A", .na)
-        ]
         let remaining = chars.count - start
-        for (lit, err) in candidates where remaining >= lit.count {
-            let slice = String(chars[start..<(start + lit.count)]).uppercased()
-            if slice == lit {
-                return (err, start + lit.count)
+        for (bytes, err) in errorCandidates where remaining >= bytes.count {
+            var matched = true
+            for k in 0..<bytes.count {
+                guard let ascii = chars[start + k].asciiValue else { matched = false; break }
+                let upper = (ascii >= 97 && ascii <= 122) ? (ascii - 32) : ascii
+                if upper != bytes[k] { matched = false; break }
             }
+            if matched { return (err, start + bytes.count) }
         }
         return nil
     }
@@ -855,28 +1042,17 @@ public struct FormulaLexer: Sendable {
         var idx = start
         let count = chars.count
         var colAbs = false
-        if idx < count && chars[idx] == "$" {
-            colAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { colAbs = true; idx += 1 }
         let colStart = idx
-        while idx < count && isASCIILetter(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIILetter(chars[idx]) { idx += 1 }
         let colLen = idx - colStart
         guard colLen >= 1 && colLen <= 3 else { return nil }
 
         var rowAbs = false
-        if idx < count && chars[idx] == "$" {
-            rowAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { rowAbs = true; idx += 1 }
         let rowStart = idx
-        while idx < count && isASCIIDigit(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIIDigit(chars[idx]) { idx += 1 }
         guard idx > rowStart else { return nil }
-        // Ensure token doesn't continue as an identifier or function call
         if idx < count && (isIdentifierContinue(chars[idx]) || chars[idx] == "(" || chars[idx] == "[" || chars[idx] == "!") {
             return nil
         }
@@ -902,31 +1078,19 @@ public struct FormulaLexer: Sendable {
         var idx = start
         let count = chars.count
         var startAbs = false
-        if idx < count && chars[idx] == "$" {
-            startAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { startAbs = true; idx += 1 }
         let c1Start = idx
-        while idx < count && isASCIILetter(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIILetter(chars[idx]) { idx += 1 }
         let c1Len = idx - c1Start
         guard c1Len >= 1 && c1Len <= 3, idx < count && chars[idx] == ":" else { return nil }
-        idx += 1 // consume `:`
+        idx += 1
 
         var endAbs = false
-        if idx < count && chars[idx] == "$" {
-            endAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { endAbs = true; idx += 1 }
         let c2Start = idx
-        while idx < count && isASCIILetter(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIILetter(chars[idx]) { idx += 1 }
         let c2Len = idx - c2Start
         guard c2Len >= 1 && c2Len <= 3 else { return nil }
-
-        // Must NOT be followed by digits (which would be `A:B1` invalid or `Sheet1:Sheet2!A1`), `!`, `(`, or identifier chars
         if idx < count && (isIdentifierContinue(chars[idx]) || chars[idx] == "$" || chars[idx] == "!" || chars[idx] == "(" || chars[idx] == "[") {
             return nil
         }
@@ -934,9 +1098,7 @@ public struct FormulaLexer: Sendable {
         let s1 = String(chars[c1Start..<(c1Start + c1Len)])
         let s2 = String(chars[c2Start..<(c2Start + c2Len)])
         guard let col1 = CellAddress.columnIndex(from: s1[...]),
-              let col2 = CellAddress.columnIndex(from: s2[...]) else {
-            return nil
-        }
+              let col2 = CellAddress.columnIndex(from: s2[...]) else { return nil }
         return (
             .columnRange(startColumn: col1, startAbsolute: startAbs, endColumn: col2, endAbsolute: endAbs),
             idx
@@ -947,52 +1109,29 @@ public struct FormulaLexer: Sendable {
         var idx = start
         let count = chars.count
         var startAbs = false
-        if idx < count && chars[idx] == "$" {
-            startAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { startAbs = true; idx += 1 }
         let r1Start = idx
-        while idx < count && isASCIIDigit(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIIDigit(chars[idx]) { idx += 1 }
         guard idx > r1Start, chars[r1Start] != "0", idx < count && chars[idx] == ":" else { return nil }
-        idx += 1 // consume `:`
+        idx += 1
 
         var endAbs = false
-        if idx < count && chars[idx] == "$" {
-            endAbs = true
-            idx += 1
-        }
+        if idx < count && chars[idx] == "$" { endAbs = true; idx += 1 }
         let r2Start = idx
-        while idx < count && isASCIIDigit(chars[idx]) {
-            idx += 1
-        }
+        while idx < count && isASCIIDigit(chars[idx]) { idx += 1 }
         guard idx > r2Start, chars[r2Start] != "0" else { return nil }
-
-        // Must not be followed by `.` (float), `e`/`E`, `!` (numeric sheet name `'1:5'!` is quoted, unquoted `1:5!` rejected), or identifier letters
-        if idx < count && (isIdentifierContinue(chars[idx]) || chars[idx] == "!") {
-            return nil
-        }
+        if idx < count && (isIdentifierContinue(chars[idx]) || chars[idx] == "!") { return nil }
 
         guard let row1 = Int(String(chars[r1Start..<(r2Start - (endAbs ? 2 : 1))])),
               let row2 = Int(String(chars[r2Start..<idx])),
               row1 >= 1 && row1 <= CellAddress.maxRow,
-              row2 >= 1 && row2 <= CellAddress.maxRow else {
-            return nil
-        }
+              row2 >= 1 && row2 <= CellAddress.maxRow else { return nil }
         return (
             .rowRange(startRow: row1, startAbsolute: startAbs, endRow: row2, endAbsolute: endAbs),
             idx
         )
     }
 
-    // Structured Reference Scanner:
-    // Handles:
-    // - `Table1[Amount]`
-    // - `Table1[[#This Row],[Price]]`
-    // - `Table1[[#Headers],[Col1]:[Col2]]`
-    // - `Table1[#All]`, `Table1[#Totals]`, `Table1[#Data]`, `Table1[#Headers]`
-    // - `Table1[@Amount]`, `Table1[@[Unit Price]]`, `[@Amount]`, `Table1[]`
     private static func scanStructuredReference(
         _ chars: [Character],
         from start: Int,
@@ -1003,33 +1142,24 @@ public struct FormulaLexer: Sendable {
         guard idx < count && chars[idx] == "[" else {
             throw FormulaParseError.unterminatedStructuredReference(position: start)
         }
-
         var depth = 0
         var bodyChars: [Character] = []
         while idx < count {
             let c = chars[idx]
-            // `'` escapes `[`, `]`, `'`, `#`, `@` inside structured references
             if c == "'" && idx + 1 < count {
-                bodyChars.append(c)
-                bodyChars.append(chars[idx + 1])
-                idx += 2
-                continue
+                bodyChars.append(c); bodyChars.append(chars[idx + 1]); idx += 2; continue
             }
             if c == "[" {
                 if depth > 0 { bodyChars.append(c) }
-                depth += 1
-                idx += 1
+                depth += 1; idx += 1
             } else if c == "]" {
-                depth -= 1
-                idx += 1
+                depth -= 1; idx += 1
                 if depth == 0 {
-                    let parsed = parseStructuredBody(String(bodyChars), tableName: tableName)
-                    return (parsed, idx)
+                    return (parseStructuredBody(String(bodyChars), tableName: tableName), idx)
                 }
                 bodyChars.append(c)
             } else {
-                bodyChars.append(c)
-                idx += 1
+                bodyChars.append(c); idx += 1
             }
         }
         throw FormulaParseError.unterminatedStructuredReference(position: start)
@@ -1041,11 +1171,9 @@ public struct FormulaLexer: Sendable {
         var i = 0
         while i < chars.count {
             if chars[i] == "'" && i + 1 < chars.count {
-                out.append(chars[i + 1])
-                i += 2
+                out.append(chars[i + 1]); i += 2
             } else {
-                out.append(chars[i])
-                i += 1
+                out.append(chars[i]); i += 1
             }
         }
         return out
@@ -1056,8 +1184,6 @@ public struct FormulaLexer: Sendable {
         if trimmed.isEmpty {
             return StructuredReference(tableName: tableName, items: [.data], startColumn: nil, endColumn: nil)
         }
-
-        // Shorthand `@`: `[@]`, `[@Amount]`, `[@[Unit Price]]`, `[@[Col1]:[Col2]]`
         if trimmed.hasPrefix("@") {
             let afterAt = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             if afterAt.isEmpty {
@@ -1066,8 +1192,6 @@ public struct FormulaLexer: Sendable {
             let (col1, col2) = parseColumnSpan(afterAt)
             return StructuredReference(tableName: tableName, items: [.thisRow], startColumn: col1, endColumn: col2)
         }
-
-        // If body does not contain nested `[...]`, it's either a single item `#All` or a single column `Amount`
         if !trimmed.contains("[") {
             let unescaped = unescapeStructuredToken(trimmed)
             if let spec = StructuredReference.ItemSpecifier(rawValue: unescaped.uppercased()) {
@@ -1076,12 +1200,10 @@ public struct FormulaLexer: Sendable {
             return StructuredReference(tableName: tableName, items: [], startColumn: unescaped, endColumn: unescaped)
         }
 
-        // Split top-level comma-separated segments inside outer `[...]`, e.g. `[#This Row], [Price]` or `[#Headers], [Col1]:[Col2]`
         let segments = splitTopLevelStructured(trimmed, delimiter: ",")
         var items: [StructuredReference.ItemSpecifier] = []
         var startCol: String?
         var endCol: String?
-
         for seg in segments {
             let s = seg.trimmingCharacters(in: .whitespaces)
             guard !s.isEmpty else { continue }
@@ -1093,21 +1215,10 @@ public struct FormulaLexer: Sendable {
                 items.append(.thisRow)
             } else {
                 let (c1, c2) = parseColumnSpan(s)
-                if startCol == nil {
-                    startCol = c1
-                    endCol = c2
-                } else if let c2 {
-                    endCol = c2
-                }
+                if startCol == nil { startCol = c1; endCol = c2 } else if let c2 { endCol = c2 }
             }
         }
-
-        return StructuredReference(
-            tableName: tableName,
-            items: items,
-            startColumn: startCol,
-            endColumn: endCol
-        )
+        return StructuredReference(tableName: tableName, items: items, startColumn: startCol, endColumn: endCol)
     }
 
     private static func parseColumnSpan(_ segment: String) -> (String?, String?) {
@@ -1123,19 +1234,14 @@ public struct FormulaLexer: Sendable {
 
     private static func stripSingleBracketPair(_ s: String) -> String {
         guard s.first == "[" && s.last == "]" else { return s }
-        // Verify opening `[` matches the final `]` rather than `[Col1]:[Col2]`
         let chars = Array(s)
         var depth = 0
         for idx in 0..<chars.count {
-            if chars[idx] == "'" {
-                continue
-            }
+            if chars[idx] == "'" { continue }
             if chars[idx] == "[" { depth += 1 }
             if chars[idx] == "]" {
                 depth -= 1
-                if depth == 0 && idx < chars.count - 1 {
-                    return s
-                }
+                if depth == 0 && idx < chars.count - 1 { return s }
             }
         }
         return String(s.dropFirst().dropLast())
@@ -1150,20 +1256,12 @@ public struct FormulaLexer: Sendable {
         while i < chars.count {
             let c = chars[i]
             if c == "'" && i + 1 < chars.count {
-                current.append(c)
-                current.append(chars[i + 1])
-                i += 2
-                continue
+                current.append(c); current.append(chars[i + 1]); i += 2; continue
             }
-            if c == "[" {
-                depth += 1
-                current.append(c)
-            } else if c == "]" {
-                depth = max(0, depth - 1)
-                current.append(c)
+            if c == "[" { depth += 1; current.append(c) } else if c == "]" {
+                depth = max(0, depth - 1); current.append(c)
             } else if c == delimiter && depth == 0 {
-                parts.append(String(current))
-                current.removeAll(keepingCapacity: true)
+                parts.append(String(current)); current.removeAll(keepingCapacity: true)
             } else {
                 current.append(c)
             }
@@ -1192,19 +1290,6 @@ public struct FormulaParser: Sendable {
         return ast
     }
 
-    // Precedence hierarchy (binding powers):
-    // 1. Spill postfix `#`        : lBP = 100
-    // 2. Range `:`                : lBP = 90, rBP = 91
-    // 3. Intersection ` `         : lBP = 80, rBP = 81
-    // 4. Union `,` (in parens/ref): lBP = 70, rBP = 71
-    // 5. Unary `-` / `+`          : prefix rBP = 60  (Higher than `^` so `-2^2 == (-2)^2 == 4`, while `2^-2 == 2^(-2) == 0.25`)
-    // 6. Percent postfix `%`      : lBP = 55
-    // 7. Exponentiation `^`       : lBP = 50, rBP = 51
-    // 8. Multiply/Divide `*` `/`  : lBP = 40, rBP = 41
-    // 9. Add/Subtract `+` `-`     : lBP = 30, rBP = 31
-    // 10. Concat `&`              : lBP = 20, rBP = 21
-    // 11. Comparisons `=` `<>` .. : lBP = 10, rBP = 11
-
     private struct TokenStream {
         let tokens: [FormulaToken]
         var index: Int = 0
@@ -1230,7 +1315,6 @@ public struct FormulaParser: Sendable {
         while true {
             let tok = stream.peek()
 
-            // Postfix operators (including immediate LAMBDA/expression invocation `expr(args)`)
             if let postBP = postfixBindingPower(for: tok) {
                 if postBP < minBP { break }
                 switch tok {
@@ -1249,7 +1333,6 @@ public struct FormulaParser: Sendable {
                 continue
             }
 
-            // Infix operators
             guard let (op, lBP, rBP) = infixBindingPower(for: tok, allowUnionComma: allowUnionComma) else {
                 break
             }
@@ -1295,11 +1378,15 @@ public struct FormulaParser: Sendable {
                 return .rowRange(sheet: sheetQual, startRow: r1, startAbsolute: a1, endRow: r2, endAbsolute: a2)
             case .identifier(let ident):
                 return .named(sheet: sheetQual, name: ident)
-            case .error(.ref):
-                return .error(.ref)
+            case .error(let err):
+                return .error(err)
             default:
                 throw FormulaParseError.unexpectedToken(String(describing: nextTok))
             }
+        case .atSign:
+            // `@` binds tighter than unary `+/-` (60), looser than `:` (90), ` ` (80), and `#` (100)
+            let operand = try parseExpression(&stream, minBP: 75, allowUnionComma: allowUnionComma)
+            return .implicitIntersection(operand)
         case .plus:
             let operand = try parseExpression(&stream, minBP: 60, allowUnionComma: allowUnionComma)
             return .unary(.plus, operand)
@@ -1326,15 +1413,12 @@ public struct FormulaParser: Sendable {
     private func parseArrayLiteral(_ stream: inout TokenStream) throws -> FormulaAST {
         var rows: [[FormulaAST]] = []
         var currentRow: [FormulaAST] = []
-
         if stream.peek() == .rightBrace {
             throw FormulaParseError.invalidArrayLiteral("Empty array literal '{}' is not allowed.")
         }
-
         while true {
             let elem = try parseArrayElement(&stream)
             currentRow.append(elem)
-
             let sep = stream.advance()
             switch sep {
             case .comma:
@@ -1362,25 +1446,17 @@ public struct FormulaParser: Sendable {
     private func parseArrayElement(_ stream: inout TokenStream) throws -> FormulaAST {
         let tok = stream.advance()
         switch tok {
-        case .number(let n):
-            return .number(n)
-        case .string(let s):
-            return .string(s)
-        case .boolean(let b):
-            return .boolean(b)
-        case .error(let e):
-            return .error(e)
+        case .number(let n): return .number(n)
+        case .string(let s): return .string(s)
+        case .boolean(let b): return .boolean(b)
+        case .error(let e): return .error(e)
         case .plus:
             let inner = try parseArrayElement(&stream)
-            if case .number(let n) = inner {
-                return .number(n)
-            }
+            if case .number(let n) = inner { return .number(n) }
             throw FormulaParseError.invalidArrayLiteral("Unary '+' in array literal requires a numeric literal.")
         case .minus:
             let inner = try parseArrayElement(&stream)
-            if case .number(let n) = inner {
-                return .number(-n)
-            }
+            if case .number(let n) = inner { return .number(-n) }
             throw FormulaParseError.invalidArrayLiteral("Unary '-' in array literal requires a numeric literal.")
         default:
             throw FormulaParseError.invalidArrayLiteral("Unsupported element '\(tok)' in array literal.")
@@ -1434,63 +1510,40 @@ public struct FormulaParser: Sendable {
         allowUnionComma: Bool
     ) -> (FormulaBinaryOperator, Int, Int)? {
         switch token {
-        case .colon:
-            return (.range, 90, 91)
-        case .intersect:
-            return (.intersect, 80, 81)
-        case .comma where allowUnionComma:
-            return (.union, 70, 71)
-        case .caret:
-            return (.power, 50, 51)
-        case .star:
-            return (.multiply, 40, 41)
-        case .slash:
-            return (.divide, 40, 41)
-        case .plus:
-            return (.add, 30, 31)
-        case .minus:
-            return (.subtract, 30, 31)
-        case .ampersand:
-            return (.concat, 20, 21)
-        case .equal:
-            return (.equal, 10, 11)
-        case .notEqual:
-            return (.notEqual, 10, 11)
-        case .lessThan:
-            return (.lessThan, 10, 11)
-        case .lessOrEqual:
-            return (.lessOrEqual, 10, 11)
-        case .greaterThan:
-            return (.greaterThan, 10, 11)
-        case .greaterOrEqual:
-            return (.greaterOrEqual, 10, 11)
-        default:
-            return nil
+        case .colon: return (.range, 90, 91)
+        case .intersect: return (.intersect, 80, 81)
+        case .comma where allowUnionComma: return (.union, 70, 71)
+        case .caret: return (.power, 50, 51)
+        case .star: return (.multiply, 40, 41)
+        case .slash: return (.divide, 40, 41)
+        case .plus: return (.add, 30, 31)
+        case .minus: return (.subtract, 30, 31)
+        case .ampersand: return (.concat, 20, 21)
+        case .equal: return (.equal, 10, 11)
+        case .notEqual: return (.notEqual, 10, 11)
+        case .lessThan: return (.lessThan, 10, 11)
+        case .lessOrEqual: return (.lessOrEqual, 10, 11)
+        case .greaterThan: return (.greaterThan, 10, 11)
+        case .greaterOrEqual: return (.greaterOrEqual, 10, 11)
+        default: return nil
         }
     }
 
-    // Propagate sheet qualifier from LHS to unqualified RHS across `:` (`Sheet1!A1:B5` -> both on `Sheet1`)
     private func mergeRangeSheetQualification(
         op: FormulaBinaryOperator,
         lhs: FormulaAST,
         rhs: FormulaAST
     ) -> FormulaAST {
-        guard op == .range else {
-            return .binary(op, lhs, rhs)
-        }
+        guard op == .range else { return .binary(op, lhs, rhs) }
         let lhsSheet: SheetQualifier?
         switch lhs {
-        case .cell(let s, _, _, _): lhsSheet = s
-        case .columnRange(let s, _, _, _, _): lhsSheet = s
-        case .rowRange(let s, _, _, _, _): lhsSheet = s
-        case .named(let s, _): lhsSheet = s
-        default: lhsSheet = nil
+        case .cell(let s, _, _, _), .columnRange(let s, _, _, _, _),
+             .rowRange(let s, _, _, _, _), .named(let s, _):
+            lhsSheet = s
+        default:
+            lhsSheet = nil
         }
-
-        guard let sheet = lhsSheet else {
-            return .binary(.range, lhs, rhs)
-        }
-
+        guard let sheet = lhsSheet else { return .binary(.range, lhs, rhs) }
         let adjustedRHS: FormulaAST
         switch rhs {
         case .cell(nil, let addr, let ca, let ra):

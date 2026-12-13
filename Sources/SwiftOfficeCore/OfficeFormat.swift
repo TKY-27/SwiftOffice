@@ -83,14 +83,25 @@ public enum OfficePackageVariant: String, Sendable, Codable, CaseIterable {
 extension OPCPackage {
     /// Detect the exact OOXML package variant (including `.dotx`, `.xltx`, `.potx`, `.docm`, `.xlsm`, `.pptm`).
     public func officeVariant() throws(OfficeError) -> OfficePackageVariant {
-        let documents = relationships(for: "/").filter {
-            $0.type.hasSuffix("/officeDocument")
+        let rootRels = relationships(for: "/")
+        let exactStandard = rootRels.filter {
+            $0.type == OPCRelationshipTypes.officeDocument
+                || $0.type == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
         }
-        guard documents.count == 1, let main = documents.first, !main.isExternal else {
+        let documents = exactStandard.isEmpty
+            ? rootRels.filter { $0.type.hasSuffix("/officeDocument") }
+            : exactStandard
+
+        guard documents.count == 1,
+              let main = documents.first,
+              !main.isExternal,
+              !Self.hasURIScheme(main.target) else {
             throw .invalidArchive("Expected a single internal officeDocument relationship")
         }
         let path = Self.resolveTarget(main.target, relativeTo: "/")
-        guard partData(path) != nil else { throw .missingRequiredPart(path) }
+        guard path != "/", hasPart(path) else {
+            throw .missingRequiredPart(path)
+        }
         let type = contentType(forPart: path)
         guard let type, let variant = OfficePackageVariant.from(mainContentType: type) else {
             throw .invalidArchive("Unsupported Office main part content type")
@@ -99,17 +110,13 @@ extension OPCPackage {
     }
 
     /// Reject external, missing, ambiguous, and unsupported main document parts.
-    /// Macro-enabled variants require `allowMacroAndTemplateVariants: true` (default is `false` for security).
+    /// Macro-enabled variants (`.docm`, `.dotm`, `.xlsm`, `.xltm`, `.pptm`, `.potm`, `.ppsm`)
+    /// require `allowMacroAndTemplateVariants: true` (default is `false` for security);
+    /// macro-free templates and slideshows (`.dotx`, `.xltx`, `.potx`, `.ppsx`) are allowed safely.
     public func officeFormat(allowMacroAndTemplateVariants: Bool = false) throws(OfficeError) -> OfficeFormat {
         let variant = try officeVariant()
         if variant.isMacroEnabled && !allowMacroAndTemplateVariants {
             throw .invalidArchive("Macro-enabled Office documents (\(variant.rawValue)) are rejected by default security policy")
-        }
-        if variant != .docx && variant != .xlsx && variant != .pptx && !allowMacroAndTemplateVariants {
-            // Templates (.dotx, .xltx, .potx) and slideshows (.ppsx) are safe macro-free variants!
-            if variant.isMacroEnabled {
-                throw .invalidArchive("Macro-enabled Office documents (\(variant.rawValue)) are rejected by default")
-            }
         }
         return variant.baseFormat
     }
@@ -120,11 +127,31 @@ extension OPCPackage {
         if let exact = overrideContentTypes[norm] {
             return exact
         }
-        for (key, val) in overrideContentTypes where ZIPArchive.asciiEqualsIgnoreCase(key, norm) {
-            return val
+        if let key = Self.existingCaseInsensitiveKey(for: norm, in: overrideContentTypes) {
+            return overrideContentTypes[key]
         }
-        let ext = (norm as NSString).pathExtension.lowercased()
-        return defaultContentTypes[ext]
+
+        // Extract extension from final path segment, including dotfiles such as `/_rels/.rels` -> `"rels"`.
+        let fileName: Substring
+        if let slash = norm.lastIndex(of: "/") {
+            fileName = norm[norm.index(after: slash)...]
+        } else {
+            fileName = norm[...]
+        }
+        guard let dot = fileName.lastIndex(of: ".") else {
+            return nil
+        }
+        let ext = Self.stripLeadingDots(String(fileName[fileName.index(after: dot)...])).lowercased()
+        guard !ext.isEmpty else {
+            return nil
+        }
+        if let exactExt = defaultContentTypes[ext] {
+            return exactExt
+        }
+        for (defExt, mime) in defaultContentTypes where Self.stripLeadingDots(defExt).lowercased() == ext {
+            return mime
+        }
+        return nil
     }
 }
 

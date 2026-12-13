@@ -2,7 +2,7 @@ import Foundation
 import SwiftOfficeCore
 
 package enum DrawingMLChartWriter {
-    private static func needsSpacePreserve(_ text: String) -> Bool {
+    package static func needsSpacePreserve(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         if let first = text.first, first.isWhitespace { return true }
         if let last = text.last, last.isWhitespace { return true }
@@ -44,6 +44,8 @@ package enum DrawingMLChartWriter {
 
     private static let categoryAxisID = "100001"
     private static let valueAxisID = "100002"
+    private static let secondaryCategoryAxisID = "100003"
+    private static let secondaryValueAxisID = "100004"
     private static let accentCycle: [SchemeColor] = [
         .accent1, .accent2, .accent3, .accent4, .accent5, .accent6
     ]
@@ -123,7 +125,11 @@ package enum DrawingMLChartWriter {
 
     // MARK: - Private Chart XML Builders
 
-    private static func buildChartTitle(_ title: String, defaultLanguage: String, fontSizeHundredths: Int) -> SwiftOfficeCore.XMLElement {
+    private static func buildChartTitle(
+        _ title: String,
+        defaultLanguage: String,
+        fontSizeHundredths: Int
+    ) -> SwiftOfficeCore.XMLElement {
         let titleColor = SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [
             SwiftOfficeCore.XMLElement("a:schemeClr", [("val", "tx1")])
         ])
@@ -149,23 +155,160 @@ package enum DrawingMLChartWriter {
         ])
     }
 
-    private static func buildPlotArea(for chart: SlideChart, formatCode: String, defaultLanguage: String) -> SwiftOfficeCore.XMLElement {
-        let dLbls = buildDataLabels(showsValues: chart.showsDataLabels, isBubble: chart.kind == .bubble)
-        let seriesElements = chart.series.enumerated().map { idx, ser in
-            buildSeries(ser, index: idx, chart: chart, formatCode: formatCode)
+    private struct PlotGroup {
+        let kind: ChartKind
+        let usesSecondaryAxis: Bool
+        var series: [(index: Int, series: ChartSeries)]
+    }
+
+    private static func buildPlotArea(
+        for chart: SlideChart,
+        formatCode: String,
+        defaultLanguage: String
+    ) -> SwiftOfficeCore.XMLElement {
+        let (_, colLayout) = DrawingMLChartWorkbookCodec.columnLayout(for: chart)
+        let isPrimaryRadial = chart.kind == .pie || chart.kind == .doughnut
+        let isPrimaryXY = chart.kind == .scatter || chart.kind == .scatterLines || chart.kind == .bubble
+
+        var groups: [PlotGroup] = []
+        if chart.series.isEmpty {
+            groups.append(PlotGroup(kind: chart.kind, usesSecondaryAxis: false, series: []))
+        } else {
+            for (idx, ser) in chart.series.enumerated() {
+                let effectiveKind = (isPrimaryRadial || isPrimaryXY) ? chart.kind : (ser.seriesKind ?? chart.kind)
+                let secondary = (!isPrimaryRadial && !isPrimaryXY) ? ser.usesSecondaryAxis : false
+                if let gIdx = groups.firstIndex(where: { $0.kind == effectiveKind && $0.usesSecondaryAxis == secondary }) {
+                    groups[gIdx].series.append((idx, ser))
+                } else {
+                    groups.append(PlotGroup(kind: effectiveKind, usesSecondaryAxis: secondary, series: [(idx, ser)]))
+                }
+            }
         }
 
-        let chartElement: SwiftOfficeCore.XMLElement
-        enum AxisMode { case none, categoryAndValue, valueAndValue }
-        let axisMode: AxisMode
+        let hasSecondaryAxis = groups.contains(where: \.usesSecondaryAxis)
+        var plotChildren: [SwiftOfficeCore.XMLElement] = [SwiftOfficeCore.XMLElement("c:layout")]
 
-        switch chart.kind {
+        for group in groups {
+            let catID = group.usesSecondaryAxis ? secondaryCategoryAxisID : categoryAxisID
+            let valID = group.usesSecondaryAxis ? secondaryValueAxisID : valueAxisID
+            let serEls = group.series.map { pair in
+                buildSeries(
+                    pair.series,
+                    index: pair.index,
+                    effectiveKind: group.kind,
+                    columns: colLayout[pair.index],
+                    chart: chart,
+                    formatCode: formatCode
+                )
+            }
+            let dLbls = buildDataLabels(
+                showsValues: chart.showsDataLabels,
+                showsPercent: chart.showsPercentDataLabels,
+                kind: group.kind
+            )
+            plotChildren.append(buildChartTypeNode(
+                kind: group.kind,
+                seriesElements: serEls,
+                dLbls: dLbls,
+                catAxisID: catID,
+                valAxisID: valID
+            ))
+        }
+
+        if isPrimaryRadial {
+            return SwiftOfficeCore.XMLElement("c:plotArea", [], elements: plotChildren)
+        }
+
+        if isPrimaryXY {
+            plotChildren.append(buildValueAxis(
+                axisID: categoryAxisID,
+                crossAxisID: valueAxisID,
+                position: "b",
+                crosses: "autoZero",
+                isArea: false,
+                showGridlines: false,
+                formatCode: "General",
+                title: chart.categoryAxisTitle,
+                defaultLanguage: defaultLanguage
+            ))
+            plotChildren.append(buildValueAxis(
+                axisID: valueAxisID,
+                crossAxisID: categoryAxisID,
+                position: "l",
+                crosses: "autoZero",
+                isArea: false,
+                showGridlines: true,
+                formatCode: formatCode,
+                title: chart.valueAxisTitle,
+                defaultLanguage: defaultLanguage
+            ))
+            return SwiftOfficeCore.XMLElement("c:plotArea", [], elements: plotChildren)
+        }
+
+        let isHorizontalBar = (chart.kind == .barClustered || chart.kind == .barStacked || chart.kind == .barPercentStacked)
+        let isArea = (chart.kind == .area || chart.kind == .areaStacked || chart.kind == .areaPercentStacked)
+        let isPercent = (chart.kind == .columnPercentStacked || chart.kind == .barPercentStacked
+                         || chart.kind == .linePercentStacked || chart.kind == .areaPercentStacked)
+        let valFormat = isPercent ? "0%" : formatCode
+
+        plotChildren.append(buildCategoryAxis(
+            axisID: categoryAxisID,
+            crossAxisID: valueAxisID,
+            isHorizontalBar: isHorizontalBar,
+            deleted: false,
+            title: chart.categoryAxisTitle,
+            defaultLanguage: defaultLanguage
+        ))
+        plotChildren.append(buildValueAxis(
+            axisID: valueAxisID,
+            crossAxisID: categoryAxisID,
+            position: isHorizontalBar ? "b" : "l",
+            crosses: "autoZero",
+            isArea: isArea,
+            showGridlines: true,
+            formatCode: valFormat,
+            title: chart.valueAxisTitle,
+            defaultLanguage: defaultLanguage
+        ))
+
+        if hasSecondaryAxis {
+            plotChildren.append(buildCategoryAxis(
+                axisID: secondaryCategoryAxisID,
+                crossAxisID: secondaryValueAxisID,
+                isHorizontalBar: isHorizontalBar,
+                deleted: true,
+                title: nil,
+                defaultLanguage: defaultLanguage
+            ))
+            plotChildren.append(buildValueAxis(
+                axisID: secondaryValueAxisID,
+                crossAxisID: secondaryCategoryAxisID,
+                position: isHorizontalBar ? "t" : "r",
+                crosses: "max",
+                isArea: false,
+                showGridlines: false,
+                formatCode: "General",
+                title: chart.secondaryValueAxisTitle,
+                defaultLanguage: defaultLanguage
+            ))
+        }
+
+        return SwiftOfficeCore.XMLElement("c:plotArea", [], elements: plotChildren)
+    }
+
+    private static func buildChartTypeNode(
+        kind: ChartKind,
+        seriesElements: [SwiftOfficeCore.XMLElement],
+        dLbls: SwiftOfficeCore.XMLElement,
+        catAxisID: String,
+        valAxisID: String
+    ) -> SwiftOfficeCore.XMLElement {
+        switch kind {
         case .columnClustered, .columnStacked, .columnPercentStacked,
              .barClustered, .barStacked, .barPercentStacked:
-            axisMode = .categoryAndValue
-            let isBar = (chart.kind == .barClustered || chart.kind == .barStacked || chart.kind == .barPercentStacked)
+            let isBar = (kind == .barClustered || kind == .barStacked || kind == .barPercentStacked)
             let grouping: String
-            switch chart.kind {
+            switch kind {
             case .columnPercentStacked, .barPercentStacked: grouping = "percentStacked"
             case .columnStacked, .barStacked: grouping = "stacked"
             default: grouping = "clustered"
@@ -181,14 +324,13 @@ package enum DrawingMLChartWriter {
             if grouping != "clustered" {
                 children.append(SwiftOfficeCore.XMLElement("c:overlap", [("val", "100")]))
             }
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:barChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:barChart", [], elements: children)
 
         case .line, .lineStacked, .linePercentStacked:
-            axisMode = .categoryAndValue
             let grouping: String
-            switch chart.kind {
+            switch kind {
             case .linePercentStacked: grouping = "percentStacked"
             case .lineStacked: grouping = "stacked"
             default: grouping = "standard"
@@ -201,14 +343,13 @@ package enum DrawingMLChartWriter {
             children.append(dLbls)
             children.append(SwiftOfficeCore.XMLElement("c:marker", [("val", "1")]))
             children.append(SwiftOfficeCore.XMLElement("c:smooth", [("val", "0")]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:lineChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:lineChart", [], elements: children)
 
         case .area, .areaStacked, .areaPercentStacked:
-            axisMode = .categoryAndValue
             let grouping: String
-            switch chart.kind {
+            switch kind {
             case .areaPercentStacked: grouping = "percentStacked"
             case .areaStacked: grouping = "stacked"
             default: grouping = "standard"
@@ -219,22 +360,20 @@ package enum DrawingMLChartWriter {
             ]
             children.append(contentsOf: seriesElements)
             children.append(dLbls)
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:areaChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:areaChart", [], elements: children)
 
         case .pie:
-            axisMode = .none
             var children: [SwiftOfficeCore.XMLElement] = [
                 SwiftOfficeCore.XMLElement("c:varyColors", [("val", "1")])
             ]
             children.append(contentsOf: seriesElements)
             children.append(dLbls)
             children.append(SwiftOfficeCore.XMLElement("c:firstSliceAng", [("val", "0")]))
-            chartElement = SwiftOfficeCore.XMLElement("c:pieChart", [], elements: children)
+            return SwiftOfficeCore.XMLElement("c:pieChart", [], elements: children)
 
         case .doughnut:
-            axisMode = .none
             var children: [SwiftOfficeCore.XMLElement] = [
                 SwiftOfficeCore.XMLElement("c:varyColors", [("val", "1")])
             ]
@@ -242,23 +381,21 @@ package enum DrawingMLChartWriter {
             children.append(dLbls)
             children.append(SwiftOfficeCore.XMLElement("c:firstSliceAng", [("val", "0")]))
             children.append(SwiftOfficeCore.XMLElement("c:holeSize", [("val", "55")]))
-            chartElement = SwiftOfficeCore.XMLElement("c:doughnutChart", [], elements: children)
+            return SwiftOfficeCore.XMLElement("c:doughnutChart", [], elements: children)
 
         case .scatter, .scatterLines:
-            axisMode = .valueAndValue
-            let scatterStyle = chart.kind == .scatterLines ? "lineMarker" : "marker"
+            let scatterStyle = kind == .scatterLines ? "lineMarker" : "marker"
             var children: [SwiftOfficeCore.XMLElement] = [
                 SwiftOfficeCore.XMLElement("c:scatterStyle", [("val", scatterStyle)]),
                 SwiftOfficeCore.XMLElement("c:varyColors", [("val", "0")])
             ]
             children.append(contentsOf: seriesElements)
             children.append(dLbls)
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:scatterChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:scatterChart", [], elements: children)
 
         case .bubble:
-            axisMode = .valueAndValue
             var children: [SwiftOfficeCore.XMLElement] = [
                 SwiftOfficeCore.XMLElement("c:varyColors", [("val", "0")])
             ]
@@ -266,92 +403,41 @@ package enum DrawingMLChartWriter {
             children.append(dLbls)
             children.append(SwiftOfficeCore.XMLElement("c:bubbleScale", [("val", "100")]))
             children.append(SwiftOfficeCore.XMLElement("c:showNegBubbles", [("val", "0")]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:bubbleChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:bubbleChart", [], elements: children)
 
         case .radar, .radarFilled:
-            axisMode = .categoryAndValue
-            let radarStyle = chart.kind == .radarFilled ? "filled" : "marker"
+            let radarStyle = kind == .radarFilled ? "filled" : "marker"
             var children: [SwiftOfficeCore.XMLElement] = [
                 SwiftOfficeCore.XMLElement("c:radarStyle", [("val", radarStyle)]),
                 SwiftOfficeCore.XMLElement("c:varyColors", [("val", "0")])
             ]
             children.append(contentsOf: seriesElements)
             children.append(dLbls)
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]))
-            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valueAxisID)]))
-            chartElement = SwiftOfficeCore.XMLElement("c:radarChart", [], elements: children)
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", catAxisID)]))
+            children.append(SwiftOfficeCore.XMLElement("c:axId", [("val", valAxisID)]))
+            return SwiftOfficeCore.XMLElement("c:radarChart", [], elements: children)
         }
-
-        var plotChildren: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("c:layout"),
-            chartElement
-        ]
-
-        switch axisMode {
-        case .none:
-            break
-        case .categoryAndValue:
-            let isHorizontalBar = (chart.kind == .barClustered || chart.kind == .barStacked || chart.kind == .barPercentStacked)
-            let isArea = (chart.kind == .area || chart.kind == .areaStacked || chart.kind == .areaPercentStacked)
-            let isPercent = (chart.kind == .columnPercentStacked || chart.kind == .barPercentStacked
-                             || chart.kind == .linePercentStacked || chart.kind == .areaPercentStacked)
-            let valFormat = isPercent ? "0%" : formatCode
-            plotChildren.append(buildCategoryAxis(
-                isHorizontalBar: isHorizontalBar,
-                title: chart.categoryAxisTitle,
-                defaultLanguage: defaultLanguage
-            ))
-            plotChildren.append(buildValueAxis(
-                axisID: valueAxisID,
-                crossAxisID: categoryAxisID,
-                position: isHorizontalBar ? "b" : "l",
-                isArea: isArea,
-                formatCode: valFormat,
-                title: chart.valueAxisTitle,
-                defaultLanguage: defaultLanguage
-            ))
-        case .valueAndValue:
-            plotChildren.append(buildValueAxis(
-                axisID: categoryAxisID,
-                crossAxisID: valueAxisID,
-                position: "b",
-                isArea: false,
-                formatCode: "General",
-                title: chart.categoryAxisTitle,
-                defaultLanguage: defaultLanguage
-            ))
-            plotChildren.append(buildValueAxis(
-                axisID: valueAxisID,
-                crossAxisID: categoryAxisID,
-                position: "l",
-                isArea: false,
-                formatCode: formatCode,
-                title: chart.valueAxisTitle,
-                defaultLanguage: defaultLanguage
-            ))
-        }
-
-        return SwiftOfficeCore.XMLElement("c:plotArea", [], elements: plotChildren)
     }
 
     private static func buildSeries(
         _ series: ChartSeries,
         index: Int,
+        effectiveKind: ChartKind,
+        columns: ChartSeriesColumns,
         chart: SlideChart,
         formatCode: String
     ) -> SwiftOfficeCore.XMLElement {
-        let colStep = chart.kind == .bubble ? 2 : 1
-        let yColIndex = 1 + index * colStep
-        let colLetter = excelColumnName(for: yColIndex)
+        let xColLetter = excelColumnName(for: columns.xColumn)
+        let yColLetter = excelColumnName(for: columns.yColumn)
 
         var children: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement("c:idx", [("val", String(index))]),
             SwiftOfficeCore.XMLElement("c:order", [("val", String(index))]),
             SwiftOfficeCore.XMLElement("c:tx", [], elements: [
                 SwiftOfficeCore.XMLElement("c:strRef", [], elements: [
-                    SwiftOfficeCore.XMLElement("c:f", text: "Sheet1!$\(colLetter)$1"),
+                    SwiftOfficeCore.XMLElement("c:f", text: "Sheet1!$\(yColLetter)$1"),
                     SwiftOfficeCore.XMLElement("c:strCache", [], elements: [
                         SwiftOfficeCore.XMLElement("c:ptCount", [("val", "1")]),
                         SwiftOfficeCore.XMLElement("c:pt", [("idx", "0")], elements: [
@@ -365,7 +451,7 @@ package enum DrawingMLChartWriter {
         let fallbackScheme = accentCycle[index % accentCycle.count]
         let resolvedColor = series.color ?? .scheme(fallbackScheme)
 
-        switch chart.kind {
+        switch effectiveKind {
         case .columnClustered, .columnStacked, .columnPercentStacked,
              .barClustered, .barStacked, .barPercentStacked:
             children.append(
@@ -381,7 +467,7 @@ package enum DrawingMLChartWriter {
                     SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [colorElement(resolvedColor)])
                 ])
             )
-            if chart.kind == .bubble {
+            if effectiveKind == .bubble {
                 children.append(SwiftOfficeCore.XMLElement("c:invertIfNegative", [("val", "0")]))
             }
 
@@ -395,12 +481,12 @@ package enum DrawingMLChartWriter {
             )
             children.append(
                 SwiftOfficeCore.XMLElement("c:marker", [], elements: [
-                    SwiftOfficeCore.XMLElement("c:symbol", [("val", chart.kind == .radar ? "circle" : "none")])
+                    SwiftOfficeCore.XMLElement("c:symbol", [("val", effectiveKind == .radar ? "circle" : "none")])
                 ])
             )
 
         case .scatter, .scatterLines:
-            if chart.kind == .scatterLines {
+            if effectiveKind == .scatterLines {
                 children.append(
                     SwiftOfficeCore.XMLElement("c:spPr", [], elements: [
                         SwiftOfficeCore.XMLElement("a:ln", [("w", "25400"), ("cap", "rnd")], elements: [
@@ -450,14 +536,15 @@ package enum DrawingMLChartWriter {
             }
         }
 
-        let isXY = chart.kind == .scatter || chart.kind == .scatterLines || chart.kind == .bubble
+        let isXY = effectiveKind == .scatter || effectiveKind == .scatterLines || effectiveKind == .bubble
         if isXY {
             let count = series.values.count
+            let xEndRow = max(2, count + 1)
             if let xv = series.xValues, !xv.isEmpty {
                 let xVals: [Double] = (0..<count).map { idx in idx < xv.count ? xv[idx] : Double(idx + 1) }
                 children.append(buildNumericDataNode(
                     tagName: "c:xVal",
-                    formula: "Sheet1!$A$2:$A$\(max(2, count + 1))",
+                    formula: "Sheet1!$\(xColLetter)$2:$\(xColLetter)$\(xEndRow)",
                     values: xVals,
                     formatCode: "General"
                 ))
@@ -481,32 +568,32 @@ package enum DrawingMLChartWriter {
                 let xVals = (0..<count).map { Double($0 + 1) }
                 children.append(buildNumericDataNode(
                     tagName: "c:xVal",
-                    formula: "Sheet1!$A$2:$A$\(max(2, count + 1))",
+                    formula: "Sheet1!$\(xColLetter)$2:$\(xColLetter)$\(xEndRow)",
                     values: xVals,
                     formatCode: "General"
                 ))
             }
             children.append(buildNumericDataNode(
                 tagName: "c:yVal",
-                formula: "Sheet1!$\(colLetter)$2:$\(colLetter)$\(max(2, count + 1))",
+                formula: "Sheet1!$\(yColLetter)$2:$\(yColLetter)$\(xEndRow)",
                 values: series.values,
                 formatCode: formatCode
             ))
-            if chart.kind == .bubble {
-                let bColLetter = excelColumnName(for: yColIndex + 1)
+            if effectiveKind == .bubble {
+                let bColLetter = excelColumnName(for: columns.bubbleColumn ?? (columns.yColumn + 1))
                 let bVals: [Double] = (0..<count).map { idx in
                     if let bv = series.bubbleSizes, idx < bv.count { return bv[idx] }
                     return 1.0
                 }
                 children.append(buildNumericDataNode(
                     tagName: "c:bubbleSize",
-                    formula: "Sheet1!$\(bColLetter)$2:$\(bColLetter)$\(max(2, count + 1))",
+                    formula: "Sheet1!$\(bColLetter)$2:$\(bColLetter)$\(xEndRow)",
                     values: bVals,
                     formatCode: "General"
                 ))
                 children.append(SwiftOfficeCore.XMLElement("c:bubble3D", [("val", "0")]))
             }
-            if chart.kind == .scatter || chart.kind == .scatterLines {
+            if effectiveKind == .scatter || effectiveKind == .scatterLines {
                 children.append(SwiftOfficeCore.XMLElement("c:smooth", [("val", "0")]))
             }
         } else {
@@ -529,11 +616,11 @@ package enum DrawingMLChartWriter {
             }
             children.append(buildNumericDataNode(
                 tagName: "c:val",
-                formula: "Sheet1!$\(colLetter)$2:$\(colLetter)$\(max(2, series.values.count + 1))",
+                formula: "Sheet1!$\(yColLetter)$2:$\(yColLetter)$\(max(2, series.values.count + 1))",
                 values: series.values,
                 formatCode: formatCode
             ))
-            if chart.kind == .line || chart.kind == .lineStacked || chart.kind == .linePercentStacked {
+            if effectiveKind == .line || effectiveKind == .lineStacked || effectiveKind == .linePercentStacked {
                 children.append(SwiftOfficeCore.XMLElement("c:smooth", [("val", "0")]))
             }
         }
@@ -571,18 +658,33 @@ package enum DrawingMLChartWriter {
         ])
     }
 
-    private static func buildDataLabels(showsValues: Bool, isBubble: Bool) -> SwiftOfficeCore.XMLElement {
-        SwiftOfficeCore.XMLElement("c:dLbls", [], elements: [
+    private static func buildDataLabels(
+        showsValues: Bool,
+        showsPercent: Bool,
+        kind: ChartKind
+    ) -> SwiftOfficeCore.XMLElement {
+        let isBubble = kind == .bubble
+        let isRadial = kind == .pie || kind == .doughnut
+        let emitPct = showsValues && isRadial && showsPercent
+        let emitVal = showsValues && !isBubble && !emitPct
+        return SwiftOfficeCore.XMLElement("c:dLbls", [], elements: [
             SwiftOfficeCore.XMLElement("c:showLegendKey", [("val", "0")]),
-            SwiftOfficeCore.XMLElement("c:showVal", [("val", showsValues && !isBubble ? "1" : "0")]),
+            SwiftOfficeCore.XMLElement("c:showVal", [("val", emitVal ? "1" : "0")]),
             SwiftOfficeCore.XMLElement("c:showCatName", [("val", "0")]),
             SwiftOfficeCore.XMLElement("c:showSerName", [("val", "0")]),
-            SwiftOfficeCore.XMLElement("c:showPercent", [("val", "0")]),
+            SwiftOfficeCore.XMLElement("c:showPercent", [("val", emitPct ? "1" : "0")]),
             SwiftOfficeCore.XMLElement("c:showBubbleSize", [("val", showsValues && isBubble ? "1" : "0")])
         ])
     }
 
-    private static func buildCategoryAxis(isHorizontalBar: Bool, title: String?, defaultLanguage: String) -> SwiftOfficeCore.XMLElement {
+    private static func buildCategoryAxis(
+        axisID: String,
+        crossAxisID: String,
+        isHorizontalBar: Bool,
+        deleted: Bool,
+        title: String?,
+        defaultLanguage: String
+    ) -> SwiftOfficeCore.XMLElement {
         let axisLineColor = SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [
             SwiftOfficeCore.XMLElement("a:schemeClr", [("val", "tx1")], elements: [
                 SwiftOfficeCore.XMLElement("a:lumMod", [("val", "15000")]),
@@ -591,11 +693,11 @@ package enum DrawingMLChartWriter {
         ])
 
         var elements: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("c:axId", [("val", categoryAxisID)]),
+            SwiftOfficeCore.XMLElement("c:axId", [("val", axisID)]),
             SwiftOfficeCore.XMLElement("c:scaling", [], elements: [
                 SwiftOfficeCore.XMLElement("c:orientation", [("val", "minMax")])
             ]),
-            SwiftOfficeCore.XMLElement("c:delete", [("val", "0")]),
+            SwiftOfficeCore.XMLElement("c:delete", [("val", deleted ? "1" : "0")]),
             SwiftOfficeCore.XMLElement("c:axPos", [("val", isHorizontalBar ? "l" : "b")])
         ]
         if let title, !title.isEmpty {
@@ -610,7 +712,7 @@ package enum DrawingMLChartWriter {
                 SwiftOfficeCore.XMLElement("a:noFill"),
                 SwiftOfficeCore.XMLElement("a:ln", [("w", "9525")], elements: [axisLineColor])
             ]),
-            SwiftOfficeCore.XMLElement("c:crossAx", [("val", valueAxisID)]),
+            SwiftOfficeCore.XMLElement("c:crossAx", [("val", crossAxisID)]),
             SwiftOfficeCore.XMLElement("c:crosses", [("val", "autoZero")]),
             SwiftOfficeCore.XMLElement("c:auto", [("val", "1")]),
             SwiftOfficeCore.XMLElement("c:lblAlgn", [("val", "ctr")]),
@@ -624,7 +726,9 @@ package enum DrawingMLChartWriter {
         axisID: String,
         crossAxisID: String,
         position: String,
+        crosses: String,
         isArea: Bool,
+        showGridlines: Bool,
         formatCode: String,
         title: String?,
         defaultLanguage: String
@@ -642,13 +746,17 @@ package enum DrawingMLChartWriter {
                 SwiftOfficeCore.XMLElement("c:orientation", [("val", "minMax")])
             ]),
             SwiftOfficeCore.XMLElement("c:delete", [("val", "0")]),
-            SwiftOfficeCore.XMLElement("c:axPos", [("val", position)]),
-            SwiftOfficeCore.XMLElement("c:majorGridlines", [], elements: [
-                SwiftOfficeCore.XMLElement("c:spPr", [], elements: [
-                    SwiftOfficeCore.XMLElement("a:ln", [("w", "9525")], elements: [gridlineColor])
-                ])
-            ])
+            SwiftOfficeCore.XMLElement("c:axPos", [("val", position)])
         ]
+        if showGridlines {
+            elements.append(
+                SwiftOfficeCore.XMLElement("c:majorGridlines", [], elements: [
+                    SwiftOfficeCore.XMLElement("c:spPr", [], elements: [
+                        SwiftOfficeCore.XMLElement("a:ln", [("w", "9525")], elements: [gridlineColor])
+                    ])
+                ])
+            )
+        }
         if let title, !title.isEmpty {
             elements.append(buildChartTitle(title, defaultLanguage: defaultLanguage, fontSizeHundredths: 1000))
         }
@@ -662,7 +770,7 @@ package enum DrawingMLChartWriter {
                 SwiftOfficeCore.XMLElement("a:ln", [], elements: [SwiftOfficeCore.XMLElement("a:noFill")])
             ]),
             SwiftOfficeCore.XMLElement("c:crossAx", [("val", crossAxisID)]),
-            SwiftOfficeCore.XMLElement("c:crosses", [("val", "autoZero")]),
+            SwiftOfficeCore.XMLElement("c:crosses", [("val", crosses)]),
             SwiftOfficeCore.XMLElement("c:crossBetween", [("val", isArea ? "midCat" : "between")])
         ]
         return SwiftOfficeCore.XMLElement("c:valAx", [], elements: elements)

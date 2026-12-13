@@ -48,21 +48,10 @@ extension VisualElements {
         // 1. Chart Title
         if let title = chart.title, !title.isEmpty {
             let titleH = min(remaining.height * 0.25, Length.pt(titleFontSize * 1.7))
-            let titleFrame = SlideFrame(
-                x: remaining.x,
-                y: remaining.y,
-                width: remaining.width,
-                height: titleH
-            )
+            let titleFrame = SlideFrame(x: remaining.x, y: remaining.y, width: remaining.width, height: titleH)
             elements.append(makeLabel(
-                title,
-                frame: titleFrame,
-                fontSize: titleFontSize,
-                bold: true,
-                color: .scheme(.tx1),
-                alignment: .center,
-                wraps: false,
-                name: "ChartTitle"
+                title, frame: titleFrame, fontSize: titleFontSize, bold: true,
+                color: .scheme(.tx1), alignment: .center, wraps: false, name: "ChartTitle"
             ))
             let gap = min(Length.pt(4), max(.zero, remaining.height - titleH))
             remaining = SlideFrame(
@@ -78,12 +67,10 @@ extension VisualElements {
         let seriesCount = max(1, chart.series.count)
         guard max(1, categoryCount) <= budget / seriesCount else { throw OfficeExportError.sceneTooComplex }
         budget -= max(1, categoryCount) * seriesCount
-        guard remaining.width > .pt(6), remaining.height > .pt(6) else {
-            return elements
-        }
+        guard remaining.width > .pt(6), remaining.height > .pt(6) else { return elements }
 
         // 2. Legend
-        let legendEntries = buildLegendEntries(for: chart, categoryCount: categoryCount)
+        let legendEntries = buildLegendEntries(for: chart)
         if chart.legendPosition != .none, !legendEntries.isEmpty {
             let (legendElements, updatedRemaining) = layoutLegend(
                 entries: legendEntries,
@@ -95,11 +82,61 @@ extension VisualElements {
             remaining = updatedRemaining
         }
 
-        guard remaining.width > .pt(8), remaining.height > .pt(8) else {
-            return elements
+        guard remaining.width > .pt(8), remaining.height > .pt(8) else { return elements }
+
+        // 3. Axis Titles Reservation (for Cartesian plots)
+        let isCartesian = chart.kind != .pie && chart.kind != .doughnut && chart.kind != .radar && chart.kind != .radarFilled
+        if isCartesian {
+            let isHorizBar = chart.kind == .barClustered || chart.kind == .barStacked || chart.kind == .barPercentStacked
+            let leftTitle = isHorizBar ? chart.categoryAxisTitle : chart.valueAxisTitle
+            let bottomTitle = isHorizBar ? chart.valueAxisTitle : chart.categoryAxisTitle
+            let rightTitle = isHorizBar ? nil : chart.secondaryValueAxisTitle
+            let titleBandPt = axisFontSize * 1.6
+
+            if let lTitle = leftTitle, !lTitle.isEmpty, remaining.width > .pt(titleBandPt * 3) {
+                let f = SlideFrame.pt(x: remaining.x.points, y: remaining.y.points, width: titleBandPt, height: remaining.height.points)
+                elements.append(makeRotatedAxisTitle(lTitle, frame: f, fontSize: axisFontSize, direction: .rotate270, name: "YAxisTitle"))
+                remaining = SlideFrame(
+                    x: remaining.x + .pt(titleBandPt + 2),
+                    y: remaining.y,
+                    width: max(.zero, remaining.width - .pt(titleBandPt + 2)),
+                    height: remaining.height
+                )
+            }
+            if let rTitle = rightTitle, !rTitle.isEmpty, remaining.width > .pt(titleBandPt * 3) {
+                let f = SlideFrame.pt(
+                    x: remaining.maxX.points - titleBandPt, y: remaining.y.points,
+                    width: titleBandPt, height: remaining.height.points
+                )
+                elements.append(makeRotatedAxisTitle(rTitle, frame: f, fontSize: axisFontSize, direction: .rotate90, name: "SecYAxisTitle"))
+                remaining = SlideFrame(
+                    x: remaining.x,
+                    y: remaining.y,
+                    width: max(.zero, remaining.width - .pt(titleBandPt + 2)),
+                    height: remaining.height
+                )
+            }
+            if let bTitle = bottomTitle, !bTitle.isEmpty, remaining.height > .pt(titleBandPt * 3) {
+                let f = SlideFrame.pt(
+                    x: remaining.x.points, y: remaining.maxY.points - titleBandPt,
+                    width: remaining.width.points, height: titleBandPt
+                )
+                elements.append(makeLabel(
+                    bTitle, frame: f, fontSize: axisFontSize, bold: true,
+                    color: .scheme(.tx2), alignment: .center, wraps: false, name: "XAxisTitle"
+                ))
+                remaining = SlideFrame(
+                    x: remaining.x,
+                    y: remaining.y,
+                    width: remaining.width,
+                    height: max(.zero, remaining.height - .pt(titleBandPt + 2))
+                )
+            }
         }
 
-        // 3. Plot Area by ChartKind
+        guard remaining.width > .pt(8), remaining.height > .pt(8) else { return elements }
+
+        // 4. Plot Area by ChartKind
         switch chart.kind {
         case .pie, .doughnut:
             elements.append(contentsOf: expandRadialChart(
@@ -110,10 +147,11 @@ extension VisualElements {
                 theme: theme
             ))
         case .columnClustered, .columnStacked, .columnPercentStacked:
-            let plotted = chart.kind == .columnPercentStacked ? normalizedPercentChart(chart) : chart
-            elements.append(contentsOf: expandVerticalColumnChart(
-                chart: plotted,
+            elements.append(contentsOf: expandBarOrColumnChart(
+                chart: chart,
+                isHorizontal: false,
                 isStacked: chart.kind != .columnClustered,
+                isPercent: chart.kind == .columnPercentStacked,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
@@ -121,10 +159,11 @@ extension VisualElements {
                 theme: theme
             ))
         case .barClustered, .barStacked, .barPercentStacked:
-            let plotted = chart.kind == .barPercentStacked ? normalizedPercentChart(chart) : chart
-            elements.append(contentsOf: expandHorizontalBarChart(
-                chart: plotted,
+            elements.append(contentsOf: expandBarOrColumnChart(
+                chart: chart,
+                isHorizontal: true,
                 isStacked: chart.kind != .barClustered,
+                isPercent: chart.kind == .barPercentStacked,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
@@ -132,12 +171,11 @@ extension VisualElements {
                 theme: theme
             ))
         case .line, .lineStacked, .linePercentStacked:
-            let base = chart.kind == .linePercentStacked ? normalizedPercentChart(chart) : chart
-            let plotted = (chart.kind == .lineStacked || chart.kind == .linePercentStacked)
-                ? cumulativeStackedChart(base) : base
             elements.append(contentsOf: expandLineOrAreaChart(
-                chart: plotted,
+                chart: chart,
                 isArea: false,
+                isStacked: chart.kind != .line,
+                isPercent: chart.kind == .linePercentStacked,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
@@ -145,12 +183,11 @@ extension VisualElements {
                 theme: theme
             ))
         case .area, .areaStacked, .areaPercentStacked:
-            let base = chart.kind == .areaPercentStacked ? normalizedPercentChart(chart) : chart
-            let plotted = (chart.kind == .areaStacked || chart.kind == .areaPercentStacked)
-                ? cumulativeStackedChart(base) : base
             elements.append(contentsOf: expandLineOrAreaChart(
-                chart: plotted,
+                chart: chart,
                 isArea: true,
+                isStacked: chart.kind != .area,
+                isPercent: chart.kind == .areaPercentStacked,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
@@ -184,7 +221,7 @@ extension VisualElements {
 
     // MARK: - Legend Layout
 
-    private static func buildLegendEntries(for chart: SlideChart, categoryCount: Int) -> [LegendEntry] {
+    private static func buildLegendEntries(for chart: SlideChart) -> [LegendEntry] {
         switch chart.kind {
         case .pie, .doughnut:
             guard let firstSeries = chart.series.first else { return [] }
@@ -198,7 +235,9 @@ extension VisualElements {
             return chart.series.enumerated().map { idx, ser in
                 let label = ser.name.isEmpty ? "Series \(idx + 1)" : ser.name
                 let color = seriesColor(index: idx, explicit: ser.color)
-                return LegendEntry(label: label, color: color, isLine: chart.kind == .line)
+                let effKind = ser.seriesKind ?? chart.kind
+                let isLineKind = effKind == .line || effKind == .lineStacked || effKind == .linePercentStacked || effKind == .scatterLines
+                return LegendEntry(label: label, color: color, isLine: isLineKind)
             }
         }
     }
@@ -220,10 +259,7 @@ extension VisualElements {
             return ([], bounds)
 
         case .bottom, .top:
-            let itemWidths = entries.map { entry -> Double in
-                let textW = estimateTextWidth(entry.label, fontSize: fontSize) + 4.0
-                return swatchPt + swatchGapPt + textW
-            }
+            let itemWidths = entries.map { swatchPt + swatchGapPt + estimateTextWidth($0.label, fontSize: fontSize) + 4.0 }
             let maxRowWidth = max(40.0, bounds.width.points)
 
             var rows: [[Int]] = []
@@ -240,9 +276,7 @@ extension VisualElements {
                     currentRowWidth += addition
                 }
             }
-            if !currentRow.isEmpty {
-                rows.append(currentRow)
-            }
+            if !currentRow.isEmpty { rows.append(currentRow) }
 
             let maxAllowedH = bounds.height.points * 0.28
             let visibleRowCount = clampedInt(floor(max(rowHeightPt, maxAllowedH) / rowHeightPt), min: 1, max: max(1, rows.count))
@@ -253,20 +287,11 @@ extension VisualElements {
             let remaining: SlideFrame
             if position == .bottom {
                 legendOriginY = bounds.maxY - totalLegendH
-                remaining = SlideFrame(
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: bounds.width,
-                    height: max(.zero, bounds.height - totalLegendH - gap)
-                )
+                remaining = SlideFrame(x: bounds.x, y: bounds.y, width: bounds.width, height: max(.zero, bounds.height - totalLegendH - gap))
             } else {
                 legendOriginY = bounds.y
-                remaining = SlideFrame(
-                    x: bounds.x,
-                    y: bounds.y + totalLegendH + gap,
-                    width: bounds.width,
-                    height: max(.zero, bounds.height - totalLegendH - gap)
-                )
+                let remH = max(.zero, bounds.height - totalLegendH - gap)
+                remaining = SlideFrame(x: bounds.x, y: bounds.y + totalLegendH + gap, width: bounds.width, height: remH)
             }
 
             var out: [SlideElement] = []
@@ -277,20 +302,13 @@ extension VisualElements {
                 }
                 var cursorX = bounds.x.points + max(0.0, (bounds.width.points - rowTotalW) / 2.0)
                 let rowY = legendOriginY.points + Double(rowIdx) * rowHeightPt
-
                 for entryIdx in indices {
                     let entry = entries[entryIdx]
                     let textW = max(10.0, estimateTextWidth(entry.label, fontSize: fontSize) + 8.0)
                     out.append(contentsOf: makeLegendItem(
-                        entry: entry,
-                        xPt: cursorX,
-                        rowYPt: rowY,
-                        rowHeightPt: rowHeightPt,
-                        swatchPt: swatchPt,
-                        swatchGapPt: swatchGapPt,
-                        labelWidthPt: textW,
-                        fontSize: fontSize,
-                        index: entryIdx
+                        entry: entry, xPt: cursorX, rowYPt: rowY, rowHeightPt: rowHeightPt,
+                        swatchPt: swatchPt, swatchGapPt: swatchGapPt, labelWidthPt: textW,
+                        fontSize: fontSize, index: entryIdx
                     ))
                     cursorX += itemWidths[entryIdx] + itemGapPt
                 }
@@ -307,20 +325,10 @@ extension VisualElements {
             let remaining: SlideFrame
             if position == .right {
                 legendOriginX = bounds.maxX - legendW
-                remaining = SlideFrame(
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: max(.zero, bounds.width - legendW - gap),
-                    height: bounds.height
-                )
+                remaining = SlideFrame(x: bounds.x, y: bounds.y, width: max(.zero, bounds.width - legendW - gap), height: bounds.height)
             } else {
                 legendOriginX = bounds.x
-                remaining = SlideFrame(
-                    x: bounds.x + legendW + gap,
-                    y: bounds.y,
-                    width: max(.zero, bounds.width - legendW - gap),
-                    height: bounds.height
-                )
+                remaining = SlideFrame(x: bounds.x + legendW + gap, y: bounds.y, width: max(.zero, bounds.width - legendW - gap), height: bounds.height)
             }
 
             let maxItems = clampedInt(floor(max(rowHeightPt, bounds.height.points) / rowHeightPt), min: 1, max: max(1, entries.count))
@@ -333,15 +341,9 @@ extension VisualElements {
             for idx in 0..<visibleCount {
                 let rowY = startY + Double(idx) * rowHeightPt
                 out.append(contentsOf: makeLegendItem(
-                    entry: entries[idx],
-                    xPt: legendOriginX.points,
-                    rowYPt: rowY,
-                    rowHeightPt: rowHeightPt,
-                    swatchPt: swatchPt,
-                    swatchGapPt: swatchGapPt,
-                    labelWidthPt: labelW,
-                    fontSize: fontSize,
-                    index: idx
+                    entry: entries[idx], xPt: legendOriginX.points, rowYPt: rowY, rowHeightPt: rowHeightPt,
+                    swatchPt: swatchPt, swatchGapPt: swatchGapPt, labelWidthPt: labelW,
+                    fontSize: fontSize, index: idx
                 ))
             }
             return (out, remaining)
@@ -349,527 +351,345 @@ extension VisualElements {
     }
 
     private static func makeLegendItem(
-        entry: LegendEntry,
-        xPt: Double,
-        rowYPt: Double,
-        rowHeightPt: Double,
-        swatchPt: Double,
-        swatchGapPt: Double,
-        labelWidthPt: Double,
-        fontSize: Double,
-        index: Int
+        entry: LegendEntry, xPt: Double, rowYPt: Double, rowHeightPt: Double,
+        swatchPt: Double, swatchGapPt: Double, labelWidthPt: Double, fontSize: Double, index: Int
     ) -> [SlideElement] {
-        var elements: [SlideElement] = []
         let centerY = rowYPt + rowHeightPt / 2.0
-
+        let swatchFrame: SlideFrame
         if entry.isLine {
             let lineH = max(2.0, swatchPt * 0.28)
-            let swatchFrame = SlideFrame.pt(
-                x: xPt,
-                y: centerY - lineH / 2.0,
-                width: swatchPt * 1.15,
-                height: lineH
-            )
-            elements.append(.shape(AutoShape(
-                .rectangle,
-                frame: swatchFrame,
-                fill: .solid(entry.color),
-                stroke: nil,
-                name: "LegendSwatch_\(index)"
-            )))
+            swatchFrame = SlideFrame.pt(x: xPt, y: centerY - lineH / 2.0, width: swatchPt * 1.15, height: lineH)
         } else {
-            let swatchFrame = SlideFrame.pt(
-                x: xPt,
-                y: centerY - swatchPt / 2.0,
-                width: swatchPt,
-                height: swatchPt
-            )
-            elements.append(.shape(AutoShape(
-                .rectangle,
-                frame: swatchFrame,
-                fill: .solid(entry.color),
-                stroke: nil,
-                name: "LegendSwatch_\(index)"
-            )))
+            swatchFrame = SlideFrame.pt(x: xPt, y: centerY - swatchPt / 2.0, width: swatchPt, height: swatchPt)
         }
-
-        let labelFrame = SlideFrame.pt(
-            x: xPt + swatchPt + swatchGapPt,
-            y: rowYPt,
-            width: labelWidthPt,
-            height: rowHeightPt
-        )
-        elements.append(makeLabel(
-            entry.label,
-            frame: labelFrame,
-            fontSize: fontSize,
-            bold: false,
-            color: .scheme(.tx2),
-            alignment: .leading,
-            wraps: false,
-            name: "LegendLabel_\(index)"
-        ))
-        return elements
+        let labelFrame = SlideFrame.pt(x: xPt + swatchPt + swatchGapPt, y: rowYPt, width: labelWidthPt, height: rowHeightPt)
+        return [
+            .shape(AutoShape(.rectangle, frame: swatchFrame, fill: .solid(entry.color), stroke: nil, name: "LegendSwatch_\(index)")),
+            makeLabel(
+                entry.label, frame: labelFrame, fontSize: fontSize, bold: false,
+                color: .scheme(.tx2), alignment: .leading, wraps: false, name: "LegendLabel_\(index)"
+            )
+        ]
     }
 
-    // MARK: - Vertical Column Charts (Clustered & Stacked)
+    // MARK: - Unified Bar / Column Engine (+ Combo Line & Secondary Axis Support)
 
-    private static func expandVerticalColumnChart(
-        chart: SlideChart,
+    private static func expandBarOrColumnChart(
+        chart rawChart: SlideChart,
+        isHorizontal: Bool,
         isStacked: Bool,
+        isPercent: Bool,
         categoryCount: Int,
         in bounds: SlideFrame,
         axisFontSize: Double,
         dataLabelFontSize: Double,
         theme: Theme
     ) -> [SlideElement] {
+        let chart = isPercent ? normalizedPercentChart(rawChart) : rawChart
+        let indexedSeries = Array(chart.series.enumerated())
+
+        let barSeries = indexedSeries.filter { pair in
+            let k = pair.element.seriesKind ?? chart.kind
+            let isLineOverlay = (k == .line || k == .lineStacked || k == .linePercentStacked)
+            return !isLineOverlay && !pair.element.usesSecondaryAxis
+        }
+        let overlaySeries = indexedSeries.filter { pair in
+            let k = pair.element.seriesKind ?? chart.kind
+            let isLineOverlay = (k == .line || k == .lineStacked || k == .linePercentStacked)
+            return isLineOverlay || pair.element.usesSecondaryAxis
+        }
+        let secSeries = indexedSeries.filter(\.element.usesSecondaryAxis)
+
+        let primaryForExtents = barSeries.isEmpty ? indexedSeries.filter { !$0.element.usesSecondaryAxis } : barSeries
         let (minVal, maxVal) = computeVerticalExtents(
-            series: chart.series,
+            series: primaryForExtents.map(\.element),
             categoryCount: categoryCount,
             isStacked: isStacked
         )
         let scale = computeAxisScale(minData: minVal, maxData: maxVal)
 
-        let (plotRect, axisElements) = layoutVerticalAxes(
-            chart: chart,
-            scale: scale,
-            categoryCount: categoryCount,
-            midCategoryAlignment: false,
-            in: bounds,
-            axisFontSize: axisFontSize,
-            reserveTopForLabels: chart.showsDataLabels && !isStacked && scale.max > 0,
-            reserveBottomForLabels: chart.showsDataLabels && !isStacked && scale.min < 0,
-            theme: theme
-        )
-        var elements = axisElements
+        let secScale: AxisScale?
+        if !secSeries.isEmpty && !isHorizontal {
+            let (sMin, sMax) = computeVerticalExtents(series: secSeries.map(\.element), categoryCount: categoryCount, isStacked: false)
+            secScale = computeAxisScale(minData: sMin, maxData: sMax)
+        } else {
+            secScale = nil
+        }
+
+        let plotRect: SlideFrame
+        var elements: [SlideElement]
+
+        if isHorizontal {
+            (plotRect, elements) = layoutHorizontalBarAxes(
+                chart: chart, scale: scale, categoryCount: categoryCount, in: bounds,
+                axisFontSize: axisFontSize, dataLabelFontSize: dataLabelFontSize,
+                isStacked: isStacked, theme: theme
+            )
+        } else {
+            (plotRect, elements) = layoutVerticalAxes(
+                chart: chart, scale: scale, secondaryScale: secScale, categoryCount: categoryCount,
+                midCategoryAlignment: false, in: bounds, axisFontSize: axisFontSize,
+                reserveTopForLabels: chart.showsDataLabels && !isStacked && scale.max > 0,
+                reserveBottomForLabels: chart.showsDataLabels && !isStacked && scale.min < 0,
+                theme: theme
+            )
+        }
+
         guard plotRect.width > .pt(2), plotRect.height > .pt(2),
               categoryCount > 0, !chart.series.isEmpty else {
             return elements
         }
 
-        func mapY(_ value: Double) -> Length {
-            let normalized = (value - scale.min) / scale.span
-            let clamped = clampDouble(normalized, min: 0.0, max: 1.0)
-            return plotRect.maxY - Length.pt(clamped * plotRect.height.points)
+        func mapValue(_ value: Double, using axScale: AxisScale) -> Length {
+            let norm = clampDouble((value - axScale.min) / axScale.span, min: 0.0, max: 1.0)
+            if isHorizontal {
+                return plotRect.x + Length.pt(norm * plotRect.width.points)
+            } else {
+                return plotRect.maxY - Length.pt(norm * plotRect.height.points)
+            }
         }
 
-        let zeroY = mapY(0.0)
-        let slotW = plotRect.width.points / Double(categoryCount)
-        let seriesCount = chart.series.count
+        let zeroCoord = mapValue(0.0, using: scale)
+        let slotSpan = (isHorizontal ? plotRect.height.points : plotRect.width.points) / Double(categoryCount)
+        let slotOrigin = isHorizontal ? plotRect.y.points : plotRect.x.points
 
         var barElements: [SlideElement] = []
         var labelElements: [SlideElement] = []
 
-        if isStacked {
-            let barW = max(1.5, slotW * 0.58)
-            for cIdx in 0..<categoryCount {
-                let barX = plotRect.x.points + slotW * (Double(cIdx) + 0.5) - barW / 2.0
-                var posBase = 0.0
-                var negBase = 0.0
+        let activeBars = barSeries.isEmpty && overlaySeries.isEmpty ? indexedSeries : barSeries
 
-                for (sIdx, series) in chart.series.enumerated() where cIdx < series.values.count {
-                    let v = sanitizeValue(series.values[cIdx])
-                    guard abs(v) > 1e-12 else { continue }
-                    let color = seriesColor(index: sIdx, explicit: series.color)
+        if !activeBars.isEmpty {
+            if isStacked {
+                let barBreadth = max(1.5, slotSpan * 0.58)
+                for cIdx in 0..<categoryCount {
+                    let barPos = slotOrigin + slotSpan * (Double(cIdx) + 0.5) - barBreadth / 2.0
+                    var posBase = 0.0
+                    var negBase = 0.0
 
-                    let topY: Length
-                    let bottomY: Length
-                    if v >= 0 {
-                        bottomY = mapY(posBase)
-                        topY = mapY(posBase + v)
-                        posBase += v
-                    } else {
-                        topY = mapY(negBase)
-                        bottomY = mapY(negBase + v)
-                        negBase += v
-                    }
-                    let barH = max(Length.pt(0.75), bottomY - topY)
-                    let barFrame = SlideFrame(
-                        x: .pt(barX),
-                        y: topY,
-                        width: .pt(barW),
-                        height: barH
-                    )
-                    barElements.append(.shape(AutoShape(
-                        .rectangle,
-                        frame: barFrame,
-                        fill: .solid(color),
-                        stroke: nil,
-                        name: "ColStack_\(sIdx)_\(cIdx)"
-                    )))
+                    for (sIdx, series) in activeBars where cIdx < series.values.count {
+                        let v = sanitizeValue(series.values[cIdx])
+                        guard abs(v) > 1e-12 else { continue }
+                        let color = seriesColor(index: sIdx, explicit: series.color)
 
-                    if chart.showsDataLabels && barH.points >= dataLabelFontSize * 1.2 {
-                        let text = formatNumber(v, format: chart.numberFormat)
-                        let lblH = dataLabelFontSize * 1.6
-                        let lblW = max(barW, estimateTextWidth(text, fontSize: dataLabelFontSize) + 6.0)
-                        let lblFrame = SlideFrame.pt(
-                            x: barX + (barW - lblW) / 2.0,
-                            y: barFrame.midY.points - lblH / 2.0,
-                            width: lblW,
-                            height: lblH
-                        )
-                        labelElements.append(makeLabel(
-                            text,
-                            frame: lblFrame,
-                            fontSize: dataLabelFontSize,
-                            bold: false,
-                            color: contrastingTextColor(on: color, theme: theme),
-                            alignment: .center,
-                            wraps: false,
-                            name: "DataLabel_\(sIdx)_\(cIdx)"
-                        ))
-                    }
-                }
-            }
-        } else {
-            let groupW = slotW * 0.72
-            let gapRatio = seriesCount > 1 ? 0.12 : 0.0
-            let barSlotW = groupW / Double(seriesCount)
-            let barW = max(1.0, barSlotW * (1.0 - gapRatio))
-
-            for cIdx in 0..<categoryCount {
-                let groupStartX = plotRect.x.points + slotW * (Double(cIdx) + 0.5) - groupW / 2.0
-                for (sIdx, series) in chart.series.enumerated() where cIdx < series.values.count {
-                    let v = sanitizeValue(series.values[cIdx])
-                    let color = seriesColor(index: sIdx, explicit: series.color)
-                    let valY = mapY(v)
-                    let topY = min(valY, zeroY)
-                    let bottomY = max(valY, zeroY)
-                    let barX = groupStartX + Double(sIdx) * barSlotW + (barSlotW - barW) / 2.0
-
-                    if abs(v) > 1e-12 {
-                        let barH = max(Length.pt(0.75), bottomY - topY)
-                        barElements.append(.shape(AutoShape(
-                            .rectangle,
-                            frame: SlideFrame(x: .pt(barX), y: topY, width: .pt(barW), height: barH),
-                            fill: .solid(color),
-                            stroke: nil,
-                            name: "Col_\(sIdx)_\(cIdx)"
-                        )))
-                    }
-
-                    if chart.showsDataLabels {
-                        let text = formatNumber(v, format: chart.numberFormat)
-                        let lblH = dataLabelFontSize * 1.6
-                        let lblW = max(barW, estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0)
-                        let lblY: Double
+                        let c0: Length
+                        let c1: Length
                         if v >= 0 {
-                            lblY = topY.points - lblH - 1.0
+                            c0 = mapValue(posBase, using: scale)
+                            c1 = mapValue(posBase + v, using: scale)
+                            posBase += v
                         } else {
-                            lblY = bottomY.points + 1.0
+                            c0 = mapValue(negBase, using: scale)
+                            c1 = mapValue(negBase + v, using: scale)
+                            negBase += v
                         }
-                        let lblFrame = SlideFrame.pt(
-                            x: barX + (barW - lblW) / 2.0,
-                            y: lblY,
-                            width: lblW,
-                            height: lblH
-                        )
-                        labelElements.append(makeLabel(
-                            text,
-                            frame: lblFrame,
-                            fontSize: dataLabelFontSize,
-                            bold: false,
-                            color: .scheme(.tx1),
-                            alignment: .center,
-                            wraps: false,
-                            name: "DataLabel_\(sIdx)_\(cIdx)"
-                        ))
+                        let minC = min(c0, c1)
+                        let extentC = max(Length.pt(0.75), max(c0, c1) - minC)
+                        let barFrame = isHorizontal
+                            ? SlideFrame(x: minC, y: .pt(barPos), width: extentC, height: .pt(barBreadth))
+                            : SlideFrame(x: .pt(barPos), y: minC, width: .pt(barBreadth), height: extentC)
+
+                        barElements.append(.shape(AutoShape(
+                            .rectangle, frame: barFrame, fill: .solid(color), stroke: nil,
+                            name: "\(isHorizontal ? "BarStack" : "ColStack")_\(sIdx)_\(cIdx)"
+                        )))
+
+                        if chart.showsDataLabels {
+                            let text = formatNumber(v, format: chart.numberFormat)
+                            let estW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 4.0
+                            let lblH = dataLabelFontSize * 1.6
+                            if isHorizontal {
+                                if barFrame.width.points >= estW && barBreadth >= dataLabelFontSize * 1.1 {
+                                    let lf = SlideFrame.pt(
+                                        x: barFrame.x.points,
+                                        y: barFrame.midY.points - lblH / 2.0,
+                                        width: barFrame.width.points,
+                                        height: lblH
+                                    )
+                                    labelElements.append(makeLabel(
+                                        text, frame: lf, fontSize: dataLabelFontSize, bold: false,
+                                        color: contrastingTextColor(on: color, theme: theme), alignment: .center, wraps: false,
+                                        name: "DataLabel_\(sIdx)_\(cIdx)"
+                                    ))
+                                }
+                            } else if barFrame.height.points >= dataLabelFontSize * 1.2 {
+                                let lblW = max(barBreadth, estW + 2.0)
+                                let lf = SlideFrame.pt(x: barPos + (barBreadth - lblW) / 2.0, y: barFrame.midY.points - lblH / 2.0, width: lblW, height: lblH)
+                                labelElements.append(makeLabel(
+                                    text, frame: lf, fontSize: dataLabelFontSize, bold: false,
+                                    color: contrastingTextColor(on: color, theme: theme), alignment: .center, wraps: false,
+                                    name: "DataLabel_\(sIdx)_\(cIdx)"
+                                ))
+                            }
+                        }
                     }
                 }
-            }
-        }
+            } else {
+                let barGroupCount = max(1, activeBars.count)
+                let groupSpan = slotSpan * 0.72
+                let gapRatio = barGroupCount > 1 ? 0.12 : 0.0
+                let barSlotSpan = groupSpan / Double(barGroupCount)
+                let barBreadth = max(1.0, barSlotSpan * (1.0 - gapRatio))
 
-        elements.append(contentsOf: barElements)
-        // Re-emphasize zero baseline on top of bars when negative values are present.
-        if scale.min < 0 && scale.max > 0 {
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: plotRect.x, y: zeroY),
-                to: SlidePoint(x: plotRect.maxX, y: zeroY),
-                presetGeometry: "line",
-                stroke: axisLineStroke(theme: theme),
-                name: "ZeroAxisOverlay"
-            )))
-        }
-        elements.append(contentsOf: labelElements)
-        return elements
-    }
+                for cIdx in 0..<categoryCount {
+                    let groupStart = slotOrigin + slotSpan * (Double(cIdx) + 0.5) - groupSpan / 2.0
+                    for (localIdx, pair) in activeBars.enumerated() where cIdx < pair.element.values.count {
+                        let sIdx = pair.offset
+                        let series = pair.element
+                        let v = sanitizeValue(series.values[cIdx])
+                        let color = seriesColor(index: sIdx, explicit: series.color)
+                        let valC = mapValue(v, using: scale)
+                        let minC = min(valC, zeroCoord)
+                        let maxC = max(valC, zeroCoord)
+                        let barPos = groupStart + Double(localIdx) * barSlotSpan + (barSlotSpan - barBreadth) / 2.0
 
-    // MARK: - Horizontal Bar Charts (Clustered & Stacked)
+                        if abs(v) > 1e-12 {
+                            let extentC = max(Length.pt(0.75), maxC - minC)
+                            let barFrame = isHorizontal
+                                ? SlideFrame(x: minC, y: .pt(barPos), width: extentC, height: .pt(barBreadth))
+                                : SlideFrame(x: .pt(barPos), y: minC, width: .pt(barBreadth), height: extentC)
+                            barElements.append(.shape(AutoShape(
+                                .rectangle, frame: barFrame, fill: .solid(color), stroke: nil,
+                                name: "\(isHorizontal ? "Bar" : "Col")_\(sIdx)_\(cIdx)"
+                            )))
+                        }
 
-    private static func expandHorizontalBarChart(
-        chart: SlideChart,
-        isStacked: Bool,
-        categoryCount: Int,
-        in bounds: SlideFrame,
-        axisFontSize: Double,
-        dataLabelFontSize: Double,
-        theme: Theme
-    ) -> [SlideElement] {
-        let (minVal, maxVal) = computeVerticalExtents(
-            series: chart.series,
-            categoryCount: categoryCount,
-            isStacked: isStacked
-        )
-        let scale = computeAxisScale(minData: minVal, maxData: maxVal)
-
-        let maxCatWidthPt = (0..<categoryCount).map { idx in
-            estimateTextWidth(categoryName(at: idx, in: chart), fontSize: axisFontSize)
-        }.max() ?? 30.0
-        let baseLeftMarginPt = clampDouble(maxCatWidthPt + 12.0, min: 32.0, max: bounds.width.points * 0.28)
-        let negLabelSpacePt = (chart.showsDataLabels && !isStacked && scale.min < 0)
-            ? min(bounds.width.points * 0.14, dataLabelFontSize * 3.2)
-            : 0.0
-        let leftMarginPt = min(bounds.width.points * 0.42, baseLeftMarginPt + negLabelSpacePt)
-        let bottomMarginPt = min(bounds.height.points * 0.24, axisFontSize * 2.1)
-        let topMarginPt = 6.0
-        let rightMarginPt = (chart.showsDataLabels && !isStacked && scale.max > 0)
-            ? min(bounds.width.points * 0.16, dataLabelFontSize * 3.6)
-            : 10.0
-
-        let plotRect = SlideFrame.pt(
-            x: bounds.x.points + leftMarginPt,
-            y: bounds.y.points + topMarginPt,
-            width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
-            height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
-        )
-        guard plotRect.width > .pt(2), plotRect.height > .pt(2) else { return [] }
-
-        func mapX(_ value: Double) -> Length {
-            let normalized = (value - scale.min) / scale.span
-            let clamped = clampDouble(normalized, min: 0.0, max: 1.0)
-            return plotRect.x + Length.pt(clamped * plotRect.width.points)
-        }
-
-        var elements: [SlideElement] = []
-
-        // Vertical value gridlines & bottom tick labels
-        let tickLblH = axisFontSize * 1.65
-        for (tIdx, tick) in scale.ticks.enumerated() {
-            let tx = mapX(tick)
-            let isZero = abs(tick) < scale.step * 1e-6
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: tx, y: plotRect.y),
-                to: SlidePoint(x: tx, y: plotRect.maxY),
-                presetGeometry: "line",
-                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
-                name: "ValGrid_\(tIdx)"
-            )))
-
-            let text = formatNumber(tick, format: chart.numberFormat)
-            let lblW = max(24.0, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
-            let lblFrame = SlideFrame.pt(
-                x: tx.points - lblW / 2.0,
-                y: plotRect.maxY.points + 2.0,
-                width: lblW,
-                height: tickLblH
-            )
-            elements.append(makeLabel(
-                text,
-                frame: lblFrame,
-                fontSize: axisFontSize,
-                bold: false,
-                color: .scheme(.tx2),
-                alignment: .center,
-                wraps: false,
-                name: "ValTick_\(tIdx)"
-            ))
-        }
-
-        guard categoryCount > 0 else { return elements }
-        let slotH = plotRect.height.points / Double(categoryCount)
-
-        // Category labels on left axis
-        let catLabelStride = clampedInt(ceil((axisFontSize * 1.35) / max(1.0, slotH)), min: 1, max: max(1, categoryCount))
-        for cIdx in 0..<categoryCount where cIdx % catLabelStride == 0 {
-            let cy = plotRect.y.points + slotH * (Double(cIdx) + 0.5)
-            let lblH = max(axisFontSize * 1.65, min(slotH, axisFontSize * 1.9))
-            let lblFrame = SlideFrame.pt(
-                x: bounds.x.points,
-                y: cy - lblH / 2.0,
-                width: max(8.0, baseLeftMarginPt - 6.0),
-                height: lblH
-            )
-            elements.append(makeLabel(
-                categoryName(at: cIdx, in: chart),
-                frame: lblFrame,
-                fontSize: axisFontSize,
-                bold: false,
-                color: .scheme(.tx2),
-                alignment: .trailing,
-                wraps: false,
-                name: "CatLabel_\(cIdx)"
-            ))
-        }
-
-        guard !chart.series.isEmpty else { return elements }
-        let zeroX = mapX(0.0)
-        let seriesCount = chart.series.count
-        var barElements: [SlideElement] = []
-        var labelElements: [SlideElement] = []
-
-        if isStacked {
-            let barH = max(1.5, slotH * 0.58)
-            for cIdx in 0..<categoryCount {
-                let barY = plotRect.y.points + slotH * (Double(cIdx) + 0.5) - barH / 2.0
-                var posBase = 0.0
-                var negBase = 0.0
-
-                for (sIdx, series) in chart.series.enumerated() where cIdx < series.values.count {
-                    let v = sanitizeValue(series.values[cIdx])
-                    guard abs(v) > 1e-12 else { continue }
-                    let color = seriesColor(index: sIdx, explicit: series.color)
-
-                    let leftX: Length
-                    let rightX: Length
-                    if v >= 0 {
-                        leftX = mapX(posBase)
-                        rightX = mapX(posBase + v)
-                        posBase += v
-                    } else {
-                        rightX = mapX(negBase)
-                        leftX = mapX(negBase + v)
-                        negBase += v
-                    }
-                    let barW = max(Length.pt(0.75), rightX - leftX)
-                    let barFrame = SlideFrame(
-                        x: leftX,
-                        y: .pt(barY),
-                        width: barW,
-                        height: .pt(barH)
-                    )
-                    barElements.append(.shape(AutoShape(
-                        .rectangle,
-                        frame: barFrame,
-                        fill: .solid(color),
-                        stroke: nil,
-                        name: "BarStack_\(sIdx)_\(cIdx)"
-                    )))
-
-                    if chart.showsDataLabels {
-                        let text = formatNumber(v, format: chart.numberFormat)
-                        let estW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 4.0
-                        if barW.points >= estW && barH >= dataLabelFontSize * 1.1 {
+                        if chart.showsDataLabels {
+                            let text = formatNumber(v, format: chart.numberFormat)
                             let lblH = dataLabelFontSize * 1.6
-                            let lblFrame = SlideFrame.pt(
-                                x: barFrame.x.points,
-                                y: barFrame.midY.points - lblH / 2.0,
-                                width: barW.points,
-                                height: lblH
-                            )
+                            let lblW = max(isHorizontal ? 0 : barBreadth, estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0)
+                            let lf: SlideFrame
+                            let align: TextAlignment
+                            if isHorizontal {
+                                align = v >= 0 ? .leading : .trailing
+                                let lx = v >= 0 ? (maxC.points + 3.0) : (minC.points - lblW - 3.0)
+                                lf = SlideFrame.pt(x: lx, y: barPos + (barBreadth - lblH) / 2.0, width: lblW, height: lblH)
+                            } else {
+                                align = .center
+                                let ly = v >= 0 ? (minC.points - lblH - 1.0) : (maxC.points + 1.0)
+                                lf = SlideFrame.pt(x: barPos + (barBreadth - lblW) / 2.0, y: ly, width: lblW, height: lblH)
+                            }
                             labelElements.append(makeLabel(
-                                text,
-                                frame: lblFrame,
-                                fontSize: dataLabelFontSize,
-                                bold: false,
-                                color: contrastingTextColor(on: color, theme: theme),
-                                alignment: .center,
-                                wraps: false,
+                                text, frame: lf, fontSize: dataLabelFontSize, bold: false,
+                                color: .scheme(.tx1), alignment: align, wraps: false,
                                 name: "DataLabel_\(sIdx)_\(cIdx)"
                             ))
                         }
                     }
                 }
             }
-        } else {
-            let groupH = slotH * 0.72
-            let gapRatio = seriesCount > 1 ? 0.12 : 0.0
-            let barSlotH = groupH / Double(seriesCount)
-            let barH = max(1.0, barSlotH * (1.0 - gapRatio))
+        }
 
-            for cIdx in 0..<categoryCount {
-                let groupStartY = plotRect.y.points + slotH * (Double(cIdx) + 0.5) - groupH / 2.0
-                for (sIdx, series) in chart.series.enumerated() where cIdx < series.values.count {
+        elements.append(contentsOf: barElements)
+        if scale.min < 0 && scale.max > 0 {
+            let p0 = isHorizontal ? SlidePoint(x: zeroCoord, y: plotRect.y) : SlidePoint(x: plotRect.x, y: zeroCoord)
+            let p1 = isHorizontal ? SlidePoint(x: zeroCoord, y: plotRect.maxY) : SlidePoint(x: plotRect.maxX, y: zeroCoord)
+            elements.append(.connector(Connector(
+                from: p0, to: p1, presetGeometry: "line",
+                stroke: axisLineStroke(theme: theme), name: "ZeroAxisOverlay"
+            )))
+        }
+
+        // Combo overlay series (lines or secondary-axis series)
+        if !overlaySeries.isEmpty && !isHorizontal {
+            for (sIdx, series) in overlaySeries {
+                let activeScale = (series.usesSecondaryAxis ? secScale : nil) ?? scale
+                let color = seriesColor(index: sIdx, explicit: series.color)
+                let count = min(categoryCount, series.values.count)
+                guard count > 0 else { continue }
+                let pts: [(v: Double, pt: SlidePoint)] = (0..<count).map { cIdx in
                     let v = sanitizeValue(series.values[cIdx])
-                    let color = seriesColor(index: sIdx, explicit: series.color)
-                    let valX = mapX(v)
-                    let leftX = min(valX, zeroX)
-                    let rightX = max(valX, zeroX)
-                    let barY = groupStartY + Double(sIdx) * barSlotH + (barSlotH - barH) / 2.0
-
-                    if abs(v) > 1e-12 {
-                        let barW = max(Length.pt(0.75), rightX - leftX)
-                        barElements.append(.shape(AutoShape(
-                            .rectangle,
-                            frame: SlideFrame(x: leftX, y: .pt(barY), width: barW, height: .pt(barH)),
-                            fill: .solid(color),
-                            stroke: nil,
-                            name: "Bar_\(sIdx)_\(cIdx)"
+                    let cx = plotRect.x + Length.pt(slotSpan * (Double(cIdx) + 0.5))
+                    return (v, SlidePoint(x: cx, y: mapValue(v, using: activeScale)))
+                }
+                let stroke = StrokeStyle(width: .pt(2.25), color: color)
+                if pts.count >= 2 {
+                    for i in 0..<(pts.count - 1) {
+                        elements.append(.connector(Connector(
+                            from: pts[i].pt, to: pts[i + 1].pt, presetGeometry: "line",
+                            stroke: stroke, name: "ComboLine_\(sIdx)_\(i)"
                         )))
                     }
-
+                }
+                let r = Length.pt(min(3.2, max(2.0, min(plotRect.width.points, plotRect.height.points) * 0.018)))
+                for (i, p) in pts.enumerated() {
+                    elements.append(.shape(AutoShape(
+                        .ellipse, frame: SlideFrame(x: p.pt.x - r, y: p.pt.y - r, width: r * 2, height: r * 2),
+                        fill: .solid(color), stroke: StrokeStyle(width: .pt(0.9), color: .scheme(.bg1)),
+                        name: "ComboMarker_\(sIdx)_\(i)"
+                    )))
                     if chart.showsDataLabels {
-                        let text = formatNumber(v, format: chart.numberFormat)
-                        let lblH = dataLabelFontSize * 1.6
-                        let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
-                        let lblX: Double
-                        let align: TextAlignment
-                        if v >= 0 {
-                            lblX = rightX.points + 3.0
-                            align = .leading
-                        } else {
-                            lblX = leftX.points - lblW - 3.0
-                            align = .trailing
-                        }
-                        let lblFrame = SlideFrame.pt(
-                            x: lblX,
-                            y: barY + (barH - lblH) / 2.0,
-                            width: lblW,
-                            height: lblH
-                        )
-                        labelElements.append(makeLabel(
-                            text,
-                            frame: lblFrame,
-                            fontSize: dataLabelFontSize,
-                            bold: false,
-                            color: .scheme(.tx1),
-                            alignment: align,
-                            wraps: false,
-                            name: "DataLabel_\(sIdx)_\(cIdx)"
+                        let fmt = series.usesSecondaryAxis ? "General" : chart.numberFormat
+                        let text = formatNumber(p.v, format: fmt)
+                        let lw = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
+                        let lh = dataLabelFontSize * 1.6
+                        elements.append(makeLabel(
+                            text, frame: .pt(x: p.pt.x.points - lw / 2, y: p.pt.y.points - lh - 3, width: lw, height: lh),
+                            fontSize: dataLabelFontSize, bold: false, color: .scheme(.tx1), alignment: .center, wraps: false,
+                            name: "ComboLabel_\(sIdx)_\(i)"
                         ))
                     }
                 }
             }
         }
 
-        elements.append(contentsOf: barElements)
-        if scale.min < 0 && scale.max > 0 {
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: zeroX, y: plotRect.y),
-                to: SlidePoint(x: zeroX, y: plotRect.maxY),
-                presetGeometry: "line",
-                stroke: axisLineStroke(theme: theme),
-                name: "ZeroAxisOverlay"
-            )))
-        }
         elements.append(contentsOf: labelElements)
         return elements
     }
 
-    // MARK: - Line & Area Charts
+    // MARK: - Line & Area Charts (Standard, Algebraic Stacked & Percent Stacked)
 
     private static func expandLineOrAreaChart(
-        chart: SlideChart,
+        chart rawChart: SlideChart,
         isArea: Bool,
+        isStacked: Bool,
+        isPercent: Bool,
         categoryCount: Int,
         in bounds: SlideFrame,
         axisFontSize: Double,
         dataLabelFontSize: Double,
         theme: Theme
     ) -> [SlideElement] {
-        let (minVal, maxVal) = computeVerticalExtents(
-            series: chart.series,
-            categoryCount: categoryCount,
-            isStacked: false
-        )
-        let scale = computeAxisScale(minData: minVal, maxData: maxVal)
+        let chart = isPercent ? normalizedPercentChart(rawChart) : rawChart
 
+        // Precompute plotted Y values AND per-series lower baseline values while keeping raw individual values for labels!
+        var plottedValues: [[Double]] = []
+        var baselineValues: [[Double]] = []
+        var minVal = 0.0
+        var maxVal = 0.0
+
+        if isStacked {
+            var running = [Double](repeating: 0.0, count: max(1, categoryCount))
+            for ser in chart.series {
+                var serPlotted: [Double] = []
+                var serBase: [Double] = []
+                for cIdx in 0..<min(categoryCount, ser.values.count) {
+                    let base = running[cIdx]
+                    let next = base + sanitizeValue(ser.values[cIdx])
+                    running[cIdx] = next
+                    serBase.append(base)
+                    serPlotted.append(next)
+                    minVal = min(minVal, base, next)
+                    maxVal = max(maxVal, base, next)
+                }
+                baselineValues.append(serBase)
+                plottedValues.append(serPlotted)
+            }
+        } else {
+            for ser in chart.series {
+                let clean = ser.values.prefix(categoryCount).map(sanitizeValue)
+                for v in clean {
+                    minVal = min(minVal, v)
+                    maxVal = max(maxVal, v)
+                }
+                plottedValues.append(Array(clean))
+                baselineValues.append(Array(repeating: 0.0, count: clean.count))
+            }
+        }
+
+        let scale = computeAxisScale(minData: minVal, maxData: maxVal)
         let (plotRect, axisElements) = layoutVerticalAxes(
-            chart: chart,
-            scale: scale,
-            categoryCount: categoryCount,
-            midCategoryAlignment: isArea,
-            in: bounds,
-            axisFontSize: axisFontSize,
+            chart: chart, scale: scale, secondaryScale: nil, categoryCount: categoryCount,
+            midCategoryAlignment: isArea, in: bounds, axisFontSize: axisFontSize,
             reserveTopForLabels: chart.showsDataLabels && scale.max > 0,
             reserveBottomForLabels: chart.showsDataLabels && scale.min < 0,
             theme: theme
@@ -892,9 +712,8 @@ extension VisualElements {
         }
 
         func mapY(_ value: Double) -> Length {
-            let normalized = (value - scale.min) / scale.span
-            let clamped = clampDouble(normalized, min: 0.0, max: 1.0)
-            return plotRect.maxY - Length.pt(clamped * plotRect.height.points)
+            let normalized = clampDouble((value - scale.min) / scale.span, min: 0.0, max: 1.0)
+            return plotRect.maxY - Length.pt(normalized * plotRect.height.points)
         }
 
         let zeroY = mapY(0.0)
@@ -905,77 +724,73 @@ extension VisualElements {
 
         for (sIdx, series) in chart.series.enumerated() {
             let color = seriesColor(index: sIdx, explicit: series.color)
-            let count = min(categoryCount, series.values.count)
+            let serPlotted = plottedValues[sIdx]
+            let serBase = baselineValues[sIdx]
+            let count = serPlotted.count
             guard count > 0 else { continue }
 
-            let points: [(value: Double, point: SlidePoint)] = (0..<count).map { cIdx in
-                let v = sanitizeValue(series.values[cIdx])
-                return (v, SlidePoint(x: mapX(cIdx), y: mapY(v)))
+            let points: [(raw: Double, plotted: Double, base: Double, pt: SlidePoint, basePt: SlidePoint)] = (0..<count).map { cIdx in
+                let rawV = sanitizeValue(series.values[cIdx])
+                let plotV = serPlotted[cIdx]
+                let baseV = serBase[cIdx]
+                let x = mapX(cIdx)
+                return (rawV, plotV, baseV, SlidePoint(x: x, y: mapY(plotV)), SlidePoint(x: x, y: mapY(baseV)))
             }
 
             if isArea {
-                let areaFill = FillStyle.solid(color.withOpacity(38))
+                let areaOpacity = isStacked ? 76.0 : 38.0
+                let areaFill = FillStyle.solid(color.withOpacity(areaOpacity))
                 if points.count == 1 {
-                    let pt = points[0].point
+                    let pt = points[0].pt
+                    let bPt = points[0].basePt
                     let sliverW = Length.pt(min(14.0, plotRect.width.points * 0.12))
-                    let topY = min(pt.y, zeroY)
-                    let bottomY = max(pt.y, zeroY)
+                    let topY = min(pt.y, bPt.y)
+                    let bottomY = max(pt.y, bPt.y)
                     let h = max(.pt(1), bottomY - topY)
                     areaElements.append(.shape(AutoShape(
                         .rectangle,
                         frame: SlideFrame(x: pt.x - sliverW / 2, y: topY, width: sliverW, height: h),
+                        fill: areaFill, stroke: nil, name: "AreaSingle_\(sIdx)"
+                    )))
+                } else if isStacked {
+                    if let bandShape = makePolygonBandShape(
+                        upper: points.map(\.pt),
+                        lower: points.map(\.basePt),
                         fill: areaFill,
                         stroke: nil,
-                        name: "AreaSingle_\(sIdx)"
-                    )))
+                        name: "AreaStackBand_\(sIdx)"
+                    ) {
+                        areaElements.append(bandShape)
+                    }
                 } else {
                     for i in 0..<(points.count - 1) {
-                        let a = points[i]
-                        let b = points[i + 1]
                         areaElements.append(contentsOf: buildAreaSegment(
-                            p0: a.point,
-                            v0: a.value,
-                            p1: b.point,
-                            v1: b.value,
-                            zeroY: zeroY,
-                            fill: areaFill,
-                            namePrefix: "Area_\(sIdx)_\(i)"
+                            p0: points[i].pt, v0: points[i].plotted,
+                            p1: points[i + 1].pt, v1: points[i + 1].plotted,
+                            zeroY: zeroY, fill: areaFill, namePrefix: "Area_\(sIdx)_\(i)"
                         ))
                     }
                 }
             }
 
-            let lineStroke = StrokeStyle(
-                width: .pt(isArea ? 2.0 : 2.25),
-                color: color,
-                dash: .solid,
-                headArrow: .none,
-                tailArrow: .none
-            )
+            let lineStroke = StrokeStyle(width: .pt(isArea ? 2.0 : 2.25), color: color)
             if points.count >= 2 {
                 for i in 0..<(points.count - 1) {
                     lineElements.append(.connector(Connector(
-                        from: points[i].point,
-                        to: points[i + 1].point,
-                        presetGeometry: "line",
-                        stroke: lineStroke,
-                        name: "LineSeg_\(sIdx)_\(i)"
+                        from: points[i].pt, to: points[i + 1].pt, presetGeometry: "line",
+                        stroke: lineStroke, name: "LineSeg_\(sIdx)_\(i)"
                     )))
                 }
             }
 
-            // Markers for line charts (and single-point area charts)
             if !isArea || points.count == 1 {
                 let radius = Length.pt(min(3.4, max(2.0, min(plotRect.width.points, plotRect.height.points) * 0.018)))
                 let markerStroke = StrokeStyle(width: .pt(0.9), color: .scheme(.bg1))
                 for (i, entry) in points.enumerated() {
-                    let pt = entry.point
                     markerElements.append(.shape(AutoShape(
                         .ellipse,
-                        frame: SlideFrame(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2),
-                        fill: .solid(color),
-                        stroke: markerStroke,
-                        name: "Marker_\(sIdx)_\(i)"
+                        frame: SlideFrame(x: entry.pt.x - radius, y: entry.pt.y - radius, width: radius * 2, height: radius * 2),
+                        fill: .solid(color), stroke: markerStroke, name: "Marker_\(sIdx)_\(i)"
                     )))
                 }
             }
@@ -983,27 +798,23 @@ extension VisualElements {
             if chart.showsDataLabels {
                 let lblH = dataLabelFontSize * 1.6
                 for (i, entry) in points.enumerated() {
-                    let text = formatNumber(entry.value, format: chart.numberFormat)
+                    // Display individual series value (matching PowerPoint/Excel), NOT cumulative sum!
+                    let text = formatNumber(entry.raw, format: chart.numberFormat)
                     let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
-                    let placeBelow = entry.value < 0
-                    let lblY = placeBelow
-                        ? (entry.point.y.points + 4.0)
-                        : (entry.point.y.points - lblH - 3.0)
-                    let lblFrame = SlideFrame.pt(
-                        x: entry.point.x.points - lblW / 2.0,
-                        y: lblY,
-                        width: lblW,
-                        height: lblH
-                    )
+                    let lblY: Double
+                    if isStacked && isArea {
+                        lblY = (entry.pt.y.points + entry.basePt.y.points) * 0.5 - lblH / 2.0
+                    } else {
+                        lblY = entry.raw < 0 ? (entry.pt.y.points + 4.0) : (entry.pt.y.points - lblH - 3.0)
+                    }
+                    let labelColor: SlideColor = (isStacked && isArea && abs(entry.pt.y.points - entry.basePt.y.points) >= lblH)
+                        ? contrastingTextColor(on: color, theme: theme)
+                        : .scheme(.tx1)
                     labelElements.append(makeLabel(
                         text,
-                        frame: lblFrame,
-                        fontSize: dataLabelFontSize,
-                        bold: false,
-                        color: .scheme(.tx1),
-                        alignment: .center,
-                        wraps: false,
-                        name: "DataLabel_\(sIdx)_\(i)"
+                        frame: SlideFrame.pt(x: entry.pt.x.points - lblW / 2.0, y: lblY, width: lblW, height: lblH),
+                        fontSize: dataLabelFontSize, bold: false, color: labelColor,
+                        alignment: .center, wraps: false, name: "DataLabel_\(sIdx)_\(i)"
                     ))
                 }
             }
@@ -1012,11 +823,8 @@ extension VisualElements {
         elements.append(contentsOf: areaElements)
         if scale.min < 0 && scale.max > 0 {
             elements.append(.connector(Connector(
-                from: SlidePoint(x: plotRect.x, y: zeroY),
-                to: SlidePoint(x: plotRect.maxX, y: zeroY),
-                presetGeometry: "line",
-                stroke: axisLineStroke(theme: theme),
-                name: "ZeroAxisOverlay"
+                from: SlidePoint(x: plotRect.x, y: zeroY), to: SlidePoint(x: plotRect.maxX, y: zeroY),
+                presetGeometry: "line", stroke: axisLineStroke(theme: theme), name: "ZeroAxisOverlay"
             )))
         }
         elements.append(contentsOf: lineElements)
@@ -1025,76 +833,105 @@ extension VisualElements {
         return elements
     }
 
-    /// Decomposes a single trapezoid segment between `(p0, v0)` and `(p1, v1)` against `zeroY`
-    /// into exact `.rectangle` + `.rightTriangle` primitives, handling positive, negative, and zero-crossing segments.
-    private static func buildAreaSegment(
-        p0: SlidePoint,
-        v0: Double,
-        p1: SlidePoint,
-        v1: Double,
-        zeroY: Length,
+    /// Builds a `CustomGeometry` polygon shape from a closed ring of `SlidePoint`s.
+    private static func makePolygonShape(
+        points: [SlidePoint],
         fill: FillStyle,
-        namePrefix: String
+        stroke: StrokeStyle?,
+        name: String
+    ) -> SlideElement? {
+        guard points.count >= 3 else { return nil }
+        var minX = Int64.max, minY = Int64.max, maxX = Int64.min, maxY = Int64.min
+        for pt in points {
+            minX = min(minX, pt.x.emu)
+            minY = min(minY, pt.y.emu)
+            maxX = max(maxX, pt.x.emu)
+            maxY = max(maxY, pt.y.emu)
+        }
+        let w = max(12_700, maxX - minX)
+        let h = max(12_700, maxY - minY)
+        var cmds: [PathCommand] = []
+        cmds.reserveCapacity(points.count + 1)
+        for (idx, pt) in points.enumerated() {
+            let lx = GeometryCoordinate.constant(pt.x.emu - minX)
+            let ly = GeometryCoordinate.constant(pt.y.emu - minY)
+            if idx == 0 {
+                cmds.append(.moveTo(x: lx, y: ly))
+            } else {
+                cmds.append(.lineTo(x: lx, y: ly))
+            }
+        }
+        cmds.append(.close)
+        let custom = CustomGeometry(paths: [
+            CustomPath(width: w, height: h, fillMode: .norm, stroke: stroke != nil, commands: cmds)
+        ])
+        return .shape(AutoShape(
+            customGeometry: custom,
+            frame: SlideFrame(x: .emu(minX), y: .emu(minY), width: .emu(w), height: .emu(h)),
+            fill: fill,
+            stroke: stroke,
+            name: name
+        ))
+    }
+
+    private static func makePolygonBandShape(
+        upper: [SlidePoint],
+        lower: [SlidePoint],
+        fill: FillStyle,
+        stroke: StrokeStyle?,
+        name: String
+    ) -> SlideElement? {
+        guard upper.count >= 2, upper.count == lower.count else { return nil }
+        let ring = upper + lower.reversed()
+        return makePolygonShape(points: ring, fill: fill, stroke: stroke, name: name)
+    }
+
+    private static func buildAreaSegment(
+        p0: SlidePoint, v0: Double,
+        p1: SlidePoint, v1: Double,
+        zeroY: Length, fill: FillStyle, namePrefix: String
     ) -> [SlideElement] {
         let segW = p1.x - p0.x
         guard segW > .zero else { return [] }
-
         var shapes: [SlideElement] = []
 
         if v0 >= 0 && v1 >= 0 {
-            // Both at or above baseline (y <= zeroY)
             let lowerTop = max(p0.y, p1.y)
             let higherTop = min(p0.y, p1.y)
             let rectH = zeroY - lowerTop
             if rectH > .zero {
                 shapes.append(.shape(AutoShape(
-                    .rectangle,
-                    frame: SlideFrame(x: p0.x, y: lowerTop, width: segW, height: rectH),
-                    fill: fill,
-                    stroke: nil,
-                    name: "\(namePrefix)_rect"
+                    .rectangle, frame: SlideFrame(x: p0.x, y: lowerTop, width: segW, height: rectH),
+                    fill: fill, stroke: nil, name: "\(namePrefix)_rect"
                 )))
             }
             let triH = lowerTop - higherTop
             if triH > .zero {
                 shapes.append(.shape(AutoShape(
-                    .rightTriangle,
-                    frame: SlideFrame(x: p0.x, y: higherTop, width: segW, height: triH),
-                    fill: fill,
-                    stroke: nil,
-                    isFlippedHorizontally: p1.y < p0.y,
-                    isFlippedVertically: false,
+                    .rightTriangle, frame: SlideFrame(x: p0.x, y: higherTop, width: segW, height: triH),
+                    fill: fill, stroke: nil, isFlippedHorizontally: p1.y < p0.y, isFlippedVertically: false,
                     name: "\(namePrefix)_tri"
                 )))
             }
         } else if v0 <= 0 && v1 <= 0 {
-            // Both at or below baseline (y >= zeroY)
             let shallowerBottom = min(p0.y, p1.y)
             let deeperBottom = max(p0.y, p1.y)
             let rectH = shallowerBottom - zeroY
             if rectH > .zero {
                 shapes.append(.shape(AutoShape(
-                    .rectangle,
-                    frame: SlideFrame(x: p0.x, y: zeroY, width: segW, height: rectH),
-                    fill: fill,
-                    stroke: nil,
-                    name: "\(namePrefix)_rect"
+                    .rectangle, frame: SlideFrame(x: p0.x, y: zeroY, width: segW, height: rectH),
+                    fill: fill, stroke: nil, name: "\(namePrefix)_rect"
                 )))
             }
             let triH = deeperBottom - shallowerBottom
             if triH > .zero {
                 shapes.append(.shape(AutoShape(
-                    .rightTriangle,
-                    frame: SlideFrame(x: p0.x, y: shallowerBottom, width: segW, height: triH),
-                    fill: fill,
-                    stroke: nil,
-                    isFlippedHorizontally: p1.y > p0.y,
-                    isFlippedVertically: true,
+                    .rightTriangle, frame: SlideFrame(x: p0.x, y: shallowerBottom, width: segW, height: triH),
+                    fill: fill, stroke: nil, isFlippedHorizontally: p1.y > p0.y, isFlippedVertically: true,
                     name: "\(namePrefix)_tri"
                 )))
             }
         } else {
-            // Zero-crossing segment: split into two exact right triangles meeting at (crossX, zeroY).
             let denom = abs(v0) + abs(v1)
             let t = denom > 1e-12 ? (abs(v0) / denom) : 0.5
             let leftW = Length.pt(segW.points * t)
@@ -1106,12 +943,8 @@ extension VisualElements {
                 let leftH = max(p0.y, zeroY) - leftTop
                 if leftH > .zero {
                     shapes.append(.shape(AutoShape(
-                        .rightTriangle,
-                        frame: SlideFrame(x: p0.x, y: leftTop, width: leftW, height: leftH),
-                        fill: fill,
-                        stroke: nil,
-                        isFlippedHorizontally: false,
-                        isFlippedVertically: v0 < 0,
+                        .rightTriangle, frame: SlideFrame(x: p0.x, y: leftTop, width: leftW, height: leftH),
+                        fill: fill, stroke: nil, isFlippedHorizontally: false, isFlippedVertically: v0 < 0,
                         name: "\(namePrefix)_crossL"
                     )))
                 }
@@ -1121,12 +954,8 @@ extension VisualElements {
                 let rightH = max(p1.y, zeroY) - rightTop
                 if rightH > .zero {
                     shapes.append(.shape(AutoShape(
-                        .rightTriangle,
-                        frame: SlideFrame(x: crossX, y: rightTop, width: rightW, height: rightH),
-                        fill: fill,
-                        stroke: nil,
-                        isFlippedHorizontally: true,
-                        isFlippedVertically: v1 < 0,
+                        .rightTriangle, frame: SlideFrame(x: crossX, y: rightTop, width: rightW, height: rightH),
+                        fill: fill, stroke: nil, isFlippedHorizontally: true, isFlippedVertically: v1 < 0,
                         name: "\(namePrefix)_crossR"
                     )))
                 }
@@ -1150,7 +979,6 @@ extension VisualElements {
         let rawValues = firstSeries.values.map(sanitizeValue)
         let rawMagnitudes = rawValues.map(abs)
         let maxMag = rawMagnitudes.max() ?? 0.0
-        // Normalize magnitudes by maxMag before summing to prevent overflow on extreme values (e.g. 1e308).
         let magnitudes = maxMag > 0 ? rawMagnitudes.map { $0 / maxMag } : rawMagnitudes
         let total = magnitudes.reduce(0.0, +)
         let sliceCount = max(chart.categories.count, rawValues.count)
@@ -1163,13 +991,11 @@ extension VisualElements {
         guard radius > .pt(2) else { return [] }
 
         if total <= 1e-12 || rawValues.isEmpty {
-            // Degenerate/all-zero pie: render a clean empty placeholder circle.
             var placeholder: [SlideElement] = [
                 .shape(AutoShape(
                     .ellipse,
                     frame: SlideFrame(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2),
-                    fill: .none,
-                    stroke: StrokeStyle(width: .pt(1.2), color: subtleGridColor(theme: theme)),
+                    fill: .none, stroke: StrokeStyle(width: .pt(1.2), color: subtleGridColor(theme: theme)),
                     name: "EmptyPieRing"
                 ))
             ]
@@ -1187,16 +1013,16 @@ extension VisualElements {
         }
 
         var elements: [SlideElement] = []
-        var labelSpecs: [(value: Double, midDeg: Double, sweepDeg: Double, color: SlideColor, idx: Int)] = []
+        var labelSpecs: [(value: Double, fraction: Double, midDeg: Double, sweepDeg: Double, color: SlideColor, idx: Int)] = []
         let frame = SlideFrame(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2)
         let separator = magnitudes.filter { $0 > 0 }.count > 1
             ? StrokeStyle(width: .pt(1.25), color: .scheme(.bg1)) : nil
         var angle = 0.0
         for (index, magnitude) in magnitudes.enumerated() where magnitude > 0 {
-            let sweep = magnitude / total * 360
+            let frac = magnitude / total
+            let sweep = frac * 360
             let end = angle + sweep
             let color = pieSliceColor(index: index, series: firstSeries, totalSlices: sliceCount)
-            // DrawingML angles are in 1/60000 degree from the positive x axis.
             let startUnit = Int(((angle - 90) * 60_000).rounded())
             let endUnit = Int(((end - 90) * 60_000).rounded())
             defer { angle = end }
@@ -1205,14 +1031,15 @@ extension VisualElements {
                 isDoughnut ? "blockArc" : "pie", frame: frame, fill: .solid(color), stroke: separator,
                 adjustments: ["adj1": startUnit, "adj2": endUnit, "adj3": 22_500]
             )))
-            labelSpecs.append((rawValues[index], (angle + end) / 2, sweep, color, index))
+            labelSpecs.append((rawValues[index], frac, (angle + end) / 2, sweep, color, index))
         }
 
-        // Data labels
         if chart.showsDataLabels {
             let lblH = dataLabelFontSize * 1.65
             for spec in labelSpecs {
-                let text = formatNumber(spec.value, format: chart.numberFormat)
+                let text = chart.showsPercentDataLabels
+                    ? formatNumber(spec.fraction, format: "0%")
+                    : formatNumber(spec.value, format: chart.numberFormat)
                 let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
                 let rad = spec.midDeg * .pi / 180.0
 
@@ -1228,21 +1055,11 @@ extension VisualElements {
                     ? contrastingTextColor(on: spec.color, theme: theme)
                     : .scheme(.tx1)
 
-                let lblFrame = SlideFrame.pt(
-                    x: lx - lblW / 2.0,
-                    y: ly - lblH / 2.0,
-                    width: lblW,
-                    height: lblH
-                )
                 elements.append(makeLabel(
                     text,
-                    frame: lblFrame,
-                    fontSize: dataLabelFontSize,
-                    bold: placeInside,
-                    color: labelColor,
-                    alignment: .center,
-                    wraps: false,
-                    name: "PieLabel_\(spec.idx)"
+                    frame: SlideFrame.pt(x: lx - lblW / 2.0, y: ly - lblH / 2.0, width: lblW, height: lblH),
+                    fontSize: dataLabelFontSize, bold: placeInside, color: labelColor,
+                    alignment: .center, wraps: false, name: "PieLabel_\(spec.idx)"
                 ))
             }
         }
@@ -1250,11 +1067,82 @@ extension VisualElements {
         return elements
     }
 
-    // MARK: - Vertical Axes Helper (Column, Line, Area)
+    // MARK: - Axes Layout Helpers
+
+    private static func layoutHorizontalBarAxes(
+        chart: SlideChart,
+        scale: AxisScale,
+        categoryCount: Int,
+        in bounds: SlideFrame,
+        axisFontSize: Double,
+        dataLabelFontSize: Double,
+        isStacked: Bool,
+        theme: Theme
+    ) -> (SlideFrame, [SlideElement]) {
+        let maxCatWidthPt = (0..<categoryCount).map {
+            estimateTextWidth(categoryName(at: $0, in: chart), fontSize: axisFontSize)
+        }.max() ?? 30.0
+        let baseLeftMarginPt = clampDouble(maxCatWidthPt + 12.0, min: 32.0, max: bounds.width.points * 0.28)
+        let negLabelSpacePt = (chart.showsDataLabels && !isStacked && scale.min < 0)
+            ? min(bounds.width.points * 0.14, dataLabelFontSize * 3.2) : 0.0
+        let leftMarginPt = min(bounds.width.points * 0.42, baseLeftMarginPt + negLabelSpacePt)
+        let bottomMarginPt = min(bounds.height.points * 0.24, axisFontSize * 2.1)
+        let topMarginPt = 6.0
+        let rightMarginPt = (chart.showsDataLabels && !isStacked && scale.max > 0)
+            ? min(bounds.width.points * 0.16, dataLabelFontSize * 3.6) : 10.0
+
+        let plotRect = SlideFrame.pt(
+            x: bounds.x.points + leftMarginPt,
+            y: bounds.y.points + topMarginPt,
+            width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
+            height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
+        )
+        guard plotRect.width > .pt(2), plotRect.height > .pt(2) else { return (plotRect, []) }
+
+        var elements: [SlideElement] = []
+        let tickLblH = axisFontSize * 1.65
+
+        for (tIdx, tick) in scale.ticks.enumerated() {
+            let norm = clampDouble((tick - scale.min) / scale.span, min: 0.0, max: 1.0)
+            let tx = plotRect.x + Length.pt(norm * plotRect.width.points)
+            let isZero = abs(tick) < scale.step * 1e-6
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: tx, y: plotRect.y), to: SlidePoint(x: tx, y: plotRect.maxY),
+                presetGeometry: "line",
+                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                name: "ValGrid_\(tIdx)"
+            )))
+            let text = formatNumber(tick, format: chart.numberFormat)
+            let lblW = max(24.0, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
+            elements.append(makeLabel(
+                text,
+                frame: SlideFrame.pt(x: tx.points - lblW / 2.0, y: plotRect.maxY.points + 2.0, width: lblW, height: tickLblH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                alignment: .center, wraps: false, name: "ValTick_\(tIdx)"
+            ))
+        }
+
+        if categoryCount > 0 {
+            let slotH = plotRect.height.points / Double(categoryCount)
+            let catLabelStride = clampedInt(ceil((axisFontSize * 1.35) / max(1.0, slotH)), min: 1, max: max(1, categoryCount))
+            for cIdx in 0..<categoryCount where cIdx % catLabelStride == 0 {
+                let cy = plotRect.y.points + slotH * (Double(cIdx) + 0.5)
+                let lblH = max(axisFontSize * 1.65, min(slotH, axisFontSize * 1.9))
+                elements.append(makeLabel(
+                    categoryName(at: cIdx, in: chart),
+                    frame: SlideFrame.pt(x: bounds.x.points, y: cy - lblH / 2.0, width: max(8.0, baseLeftMarginPt - 6.0), height: lblH),
+                    fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                    alignment: .trailing, wraps: false, name: "CatLabel_\(cIdx)"
+                ))
+            }
+        }
+        return (plotRect, elements)
+    }
 
     private static func layoutVerticalAxes(
         chart: SlideChart,
         scale: AxisScale,
+        secondaryScale: AxisScale?,
         categoryCount: Int,
         midCategoryAlignment: Bool,
         in bounds: SlideFrame,
@@ -1266,10 +1154,19 @@ extension VisualElements {
         let formattedTicks = scale.ticks.map { formatNumber($0, format: chart.numberFormat) }
         let maxTickW = formattedTicks.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
         let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
+
+        let secFormatted = secondaryScale?.ticks.map { formatGeneralNumber($0) } ?? []
+        let rightMarginPt: Double
+        if let secondaryScale, !secondaryScale.ticks.isEmpty {
+            let maxSecW = secFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
+            rightMarginPt = clampDouble(maxSecW + 10.0, min: 28.0, max: bounds.width.points * 0.22)
+        } else {
+            rightMarginPt = midCategoryAlignment ? 12.0 : 8.0
+        }
+
         let negLabelPadPt = reserveBottomForLabels ? max(10.0, axisFontSize * 1.6) : 0.0
         let bottomMarginPt = min(bounds.height.points * 0.30, axisFontSize * 2.1 + negLabelPadPt)
         let topMarginPt = reserveTopForLabels ? max(10.0, axisFontSize * 1.7) : 6.0
-        let rightMarginPt = midCategoryAlignment ? 12.0 : 8.0
 
         let plotRect = SlideFrame.pt(
             x: bounds.x.points + leftMarginPt,
@@ -1277,42 +1174,44 @@ extension VisualElements {
             width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
             height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
         )
-        guard plotRect.width > .pt(2), plotRect.height > .pt(2) else {
-            return (plotRect, [])
-        }
+        guard plotRect.width > .pt(2), plotRect.height > .pt(2) else { return (plotRect, []) }
 
         var elements: [SlideElement] = []
         let tickLblH = axisFontSize * 1.65
 
         for (tIdx, tick) in scale.ticks.enumerated() {
-            let normalized = (tick - scale.min) / scale.span
-            let ty = plotRect.maxY - Length.pt(clampDouble(normalized, min: 0.0, max: 1.0) * plotRect.height.points)
+            let normalized = clampDouble((tick - scale.min) / scale.span, min: 0.0, max: 1.0)
+            let ty = plotRect.maxY - Length.pt(normalized * plotRect.height.points)
             let isZero = abs(tick) < scale.step * 1e-6
 
             elements.append(.connector(Connector(
-                from: SlidePoint(x: plotRect.x, y: ty),
-                to: SlidePoint(x: plotRect.maxX, y: ty),
+                from: SlidePoint(x: plotRect.x, y: ty), to: SlidePoint(x: plotRect.maxX, y: ty),
                 presetGeometry: "line",
                 stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
                 name: "HGrid_\(tIdx)"
             )))
-
-            let lblFrame = SlideFrame.pt(
-                x: bounds.x.points,
-                y: ty.points - tickLblH / 2.0,
-                width: max(8.0, leftMarginPt - 5.0),
-                height: tickLblH
-            )
             elements.append(makeLabel(
                 formattedTicks[tIdx],
-                frame: lblFrame,
-                fontSize: axisFontSize,
-                bold: false,
-                color: .scheme(.tx2),
-                alignment: .trailing,
-                wraps: false,
-                name: "YTick_\(tIdx)"
+                frame: SlideFrame.pt(x: bounds.x.points, y: ty.points - tickLblH / 2.0, width: max(8.0, leftMarginPt - 5.0), height: tickLblH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                alignment: .trailing, wraps: false, name: "YTick_\(tIdx)"
             ))
+        }
+
+        if let secondaryScale {
+            for (tIdx, tick) in secondaryScale.ticks.enumerated() {
+                let normalized = clampDouble((tick - secondaryScale.min) / secondaryScale.span, min: 0.0, max: 1.0)
+                let ty = plotRect.maxY - Length.pt(normalized * plotRect.height.points)
+                elements.append(makeLabel(
+                    secFormatted[tIdx],
+                    frame: SlideFrame.pt(
+                        x: plotRect.maxX.points + 5.0, y: ty.points - tickLblH / 2.0,
+                        width: max(8.0, rightMarginPt - 5.0), height: tickLblH
+                    ),
+                    fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                    alignment: .leading, wraps: false, name: "SecYTick_\(tIdx)"
+                ))
+            }
         }
 
         if categoryCount > 0 {
@@ -1336,21 +1235,11 @@ extension VisualElements {
 
                 let text = categoryName(at: cIdx, in: chart)
                 let lblW = max(slotW * Double(catStride) * 0.95, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
-                let lblFrame = SlideFrame.pt(
-                    x: cxPt - lblW / 2.0,
-                    y: plotRect.maxY.points + negLabelPadPt + 2.0,
-                    width: lblW,
-                    height: tickLblH
-                )
                 elements.append(makeLabel(
                     text,
-                    frame: lblFrame,
-                    fontSize: axisFontSize,
-                    bold: false,
-                    color: .scheme(.tx2),
-                    alignment: .center,
-                    wraps: false,
-                    name: "CatLabel_\(cIdx)"
+                    frame: SlideFrame.pt(x: cxPt - lblW / 2.0, y: plotRect.maxY.points + negLabelPadPt + 2.0, width: lblW, height: tickLblH),
+                    fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                    alignment: .center, wraps: false, name: "CatLabel_\(cIdx)"
                 ))
             }
         }
@@ -1358,7 +1247,271 @@ extension VisualElements {
         return (plotRect, elements)
     }
 
-    // MARK: - Scale, Formatting & Color Utilities
+    // MARK: - Scatter/Bubble & Radar Charts
+
+    private static func expandScatterOrBubbleChart(
+        chart: SlideChart,
+        connectLines: Bool,
+        isBubble: Bool,
+        in bounds: SlideFrame,
+        axisFontSize: Double,
+        dataLabelFontSize: Double,
+        theme: Theme
+    ) -> [SlideElement] {
+        var xMin = Double.greatestFiniteMagnitude
+        var xMax = -Double.greatestFiniteMagnitude
+        var yMin = Double.greatestFiniteMagnitude
+        var yMax = -Double.greatestFiniteMagnitude
+        var maxBubble = 0.0
+
+        for ser in chart.series {
+            for (idx, rawY) in ser.values.enumerated() {
+                let y = sanitizeValue(rawY)
+                let x: Double
+                if let xv = ser.xValues, idx < xv.count {
+                    x = sanitizeValue(xv[idx])
+                } else {
+                    x = Double(idx + 1)
+                }
+                xMin = min(xMin, x)
+                xMax = max(xMax, x)
+                yMin = min(yMin, y)
+                yMax = max(yMax, y)
+                if isBubble {
+                    let b: Double
+                    if let bs = ser.bubbleSizes, idx < bs.count {
+                        b = max(0, sanitizeValue(bs[idx]))
+                    } else {
+                        b = 1.0
+                    }
+                    maxBubble = max(maxBubble, b)
+                }
+            }
+        }
+        if !xMin.isFinite || xMin > xMax { xMin = 0; xMax = 1 }
+        if !yMin.isFinite || yMin > yMax { yMin = 0; yMax = 1 }
+
+        let xScale = computeAxisScale(minData: xMin, maxData: xMax)
+        let yScale = computeAxisScale(minData: yMin, maxData: yMax)
+
+        let yFormatted = yScale.ticks.map { formatNumber($0, format: chart.numberFormat) }
+        let maxTickW = yFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
+        let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
+        let bottomMarginPt = min(bounds.height.points * 0.26, axisFontSize * 2.1)
+        let topMarginPt = 8.0
+        let rightMarginPt = 12.0
+
+        let plotRect = SlideFrame.pt(
+            x: bounds.x.points + leftMarginPt,
+            y: bounds.y.points + topMarginPt,
+            width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
+            height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
+        )
+        guard plotRect.width > .pt(4), plotRect.height > .pt(4) else { return [] }
+
+        func mapX(_ v: Double) -> Length {
+            plotRect.x + .pt(clampDouble((v - xScale.min) / xScale.span, min: 0, max: 1) * plotRect.width.points)
+        }
+        func mapY(_ v: Double) -> Length {
+            plotRect.maxY - .pt(clampDouble((v - yScale.min) / yScale.span, min: 0, max: 1) * plotRect.height.points)
+        }
+
+        var elements: [SlideElement] = []
+        let tickH = axisFontSize * 1.65
+
+        for (tIdx, tick) in yScale.ticks.enumerated() {
+            let ty = mapY(tick)
+            let isZero = abs(tick) < yScale.step * 1e-6
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: plotRect.x, y: ty), to: SlidePoint(x: plotRect.maxX, y: ty),
+                presetGeometry: "line",
+                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                name: "ScatterHGrid_\(tIdx)"
+            )))
+            elements.append(makeLabel(
+                yFormatted[tIdx],
+                frame: .pt(x: bounds.x.points, y: ty.points - tickH / 2, width: max(8, leftMarginPt - 5), height: tickH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                alignment: .trailing, wraps: false, name: "ScatterYTick_\(tIdx)"
+            ))
+        }
+
+        for (tIdx, tick) in xScale.ticks.enumerated() {
+            let tx = mapX(tick)
+            let isZero = abs(tick) < xScale.step * 1e-6
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: tx, y: plotRect.y), to: SlidePoint(x: tx, y: plotRect.maxY),
+                presetGeometry: "line",
+                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                name: "ScatterVGrid_\(tIdx)"
+            )))
+            let lbl = formatGeneralNumber(tick)
+            let lblW = max(24.0, estimateTextWidth(lbl, fontSize: axisFontSize) + 8.0)
+            elements.append(makeLabel(
+                lbl,
+                frame: .pt(x: tx.points - lblW / 2, y: plotRect.maxY.points + 2, width: lblW, height: tickH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                alignment: .center, wraps: false, name: "ScatterXTick_\(tIdx)"
+            ))
+        }
+
+        let maxRadiusPt = min(plotRect.width.points, plotRect.height.points) * 0.11
+        for (sIdx, ser) in chart.series.enumerated() {
+            let color = seriesColor(index: sIdx, explicit: ser.color)
+            let pts: [(x: Double, y: Double, b: Double, pt: SlidePoint)] = ser.values.enumerated().map { idx, rawY in
+                let y = sanitizeValue(rawY)
+                let x = (ser.xValues != nil && idx < ser.xValues!.count) ? sanitizeValue(ser.xValues![idx]) : Double(idx + 1)
+                let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count) ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
+                return (x, y, b, SlidePoint(x: mapX(x), y: mapY(y)))
+            }
+            if connectLines, pts.count >= 2 {
+                let stroke = StrokeStyle(width: .pt(2.0), color: color)
+                for i in 0..<(pts.count - 1) {
+                    elements.append(.connector(Connector(
+                        from: pts[i].pt, to: pts[i + 1].pt, presetGeometry: "line", stroke: stroke,
+                        name: "ScatterLine_\(sIdx)_\(i)"
+                    )))
+                }
+            }
+            for (pIdx, p) in pts.enumerated() {
+                let rPt: Double
+                if isBubble {
+                    let ratio = maxBubble > 1e-12 ? sqrt(p.b / maxBubble) : 0.5
+                    rPt = max(3.5, maxRadiusPt * ratio)
+                } else {
+                    rPt = 3.5
+                }
+                let r = Length.pt(rPt)
+                let fill: FillStyle = isBubble ? .solid(color.withOpacity(62)) : .solid(color)
+                let stroke = StrokeStyle(width: .pt(isBubble ? 1.2 : 0.9), color: isBubble ? color : .scheme(.bg1))
+                elements.append(.shape(AutoShape(
+                    .ellipse,
+                    frame: SlideFrame(x: p.pt.x - r, y: p.pt.y - r, width: r * 2, height: r * 2),
+                    fill: fill, stroke: stroke,
+                    name: isBubble ? "Bubble_\(sIdx)_\(pIdx)" : "ScatterPt_\(sIdx)_\(pIdx)"
+                )))
+                if chart.showsDataLabels {
+                    let text = formatNumber(isBubble ? p.b : p.y, format: chart.numberFormat)
+                    let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8
+                    let lblH = dataLabelFontSize * 1.5
+                    elements.append(makeLabel(
+                        text,
+                        frame: .pt(x: p.pt.x.points - lblW / 2, y: p.pt.y.points - rPt - lblH - 1, width: lblW, height: lblH),
+                        fontSize: dataLabelFontSize, bold: false, color: .scheme(.tx1),
+                        alignment: .center, wraps: false, name: "ScatterLbl_\(sIdx)_\(pIdx)"
+                    ))
+                }
+            }
+        }
+        return elements
+    }
+
+    private static func expandRadarChart(
+        chart: SlideChart,
+        isFilled: Bool,
+        categoryCount: Int,
+        in bounds: SlideFrame,
+        axisFontSize: Double,
+        dataLabelFontSize: Double,
+        theme: Theme
+    ) -> [SlideElement] {
+        let spokes = max(3, categoryCount)
+        let (_, maxVal) = computeVerticalExtents(series: chart.series, categoryCount: spokes, isStacked: false)
+        let scale = computeAxisScale(minData: 0, maxData: max(maxVal, 1e-6), targetTicks: 4)
+
+        let cx = bounds.midX.points
+        let cy = bounds.midY.points
+        let radius = max(8.0, min(bounds.width.points, bounds.height.points) * 0.36)
+
+        func spokePoint(index: Int, fraction: Double) -> SlidePoint {
+            let angle = -Double.pi / 2.0 + (2.0 * Double.pi * Double(index) / Double(spokes))
+            return SlidePoint(
+                x: .pt(cx + cos(angle) * radius * fraction),
+                y: .pt(cy + sin(angle) * radius * fraction)
+            )
+        }
+
+        var elements: [SlideElement] = []
+        let gridStroke = gridLineStroke(theme: theme)
+
+        for (rIdx, tick) in scale.ticks.dropFirst().enumerated() {
+            let f = clampDouble((tick - scale.min) / scale.span, min: 0, max: 1)
+            for i in 0..<spokes {
+                elements.append(.connector(Connector(
+                    from: spokePoint(index: i, fraction: f),
+                    to: spokePoint(index: (i + 1) % spokes, fraction: f),
+                    presetGeometry: "line", stroke: gridStroke, name: "RadarRing_\(rIdx)_\(i)"
+                )))
+            }
+        }
+
+        let lblH = axisFontSize * 1.6
+        for i in 0..<spokes {
+            let outer = spokePoint(index: i, fraction: 1.0)
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: .pt(cx), y: .pt(cy)), to: outer,
+                presetGeometry: "line", stroke: gridStroke, name: "RadarSpoke_\(i)"
+            )))
+            let label = categoryName(at: i, in: chart)
+            let lblPos = spokePoint(index: i, fraction: 1.18)
+            let lblW = max(24.0, estimateTextWidth(label, fontSize: axisFontSize) + 8.0)
+            elements.append(makeLabel(
+                label,
+                frame: .pt(x: lblPos.x.points - lblW / 2, y: lblPos.y.points - lblH / 2, width: lblW, height: lblH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2),
+                alignment: .center, wraps: false, name: "RadarCat_\(i)"
+            ))
+        }
+
+        for (sIdx, ser) in chart.series.enumerated() {
+            let color = seriesColor(index: sIdx, explicit: ser.color)
+            let stroke = StrokeStyle(width: .pt(isFilled ? 1.8 : 2.2), color: color)
+            let pts: [SlidePoint] = (0..<spokes).map { i in
+                let raw = i < ser.values.count ? max(0, sanitizeValue(ser.values[i])) : 0
+                let f = clampDouble((raw - scale.min) / scale.span, min: 0, max: 1)
+                return spokePoint(index: i, fraction: f)
+            }
+            if isFilled,
+               let poly = makePolygonShape(
+                   points: pts,
+                   fill: .solid(color.withOpacity(35)),
+                   stroke: nil,
+                   name: "RadarFill_\(sIdx)"
+               ) {
+                elements.append(poly)
+            }
+            for i in 0..<spokes {
+                elements.append(.connector(Connector(
+                    from: pts[i], to: pts[(i + 1) % spokes],
+                    presetGeometry: "line", stroke: stroke, name: "RadarEdge_\(sIdx)_\(i)"
+                )))
+                let r = Length.pt(2.8)
+                elements.append(.shape(AutoShape(
+                    .ellipse,
+                    frame: SlideFrame(x: pts[i].x - r, y: pts[i].y - r, width: r * 2, height: r * 2),
+                    fill: .solid(color),
+                    stroke: StrokeStyle(width: .pt(0.8), color: .scheme(.bg1)),
+                    name: "RadarPt_\(sIdx)_\(i)"
+                )))
+            }
+            if chart.showsDataLabels {
+                let dLblH = dataLabelFontSize * 1.5
+                for i in 0..<min(spokes, ser.values.count) {
+                    let text = formatNumber(ser.values[i], format: chart.numberFormat)
+                    let dLblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 6.0
+                    elements.append(makeLabel(
+                        text,
+                        frame: .pt(x: pts[i].x.points - dLblW / 2, y: pts[i].y.points - dLblH - 3, width: dLblW, height: dLblH),
+                        fontSize: dataLabelFontSize, bold: false, color: .scheme(.tx1),
+                        alignment: .center, wraps: false, name: "RadarLbl_\(sIdx)_\(i)"
+                    ))
+                }
+            }
+        }
+        return elements
+    }
+
+    // MARK: - Scale, Pure-Swift Number Formatting & Color Utilities
 
     private static func computeVerticalExtents(
         series: [ChartSeries],
@@ -1470,17 +1623,13 @@ extension VisualElements {
             return formatGeneralNumber(normalized)
         }
 
-        // Take positive section of multi-section Excel format code (e.g. "$#,##0;($#,##0);0").
         let primarySection = trimmed.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
             .first.map(String.init) ?? trimmed
 
         let isPercent = primarySection.contains("%")
         let scaled = isPercent ? (normalized * 100.0) : normalized
         guard scaled.isFinite else { return "0" }
-        let isNegative = scaled < 0
-        let absVal = abs(scaled)
 
-        // Detect currency prefix if present
         let currencySymbols: [Character] = ["$", "¥", "€", "£", "₩"]
         var prefix = ""
         for ch in primarySection where currencySymbols.contains(ch) {
@@ -1492,23 +1641,20 @@ extension VisualElements {
         let decimalPlaces: Int
         if let dotIdx = primarySection.firstIndex(of: ".") {
             let afterDot = primarySection[primarySection.index(after: dotIdx)...]
-            decimalPlaces = afterDot.prefix(while: { $0 == "0" || $0 == "#" }).count
+            decimalPlaces = min(afterDot.prefix(while: { $0 == "0" || $0 == "#" }).count, 8)
         } else {
             decimalPlaces = 0
         }
 
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = usesGrouping
-        formatter.minimumFractionDigits = decimalPlaces
-        formatter.maximumFractionDigits = decimalPlaces
-
-        let formattedCore = formatter.string(from: NSNumber(value: absVal))
-            ?? formatGeneralNumber(absVal)
-        let sign = isNegative ? "-" : ""
+        let sign = scaled < -1e-12 ? "-" : ""
+        let core = formatDecimalPureSwift(
+            abs(scaled),
+            minFractionDigits: decimalPlaces,
+            maxFractionDigits: decimalPlaces,
+            grouping: usesGrouping
+        )
         let suffix = isPercent ? "%" : ""
-        return "\(sign)\(prefix)\(formattedCore)\(suffix)"
+        return "\(sign)\(prefix)\(core)\(suffix)"
     }
 
     private static func formatGeneralNumber(_ value: Double) -> String {
@@ -1516,13 +1662,78 @@ extension VisualElements {
         if clean == clean.rounded(.towardZero), abs(clean) < 1e15 {
             return String(Int64(clean))
         }
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = abs(clean) >= 100 ? 1 : 2
-        return formatter.string(from: NSNumber(value: clean)) ?? String(clean)
+        let sign = clean < 0 ? "-" : ""
+        let absVal = abs(clean)
+        let maxFrac = absVal >= 100 ? 1 : 2
+        let core = formatDecimalPureSwift(absVal, minFractionDigits: 0, maxFractionDigits: maxFrac, grouping: false)
+        return core == "0" ? "0" : "\(sign)\(core)"
+    }
+
+    private static func formatDecimalPureSwift(
+        _ absValue: Double,
+        minFractionDigits: Int,
+        maxFractionDigits: Int,
+        grouping: Bool
+    ) -> String {
+        guard absValue.isFinite else { return "0" }
+        var factor = 1.0
+        for _ in 0..<maxFractionDigits { factor *= 10.0 }
+        let scaled = (absValue * factor).rounded()
+        guard scaled < 1e18 else { return String(absValue) }
+
+        let scaleUInt = UInt64(factor)
+        let totalScaled = UInt64(max(0, scaled))
+        let intPart = totalScaled / scaleUInt
+        let fracPart = totalScaled % scaleUInt
+
+        var intString = String(intPart)
+        if grouping && intString.count > 3 {
+            let chars = Array(intString)
+            var grouped = ""
+            grouped.reserveCapacity(chars.count + chars.count / 3)
+            for (idx, ch) in chars.enumerated() {
+                if idx > 0 && (chars.count - idx) % 3 == 0 {
+                    grouped.append(",")
+                }
+                grouped.append(ch)
+            }
+            intString = grouped
+        }
+
+        guard maxFractionDigits > 0 else { return intString }
+
+        var fracChars = Array(String(fracPart))
+        if fracChars.count < maxFractionDigits {
+            fracChars = Array(repeating: Character("0"), count: maxFractionDigits - fracChars.count) + fracChars
+        }
+        while fracChars.count > minFractionDigits && fracChars.last == "0" {
+            fracChars.removeLast()
+        }
+        if fracChars.isEmpty {
+            return intString
+        }
+        return "\(intString).\(String(fracChars))"
+    }
+
+    private static func normalizedPercentChart(_ chart: SlideChart) -> SlideChart {
+        let maxLen = chart.series.map(\.values.count).max() ?? 0
+        guard maxLen > 0 else { return chart }
+        var normalizedSeries = chart.series
+        for cIdx in 0..<maxLen {
+            let sum = chart.series.reduce(0.0) { acc, ser in
+                acc + (cIdx < ser.values.count ? abs(sanitizeValue(ser.values[cIdx])) : 0.0)
+            }
+            for sIdx in normalizedSeries.indices where cIdx < normalizedSeries[sIdx].values.count {
+                let raw = sanitizeValue(normalizedSeries[sIdx].values[cIdx])
+                normalizedSeries[sIdx].values[cIdx] = sum > 1e-12 ? (raw / sum) : 0.0
+            }
+        }
+        var copy = chart
+        copy.series = normalizedSeries
+        if copy.numberFormat == "General" {
+            copy.numberFormat = "0%"
+        }
+        return copy
     }
 
     private static func seriesColor(index: Int, explicit: SlideColor?) -> SlideColor {
@@ -1553,23 +1764,11 @@ extension VisualElements {
     }
 
     private static func gridLineStroke(theme: Theme) -> StrokeStyle {
-        StrokeStyle(
-            width: .pt(0.6),
-            color: subtleGridColor(theme: theme),
-            dash: .solid,
-            headArrow: .none,
-            tailArrow: .none
-        )
+        StrokeStyle(width: .pt(0.6), color: subtleGridColor(theme: theme))
     }
 
     private static func axisLineStroke(theme: Theme) -> StrokeStyle {
-        StrokeStyle(
-            width: .pt(1.0),
-            color: .scheme(.tx1).withOpacity(40),
-            dash: .solid,
-            headArrow: .none,
-            tailArrow: .none
-        )
+        StrokeStyle(width: .pt(1.0), color: .scheme(.tx1).withOpacity(40))
     }
 
     private static func categoryName(at index: Int, in chart: SlideChart) -> String {
@@ -1580,39 +1779,25 @@ extension VisualElements {
     }
 
     private static func makeLabel(
-        _ text: String,
-        frame: SlideFrame,
-        fontSize: Double,
-        bold: Bool,
-        color: SlideColor,
-        alignment: TextAlignment,
-        wraps: Bool,
-        name: String
+        _ text: String, frame: SlideFrame, fontSize: Double, bold: Bool,
+        color: SlideColor, alignment: TextAlignment, wraps: Bool, name: String
     ) -> SlideElement {
-        let style = TextStyle(
-            fontSize: fontSize,
-            isBold: bold ? true : nil,
-            color: color
-        )
-        let paragraph = TextParagraph(
-            text,
-            style: style,
-            alignment: alignment,
-            bullet: .none
-        )
+        let style = TextStyle(fontSize: fontSize, isBold: bold ? true : nil, color: color)
+        let paragraph = TextParagraph(text, style: style, alignment: alignment, bullet: .none)
+        let body = TextBody(paragraphs: [paragraph], insets: .zero, verticalAnchor: .middle, wrapsText: wraps)
+        return .textBox(TextBox(body, frame: frame, fill: .none, stroke: nil, name: name))
+    }
+
+    private static func makeRotatedAxisTitle(
+        _ text: String, frame: SlideFrame, fontSize: Double, direction: TextDirection, name: String
+    ) -> SlideElement {
+        let style = TextStyle(fontSize: fontSize, isBold: true, color: .scheme(.tx2))
+        let paragraph = TextParagraph(text, style: style, alignment: .center, bullet: .none)
         let body = TextBody(
-            paragraphs: [paragraph],
-            insets: .zero,
-            verticalAnchor: .middle,
-            wrapsText: wraps
+            paragraphs: [paragraph], insets: .zero, verticalAnchor: .middle,
+            wrapsText: false, direction: direction
         )
-        return .textBox(TextBox(
-            body,
-            frame: frame,
-            fill: .none,
-            stroke: nil,
-            name: name
-        ))
+        return .textBox(TextBox(body, frame: frame, fill: .none, stroke: nil, name: name))
     }
 
     private static func estimateTextWidth(_ text: String, fontSize: Double) -> Double {
@@ -1630,296 +1815,4 @@ extension VisualElements {
         if lower > upper { return lower }
         return Swift.min(Swift.max(value, lower), upper)
     }
-
-    // MARK: - Percent Stacked, Cumulative Stacked, Scatter/Bubble, and Radar Charts
-
-    private static func normalizedPercentChart(_ chart: SlideChart) -> SlideChart {
-        let maxLen = chart.series.map(\.values.count).max() ?? 0
-        guard maxLen > 0 else { return chart }
-        var normalizedSeries = chart.series
-        for cIdx in 0..<maxLen {
-            let sum = chart.series.reduce(0.0) { acc, ser in
-                acc + (cIdx < ser.values.count ? abs(sanitizeValue(ser.values[cIdx])) : 0.0)
-            }
-            for sIdx in normalizedSeries.indices where cIdx < normalizedSeries[sIdx].values.count {
-                let raw = sanitizeValue(normalizedSeries[sIdx].values[cIdx])
-                normalizedSeries[sIdx].values[cIdx] = sum > 1e-12 ? (raw / sum) : 0.0
-            }
-        }
-        var copy = chart
-        copy.series = normalizedSeries
-        if copy.numberFormat == "General" {
-            copy.numberFormat = "0%"
-        }
-        return copy
-    }
-
-    private static func cumulativeStackedChart(_ chart: SlideChart) -> SlideChart {
-        let maxLen = chart.series.map(\.values.count).max() ?? 0
-        guard maxLen > 0 else { return chart }
-        var stacked = chart.series
-        for cIdx in 0..<maxLen {
-            var posAcc = 0.0
-            var negAcc = 0.0
-            for sIdx in stacked.indices where cIdx < stacked[sIdx].values.count {
-                let raw = sanitizeValue(stacked[sIdx].values[cIdx])
-                if raw >= 0 {
-                    posAcc += raw
-                    stacked[sIdx].values[cIdx] = posAcc
-                } else {
-                    negAcc += raw
-                    stacked[sIdx].values[cIdx] = negAcc
-                }
-            }
-        }
-        var copy = chart
-        copy.series = stacked
-        return copy
-    }
-
-    private static func expandScatterOrBubbleChart(
-        chart: SlideChart,
-        connectLines: Bool,
-        isBubble: Bool,
-        in bounds: SlideFrame,
-        axisFontSize: Double,
-        dataLabelFontSize: Double,
-        theme: Theme
-    ) -> [SlideElement] {
-        var xMin = Double.greatestFiniteMagnitude
-        var xMax = -Double.greatestFiniteMagnitude
-        var yMin = Double.greatestFiniteMagnitude
-        var yMax = -Double.greatestFiniteMagnitude
-        var maxBubble = 0.0
-
-        for ser in chart.series {
-            for (idx, rawY) in ser.values.enumerated() {
-                let y = sanitizeValue(rawY)
-                let x = (ser.xValues != nil && idx < ser.xValues!.count) ? sanitizeValue(ser.xValues![idx]) : Double(idx + 1)
-                xMin = min(xMin, x)
-                xMax = max(xMax, x)
-                yMin = min(yMin, y)
-                yMax = max(yMax, y)
-                if isBubble {
-                    let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count) ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
-                    maxBubble = max(maxBubble, b)
-                }
-            }
-        }
-        if !xMin.isFinite || xMin > xMax { xMin = 0; xMax = 1 }
-        if !yMin.isFinite || yMin > yMax { yMin = 0; yMax = 1 }
-
-        let xScale = computeAxisScale(minData: xMin, maxData: xMax)
-        let yScale = computeAxisScale(minData: yMin, maxData: yMax)
-
-        let yFormatted = yScale.ticks.map { formatNumber($0, format: chart.numberFormat) }
-        let maxTickW = yFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
-        let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
-        let bottomMarginPt = min(bounds.height.points * 0.26, axisFontSize * 2.1)
-        let topMarginPt = 8.0
-        let rightMarginPt = 12.0
-
-        let plotRect = SlideFrame.pt(
-            x: bounds.x.points + leftMarginPt,
-            y: bounds.y.points + topMarginPt,
-            width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
-            height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
-        )
-        guard plotRect.width > .pt(4), plotRect.height > .pt(4) else { return [] }
-
-        func mapX(_ v: Double) -> Length {
-            let norm = clampDouble((v - xScale.min) / xScale.span, min: 0, max: 1)
-            return plotRect.x + .pt(norm * plotRect.width.points)
-        }
-        func mapY(_ v: Double) -> Length {
-            let norm = clampDouble((v - yScale.min) / yScale.span, min: 0, max: 1)
-            return plotRect.maxY - .pt(norm * plotRect.height.points)
-        }
-
-        var elements: [SlideElement] = []
-        let tickH = axisFontSize * 1.65
-
-        for (tIdx, tick) in yScale.ticks.enumerated() {
-            let ty = mapY(tick)
-            let isZero = abs(tick) < yScale.step * 1e-6
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: plotRect.x, y: ty),
-                to: SlidePoint(x: plotRect.maxX, y: ty),
-                presetGeometry: "line",
-                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
-                name: "ScatterHGrid_\(tIdx)"
-            )))
-            elements.append(makeLabel(
-                yFormatted[tIdx],
-                frame: .pt(x: bounds.x.points, y: ty.points - tickH / 2, width: max(8, leftMarginPt - 5), height: tickH),
-                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .trailing, wraps: false,
-                name: "ScatterYTick_\(tIdx)"
-            ))
-        }
-
-        for (tIdx, tick) in xScale.ticks.enumerated() {
-            let tx = mapX(tick)
-            let isZero = abs(tick) < xScale.step * 1e-6
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: tx, y: plotRect.y),
-                to: SlidePoint(x: tx, y: plotRect.maxY),
-                presetGeometry: "line",
-                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
-                name: "ScatterVGrid_\(tIdx)"
-            )))
-            let lbl = formatGeneralNumber(tick)
-            let lblW = max(24.0, estimateTextWidth(lbl, fontSize: axisFontSize) + 8.0)
-            elements.append(makeLabel(
-                lbl,
-                frame: .pt(x: tx.points - lblW / 2, y: plotRect.maxY.points + 2, width: lblW, height: tickH),
-                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .center, wraps: false,
-                name: "ScatterXTick_\(tIdx)"
-            ))
-        }
-
-        let maxRadiusPt = min(plotRect.width.points, plotRect.height.points) * 0.11
-        for (sIdx, ser) in chart.series.enumerated() {
-            let color = seriesColor(index: sIdx, explicit: ser.color)
-            let pts: [(x: Double, y: Double, b: Double, pt: SlidePoint)] = ser.values.enumerated().map { idx, rawY in
-                let y = sanitizeValue(rawY)
-                let x = (ser.xValues != nil && idx < ser.xValues!.count) ? sanitizeValue(ser.xValues![idx]) : Double(idx + 1)
-                let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count) ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
-                return (x, y, b, SlidePoint(x: mapX(x), y: mapY(y)))
-            }
-            if connectLines, pts.count >= 2 {
-                let stroke = StrokeStyle(width: .pt(2.0), color: color)
-                for i in 0..<(pts.count - 1) {
-                    elements.append(.connector(Connector(
-                        from: pts[i].pt, to: pts[i + 1].pt, presetGeometry: "line", stroke: stroke,
-                        name: "ScatterLine_\(sIdx)_\(i)"
-                    )))
-                }
-            }
-            for (pIdx, p) in pts.enumerated() {
-                let rPt: Double
-                if isBubble {
-                    let ratio = maxBubble > 1e-12 ? sqrt(p.b / maxBubble) : 0.5
-                    rPt = max(3.5, maxRadiusPt * ratio)
-                } else {
-                    rPt = 3.5
-                }
-                let r = Length.pt(rPt)
-                let fill: FillStyle = isBubble ? .solid(color.withOpacity(62)) : .solid(color)
-                let stroke = StrokeStyle(width: .pt(isBubble ? 1.2 : 0.9), color: isBubble ? color : .scheme(.bg1))
-                elements.append(.shape(AutoShape(
-                    .ellipse,
-                    frame: SlideFrame(x: p.pt.x - r, y: p.pt.y - r, width: r * 2, height: r * 2),
-                    fill: fill, stroke: stroke,
-                    name: isBubble ? "Bubble_\(sIdx)_\(pIdx)" : "ScatterPt_\(sIdx)_\(pIdx)"
-                )))
-                if chart.showsDataLabels {
-                    let text = formatNumber(isBubble ? p.b : p.y, format: chart.numberFormat)
-                    let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8
-                    let lblH = dataLabelFontSize * 1.5
-                    elements.append(makeLabel(
-                        text,
-                        frame: .pt(x: p.pt.x.points - lblW / 2, y: p.pt.y.points - rPt - lblH - 1, width: lblW, height: lblH),
-                        fontSize: dataLabelFontSize, bold: false, color: .scheme(.tx1), alignment: .center, wraps: false,
-                        name: "ScatterLbl_\(sIdx)_\(pIdx)"
-                    ))
-                }
-            }
-        }
-        return elements
-    }
-
-    private static func expandRadarChart(
-        chart: SlideChart,
-        isFilled: Bool,
-        categoryCount: Int,
-        in bounds: SlideFrame,
-        axisFontSize: Double,
-        dataLabelFontSize: Double,
-        theme: Theme
-    ) -> [SlideElement] {
-        let spokes = max(3, categoryCount)
-        let (_, maxVal) = computeVerticalExtents(series: chart.series, categoryCount: spokes, isStacked: false)
-        let scale = computeAxisScale(minData: 0, maxData: max(maxVal, 1e-6), targetTicks: 4)
-
-        let cx = bounds.midX.points
-        let cy = bounds.midY.points
-        let radius = max(8.0, min(bounds.width.points, bounds.height.points) * 0.36)
-
-        func spokePoint(index: Int, fraction: Double) -> SlidePoint {
-            let angle = -Double.pi / 2.0 + (2.0 * Double.pi * Double(index) / Double(spokes))
-            return SlidePoint(
-                x: .pt(cx + cos(angle) * radius * fraction),
-                y: .pt(cy + sin(angle) * radius * fraction)
-            )
-        }
-
-        var elements: [SlideElement] = []
-        let gridStroke = gridLineStroke(theme: theme)
-
-        // Concentric radar web polygons
-        for (rIdx, tick) in scale.ticks.dropFirst().enumerated() {
-            let f = clampDouble((tick - scale.min) / scale.span, min: 0, max: 1)
-            for i in 0..<spokes {
-                elements.append(.connector(Connector(
-                    from: spokePoint(index: i, fraction: f),
-                    to: spokePoint(index: (i + 1) % spokes, fraction: f),
-                    presetGeometry: "line",
-                    stroke: gridStroke,
-                    name: "RadarRing_\(rIdx)_\(i)"
-                )))
-            }
-        }
-
-        // Spokes and category labels
-        let lblH = axisFontSize * 1.6
-        for i in 0..<spokes {
-            let outer = spokePoint(index: i, fraction: 1.0)
-            elements.append(.connector(Connector(
-                from: SlidePoint(x: .pt(cx), y: .pt(cy)),
-                to: outer,
-                presetGeometry: "line",
-                stroke: gridStroke,
-                name: "RadarSpoke_\(i)"
-            )))
-            let label = categoryName(at: i, in: chart)
-            let lblPos = spokePoint(index: i, fraction: 1.18)
-            let lblW = max(24.0, estimateTextWidth(label, fontSize: axisFontSize) + 8.0)
-            elements.append(makeLabel(
-                label,
-                frame: .pt(x: lblPos.x.points - lblW / 2, y: lblPos.y.points - lblH / 2, width: lblW, height: lblH),
-                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .center, wraps: false,
-                name: "RadarCat_\(i)"
-            ))
-        }
-
-        // Series polygons
-        for (sIdx, ser) in chart.series.enumerated() {
-            let color = seriesColor(index: sIdx, explicit: ser.color)
-            let stroke = StrokeStyle(width: .pt(isFilled ? 1.8 : 2.2), color: color)
-            let pts: [SlidePoint] = (0..<spokes).map { i in
-                let raw = i < ser.values.count ? max(0, sanitizeValue(ser.values[i])) : 0
-                let f = clampDouble((raw - scale.min) / scale.span, min: 0, max: 1)
-                return spokePoint(index: i, fraction: f)
-            }
-            for i in 0..<spokes {
-                elements.append(.connector(Connector(
-                    from: pts[i],
-                    to: pts[(i + 1) % spokes],
-                    presetGeometry: "line",
-                    stroke: stroke,
-                    name: "RadarEdge_\(sIdx)_\(i)"
-                )))
-                let r = Length.pt(2.8)
-                elements.append(.shape(AutoShape(
-                    .ellipse,
-                    frame: SlideFrame(x: pts[i].x - r, y: pts[i].y - r, width: r * 2, height: r * 2),
-                    fill: .solid(color),
-                    stroke: StrokeStyle(width: .pt(0.8), color: .scheme(.bg1)),
-                    name: "RadarPt_\(sIdx)_\(i)"
-                )))
-            }
-        }
-        return elements
-    }
-
 }

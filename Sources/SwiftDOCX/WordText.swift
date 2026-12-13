@@ -29,7 +29,7 @@ public struct WordTextOptions: Sendable, Hashable {
     }
 }
 
-// MARK: - Editing
+// MARK: - Single-Pass Simultaneous Text Editing
 
 extension WordDocument {
     /// Replaces every occurrence of `target` in body, table, header, footer, note, and comment text,
@@ -37,71 +37,87 @@ extension WordDocument {
     @discardableResult
     public mutating func replaceText(_ target: String, with replacement: String) -> Int {
         guard !target.isEmpty else { return 0 }
-        let pattern = Array(target)
-        let replacementCharacters = Array(replacement)
+        return replaceText([target: replacement])
+    }
+
+    /// Simultaneously replaces all placeholder tokens in a single forward pass without cascading
+    /// re-substitution across body, tables, headers, footers, notes, and comments.
+    @discardableResult
+    public mutating func replaceText(_ replacements: [String: String]) -> Int {
+        let probe = WordSubstitution(replacements: replacements, count: 0)
+        guard !probe.plan.isEmpty else { return 0 }
+
         var count = 0
         var updatedSections = sections
         for idx in updatedSections.indices {
             updatedSections[idx].blocks = updatedSections[idx].blocks.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].header = updatedSections[idx].header?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].footer = updatedSections[idx].footer?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].firstPageHeader = updatedSections[idx].firstPageHeader?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].firstPageFooter = updatedSections[idx].firstPageFooter?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].evenPageHeader = updatedSections[idx].evenPageHeader?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
             updatedSections[idx].evenPageFooter = updatedSections[idx].evenPageFooter?.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
         }
         sections = updatedSections
 
         for idx in footnotes.indices {
             footnotes[idx].blocks = footnotes[idx].blocks.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
         }
         for idx in endnotes.indices {
             endnotes[idx].blocks = endnotes[idx].blocks.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
         }
         for idx in comments.indices {
             comments[idx].blocks = comments[idx].blocks.map {
-                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+                $0.replacingText(using: probe, count: &count)
             }
         }
 
         if sourcePackage != nil, count > 0 {
-            substitutions.append(WordSubstitution(target: target, replacement: replacement, count: count))
+            substitutions.append(WordSubstitution(replacements: probe.replacements, count: count))
+            expectedPostSubstitutionSnapshot = WordSnapshotBox(WordContentSnapshot(from: self))
         }
         return count
     }
 }
 
 extension WordBlock {
-    func replacingText(_ pattern: [Character], with replacement: [Character], count: inout Int) -> WordBlock {
+    func replacingText(using substitution: WordSubstitution, count: inout Int) -> WordBlock {
         switch self {
         case .pageBreak:
             return self
+        case .preserved(var node):
+            let applied = substitution.apply(to: &node.xml)
+            if applied > 0 {
+                node.plainText = WordPlainText.extractXMLText(node.xml)
+                count += applied
+            }
+            return .preserved(node)
         case .paragraph(var paragraph):
-            paragraph.content = Self.replacing(in: paragraph.content, pattern, with: replacement, count: &count)
+            paragraph.content = Self.replacing(in: paragraph.content, using: substitution, count: &count)
             return .paragraph(paragraph)
         case .table(var table):
             for row in table.rows.indices {
                 for cell in table.rows[row].cells.indices {
                     table.rows[row].cells[cell].blocks = table.rows[row].cells[cell].blocks.map {
-                        $0.replacingText(pattern, with: replacement, count: &count)
+                        $0.replacingText(using: substitution, count: &count)
                     }
                 }
             }
@@ -112,37 +128,62 @@ extension WordBlock {
     /// Matches across each stretch of consecutive text runs; non-text items end a stretch.
     private static func replacing(
         in content: [WordInline],
-        _ pattern: [Character],
-        with replacement: [Character],
+        using substitution: WordSubstitution,
         count: inout Int
     ) -> [WordInline] {
         var result: [WordInline] = []
         var stretch: [WordRun] = []
+
         func flush() {
             guard !stretch.isEmpty else { return }
-            let output = WordSubstitution.replace(
-                stretch.map(\.text), pattern: pattern, replacement: replacement, count: &count
-            )
+            let output = substitution.replace(stretch.map(\.text), count: &count)
             for (index, var run) in stretch.enumerated() where !output[index].isEmpty {
                 run.text = output[index]
                 result.append(.text(run))
             }
-            stretch.removeAll()
+            stretch.removeAll(keepingCapacity: true)
         }
+
         for inline in content {
             switch inline {
             case .text(let run):
                 stretch.append(run)
             case .revision(var rev) where rev.type == .insertion:
                 flush()
-                rev.content = replacing(in: rev.content, pattern, with: replacement, count: &count)
+                rev.content = replacing(in: rev.content, using: substitution, count: &count)
                 result.append(.revision(rev))
             case .shape(var shape):
                 flush()
                 shape.textBlocks = shape.textBlocks.map {
-                    $0.replacingText(pattern, with: replacement, count: &count)
+                    $0.replacingText(using: substitution, count: &count)
                 }
                 result.append(.shape(shape))
+            case .math(var math):
+                flush()
+                if var preserved = math.preservedElement {
+                    let applied = substitution.apply(to: &preserved.xml)
+                    if applied > 0 {
+                        preserved.plainText = WordMathCodec.extractText(from: preserved.xml)
+                        math.text = preserved.plainText
+                        math.preservedElement = preserved
+                        count += applied
+                    }
+                } else {
+                    let (updated, applied) = substitution.plan.apply(to: math.text)
+                    if applied > 0 {
+                        math.text = updated
+                        count += applied
+                    }
+                }
+                result.append(.math(math))
+            case .preserved(var node):
+                flush()
+                let applied = substitution.apply(to: &node.xml)
+                if applied > 0 {
+                    node.plainText = WordPlainText.extractXMLText(node.xml)
+                    count += applied
+                }
+                result.append(.preserved(node))
             default:
                 flush()
                 result.append(inline)
@@ -208,6 +249,8 @@ enum WordPlainText {
                 inlines(paragraph.content, options: options)
             case .pageBreak:
                 ""
+            case .preserved(let node):
+                node.plainText
             case .table(let table):
                 table.rows.map { row in
                     row.cells.map { cell in
@@ -225,7 +268,7 @@ enum WordPlainText {
                 result += run.text
             case .tab:
                 result += "\t"
-            case .lineBreak, .pageBreak:
+            case .lineBreak, .pageBreak, .columnBreak:
                 result += "\n"
             case .field(let field):
                 result += field.cachedResult ?? field.evaluatedText(evaluationDate: options.evaluationDate)
@@ -242,10 +285,37 @@ enum WordPlainText {
             case .shape(let shape):
                 let text = blocks(shape.textBlocks, options: options)
                 if !text.isEmpty { result += text }
+            case .math(let math):
+                result += math.text
+            case .preserved(let node):
+                if !node.plainText.isEmpty { result += node.plainText }
             case .image, .footnoteReference, .endnoteReference, .commentReference, .chart:
                 break
             }
         }
+    }
+
+    static func extractXMLText(_ element: SwiftOfficeCore.XMLElement) -> String {
+        if element.localName == "oMath" || element.localName == "oMathPara" {
+            return WordMathCodec.extractText(from: element)
+        }
+        var chunks: [String] = []
+        func walk(_ el: SwiftOfficeCore.XMLElement) {
+            switch el.localName {
+            case "t":
+                let text = el.textContent
+                if !text.isEmpty { chunks.append(text) }
+            case "oMath", "oMathPara":
+                let math = WordMathCodec.extractText(from: el)
+                if !math.isEmpty { chunks.append(math) }
+            case "del", "moveFrom", "instrText", "delText":
+                break
+            default:
+                el.elementChildren.forEach(walk)
+            }
+        }
+        walk(element)
+        return chunks.joined(separator: " ")
     }
 }
 
@@ -282,6 +352,9 @@ enum WordMarkdown {
         var output = ""
         var previousWasList = false
         for block in blocks {
+            if case .preserved(let node) = block, node.plainText.isEmpty {
+                continue
+            }
             let (text, isList) = markdown(block)
             if !output.isEmpty { output += previousWasList && isList ? "\n" : "\n\n" }
             output += text
@@ -294,6 +367,8 @@ enum WordMarkdown {
         switch block {
         case .pageBreak:
             return ("---", false)
+        case .preserved(let node):
+            return (escape(node.plainText), false)
         case .table(let table):
             return (self.table(table), false)
         case .paragraph(let paragraph):
@@ -318,7 +393,7 @@ enum WordMarkdown {
                 output += self.run(run)
             case .tab:
                 output += " "
-            case .lineBreak, .pageBreak:
+            case .lineBreak, .pageBreak, .columnBreak:
                 output += "\\\n"
             case .image(let image):
                 output += "![\(escape(image.altText ?? ""))](\(image.asset.suggestedFileName ?? "image"))"
@@ -346,6 +421,10 @@ enum WordMarkdown {
             case .chart(let wordChart):
                 let label = wordChart.chart.title ?? wordChart.altText ?? "Chart"
                 output += "*[\(escape(label))]*"
+            case .math(let math):
+                output += math.isDisplay ? "$$\(math.text)$$" : "$\(math.text)$"
+            case .preserved(let node):
+                if !node.plainText.isEmpty { output += escape(node.plainText) }
             }
         }
         return output
@@ -411,7 +490,7 @@ extension WordDocument {
         var html = WordHTML()
         if let header { html.output += "<header>\n"; html.blocks(header); html.output += "</header>\n" }
         html.output += "<main>\n"
-        html.blocks(allBlocks)
+        html.blocks(Self.preparingClickableTOCBlocks(allBlocks))
         if !footnotes.isEmpty || !endnotes.isEmpty {
             html.output += "<section class=\"footnotes\">\n<ol>\n"
             for note in footnotes {
@@ -449,6 +528,70 @@ extension WordDocument {
         </html>
 
         """
+    }
+
+    private static func preparingClickableTOCBlocks(_ blocks: [WordBlock]) -> [WordBlock] {
+        let hasTOC = blocks.contains { block in
+            guard case .paragraph(let para) = block else { return false }
+            return para.content.contains { inline in
+                if case .field(let f) = inline, case .toc = f.kind { return true }
+                return false
+            }
+        }
+        guard hasTOC else { return blocks }
+
+        var headings: [(level: Int, title: String, anchor: String)] = []
+        var anchored = blocks
+        var tocCounter = 1
+        for idx in anchored.indices {
+            guard case .paragraph(var para) = anchored[idx],
+                  case .heading(let lvl) = para.style else { continue }
+            let title = para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let anchor: String
+            if let existing = para.bookmarks.first {
+                anchor = existing
+            } else {
+                anchor = "_Toc\(tocCounter)"
+                tocCounter += 1
+                para.bookmarks.append(anchor)
+                anchored[idx] = .paragraph(para)
+            }
+            headings.append((min(max(lvl, 1), 9), title, anchor))
+        }
+        guard !headings.isEmpty else { return blocks }
+
+        var expanded: [WordBlock] = []
+        for block in anchored {
+            guard case .paragraph(let para) = block else {
+                expanded.append(block)
+                continue
+            }
+            var maxLevel: Int?
+            for inline in para.content {
+                if case .field(let f) = inline, case .toc(let lvl) = f.kind {
+                    maxLevel = lvl
+                    break
+                }
+            }
+            guard let maxLvl = maxLevel else {
+                expanded.append(block)
+                continue
+            }
+            let matching = headings.filter { $0.level <= maxLvl }
+            if matching.isEmpty {
+                expanded.append(block)
+                continue
+            }
+            for item in matching {
+                let entry = WordParagraph(
+                    content: [.text(WordRun(item.title, link: "#\(item.anchor)"))],
+                    indentLeft: Double(max(0, item.level - 1)) * 14.0
+                )
+                expanded.append(.paragraph(entry))
+            }
+        }
+        return expanded
     }
 }
 
@@ -488,6 +631,10 @@ struct WordHTML {
         switch block {
         case .pageBreak:
             output += "<div class=\"page-break\"></div>\n"
+        case .preserved(let node):
+            if !node.plainText.isEmpty {
+                output += "<p>\(Self.escape(node.plainText))</p>\n"
+            }
         case .table(let table):
             self.table(table)
         case .paragraph(let paragraph):
@@ -496,9 +643,14 @@ struct WordHTML {
             case .heading(let level): "h\(min(max(level, 1), 6))"
             case .normal, .custom: "p"
             }
-            let idAttr = paragraph.bookmarkName.map { " id=\"\(Self.escape($0))\"" } ?? ""
+            let idAttr = paragraph.bookmarks.first.map { " id=\"\(Self.escape($0))\"" } ?? ""
+            let dirAttr = paragraph.isRightToLeft ? " dir=\"rtl\"" : ""
+            let extraAnchors = paragraph.bookmarks.dropFirst()
+                .map { "<a id=\"\(Self.escape($0))\"></a>" }
+                .joined()
             let content = inlines(paragraph.content)
-            output += "<\(tag)\(idAttr)\(paragraphStyle(paragraph))>\(content.isEmpty ? "<br>" : content)</\(tag)>\n"
+            let body = extraAnchors + (content.isEmpty ? "<br>" : content)
+            output += "<\(tag)\(idAttr)\(dirAttr)\(paragraphStyle(paragraph))>\(body)</\(tag)>\n"
         }
     }
 
@@ -532,6 +684,8 @@ struct WordHTML {
                 output += "<br>"
             case .pageBreak:
                 output += "<br class=\"page-break\">"
+            case .columnBreak:
+                output += "<br class=\"column-break\">"
             case .image(let image):
                 output += self.image(image)
             case .field(let field):
@@ -562,6 +716,10 @@ struct WordHTML {
                 if let svgData = try? OfficePages([page]).export(.svg) {
                     output += String(decoding: svgData, as: UTF8.self)
                 }
+            case .math(let math):
+                output += "<span class=\"math\">\(Self.escape(math.text))</span>"
+            case .preserved(let node):
+                if !node.plainText.isEmpty { output += Self.escape(node.plainText) }
             }
         }
         return output
@@ -606,7 +764,9 @@ struct WordHTML {
             var column = 0
             return row.cells.map { cell in defer { column += max(cell.columnSpan, 1) }; return column }
         }
-        output += table.hasBorders ? "<table class=\"bordered\">\n" : "<table>\n"
+        let clsAttr = table.hasBorders ? " class=\"bordered\"" : ""
+        let dirAttr = table.isRightToLeft ? " dir=\"rtl\"" : ""
+        output += "<table\(clsAttr)\(dirAttr)>\n"
         for (rowIndex, row) in table.rows.enumerated() {
             output += "<tr>"
             for (cellIndex, cell) in row.cells.enumerated() where cell.verticalMerge != .continue {

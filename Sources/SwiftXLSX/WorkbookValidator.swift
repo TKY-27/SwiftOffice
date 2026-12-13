@@ -3,17 +3,6 @@ import SwiftOfficeCore
 import SwiftOfficeRender
 
 extension Workbook {
-    /// Replaces multiple placeholder tokens across all worksheets.
-    @discardableResult
-    public mutating func replaceText(_ replacements: [String: String]) -> Int {
-        var total = 0
-        for key in replacements.keys.sorted(by: { $0.count > $1.count }) {
-            guard !key.isEmpty, let value = replacements[key] else { continue }
-            total += replaceText(key, with: value)
-        }
-        return total
-    }
-
     /// Validates ECMA-376 SpreadsheetML structure, worksheet names, merged ranges, formulas, tables, and links.
     public func validate(limits: SecurityLimits = .standard) -> ValidationReport {
         var issues: [ValidationIssue] = []
@@ -38,22 +27,25 @@ extension Workbook {
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
         let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]")
+        let parser = FormulaParser()
+        var formulaParseErrors: [String: String?] = [:]
 
         for (sheetIdx, sheet) in sheets.enumerated() {
+            let sheetLoc = ValidationLocation.sheet(sheetIdx, name: sheet.name)
             let trimmed = sheet.name
             if trimmed.isEmpty {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "XLSX_EMPTY_SHEET_NAME",
-                    slideIndex: sheetIdx,
+                    location: .sheet(sheetIdx),
                     message: "Worksheet at index \(sheetIdx) has an empty name."
                 ))
             } else {
-                if trimmed.count > 31 {
+                if trimmed.utf16.count > 31 {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "XLSX_SHEET_NAME_TOO_LONG",
-                        slideIndex: sheetIdx,
+                        location: sheetLoc,
                         elementName: trimmed,
                         message: "Worksheet name '\(trimmed)' exceeds Excel's 31-character limit."
                     ))
@@ -63,7 +55,7 @@ extension Workbook {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "XLSX_INVALID_SHEET_NAME",
-                        slideIndex: sheetIdx,
+                        location: sheetLoc,
                         elementName: trimmed,
                         message: "Worksheet name '\(trimmed)' contains characters disallowed by Excel."
                     ))
@@ -73,7 +65,7 @@ extension Workbook {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "XLSX_DUPLICATE_SHEET_NAME",
-                        slideIndex: sheetIdx,
+                        location: sheetLoc,
                         elementName: trimmed,
                         message: "Duplicate worksheet name '\(trimmed)' (case-insensitive)."
                     ))
@@ -90,7 +82,7 @@ extension Workbook {
                         issues.append(ValidationIssue(
                             severity: .error,
                             code: "XLSX_OVERLAPPING_MERGES",
-                            slideIndex: sheetIdx,
+                            location: sheetLoc,
                             elementName: sheet.name,
                             message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
                         ))
@@ -104,25 +96,45 @@ extension Workbook {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "XLSX_INVALID_OR_DUPLICATE_TABLE",
-                        slideIndex: sheetIdx,
+                        location: sheetLoc,
                         elementName: tbl.name,
                         message: "Table '\(tbl.name)' is empty or duplicates another table name in the workbook."
+                    ))
+                } else if tbl.name.contains(where: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "." })
+                    || (tbl.name.first?.isNumber == true)
+                    || CellAddress.parseA1Cell(tbl.name) != nil {
+                    issues.append(ValidationIssue(
+                        severity: .warning,
+                        code: "XLSX_TABLE_NAME_SANITIZED",
+                        location: sheetLoc,
+                        elementName: tbl.name,
+                        message: "Table name '\(tbl.name)' will be sanitized to a valid ECMA-376 identifier on save."
                     ))
                 }
             }
 
-            let parser = FormulaParser()
             for (addr, cell) in sheet.cells {
+                let cellLoc = ValidationLocation.sheet(sheetIdx, name: sheet.name, cell: addr.description)
                 if let formula = cell.formula, !formula.isEmpty {
-                    do {
-                        _ = try parser.parse(formula)
-                    } catch {
+                    let errMessage: String?
+                    if let cached = formulaParseErrors[formula] {
+                        errMessage = cached
+                    } else {
+                        do {
+                            _ = try parser.parse(formula)
+                            errMessage = nil
+                        } catch {
+                            errMessage = String(describing: error)
+                        }
+                        formulaParseErrors[formula] = errMessage
+                    }
+                    if let errMessage {
                         issues.append(ValidationIssue(
                             severity: .error,
                             code: "XLSX_INVALID_FORMULA",
-                            slideIndex: sheetIdx,
+                            location: cellLoc,
                             elementName: "\(sheet.name)!\(addr)",
-                            message: "Formula '=\(formula)' failed to parse: \(error)"
+                            message: "Formula '=\(formula)' failed to parse: \(errMessage)"
                         ))
                     }
                 }
@@ -130,7 +142,7 @@ extension Workbook {
                     issues.append(ValidationIssue(
                         severity: .warning,
                         code: "XLSX_FORMULA_ERROR_VALUE",
-                        slideIndex: sheetIdx,
+                        location: cellLoc,
                         elementName: "\(sheet.name)!\(addr)",
                         message: "Cell evaluates to error value \(errCode)."
                     ))
@@ -141,7 +153,7 @@ extension Workbook {
                         issues.append(ValidationIssue(
                             severity: .error,
                             code: "XLSX_UNSAFE_HYPERLINK",
-                            slideIndex: sheetIdx,
+                            location: cellLoc,
                             elementName: "\(sheet.name)!\(addr)",
                             message: "Hyperlink uses disallowed URI scheme: \(link)"
                         ))
@@ -156,7 +168,7 @@ extension Workbook {
                         issues.append(ValidationIssue(
                             severity: .error,
                             code: "XLSX_INVALID_IMAGE",
-                            slideIndex: sheetIdx,
+                            location: sheetLoc,
                             elementName: sheet.name,
                             message: "Embedded worksheet picture is malformed or exceeds security limits."
                         ))
@@ -166,7 +178,7 @@ extension Workbook {
                         issues.append(ValidationIssue(
                             severity: .warning,
                             code: "XLSX_EMPTY_CHART",
-                            slideIndex: sheetIdx,
+                            location: sheetLoc,
                             elementName: chart.title ?? sheet.name,
                             message: "Embedded worksheet chart contains no series."
                         ))

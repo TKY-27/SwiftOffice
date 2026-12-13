@@ -155,6 +155,13 @@ private struct PresentationValidator {
                 into: &issues
             )
         }
+
+        for (cIdx, comment) in slide.comments.enumerated() {
+            let label = "SlideComment #\(cIdx + 1)"
+            checkXMLString(comment.authorName, slideIndex: slideIdx, elementName: label, context: "comment author", into: &issues)
+            checkXMLString(comment.authorInitials, slideIndex: slideIdx, elementName: label, context: "comment initials", into: &issues)
+            checkXMLString(comment.text, slideIndex: slideIdx, elementName: label, context: "comment text", into: &issues)
+        }
     }
 
     private func slideHasTitle(_ slide: Slide) -> Bool {

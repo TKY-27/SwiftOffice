@@ -1,7 +1,6 @@
 import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
-import SwiftXLSX
 
 extension WordDocument {
     public init(
@@ -63,9 +62,11 @@ struct WordThemeMap {
         guard let themeElements = root.firstChild(localName: "themeElements") else { return }
         if let clrScheme = themeElements.firstChild(localName: "clrScheme") {
             for slot in clrScheme.elementChildren {
-                if let srgb = slot.firstChild(localName: "srgbClr")?.attribute(localName: "val").flatMap(WordXML.hexColor) {
+                if let srgb = slot.firstChild(localName: "srgbClr")?
+                    .attribute(localName: "val").flatMap(WordXML.hexColor) {
                     colors[slot.localName] = srgb
-                } else if let sys = slot.firstChild(localName: "sysClr")?.attribute(localName: "lastClr").flatMap(WordXML.hexColor) {
+                } else if let sys = slot.firstChild(localName: "sysClr")?
+                    .attribute(localName: "lastClr").flatMap(WordXML.hexColor) {
                     colors[slot.localName] = sys
                 }
             }
@@ -84,7 +85,11 @@ struct WordThemeMap {
         }
     }
 
-    func resolveColor(_ element: SwiftOfficeCore.XMLElement, valAttribute: String = "val", prefix: String = "") -> String? {
+    func resolveColor(
+        _ element: SwiftOfficeCore.XMLElement,
+        valAttribute: String = "val",
+        prefix: String = ""
+    ) -> String? {
         if let raw = element.attribute(localName: valAttribute), let direct = WordXML.hexColor(raw) {
             return direct
         }
@@ -137,9 +142,9 @@ struct WordThemeMap {
     }
 }
 
-// MARK: - Styles & Numbering
+// MARK: - Styles
 
-/// Paragraph-style facts the reader, writer, and renderer need from `styles.xml`.
+/// Paragraph and character style facts the reader, writer, and renderer need from `styles.xml`.
 struct WordStyleSheet {
     struct Style {
         var name: String?
@@ -161,11 +166,9 @@ struct WordStyleSheet {
         if let docDefaults = root.firstChild(localName: "docDefaults") {
             if let rPr = docDefaults.firstChild(localName: "rPrDefault")?.firstChild(localName: "rPr") {
                 if let fonts = rPr.firstChild(localName: "rFonts") {
-                    resolved.defaultFontName = fonts.attribute(localName: "ascii")
-                        ?? fonts.attribute(localName: "hAnsi")
-                        ?? theme.resolveThemeFont(fonts.attribute(localName: "asciiTheme") ?? fonts.attribute(localName: "hAnsiTheme"))
-                    resolved.defaultEastAsianFontName = fonts.attribute(localName: "eastAsia")
-                        ?? theme.resolveThemeFont(fonts.attribute(localName: "eastAsiaTheme"))
+                    let parsedFonts = WordPartReader.parseFonts(fonts, theme: theme)
+                    resolved.defaultFontName = parsedFonts.latin
+                    resolved.defaultEastAsianFontName = parsedFonts.eastAsian
                 }
                 if let sz = rPr.firstChild(localName: "sz")?.attribute(localName: "val").flatMap(Double.init), sz > 0 {
                     resolved.defaultFontSize = sz / 2
@@ -174,71 +177,113 @@ struct WordStyleSheet {
             if let spacing = docDefaults.firstChild(localName: "pPrDefault")?
                 .firstChild(localName: "pPr")?.firstChild(localName: "spacing") {
                 resolved.defaultSpacingAfter = spacing.points("after")
-                let rule = spacing.attribute(localName: "lineRule") ?? "auto"
-                if rule == "auto", let line = spacing.attribute(localName: "line").flatMap(Double.init), line > 0 {
-                    resolved.defaultLineSpacing = line / 240
-                }
+                let parsedLine = WordPartReader.parseLineSpacing(spacing)
+                resolved.defaultLineSpacing = parsedLine.spacing
+                resolved.defaultLineSpacingRule = parsedLine.rule
             }
         }
 
         for style in root.children(localName: "style") {
             guard let id = style.attribute(localName: "styleId") else { continue }
             allIDs.insert(id)
+            let styleType = style.attribute(localName: "type") ?? "paragraph"
             let name = style.firstChild(localName: "name")?.attribute(localName: "val")
             if let name { idByName[name.lowercased()] = idByName[name.lowercased()] ?? id }
             let basedOn = style.firstChild(localName: "basedOn")?.attribute(localName: "val")
             let pPr = style.firstChild(localName: "pPr")
             let rPr = style.firstChild(localName: "rPr")
 
-            var res = WordResolvedStyle(styleID: id, name: name, basedOn: basedOn)
+            var res = WordResolvedStyle(styleID: id, styleType: styleType, name: name, basedOn: basedOn)
             if let rPr {
                 if let fonts = rPr.firstChild(localName: "rFonts") {
-                    res.fontName = fonts.attribute(localName: "ascii")
-                        ?? fonts.attribute(localName: "hAnsi")
-                        ?? theme.resolveThemeFont(fonts.attribute(localName: "asciiTheme") ?? fonts.attribute(localName: "hAnsiTheme"))
-                    res.eastAsianFontName = fonts.attribute(localName: "eastAsia")
-                        ?? theme.resolveThemeFont(fonts.attribute(localName: "eastAsiaTheme"))
+                    let parsedFonts = WordPartReader.parseFonts(fonts, theme: theme)
+                    res.fontName = parsedFonts.latin
+                    res.eastAsianFontName = parsedFonts.eastAsian
                 }
                 if let sz = rPr.firstChild(localName: "sz")?.attribute(localName: "val").flatMap(Double.init), sz > 0 {
                     res.fontSize = sz / 2
                 }
                 if let bEl = rPr.firstChild(localName: "b") { res.bold = WordXML.isOn(bEl) }
                 if let iEl = rPr.firstChild(localName: "i") { res.italic = WordXML.isOn(iEl) }
+                if let capsEl = rPr.firstChild(localName: "caps") { res.allCaps = WordXML.isOn(capsEl) }
+                if let scEl = rPr.firstChild(localName: "smallCaps") { res.smallCaps = WordXML.isOn(scEl) }
                 if let uEl = rPr.firstChild(localName: "u") {
-                    res.underline = (uEl.attribute(localName: "val") ?? "single") != "none"
+                    let rawVal = uEl.attribute(localName: "val") ?? "single"
+                    res.underline = rawVal != "none"
+                    if let mapped = WordUnderlineStyle(rawValue: rawVal), mapped != .single, mapped != .none {
+                        res.underlineStyle = mapped
+                    }
+                    res.underlineColor = theme.resolveColor(uEl, valAttribute: "color")
                 }
-                if let sEl = rPr.firstChild(localName: "strike") { res.strikethrough = WordXML.isOn(sEl) }
+                if let dsEl = rPr.firstChild(localName: "dstrike") {
+                    let isDouble = WordXML.isOn(dsEl)
+                    res.doubleStrikethrough = isDouble
+                    if isDouble { res.strikethrough = true }
+                } else if let sEl = rPr.firstChild(localName: "strike") {
+                    res.strikethrough = WordXML.isOn(sEl)
+                }
                 if let cEl = rPr.firstChild(localName: "color") {
                     res.color = theme.resolveColor(cEl)
                 }
+                if let hl = rPr.firstChild(localName: "highlight")?.attribute(localName: "val") {
+                    res.highlightColor = WordXML.highlightHex[hl]
+                } else if let shd = rPr.firstChild(localName: "shd") {
+                    res.highlightColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+                }
+                if let sp = rPr.firstChild(localName: "spacing")?.points("val"), sp != 0 {
+                    res.characterSpacing = sp
+                }
+                switch rPr.firstChild(localName: "vertAlign")?.attribute(localName: "val") {
+                case "superscript": res.verticalPosition = .superscript
+                case "subscript": res.verticalPosition = .subscript
+                default: break
+                }
+                if let rtlEl = rPr.firstChild(localName: "rtl") {
+                    res.isRightToLeft = WordXML.isOn(rtlEl)
+                }
             }
+
             if let pPr {
-                res.alignment = pPr.firstChild(localName: "jc")?.attribute(localName: "val").flatMap(WordPartReader.alignment)
+                res.outlineLevel = pPr.firstChild(localName: "outlineLvl")?.intValue
+                res.alignment = pPr.firstChild(localName: "jc")?
+                    .attribute(localName: "val").flatMap(WordPartReader.alignment)
                 if let spacing = pPr.firstChild(localName: "spacing") {
                     res.spacingBefore = spacing.points("before")
                     res.spacingAfter = spacing.points("after")
-                    let rule = spacing.attribute(localName: "lineRule") ?? "auto"
-                    if rule == "auto", let line = spacing.attribute(localName: "line").flatMap(Double.init), line > 0 {
-                        res.lineSpacing = line / 240
-                    }
+                    let parsedLine = WordPartReader.parseLineSpacing(spacing)
+                    res.lineSpacing = parsedLine.spacing
+                    res.lineSpacingRule = parsedLine.rule
                 }
                 if let ind = pPr.firstChild(localName: "ind") {
                     res.indentLeft = ind.points("left") ?? ind.points("start")
+                    res.indentRight = ind.points("right") ?? ind.points("end")
                     if let hanging = ind.points("hanging") {
                         res.firstLineIndent = -hanging
                     } else {
                         res.firstLineIndent = ind.points("firstLine")
                     }
                 }
+                if let kn = pPr.firstChild(localName: "keepNext") { res.keepNext = WordXML.isOn(kn) }
+                if let kl = pPr.firstChild(localName: "keepLines") { res.keepLines = WordXML.isOn(kl) }
+                if let pb = pPr.firstChild(localName: "pageBreakBefore") { res.pageBreakBefore = WordXML.isOn(pb) }
+                if let shd = pPr.firstChild(localName: "shd") {
+                    res.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+                }
+                if let pBdr = pPr.firstChild(localName: "pBdr") {
+                    res.borders = WordPartReader.parseBordersStatic(pBdr, theme: theme)
+                }
+                if let bidiEl = pPr.firstChild(localName: "bidi") {
+                    res.isRightToLeft = WordXML.isOn(bidiEl)
+                }
             }
             resolved.stylesByID[id] = res
 
-            guard style.attribute(localName: "type") == "paragraph" else { continue }
+            guard styleType == "paragraph" else { continue }
             let numPr = pPr?.firstChild(localName: "numPr")
             paragraphStyles[id] = Style(
                 name: name,
                 basedOn: basedOn,
-                outlineLevel: pPr?.firstChild(localName: "outlineLvl")?.intValue,
+                outlineLevel: res.outlineLevel,
                 numbering: numPr?.firstChild(localName: "numId")?.intValue.map {
                     ($0, numPr?.firstChild(localName: "ilvl")?.intValue ?? 0)
                 }
@@ -274,39 +319,6 @@ struct WordStyleSheet {
     }
 }
 
-/// `numId` to per-level list kind from `numbering.xml`.
-struct WordNumberingMap {
-    var kinds: [Int: [Int: WordListKind]] = [:]
-
-    init() {}
-
-    init(_ root: SwiftOfficeCore.XMLElement) {
-        var abstractKinds: [Int: [Int: WordListKind]] = [:]
-        for abstract in root.children(localName: "abstractNum") {
-            guard let id = abstract.attribute(localName: "abstractNumId").flatMap(Int.init) else { continue }
-            abstractKinds[id] = Self.levelKinds(abstract.children(localName: "lvl"))
-        }
-        for num in root.children(localName: "num") {
-            guard let id = num.attribute(localName: "numId").flatMap(Int.init),
-                  let abstractID = num.firstChild(localName: "abstractNumId")?.intValue else { continue }
-            var levels = abstractKinds[abstractID] ?? [:]
-            let overrides = num.children(localName: "lvlOverride").compactMap { $0.firstChild(localName: "lvl") }
-            levels.merge(Self.levelKinds(overrides)) { $1 }
-            kinds[id] = levels
-        }
-    }
-
-    private static func levelKinds(_ levels: [SwiftOfficeCore.XMLElement]) -> [Int: WordListKind] {
-        var result: [Int: WordListKind] = [:]
-        for level in levels {
-            guard let index = level.attribute(localName: "ilvl").flatMap(Int.init),
-                  let format = level.firstChild(localName: "numFmt")?.attribute(localName: "val") else { continue }
-            result[index] = format == "bullet" || format == "none" ? .bullet : .numbered
-        }
-        return result
-    }
-}
-
 // MARK: - WordReader
 
 enum WordReader {
@@ -330,6 +342,7 @@ enum WordReader {
         allowMacroAndTemplateVariants: Bool = false
     ) throws(OfficeError) -> WordDocument {
         let mainPath = try mainDocumentPath(in: package, allowMacroAndTemplateVariants: allowMacroAndTemplateVariants)
+        let detectedVariant = (try? package.officeVariant()) ?? .docx
         guard let root = try package.xmlPart(mainPath, limits: limits)?.root,
               root.localName == "document" else {
             throw .malformedXML(part: mainPath, reason: "Expected a w:document root element")
@@ -350,8 +363,10 @@ enum WordReader {
         }
 
         let theme = try relatedRoot("theme").map(WordThemeMap.init) ?? WordThemeMap()
-        let styles = try relatedRoot("styles").map { WordStyleSheet($0, theme: theme) } ?? WordStyleSheet()
-        let numbering = try relatedRoot("numbering").map(WordNumberingMap.init) ?? WordNumberingMap()
+        let stylesRoot = try relatedRoot("styles")
+        let styles = stylesRoot.map { WordStyleSheet($0, theme: theme) } ?? WordStyleSheet()
+        let numbering = try relatedRoot("numbering").map { WordNumberingMap($0, stylesRoot: stylesRoot) }
+            ?? WordNumberingMap()
         let settingsRoot = try relatedRoot("settings")
         let evenAndOdd = settingsRoot?.firstChild(localName: "evenAndOddHeaders").map { WordXML.isOn($0) } ?? false
 
@@ -370,6 +385,7 @@ enum WordReader {
         func parseSection(blocks: [WordBlock], sectPr: SwiftOfficeCore.XMLElement?) throws(OfficeError) -> WordSection {
             var section = WordSection(blocks: blocks)
             guard let sectPr else { return section }
+            section.preservedSectPr = sectPr
             section.pageSetup = pageSetup(from: sectPr)
             if let typeVal = sectPr.firstChild(localName: "type")?.attribute(localName: "val"),
                let breakKind = WordSectionBreakType(rawValue: typeVal) {
@@ -390,6 +406,15 @@ enum WordReader {
                let startVal = pgNum.attribute(localName: "start").flatMap(Int.init) {
                 section.pageNumberStart = startVal
             }
+            if let pgBorders = sectPr.firstChild(localName: "pgBorders") {
+                section.pageBorders = WordPartReader.parseBordersStatic(pgBorders, theme: theme)
+            }
+            if let textDir = sectPr.firstChild(localName: "textDirection")?.attribute(localName: "val") {
+                section.textDirection = WordPartReader.parseTextDirection(textDir)
+            }
+            if let bidiEl = sectPr.firstChild(localName: "bidi") {
+                section.isRightToLeft = WordXML.isOn(bidiEl)
+            }
 
             func readRefBlocks(kind: String, refType: String) throws(OfficeError) -> [WordBlock]? {
                 let refs = sectPr.children(localName: kind + "Reference")
@@ -406,7 +431,12 @@ enum WordReader {
                 }
                 let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: mainPath)
                 guard let partRoot = try package.xmlPart(partPath, limits: limits)?.root else { return nil }
-                return try reader(for: partPath).blocks(in: partRoot.elementChildren)
+                let parsedBlocks = try reader(for: partPath).blocks(in: partRoot.elementChildren)
+                section.preservedHeaderFooters["\(kind):\(refType)"] = WordPreservedPartSnapshot(
+                    partPath: partPath,
+                    blocks: parsedBlocks
+                )
+                return parsedBlocks
             }
 
             section.header = try readRefBlocks(kind: "header", refType: "default")
@@ -421,12 +451,12 @@ enum WordReader {
         let body = root.firstChild(localName: "body")
         let mainReader = reader(for: mainPath)
         var parsedSections: [WordSection] = []
-        var currentBlocks: [WordBlock] = []
 
         let rawBodyChildren = (body?.elementChildren ?? []).flatMap {
             MarkupCompatibility.unwrap($0, inScopeNamespaces: inScopeNS)
         }
 
+        var currentSlice: [SwiftOfficeCore.XMLElement] = []
         for element in rawBodyChildren {
             if element.localName == "sectPr" {
                 continue
@@ -434,29 +464,45 @@ enum WordReader {
             if element.localName == "p",
                let pPr = element.firstChild(localName: "pPr"),
                let inlineSectPr = pPr.firstChild(localName: "sectPr") {
-                let para = try mainReader.paragraph(element)
-                let isPureBreakCarrier = para.content.isEmpty
-                    && para.list == nil
-                    && para.style == .normal
-                    && para.borders == nil
-                    && para.shadingColor == nil
-                    && !para.pageBreakBefore
-                if !isPureBreakCarrier {
-                    if para.content == [.pageBreak] {
-                        currentBlocks.append(.pageBreak)
-                    } else {
-                        currentBlocks.append(.paragraph(para))
+                var strippedElement = element
+                if let pPrIdx = strippedElement.children.firstIndex(where: {
+                    if case .element(let child) = $0 { return child.localName == "pPr" }
+                    return false
+                }), case .element(var pPrCopy) = strippedElement.children[pPrIdx] {
+                    pPrCopy.children.removeAll {
+                        if case .element(let sub) = $0 { return sub.localName == "sectPr" }
+                        return false
                     }
+                    strippedElement.children[pPrIdx] = .element(pPrCopy)
                 }
-                parsedSections.append(try parseSection(blocks: currentBlocks, sectPr: inlineSectPr))
-                currentBlocks = []
+
+                let carrierBlocks = try mainReader.blocks(in: [strippedElement])
+                let isPureBreakCarrier: Bool
+                if carrierBlocks.count == 1, case .paragraph(let para) = carrierBlocks[0] {
+                    isPureBreakCarrier = para.content.isEmpty
+                        && para.list == nil
+                        && para.style == .normal
+                        && para.borders == nil
+                        && para.shadingColor == nil
+                        && para.bookmarks.isEmpty
+                        && !para.pageBreakBefore
+                } else {
+                    isPureBreakCarrier = false
+                }
+                if !isPureBreakCarrier {
+                    currentSlice.append(strippedElement)
+                }
+                let sectionBlocks = try mainReader.blocks(in: currentSlice)
+                parsedSections.append(try parseSection(blocks: sectionBlocks, sectPr: inlineSectPr))
+                currentSlice.removeAll(keepingCapacity: true)
             } else {
-                currentBlocks += try mainReader.blocks(in: [element])
+                currentSlice.append(element)
             }
         }
 
+        let finalBlocks = try mainReader.blocks(in: currentSlice)
         let finalSectPr = body?.firstChild(localName: "sectPr")
-        parsedSections.append(try parseSection(blocks: currentBlocks, sectPr: finalSectPr))
+        parsedSections.append(try parseSection(blocks: finalBlocks, sectPr: finalSectPr))
 
         var footnotes: [WordNote] = []
         if let footnotesPath = relatedPath("footnotes"),
@@ -464,7 +510,9 @@ enum WordReader {
             let fnReader = reader(for: footnotesPath)
             for fnEl in fnRoot.children(localName: "footnote") {
                 let noteType = fnEl.attribute(localName: "type")
-                if noteType == "separator" || noteType == "continuationSeparator" { continue }
+                if noteType == "separator" || noteType == "continuationSeparator" || noteType == "continuationNotice" {
+                    continue
+                }
                 guard let id = fnEl.attribute(localName: "id").flatMap(Int.init), id > 0 else { continue }
                 footnotes.append(WordNote(id: id, blocks: try fnReader.blocks(in: fnEl.elementChildren)))
             }
@@ -476,7 +524,9 @@ enum WordReader {
             let enReader = reader(for: endnotesPath)
             for enEl in enRoot.children(localName: "endnote") {
                 let noteType = enEl.attribute(localName: "type")
-                if noteType == "separator" || noteType == "continuationSeparator" { continue }
+                if noteType == "separator" || noteType == "continuationSeparator" || noteType == "continuationNotice" {
+                    continue
+                }
                 guard let id = enEl.attribute(localName: "id").flatMap(Int.init), id > 0 else { continue }
                 endnotes.append(WordNote(id: id, blocks: try enReader.blocks(in: enEl.elementChildren)))
             }
@@ -508,10 +558,15 @@ enum WordReader {
             footnotes: footnotes,
             endnotes: endnotes,
             comments: comments,
-            properties: docProps
+            properties: docProps,
+            variant: detectedVariant
         )
-        document.sourcePackage = data
+        document.sourcePackage = data.isEmpty ? nil : data
         document.resolvedStyles = styles.resolved
+        document.numberingMap = numbering
+        if !data.isEmpty {
+            document.importedSnapshot = WordSnapshotBox(WordContentSnapshot(from: document))
+        }
         return document
     }
 
@@ -539,7 +594,8 @@ enum WordReader {
                 bottom: abs(margins.points("bottom") ?? 72),
                 right: margins.points("right") ?? margins.points("end") ?? 72,
                 header: margins.points("header") ?? 36,
-                footer: margins.points("footer") ?? 36
+                footer: margins.points("footer") ?? 36,
+                gutter: max(0, margins.points("gutter") ?? 0)
             )
         }
         return setup
@@ -557,6 +613,14 @@ struct WordPartReader {
     let numbering: WordNumberingMap
     let relationships: [String: OPCRelationship]
     let inScopeNamespaces: [String: String]
+
+    private struct MultiParagraphTOCTracker {
+        var blockIndex: Int
+        var maxLevel: Int
+        var format: WordRunFormat
+        var depth: Int
+        var cachedLines: [String]
+    }
 
     init(
         package: OPCPackage,
@@ -579,19 +643,59 @@ struct WordPartReader {
         self.relationships = rels
     }
 
-    func blocks(in elements: [SwiftOfficeCore.XMLElement], activeSDT: WordContentControlInfo? = nil) throws(OfficeError) -> [WordBlock] {
+    func blocks(
+        in elements: [SwiftOfficeCore.XMLElement],
+        activeSDT: WordContentControlInfo? = nil
+    ) throws(OfficeError) -> [WordBlock] {
         var blocks: [WordBlock] = []
+        var tocTracker: MultiParagraphTOCTracker?
         let unwrappedElements = elements.flatMap {
             MarkupCompatibility.unwrap($0, inScopeNamespaces: inScopeNamespaces)
         }
+
         for element in unwrappedElements {
+            if var tracker = tocTracker, element.localName == "p" {
+                let (newDepth, closed, trailingParagraph) = try consumeMultiParagraphTOC(
+                    paragraphElement: element,
+                    currentDepth: tracker.depth,
+                    activeSDT: activeSDT
+                )
+                let lineText = Self.visibleTextBeforeTOCClose(element).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lineText.isEmpty {
+                    tracker.cachedLines.append(lineText)
+                }
+                if closed {
+                    updateTOCCachedResult(in: &blocks, tracker: tracker)
+                    tocTracker = nil
+                    if let trailingParagraph {
+                        blocks.append(.paragraph(trailingParagraph))
+                    }
+                } else {
+                    tracker.depth = newDepth
+                    tocTracker = tracker
+                }
+                continue
+            }
+
             switch element.localName {
             case "p":
-                var paragraph = try self.paragraph(element)
+                var openedTOC: (maxLevel: Int, format: WordRunFormat, depth: Int, firstLine: String)?
+                var paragraph = try self.paragraph(element, unclosedTOC: &openedTOC)
                 if let activeSDT, paragraph.contentControl == nil {
                     paragraph.contentControl = activeSDT
                 }
-                if paragraph.content == [.pageBreak] && paragraph.contentControl == nil {
+                if let opened = openedTOC {
+                    blocks.append(.paragraph(paragraph))
+                    tocTracker = MultiParagraphTOCTracker(
+                        blockIndex: blocks.count - 1,
+                        maxLevel: opened.maxLevel,
+                        format: opened.format,
+                        depth: opened.depth,
+                        cachedLines: opened.firstLine.isEmpty ? [] : [opened.firstLine]
+                    )
+                } else if paragraph.content == [.pageBreak]
+                            && paragraph.contentControl == nil
+                            && paragraph.bookmarks.isEmpty {
                     blocks.append(.pageBreak)
                 } else {
                     blocks.append(.paragraph(paragraph))
@@ -606,13 +710,131 @@ struct WordPartReader {
                 let info = Self.parseSDTInfo(element.firstChild(localName: "sdtPr")) ?? activeSDT
                 let children = element.firstChild(localName: "sdtContent")?.elementChildren ?? []
                 blocks += try self.blocks(in: children, activeSDT: info)
+            case "oMathPara", "oMath":
+                let math = makeMath(from: element)
+                blocks.append(.paragraph(WordParagraph(content: [.math(math)])))
+            case "altChunk":
+                blocks.append(.preserved(makePreservedElement(from: element)))
             case "customXml", "ins", "moveTo":
                 blocks += try self.blocks(in: element.elementChildren, activeSDT: activeSDT)
             default:
                 continue
             }
         }
+
+        if let remaining = tocTracker {
+            updateTOCCachedResult(in: &blocks, tracker: remaining)
+        }
         return blocks
+    }
+
+    private func consumeMultiParagraphTOC(
+        paragraphElement: SwiftOfficeCore.XMLElement,
+        currentDepth: Int,
+        activeSDT: WordContentControlInfo?
+    ) throws(OfficeError) -> (newDepth: Int, closed: Bool, trailing: WordParagraph?) {
+        var depth = currentDepth
+        var closed = false
+        var elementsAfterClose: [SwiftOfficeCore.XMLElement] = []
+
+        func scan(_ el: SwiftOfficeCore.XMLElement) {
+            for child in el.elementChildren {
+                if closed {
+                    continue
+                }
+                if child.localName == "fldChar" {
+                    switch child.attribute(localName: "fldCharType") {
+                    case "begin":
+                        depth += 1
+                    case "end":
+                        depth -= 1
+                        if depth <= 0 {
+                            closed = true
+                        }
+                    default:
+                        break
+                    }
+                } else {
+                    scan(child)
+                }
+            }
+        }
+
+        for topChild in paragraphElement.elementChildren where topChild.localName != "pPr" {
+            if closed {
+                elementsAfterClose.append(topChild)
+            } else {
+                scan(topChild)
+            }
+        }
+
+        if closed, !elementsAfterClose.isEmpty {
+            var state = InlineCollectorState()
+            try collectInlines(elementsAfterClose, link: nil, activeSDT: activeSDT, inDeletion: false, state: &state)
+            state.finalizeUnclosedFields()
+            let inlines = WordInline.coalescedTextRuns(state.output)
+            if !inlines.isEmpty {
+                var trailing = WordParagraph(content: inlines)
+                trailing.contentControl = activeSDT
+                return (0, true, trailing)
+            }
+        }
+        return (depth, closed, nil)
+    }
+
+    private static func visibleTextBeforeTOCClose(_ element: SwiftOfficeCore.XMLElement) -> String {
+        var result = ""
+        var inInstruction = false
+        var stopped = false
+        var localDepth = 0
+
+        func walk(_ el: SwiftOfficeCore.XMLElement) {
+            guard !stopped else { return }
+            switch el.localName {
+            case "pPr", "rPr", "del", "moveFrom", "instrText", "delInstrText":
+                return
+            case "fldChar":
+                switch el.attribute(localName: "fldCharType") {
+                case "begin":
+                    localDepth += 1
+                    inInstruction = true
+                case "separate":
+                    inInstruction = false
+                case "end":
+                    if localDepth > 0 {
+                        localDepth -= 1
+                        inInstruction = false
+                    } else {
+                        stopped = true
+                    }
+                default:
+                    break
+                }
+            case "t":
+                if !inInstruction { result += el.textContent }
+            case "tab", "ptab":
+                if !inInstruction { result += "\t" }
+            default:
+                el.elementChildren.forEach(walk)
+            }
+        }
+        walk(element)
+        return result
+    }
+
+    private func updateTOCCachedResult(in blocks: inout [WordBlock], tracker: MultiParagraphTOCTracker) {
+        guard blocks.indices.contains(tracker.blockIndex),
+              case .paragraph(var para) = blocks[tracker.blockIndex] else { return }
+        let cached = tracker.cachedLines.joined(separator: "\n")
+        guard !cached.isEmpty else { return }
+        for idx in para.content.indices {
+            if case .field(var field) = para.content[idx], case .toc = field.kind {
+                field.cachedResult = cached
+                para.content[idx] = .field(field)
+                blocks[tracker.blockIndex] = .paragraph(para)
+                return
+            }
+        }
     }
 
     static func parseSDTInfo(_ sdtPr: SwiftOfficeCore.XMLElement?) -> WordContentControlInfo? {
@@ -644,6 +866,14 @@ struct WordPartReader {
     // MARK: - Paragraphs
 
     func paragraph(_ element: SwiftOfficeCore.XMLElement) throws(OfficeError) -> WordParagraph {
+        var ignored: (maxLevel: Int, format: WordRunFormat, depth: Int, firstLine: String)?
+        return try paragraph(element, unclosedTOC: &ignored)
+    }
+
+    private func paragraph(
+        _ element: SwiftOfficeCore.XMLElement,
+        unclosedTOC: inout (maxLevel: Int, format: WordRunFormat, depth: Int, firstLine: String)?
+    ) throws(OfficeError) -> WordParagraph {
         let pPr = element.firstChild(localName: "pPr")
         let styleID = pPr?.firstChild(localName: "pStyle")?.attribute(localName: "val")
         var paragraph = WordParagraph(style: styles.paragraphStyle(for: styleID))
@@ -653,20 +883,9 @@ struct WordPartReader {
             if let spacing = pPr.firstChild(localName: "spacing") {
                 paragraph.spacingBefore = spacing.points("before")
                 paragraph.spacingAfter = spacing.points("after")
-                let rule = spacing.attribute(localName: "lineRule") ?? "auto"
-                if let line = spacing.attribute(localName: "line").flatMap(Double.init), line > 0 {
-                    switch rule {
-                    case "exact":
-                        paragraph.lineSpacing = line / 20
-                        paragraph.lineSpacingRule = .exact
-                    case "atLeast":
-                        paragraph.lineSpacing = line / 20
-                        paragraph.lineSpacingRule = .atLeast
-                    default:
-                        paragraph.lineSpacing = line / 240
-                        paragraph.lineSpacingRule = nil
-                    }
-                }
+                let parsedLine = Self.parseLineSpacing(spacing)
+                paragraph.lineSpacing = parsedLine.spacing
+                paragraph.lineSpacingRule = parsedLine.rule
             }
             if let indent = pPr.firstChild(localName: "ind") {
                 paragraph.indentLeft = indent.points("left") ?? indent.points("start")
@@ -690,10 +909,13 @@ struct WordPartReader {
                 paragraph.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
             }
             if let pBdr = pPr.firstChild(localName: "pBdr") {
-                paragraph.borders = parseBorders(pBdr)
+                paragraph.borders = Self.parseBordersStatic(pBdr, theme: theme)
             }
             if let tabs = pPr.firstChild(localName: "tabs") {
                 paragraph.tabStops = parseTabStops(tabs)
+            }
+            if let bidi = pPr.firstChild(localName: "bidi") {
+                paragraph.isRightToLeft = WordXML.isOn(bidi)
             }
         }
 
@@ -707,24 +929,52 @@ struct WordPartReader {
             paragraph.list = WordListItem(kind: kind, level: level, numberingID: numID)
         }
 
-        for bm in element.children(localName: "bookmarkStart") {
-            if let name = bm.attribute(localName: "name"), !name.isEmpty, name != "_GoBack" {
-                paragraph.bookmarkName = name
-                break
-            }
-        }
+        var foundBookmarks: [String] = []
+        Self.collectBookmarkNames(in: element, into: &foundBookmarks)
+        paragraph.bookmarks = foundBookmarks
 
         var state = InlineCollectorState()
         try collectInlines(element.elementChildren, link: nil, activeSDT: nil, inDeletion: false, state: &state)
-        state.finalizeUnclosedFields()
+
+        if !state.fieldStack.isEmpty,
+           let outer = state.fieldStack.first,
+           let tocField = Self.makeField(
+               instruction: outer.instruction,
+               cached: "",
+               format: outer.firstFormat ?? WordRunFormat()
+           ),
+           case .toc(let maxLvl) = tocField.kind {
+            let firstLine = outer.cachedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            unclosedTOC = (maxLvl, tocField.format, state.fieldStack.count, firstLine)
+            state.fieldStack.removeAll()
+            state.output.append(.field(tocField))
+        } else {
+            state.finalizeUnclosedFields()
+        }
+
         paragraph.content = WordInline.coalescedTextRuns(state.output)
         return paragraph
+    }
+
+    private static func collectBookmarkNames(in element: SwiftOfficeCore.XMLElement, into list: inout [String]) {
+        for child in element.elementChildren {
+            if child.localName == "bookmarkStart",
+               let name = child.attribute(localName: "name"),
+               !name.isEmpty,
+               name != "_GoBack",
+               !list.contains(name) {
+                list.append(name)
+            } else if child.localName != "tbl" && child.localName != "txbxContent" {
+                collectBookmarkNames(in: child, into: &list)
+            }
+        }
     }
 
     private struct ActiveComplexField {
         var instruction = ""
         var inResult = false
         var cachedText = ""
+        var resultInlines: [WordInline] = []
         var firstFormat: WordRunFormat?
     }
 
@@ -736,13 +986,14 @@ struct WordPartReader {
             if !fieldStack.isEmpty {
                 let idx = fieldStack.count - 1
                 if fieldStack[idx].inResult {
+                    fieldStack[idx].resultInlines.append(inline)
                     switch inline {
                     case .text(let r):
                         if fieldStack[idx].firstFormat == nil { fieldStack[idx].firstFormat = r.format }
                         fieldStack[idx].cachedText += r.text
                     case .tab:
                         fieldStack[idx].cachedText += "\t"
-                    case .lineBreak:
+                    case .lineBreak, .columnBreak:
                         fieldStack[idx].cachedText += "\n"
                     default:
                         break
@@ -753,17 +1004,34 @@ struct WordPartReader {
             }
         }
 
+        mutating func finalizeField(_ finished: ActiveComplexField, fallbackFormat: WordRunFormat) {
+            if let hlinkTarget = WordPartReader.parseHyperlinkFieldTarget(finished.instruction) {
+                for item in finished.resultInlines {
+                    if case .text(var run) = item {
+                        if run.link == nil { run.link = hlinkTarget }
+                        emit(.text(run))
+                    } else {
+                        emit(item)
+                    }
+                }
+                return
+            }
+            if let built = WordPartReader.makeField(
+                instruction: finished.instruction,
+                cached: finished.cachedText,
+                format: finished.firstFormat ?? fallbackFormat
+            ) {
+                emit(.field(built))
+            } else {
+                for item in finished.resultInlines {
+                    emit(item)
+                }
+            }
+        }
+
         mutating func finalizeUnclosedFields() {
             while let field = fieldStack.popLast() {
-                if let built = WordPartReader.makeField(
-                    instruction: field.instruction,
-                    cached: field.cachedText,
-                    format: field.firstFormat ?? WordRunFormat()
-                ) {
-                    emit(.field(built))
-                } else if !field.cachedText.isEmpty {
-                    emit(.text(WordRun(field.cachedText, format: field.firstFormat ?? WordRunFormat())))
-                }
+                finalizeField(field, fallbackFormat: field.firstFormat ?? WordRunFormat())
             }
         }
     }
@@ -799,17 +1067,28 @@ struct WordPartReader {
                     element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: inDeletion, state: &subState
                 )
                 subState.finalizeUnclosedFields()
-                let cached = WordInline.plainText(of: subState.output)
-                let firstFmt: WordRunFormat = {
+                if let hlinkTarget = Self.parseHyperlinkFieldTarget(instr) {
                     for item in subState.output {
-                        if case .text(let r) = item { return r.format }
+                        if case .text(var r) = item {
+                            if r.link == nil { r.link = hlinkTarget }
+                            state.emit(.text(r))
+                        } else {
+                            state.emit(item)
+                        }
                     }
-                    return WordRunFormat()
-                }()
-                if let field = Self.makeField(instruction: instr, cached: cached, format: firstFmt) {
-                    state.emit(.field(field))
                 } else {
-                    for item in subState.output { state.emit(item) }
+                    let cached = WordInline.plainText(of: subState.output)
+                    let firstFmt: WordRunFormat = {
+                        for item in subState.output {
+                            if case .text(let r) = item { return r.format }
+                        }
+                        return WordRunFormat()
+                    }()
+                    if let field = Self.makeField(instruction: instr, cached: cached, format: firstFmt) {
+                        state.emit(.field(field))
+                    } else {
+                        for item in subState.output { state.emit(item) }
+                    }
                 }
             case "ins":
                 let revID = element.attribute(localName: "id").flatMap(Int.init) ?? 0
@@ -845,10 +1124,14 @@ struct WordPartReader {
                 if let ruby = parseRuby(element) {
                     state.emit(.ruby(ruby))
                 }
+            case "oMathPara", "oMath":
+                state.emit(.math(makeMath(from: element)))
             case "sdt":
                 let info = Self.parseSDTInfo(element.firstChild(localName: "sdtPr")) ?? activeSDT
                 let children = element.firstChild(localName: "sdtContent")?.elementChildren ?? []
                 try collectInlines(children, link: link, activeSDT: info, inDeletion: inDeletion, state: &state)
+            case "pict", "object":
+                state.emit(.preserved(makePreservedElement(from: element)))
             case "smartTag", "customXml", "moveTo", "dir", "bdo":
                 try collectInlines(
                     element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: inDeletion, state: &state
@@ -866,7 +1149,7 @@ struct WordPartReader {
         inDeletion: Bool,
         state: inout InlineCollectorState
     ) throws(OfficeError) {
-        let format = runFormat(element.firstChild(localName: "rPr"))
+        let format = runFormat(element.firstChild(localName: "rPr"), isHyperlink: link != nil)
         func emitText(_ text: String) {
             state.emit(.text(WordRun(text, format: format, link: link, contentControl: activeSDT)))
         }
@@ -886,20 +1169,7 @@ struct WordPartReader {
                     }
                 case "end":
                     if let finished = state.fieldStack.popLast() {
-                        if let built = Self.makeField(
-                            instruction: finished.instruction,
-                            cached: finished.cachedText,
-                            format: finished.firstFormat ?? format
-                        ) {
-                            state.emit(.field(built))
-                        } else if !finished.cachedText.isEmpty {
-                            state.emit(.text(WordRun(
-                                finished.cachedText,
-                                format: finished.firstFormat ?? format,
-                                link: link,
-                                contentControl: activeSDT
-                            )))
-                        }
+                        state.finalizeField(finished, fallbackFormat: format)
                     }
                 default:
                     break
@@ -915,11 +1185,17 @@ struct WordPartReader {
             case "tab", "ptab":
                 state.emit(.tab)
             case "br":
-                state.emit(child.attribute(localName: "type") == "page" ? .pageBreak : .lineBreak)
+                switch child.attribute(localName: "type") {
+                case "page": state.emit(.pageBreak)
+                case "column": state.emit(.columnBreak)
+                default: state.emit(.lineBreak)
+                }
             case "cr":
                 state.emit(.lineBreak)
             case "noBreakHyphen":
                 emitText("\u{2011}")
+            case "softHyphen":
+                emitText("\u{00AD}")
             case "footnoteReference":
                 if let id = child.attribute(localName: "id").flatMap(Int.init), id > 0 {
                     state.emit(.footnoteReference(id))
@@ -936,10 +1212,130 @@ struct WordPartReader {
                 if let drawingInline = try parseDrawing(child) {
                     state.emit(drawingInline)
                 }
+            case "ruby":
+                if let ruby = parseRuby(child) {
+                    state.emit(.ruby(ruby))
+                }
+            case "pict", "object":
+                state.emit(.preserved(makePreservedElement(from: child)))
+            case "oMathPara", "oMath":
+                state.emit(.math(makeMath(from: child)))
             default:
                 continue
             }
         }
+    }
+
+    // MARK: - Preserved Subtrees & Math Builders
+
+    private func makeMath(from element: SwiftOfficeCore.XMLElement) -> WordMath {
+        let text = WordMathCodec.extractText(from: element)
+        let preserved = WordPreservedElement(
+            elementName: element.localName,
+            plainText: text,
+            xml: element,
+            relationships: captureRelationships(in: element)
+        )
+        return WordMath(text, isDisplay: element.localName == "oMathPara", preservedElement: preserved)
+    }
+
+    private func makePreservedElement(from element: SwiftOfficeCore.XMLElement) -> WordPreservedElement {
+        let text = WordPlainText.extractXMLText(element)
+        return WordPreservedElement(
+            elementName: element.localName,
+            plainText: text,
+            xml: element,
+            relationships: captureRelationships(in: element)
+        )
+    }
+
+    private static let relationshipAttributeLocalNames: Set<String> = [
+        "id", "embed", "link", "dm", "lo", "qs", "cs", "pict", "relid", "href"
+    ]
+
+    private func captureRelationships(in element: SwiftOfficeCore.XMLElement) -> [PreservedRelationship] {
+        var captured: [PreservedRelationship] = []
+        var seen = Set<String>()
+
+        func walk(_ el: SwiftOfficeCore.XMLElement) {
+            for attr in el.attributes {
+                let isRelAttr = attr.prefix == "r" || attr.prefix == "o" || attr.prefix == "v"
+                    || Self.relationshipAttributeLocalNames.contains(attr.localName)
+                guard isRelAttr,
+                      let rel = relationships[attr.value],
+                      seen.insert(rel.id).inserted else { continue }
+                let normalizedTarget = rel.isExternal
+                    ? rel.target
+                    : OPCPackage.resolveTarget(rel.target, relativeTo: partPath)
+                captured.append(PreservedRelationship(
+                    oldId: rel.id,
+                    type: rel.type,
+                    target: normalizedTarget,
+                    isExternal: rel.isExternal
+                ))
+            }
+            el.elementChildren.forEach(walk)
+        }
+        walk(element)
+        return captured
+    }
+
+    // MARK: - Field Parsing
+
+    static func parseHyperlinkFieldTarget(_ instruction: String) -> String? {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let tokens = tokenizeFieldInstruction(trimmed)
+        guard let first = tokens.first, first.uppercased() == "HYPERLINK" else { return nil }
+
+        var url: String?
+        var anchor: String?
+        var idx = 1
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok.lowercased() == "\\l", idx + 1 < tokens.count {
+                anchor = tokens[idx + 1]
+                idx += 2
+            } else if tok.hasPrefix("\\") {
+                idx += (idx + 1 < tokens.count && !tokens[idx + 1].hasPrefix("\\")) ? 2 : 1
+            } else if url == nil {
+                url = tok
+                idx += 1
+            } else {
+                idx += 1
+            }
+        }
+
+        if let url, !url.isEmpty, let anchor, !anchor.isEmpty {
+            return "\(url)#\(anchor)"
+        }
+        if let url, !url.isEmpty { return url }
+        if let anchor, !anchor.isEmpty { return "#\(anchor)" }
+        return nil
+    }
+
+    private static func tokenizeFieldInstruction(_ raw: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in raw {
+            if ch == "\"" {
+                inQuotes.toggle()
+                if !inQuotes && !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else if ch.isWhitespace && !inQuotes {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
     }
 
     static func makeField(instruction: String, cached: String, format: WordRunFormat) -> WordField? {
@@ -1003,6 +1399,8 @@ struct WordPartReader {
         return WordRuby(base: base, phonetic: phonetic, format: baseFmt, phoneticFontSize: rtFontSize)
     }
 
+    // MARK: - Formatting Helpers
+
     static func alignment(_ value: String) -> WordAlignment? {
         switch value {
         case "left", "start": .left
@@ -1013,9 +1411,61 @@ struct WordPartReader {
         }
     }
 
-    func runFormat(_ rPr: SwiftOfficeCore.XMLElement?) -> WordRunFormat {
+    static func parseTextDirection(_ raw: String) -> WordTextDirection? {
+        if let exact = WordTextDirection(rawValue: raw) { return exact }
+        switch raw {
+        case "tb-rl", "tbRl": return .topToBottomRightToLeft
+        case "bt-lr", "btLr": return .bottomToTopLeftToRight
+        case "lr-tb", "lrTb": return .leftToRightTopToBottom
+        case "lr-bt", "lrBt": return .leftToRightBottomToTop
+        case "lr-tb-v": return .leftToRightTopToBottomRotated
+        case "tb-rl-v": return .topToBottomRightToLeftRotated
+        case "tb-lr-v": return .topToBottomLeftToRightRotated
+        default: return nil
+        }
+    }
+
+    static func parseFonts(
+        _ fonts: SwiftOfficeCore.XMLElement,
+        theme: WordThemeMap
+    ) -> (latin: String?, eastAsian: String?, complexScript: String?) {
+        let latin = fonts.attribute(localName: "ascii")
+            ?? fonts.attribute(localName: "hAnsi")
+            ?? theme.resolveThemeFont(
+                fonts.attribute(localName: "asciiTheme") ?? fonts.attribute(localName: "hAnsiTheme")
+            )
+        let ea = fonts.attribute(localName: "eastAsia")
+            ?? theme.resolveThemeFont(fonts.attribute(localName: "eastAsiaTheme"))
+        let cs = fonts.attribute(localName: "cs")
+        return (latin, ea, cs)
+    }
+
+    static func parseLineSpacing(
+        _ spacing: SwiftOfficeCore.XMLElement
+    ) -> (spacing: Double?, rule: WordLineSpacingRule?) {
+        let rule = spacing.attribute(localName: "lineRule") ?? "auto"
+        guard let line = spacing.attribute(localName: "line").flatMap(Double.init), line > 0 else {
+            return (nil, nil)
+        }
+        switch rule {
+        case "exact":
+            return (line / 20, .exact)
+        case "atLeast":
+            return (line / 20, .atLeast)
+        default:
+            return (line / 240, nil)
+        }
+    }
+
+    func runFormat(_ rPr: SwiftOfficeCore.XMLElement?, isHyperlink: Bool = false) -> WordRunFormat {
         guard let rPr else { return WordRunFormat() }
         var format = WordRunFormat()
+        if let rStyle = rPr.firstChild(localName: "rStyle")?.attribute(localName: "val"), !rStyle.isEmpty {
+            let isDefaultHlink = isHyperlink && (rStyle == "Hyperlink" || rStyle == styles.idByName["hyperlink"])
+            if !isDefaultHlink {
+                format.styleID = rStyle
+            }
+        }
         func on(_ name: String) -> Bool { rPr.firstChild(localName: name).map { WordXML.isOn($0) } ?? false }
         format.bold = on("b")
         format.italic = on("i")
@@ -1025,6 +1475,7 @@ struct WordPartReader {
         format.doubleStrikethrough = doubleStrike
         format.smallCaps = on("smallCaps")
         format.allCaps = on("caps")
+        format.isRightToLeft = on("rtl")
 
         if let underline = rPr.firstChild(localName: "u") {
             let rawVal = underline.attribute(localName: "val") ?? "single"
@@ -1035,14 +1486,9 @@ struct WordPartReader {
             format.underlineColor = theme.resolveColor(underline, valAttribute: "color")
         }
         if let fonts = rPr.firstChild(localName: "rFonts") {
-            let latin = fonts.attribute(localName: "ascii")
-                ?? fonts.attribute(localName: "hAnsi")
-                ?? theme.resolveThemeFont(fonts.attribute(localName: "asciiTheme") ?? fonts.attribute(localName: "hAnsiTheme"))
-            let ea = fonts.attribute(localName: "eastAsia")
-                ?? theme.resolveThemeFont(fonts.attribute(localName: "eastAsiaTheme"))
-            let cs = fonts.attribute(localName: "cs")
-            format.fontName = latin ?? ea ?? cs
-            if let ea, ea != format.fontName {
+            let parsed = Self.parseFonts(fonts, theme: theme)
+            format.fontName = parsed.latin ?? parsed.eastAsian ?? parsed.complexScript
+            if let ea = parsed.eastAsian, ea != format.fontName {
                 format.eastAsianFontName = ea
             }
         }
@@ -1070,7 +1516,10 @@ struct WordPartReader {
 
     // MARK: - Borders & Tab Stops
 
-    private func parseBorder(_ element: SwiftOfficeCore.XMLElement?) -> WordBorder? {
+    private static func parseBorder(
+        _ element: SwiftOfficeCore.XMLElement?,
+        theme: WordThemeMap
+    ) -> WordBorder? {
         guard let element else { return nil }
         let rawVal = element.attribute(localName: "val") ?? "none"
         if rawVal == "none" || rawVal == "nil" {
@@ -1091,13 +1540,22 @@ struct WordPartReader {
         return WordBorder(style: style, widthPt: max(0.25, eighths / 8), colorHex: color, spacePt: space)
     }
 
-    private func parseBorders(_ container: SwiftOfficeCore.XMLElement) -> WordBorders? {
-        let top = parseBorder(container.firstChild(localName: "top"))
-        let bottom = parseBorder(container.firstChild(localName: "bottom"))
-        let left = parseBorder(container.firstChild(localName: "left") ?? container.firstChild(localName: "start"))
-        let right = parseBorder(container.firstChild(localName: "right") ?? container.firstChild(localName: "end"))
-        let insideH = parseBorder(container.firstChild(localName: "insideH"))
-        let insideV = parseBorder(container.firstChild(localName: "insideV"))
+    static func parseBordersStatic(
+        _ container: SwiftOfficeCore.XMLElement,
+        theme: WordThemeMap
+    ) -> WordBorders? {
+        let top = parseBorder(container.firstChild(localName: "top"), theme: theme)
+        let bottom = parseBorder(container.firstChild(localName: "bottom"), theme: theme)
+        let left = parseBorder(
+            container.firstChild(localName: "left") ?? container.firstChild(localName: "start"),
+            theme: theme
+        )
+        let right = parseBorder(
+            container.firstChild(localName: "right") ?? container.firstChild(localName: "end"),
+            theme: theme
+        )
+        let insideH = parseBorder(container.firstChild(localName: "insideH"), theme: theme)
+        let insideV = parseBorder(container.firstChild(localName: "insideV"), theme: theme)
         if top == nil && bottom == nil && left == nil && right == nil && insideH == nil && insideV == nil {
             return nil
         }
@@ -1138,12 +1596,12 @@ struct WordPartReader {
         return result
     }
 
-    // MARK: - Drawings (Images, Charts & Shapes)
+    // MARK: - Drawings (Images, Charts, Shapes & Preserved Diagrams)
 
     private func parseDrawing(_ drawing: SwiftOfficeCore.XMLElement) throws(OfficeError) -> WordInline? {
         let isAnchor = drawing.firstChild(localName: "anchor") != nil
         guard let container = drawing.firstChild(localName: "inline") ?? drawing.firstChild(localName: "anchor") else {
-            return nil
+            return .preserved(makePreservedElement(from: drawing))
         }
         let extent = container.firstChild(localName: "extent")
         let widthPt = (extent?.attribute(localName: "cx").flatMap(Double.init) ?? 0) / WordXML.emuPerPoint
@@ -1152,23 +1610,41 @@ struct WordPartReader {
         let rawAlt = docPr?.attribute(localName: "descr") ?? docPr?.attribute(localName: "title")
         let altText = (rawAlt?.isEmpty == false) ? rawAlt : nil
 
+        // 1. ChartML
         if let chartEl = container.firstDescendant(localName: "chart"),
            let chartRelID = chartEl.attribute(localName: "id"),
            let rel = relationships[chartRelID], !rel.isExternal {
             let chartPath = OPCPackage.resolveTarget(rel.target, relativeTo: partPath)
             if let chartRoot = try package.xmlPart(chartPath, limits: limits)?.root {
                 let valueLookup = makeEmbeddedWorkbookLookup(forChartPart: chartPath)
-                if let slideChart = DrawingMLChartReader.read(chartRoot, values: valueLookup) {
-                    return .chart(WordChart(
+                if let slideChart = DrawingMLChartReader.read(
+                    chartRoot,
+                    values: valueLookup,
+                    preferReferencedValues: false
+                ) {
+                    var wordChart = WordChart(
                         slideChart,
                         width: widthPt > 0 ? widthPt : 432,
                         height: heightPt > 0 ? heightPt : 252,
                         altText: altText
-                    ))
+                    )
+                    wordChart.preservedChartPart = WordPreservedChartSnapshot(
+                        chartPath: chartPath,
+                        chart: slideChart
+                    )
+                    return .chart(wordChart)
                 }
             }
         }
 
+        // 2. Group shapes (`wpg:wgp`), SmartArt (`dgm:relIds`), or Canvases (`wpc:wpc`) -> preserve losslessly
+        if container.firstDescendant(localName: "relIds") != nil
+            || container.firstDescendant(localName: "wgp") != nil
+            || container.firstDescendant(localName: "wpc") != nil {
+            return .preserved(makePreservedElement(from: drawing))
+        }
+
+        // 3. Raster / Vector Picture (`a:blip`)
         if let blip = container.firstDescendant(localName: "blip") {
             let svgEmbed = blip.firstDescendant(localName: "svgBlip")?.attribute(localName: "embed")
             let primaryEmbed = blip.attribute(localName: "embed")
@@ -1178,24 +1654,41 @@ struct WordPartReader {
                 if let data = package.partData(path) {
                     let fileName = (path as NSString).lastPathComponent
                     let ext = (fileName as NSString).pathExtension.lowercased()
-                    let format = ext == "jpg" ? .jpeg : ImageFormat.allCases.first { $0.fileExtension == ext && $0 != .unknown }
+                    let format = ext == "jpg"
+                        ? .jpeg
+                        : ImageFormat.allCases.first { $0.fileExtension == ext && $0 != .unknown }
                     var placement: WordImagePlacement = .inline
+                    var hAnchor: WordHorizontalAnchor = .column
+                    var vAnchor: WordVerticalAnchor = .paragraph
+                    var preservedPoly: SwiftOfficeCore.XMLElement?
+
                     if isAnchor {
-                        let hRaw = container.firstChild(localName: "positionH")?
-                            .firstChild(localName: "posOffset")?.textContent
+                        let posH = container.firstChild(localName: "positionH")
+                        let posV = container.firstChild(localName: "positionV")
+                        if let rawHRel = posH?.attribute(localName: "relativeFrom"),
+                           let parsedH = WordHorizontalAnchor(rawValue: rawHRel) {
+                            hAnchor = parsedH
+                        }
+                        if let rawVRel = posV?.attribute(localName: "relativeFrom"),
+                           let parsedV = WordVerticalAnchor(rawValue: rawVRel) {
+                            vAnchor = parsedV
+                        }
+                        let hRaw = posH?.firstChild(localName: "posOffset")?.textContent
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let hOffsetEMU = hRaw.flatMap(Double.init) ?? 0
-                        let vRaw = container.firstChild(localName: "positionV")?
-                            .firstChild(localName: "posOffset")?.textContent
+                        let vRaw = posV?.firstChild(localName: "posOffset")?.textContent
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let vOffsetEMU = vRaw.flatMap(Double.init) ?? 0
+
                         let wrap: WordWrapMode
                         if container.firstChild(localName: "wrapSquare") != nil {
                             wrap = .square
-                        } else if container.firstChild(localName: "wrapTight") != nil {
+                        } else if let tight = container.firstChild(localName: "wrapTight") {
                             wrap = .tight
-                        } else if container.firstChild(localName: "wrapThrough") != nil {
+                            preservedPoly = tight.firstChild(localName: "wrapPolygon")
+                        } else if let through = container.firstChild(localName: "wrapThrough") {
                             wrap = .through
+                            preservedPoly = through.firstChild(localName: "wrapPolygon")
                         } else if container.firstChild(localName: "wrapTopAndBottom") != nil {
                             wrap = .topAndBottom
                         } else if container.attribute(localName: "behindDoc") == "1" {
@@ -1209,17 +1702,22 @@ struct WordPartReader {
                             wrap: wrap
                         )
                     }
-                    return .image(WordImage(
+                    var img = WordImage(
                         asset: ImageAsset(data: data, formatHint: format, suggestedFileName: fileName),
                         width: widthPt,
                         height: heightPt,
                         altText: altText,
-                        placement: placement
-                    ))
+                        placement: placement,
+                        horizontalAnchor: hAnchor,
+                        verticalAnchor: vAnchor
+                    )
+                    img.preservedWrapPolygon = preservedPoly
+                    return .image(img)
                 }
             }
         }
 
+        // 4. WordprocessingShape (`wps:wsp`)
         if let wsp = container.firstDescendant(localName: "wsp") {
             let spPr = wsp.firstChild(localName: "spPr")
             var preset: PresetGeometry = .rectangle
@@ -1305,11 +1803,12 @@ struct WordPartReader {
             ))
         }
 
-        return nil
+        return .preserved(makePreservedElement(from: drawing))
     }
 
     private func resolveDrawingMLColor(_ container: SwiftOfficeCore.XMLElement) -> String? {
-        if let srgb = container.firstChild(localName: "srgbClr")?.attribute(localName: "val").flatMap(WordXML.hexColor) {
+        if let srgb = container.firstChild(localName: "srgbClr")?
+            .attribute(localName: "val").flatMap(WordXML.hexColor) {
             return srgb
         }
         if let scheme = container.firstChild(localName: "schemeClr")?.attribute(localName: "val") {
@@ -1325,47 +1824,16 @@ struct WordPartReader {
         return nil
     }
 
-    private func makeEmbeddedWorkbookLookup(forChartPart chartPath: String) -> ((String) -> [String])? {
+    private func makeEmbeddedWorkbookLookup(forChartPart chartPath: String) -> (@Sendable (String) -> [String])? {
         let chartRels = package.relationships(for: chartPath)
         guard let wbRel = chartRels.first(where: { !$0.isExternal && $0.target.lowercased().hasSuffix(".xlsx") }) else {
             return nil
         }
         let wbPath = OPCPackage.resolveTarget(wbRel.target, relativeTo: chartPath)
-        guard let wbData = package.partData(wbPath),
-              let workbook = try? Workbook(data: wbData, limits: limits) else {
+        guard let wbData = package.partData(wbPath) else {
             return nil
         }
-        return { formula in
-            let parts = formula.split(separator: "!", maxSplits: 1)
-            guard parts.count == 2 else { return [] }
-            let sheetName = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-            let refStr = parts[1].replacingOccurrences(of: "$", with: "")
-            let matchedSheet = workbook.sheets.first { $0.name.caseInsensitiveCompare(sheetName) == .orderedSame }
-            guard let sheet = matchedSheet ?? workbook.sheets.first else { return [] }
-            func cellText(_ cell: Cell?) -> String {
-                guard let val = cell?.value else { return "" }
-                switch val {
-                case .blank: return ""
-                case .text(let s): return s
-                case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int64(n)) : String(n)
-                case .boolean(let b): return b ? "TRUE" : "FALSE"
-                case .date(let d): return ISO8601DateFormatter().string(from: d)
-                case .error(let e): return e
-                }
-            }
-            if let range = try? CellRange(refStr) {
-                var results: [String] = []
-                for row in range.start.row...range.end.row {
-                    for col in range.start.column...range.end.column {
-                        results.append(cellText(sheet[row, col]))
-                    }
-                }
-                return results
-            } else if let addr = try? CellAddress(refStr) {
-                return [cellText(sheet[addr])]
-            }
-            return []
-        }
+        return DrawingMLChartWorkbookCodec.makeLookup(workbookData: wbData, limits: limits)
     }
 
     // MARK: - Tables
@@ -1384,8 +1852,11 @@ struct WordPartReader {
             if let jcVal = tblPr.firstChild(localName: "jc")?.attribute(localName: "val") {
                 table.alignment = Self.alignment(jcVal)
             }
+            if let bidiVis = tblPr.firstChild(localName: "bidiVisual") {
+                table.isRightToLeft = WordXML.isOn(bidiVis)
+            }
             if let tblBorders = tblPr.firstChild(localName: "tblBorders"),
-               let parsed = parseBorders(tblBorders),
+               let parsed = Self.parseBordersStatic(tblBorders, theme: theme),
                !isDefaultGridBorders(parsed) {
                 table.borders = parsed
             }
@@ -1417,10 +1888,13 @@ struct WordPartReader {
                     tableCell.backgroundColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
                 }
                 if let tcBorders = tcPr?.firstChild(localName: "tcBorders") {
-                    tableCell.borders = parseBorders(tcBorders)
+                    tableCell.borders = Self.parseBordersStatic(tcBorders, theme: theme)
                 }
                 if let tcMar = tcPr?.firstChild(localName: "tcMar") {
                     tableCell.padding = parseCellPadding(tcMar)
+                }
+                if let textDir = tcPr?.firstChild(localName: "textDirection")?.attribute(localName: "val") {
+                    tableCell.textDirection = Self.parseTextDirection(textDir)
                 }
                 if let vAlign = tcPr?.firstChild(localName: "vAlign")?.attribute(localName: "val") {
                     switch vAlign {
@@ -1499,8 +1973,8 @@ enum WordXML {
 
     static let highlightHex: [String: String] = [
         "yellow": "FFFF00", "green": "00FF00", "cyan": "00FFFF", "magenta": "FF00FF",
-        "blue": "0000FF", "red": "FF0000", "darkBlue": "000080", "darkCyan": "008080",
-        "darkGreen": "008000", "darkMagenta": "800080", "darkRed": "800000", "darkYellow": "808000",
+        "blue": "0000FF", "red": "FF0000", "darkBlue": "000080", "darkCyan": "008080", "darkGreen": "008000",
+        "darkMagenta": "800080", "darkRed": "800000", "darkYellow": "808000",
         "darkGray": "808080", "lightGray": "C0C0C0", "black": "000000", "white": "FFFFFF"
     ]
 }

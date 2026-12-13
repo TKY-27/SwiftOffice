@@ -20,6 +20,8 @@ jobs:
         run: swift test
       - name: Build & Test (Release)
         run: swift test -c release
+      - name: Build CLI
+        run: swift build --product swiftoffice
       - name: Build Examples
         run: swift build --package-path Examples
 
@@ -32,5 +34,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install zlib
         run: apt-get update && apt-get install -y zlib1g-dev
-      - name: Build & Test
+      - name: Build & Test (Debug)
         run: swift test
+      - name: Build & Test (Release)
+        run: swift test -c release
+      - name: Verify CLI
+        run: swift run swiftoffice --version

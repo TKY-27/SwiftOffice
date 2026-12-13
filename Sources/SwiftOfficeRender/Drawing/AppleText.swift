@@ -4,7 +4,51 @@ import CoreGraphics
 import CoreText
 import Foundation
 
-/// Per-run decorations CoreText does not draw itself (underline, strikethrough, highlight, baseline shift).
+/// Emits clickable PDF link and internal destination annotations into a `CGPDFContext`.
+struct ApplePDFLinkRecorder {
+    let pageIndex: Int
+    let pageCount: Int
+    let slideIDToIndex: [SlideID: Int]
+
+    func record(_ hyperlink: SlideHyperlink?, localRect: CGRect, in context: CGContext) {
+        guard let hyperlink, localRect.width > 0, localRect.height > 0 else { return }
+        let pdfRect = localRect.applying(context.ctm).standardized
+        guard pdfRect.width > 0, pdfRect.height > 0 else { return }
+
+        switch hyperlink {
+        case .url(let raw, _):
+            if let safeURL = HyperlinkSanitizer.safeExternalURL(raw) {
+                context.setURL(safeURL as CFURL, for: pdfRect)
+            }
+        case .slide(let targetID, _):
+            if let target = slideIDToIndex[targetID] {
+                context.setDestination(Self.destinationName(for: target), for: pdfRect)
+            }
+        case .nextSlide:
+            if pageIndex + 1 < pageCount {
+                context.setDestination(Self.destinationName(for: pageIndex + 1), for: pdfRect)
+            }
+        case .previousSlide:
+            if pageIndex > 0 {
+                context.setDestination(Self.destinationName(for: pageIndex - 1), for: pdfRect)
+            }
+        case .firstSlide:
+            if pageCount > 0 {
+                context.setDestination(Self.destinationName(for: 0), for: pdfRect)
+            }
+        case .lastSlide:
+            if pageCount > 0 {
+                context.setDestination(Self.destinationName(for: pageCount - 1), for: pdfRect)
+            }
+        }
+    }
+
+    static func destinationName(for pageIndex: Int) -> CFString {
+        "slide-\(pageIndex + 1)" as CFString
+    }
+}
+
+/// Per-run decorations CoreText does not draw itself (underline, strikethrough, highlight, baseline shift, hyperlink).
 private final class RunDecoration: NSObject {
     let underline: Bool
     let strikethrough: Bool
@@ -12,14 +56,24 @@ private final class RunDecoration: NSObject {
     let color: CGColor
     let fontSize: CGFloat
     let baselineShift: CGFloat
+    let hyperlink: SlideHyperlink?
 
-    init(underline: Bool, strikethrough: Bool, highlight: CGColor?, color: CGColor, fontSize: CGFloat, baselineShift: CGFloat) {
+    init(
+        underline: Bool,
+        strikethrough: Bool,
+        highlight: CGColor?,
+        color: CGColor,
+        fontSize: CGFloat,
+        baselineShift: CGFloat,
+        hyperlink: SlideHyperlink?
+    ) {
         self.underline = underline
         self.strikethrough = strikethrough
         self.highlight = highlight
         self.color = color
         self.fontSize = fontSize
         self.baselineShift = baselineShift
+        self.hyperlink = hyperlink
     }
 }
 
@@ -27,10 +81,10 @@ private final class RunDecoration: NSObject {
 struct AppleText {
     let context: CGContext
     let theme: Theme
+    var linkRecorder: ApplePDFLinkRecorder?
 
     private static let decorationKey = NSAttributedString.Key("SwiftOffice.RunDecoration")
     private static let defaultFontSize = 18.0
-    /// PackageWriter's bullet geometry: 18pt hanging indent, 27pt per indent level.
     private static let bulletHanging: CGFloat = 18
     private static let levelStep: CGFloat = 27
 
@@ -85,12 +139,17 @@ struct AppleText {
         }
         var lines = layout(body, width: columnWidth, fontScale: fontScale, lineReduction: lineReduction, major: major)
         if case .shrinkText = body.autofit {
-            // Saved files carry PowerPoint's computed scale; when it still overflows (e.g. freshly built decks), shrink further.
             var attempts = 0
             while totalHeight(lines) > rect.height * CGFloat(columns), attempts < 14, fontScale > 0.25 {
                 fontScale *= 0.9
                 lineReduction = min(lineReduction + 0.02, 0.2)
-                lines = layout(body, width: columnWidth, fontScale: fontScale, lineReduction: lineReduction, major: major)
+                lines = layout(
+                    body,
+                    width: columnWidth,
+                    fontScale: fontScale,
+                    lineReduction: lineReduction,
+                    major: major
+                )
                 attempts += 1
             }
         }
@@ -130,27 +189,36 @@ struct AppleText {
         lines.reduce(0) { $0 + $1.spaceBefore + $1.height + $1.spaceAfter }
     }
 
-    private func layout(_ body: TextBody, width: CGFloat, fontScale: Double, lineReduction: Double, major: Bool) -> [Line] {
+    private func layout(
+        _ body: TextBody,
+        width: CGFloat,
+        fontScale: Double,
+        lineReduction: Double,
+        major: Bool
+    ) -> [Line] {
         var lines: [Line] = []
         var numbering: [Int: Int] = [:]
 
         for paragraph in body.paragraphs {
             let style = paragraph.style
             let level = style.indentLevel
-            let firstStyle = paragraph.runs.first { if case .lineBreak = $0.content { false } else { true } }?.style
-                ?? paragraph.endParagraphStyle ?? TextStyle()
+            let firstStyle = paragraph.runs.first {
+                if case .lineBreak = $0.content { return false }
+                return true
+            }?.style ?? paragraph.endParagraphStyle ?? TextStyle()
             let baseSize = (firstStyle.fontSize ?? Self.defaultFontSize) * fontScale
 
             var bulletText: String?
             switch style.bullet {
             case .character(let char, _):
-                bulletText = char
+                if !paragraph.plainText.isEmpty { bulletText = char }
             case .numbered(let scheme, let startAt):
-                let index = numbering[level].map { $0 == Int.max ? $0 : $0 + 1 } ?? startAt
-                numbering[level] = index
-                bulletText = Self.autoNumber(index, scheme: scheme)
+                if !paragraph.plainText.isEmpty {
+                    let index = numbering[level].map { $0 == Int.max ? $0 : $0 + 1 } ?? startAt
+                    numbering[level] = index
+                    bulletText = KinsokuTextLayout.autoNumber(index, scheme: scheme)
+                }
             case .none, .inherited:
-                // shortcut: `.inherited` bullets would come from the master list style; rendered as none.
                 numbering[level] = nil
             }
             numbering = numbering.filter { $0.key <= level }
@@ -163,7 +231,13 @@ struct AppleText {
 
             var bulletLine: CTLine?
             if let bulletText {
-                bulletLine = makeBulletLine(bulletText, bullet: style.bullet, style: firstStyle, size: baseSize, major: major)
+                bulletLine = makeBulletLine(
+                    bulletText,
+                    bullet: style.bullet,
+                    style: firstStyle,
+                    size: baseSize,
+                    major: major
+                )
             }
 
             let segments = Self.splitAtLineBreaks(paragraph.runs)
@@ -173,7 +247,10 @@ struct AppleText {
                 let segmentSize = segment.map { ($0.style.fontSize ?? Self.defaultFontSize) * fontScale }.max() ?? baseSize
                 guard attributed.length > 0 else {
                     let height = 1.2 * baseSize * multiple
-                    paragraphLines.append(Line(ctLine: nil, x: marginLeft, spaceBefore: 0, height: height, baseline: height * 0.8, spaceAfter: 0))
+                    paragraphLines.append(Line(
+                        ctLine: nil, x: marginLeft, spaceBefore: 0,
+                        height: height, baseline: height * 0.8, spaceAfter: 0
+                    ))
                     continue
                 }
                 let typesetter = CTTypesetterCreateWithAttributedString(attributed)
@@ -213,8 +290,8 @@ struct AppleText {
                 paragraphLines[0].bullet = (bulletLine, marginLeft - Self.bulletHanging)
             }
             if !paragraphLines.isEmpty {
-                paragraphLines[0].spaceBefore = style.spaceBeforePoints ?? 0
-                paragraphLines[paragraphLines.count - 1].spaceAfter += style.spaceAfterPoints ?? 0
+                paragraphLines[0].spaceBefore = (style.spaceBeforePoints ?? 0) * fontScale
+                paragraphLines[paragraphLines.count - 1].spaceAfter += (style.spaceAfterPoints ?? 0) * fontScale
             }
             lines.append(contentsOf: paragraphLines)
         }
@@ -246,10 +323,14 @@ struct AppleText {
             var descent: CGFloat = 0
             let width = CGFloat(CTRunGetTypographicBounds(run, CFRange(location: 0, length: 0), &ascent, &descent, nil))
             let x = origin.x + firstPosition.x
+            let runRect = CGRect(x: x, y: baseline - ascent, width: width, height: ascent + descent)
 
             if let highlight = decoration?.highlight {
                 context.setFillColor(highlight)
-                context.fill(CGRect(x: x, y: baseline - ascent, width: width, height: ascent + descent))
+                context.fill(runRect)
+            }
+            if let hyperlink = decoration?.hyperlink {
+                linkRecorder?.record(hyperlink, localRect: runRect, in: context)
             }
             context.textPosition = CGPoint(x: origin.x, y: baseline)
             CTRunDraw(run, context, CFRange(location: 0, length: 0))
@@ -277,7 +358,6 @@ struct AppleText {
             var size = (style.fontSize ?? Self.defaultFontSize) * fontScale
             let shift = size * (style.baselineOffsetPercent ?? 0) / 100
             if shift != 0 { size *= 2.0 / 3.0 }
-            // PowerPoint renders hyperlinks in the theme hyperlink color, underlined.
             let foreground = cgColor(run.hyperlink == nil ? (style.color ?? .scheme(.tx1)) : .scheme(.hlink))
             let decoration = RunDecoration(
                 underline: style.isUnderlined == true || run.hyperlink != nil,
@@ -285,7 +365,8 @@ struct AppleText {
                 highlight: style.highlight.map(cgColor),
                 color: foreground,
                 fontSize: size,
-                baselineShift: shift
+                baselineShift: shift,
+                hyperlink: run.hyperlink
             )
             for (segment, isEastAsian) in Self.scriptSegments(text) {
                 let resolved = font(for: style, eastAsian: isEastAsian, size: size, major: major)
@@ -307,7 +388,13 @@ struct AppleText {
         return result
     }
 
-    private func makeBulletLine(_ text: String, bullet: BulletStyle, style: TextStyle, size: Double, major: Bool) -> CTLine {
+    private func makeBulletLine(
+        _ text: String,
+        bullet: BulletStyle,
+        style: TextStyle,
+        size: Double,
+        major: Bool
+    ) -> CTLine {
         var bulletStyle = style
         bulletStyle.isUnderlined = false
         bulletStyle.isStrikethrough = false
@@ -328,8 +415,6 @@ struct AppleText {
 
     // MARK: - Vertical (East Asian) text
 
-    /// shortcut: vertical text uses CTFramesetter's right-to-left progression; bullets, decorations, and
-    /// per-paragraph alignment are not applied. Upgrade to manual vertical layout if those matter.
     private func drawVertical(_ body: TextBody, in rect: CGRect, major: Bool) {
         let combined = NSMutableAttributedString()
         for (index, paragraph) in body.paragraphs.enumerated() {
@@ -363,99 +448,42 @@ struct AppleText {
 
     // MARK: - Fonts
 
-    private struct ResolvedFont {
-        var font: CTFont
-        var syntheticBold: Bool
-    }
-
-    private func font(for style: TextStyle, eastAsian: Bool, size: Double, major: Bool) -> ResolvedFont {
+    private func font(
+        for style: TextStyle,
+        eastAsian: Bool,
+        size: Double,
+        major: Bool
+    ) -> CoreTextFontCache.ResolvedCTFont {
         let themeSet = major ? theme.fonts.major : theme.fonts.minor
-        let candidates: [String?]
+        let rawCandidates: [String?]
         let fallback: String
         if eastAsian {
             let script = Self.scriptTag(for: style.language)
             let overrides = major ? theme.fonts.majorScriptOverrides : theme.fonts.minorScriptOverrides
-            candidates = [style.fonts.eastAsian, themeSet.eastAsian, overrides[script]]
+            rawCandidates = [style.fonts.eastAsian, themeSet.eastAsian, overrides[script]]
             fallback = script == "Hans" ? "PingFang SC" : (script == "Hang" ? "Apple SD Gothic Neo" : "Hiragino Sans")
         } else {
-            candidates = [style.fonts.latin, themeSet.latin]
+            rawCandidates = [style.fonts.latin, themeSet.latin]
             fallback = "Helvetica Neue"
         }
 
-        var base: CTFont?
-        for case let name? in candidates {
-            let resolvedName = resolveThemeReference(name, eastAsian: eastAsian)
-            if let found = Self.installedFont(resolvedName, size: size) ?? Self.alias(for: resolvedName).flatMap({ Self.installedFont($0, size: size) }) {
-                base = found
-                break
-            }
+        let resolvedCandidates = rawCandidates.map { candidate in
+            candidate.map { resolveThemeReference($0, eastAsian: eastAsian) }
         }
-        let font = base ?? Self.installedFont(fallback, size: size) ?? CTFontCreateWithName(fallback as CFString, size, nil)
-        return applyTraits(font, bold: style.isBold == true, italic: style.isItalic == true, size: size)
+        return CoreTextFontCache.resolve(
+            candidates: resolvedCandidates,
+            fallback: fallback,
+            size: CGFloat(size),
+            bold: style.isBold == true,
+            italic: style.isItalic == true
+        )
     }
 
-    /// Theme font references such as `+mj-lt` / `+mn-ea`.
     private func resolveThemeReference(_ name: String, eastAsian: Bool) -> String {
         guard name.hasPrefix("+mj") || name.hasPrefix("+mn") else { return name }
         let set = name.hasPrefix("+mj") ? theme.fonts.major : theme.fonts.minor
         let pick = name.hasSuffix("-ea") ? set.eastAsian : (name.hasSuffix("-cs") ? set.complexScript : set.latin)
         return pick ?? (eastAsian ? "Hiragino Sans" : "Helvetica Neue")
-    }
-
-    private func applyTraits(_ font: CTFont, bold: Bool, italic: Bool, size: Double) -> ResolvedFont {
-        guard bold || italic else { return ResolvedFont(font: font, syntheticBold: false) }
-        var wanted: CTFontSymbolicTraits = []
-        if bold { wanted.insert(.traitBold) }
-        if italic { wanted.insert(.traitItalic) }
-        if let styled = CTFontCreateCopyWithSymbolicTraits(font, size, nil, wanted, wanted) {
-            return ResolvedFont(font: styled, syntheticBold: false)
-        }
-        var result = font
-        var syntheticBold = bold
-        if bold, let boldFont = CTFontCreateCopyWithSymbolicTraits(font, size, nil, .traitBold, .traitBold) {
-            result = boldFont
-            syntheticBold = false
-        }
-        if italic {
-            // CJK fonts usually lack italics; synthesize an oblique like PowerPoint does.
-            var skew = CGAffineTransform(a: 1, b: 0, c: 0.2, d: 1, tx: 0, ty: 0)
-            result = CTFontCreateCopyWithAttributes(result, size, &skew, nil)
-        }
-        return ResolvedFont(font: result, syntheticBold: syntheticBold)
-    }
-
-    private static func installedFont(_ name: String, size: Double) -> CTFont? {
-        let wanted = normalized(name)
-        guard !wanted.isEmpty else { return nil }
-        let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: name] as CFDictionary)
-        let byFamily = CTFontCreateWithFontDescriptor(descriptor, size, nil)
-        if normalized(CTFontCopyFamilyName(byFamily) as String) == wanted { return byFamily }
-        let byName = CTFontCreateWithName(name as CFString, size, nil)
-        if normalized(CTFontCopyPostScriptName(byName) as String) == wanted
-            || normalized(CTFontCopyFullName(byName) as String) == wanted
-            || normalized(CTFontCopyFamilyName(byName) as String) == wanted {
-            return byName
-        }
-        return nil
-    }
-
-    private static func normalized(_ name: String) -> String {
-        name.lowercased().filter { !$0.isWhitespace && $0 != "-" }
-    }
-
-    /// Windows/Office fonts that are usually missing on Apple platforms, mapped to metric-similar system fonts.
-    private static func alias(for name: String) -> String? {
-        let key = normalized(name)
-        let table: [(prefixes: [String], replacement: String)] = [
-            (["yugothic", "游ゴシック", "meiryo", "メイリオ", "msgothic", "mspgothic", "ｍｓゴシック", "ｍｓｐゴシック", "bizud", "notosansjp", "notosanscjk"], "Hiragino Sans"),
-            (["yumincho", "游明朝", "msmincho", "mspmincho", "ｍｓ明朝", "ｍｓｐ明朝"], "Hiragino Mincho ProN"),
-            (["dengxian", "等线", "microsoftyahei", "simhei", "simsun"], "PingFang SC"),
-            (["malgungothic", "맑은고딕"], "Apple SD Gothic Neo"),
-            (["aptos", "calibri", "segoeui", "arial", "tahoma", "verdana"], "Helvetica Neue"),
-            (["cambria", "timesnewroman", "georgia"], "Times New Roman"),
-            (["consolas", "couriernew", "cascadia"], "Menlo")
-        ]
-        return table.first { entry in entry.prefixes.contains { key.hasPrefix($0) } }?.replacement
     }
 
     private static func scriptTag(for language: String?) -> String {
@@ -465,7 +493,6 @@ struct AppleText {
         return "Jpan"
     }
 
-    /// Splits text into maximal runs of East Asian vs. other characters so each uses its DrawingML font slot.
     private static func scriptSegments(_ text: String) -> [(String, Bool)] {
         var segments: [(String, Bool)] = []
         var current = ""
@@ -492,52 +519,6 @@ struct AppleText {
         default:
             return false
         }
-    }
-
-    // MARK: - Auto numbering
-
-    private static func autoNumber(_ n: Int, scheme: String) -> String {
-        let value: String
-        if scheme.hasPrefix("alphaLc") {
-            value = alpha(n).lowercased()
-        } else if scheme.hasPrefix("alphaUc") {
-            value = alpha(n)
-        } else if scheme.hasPrefix("romanLc") {
-            value = roman(n).lowercased()
-        } else if scheme.hasPrefix("romanUc") {
-            value = roman(n)
-        } else if scheme.hasPrefix("circleNum"), (1...20).contains(n), let circled = UnicodeScalar(0x2460 + n - 1) {
-            return String(Character(circled))
-        } else {
-            value = String(n)
-        }
-        if scheme.hasSuffix("ParenBoth") { return "(\(value))" }
-        if scheme.hasSuffix("ParenR") { return "\(value))" }
-        if scheme.hasSuffix("Plain") { return value }
-        return "\(value)."
-    }
-
-    private static func alpha(_ n: Int) -> String {
-        guard (1...32_767).contains(n) else { return String(n) }
-        let letter = Character(UnicodeScalar(UInt8(65 + (n - 1) % 26)))
-        return String(repeating: letter, count: (n - 1) / 26 + 1)
-    }
-
-    private static func roman(_ n: Int) -> String {
-        guard (1...3_999).contains(n) else { return String(n) }
-        let table: [(Int, String)] = [
-            (1_000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
-            (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")
-        ]
-        var remaining = n
-        var out = ""
-        for (value, symbol) in table {
-            while remaining >= value {
-                out += symbol
-                remaining -= value
-            }
-        }
-        return out
     }
 }
 #endif

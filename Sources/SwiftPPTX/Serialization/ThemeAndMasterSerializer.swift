@@ -6,43 +6,15 @@ import Foundation
 
 enum DrawingMLXML {
     static func needsSpacePreserve(_ text: String) -> Bool {
-        guard !text.isEmpty else { return false }
-        if let first = text.first, first.isWhitespace { return true }
-        if let last = text.last, last.isWhitespace { return true }
-        return text.contains("  ") || text.contains("\t") || text.contains("\n") || text.contains("\r")
+        DrawingMLChartWriter.needsSpacePreserve(text)
     }
 
     static func textElement(_ name: String, text: String) -> SwiftOfficeCore.XMLElement {
-        var attrs: [(String, String)] = []
-        if needsSpacePreserve(text) {
-            attrs.append(("xml:space", "preserve"))
-        }
-        return SwiftOfficeCore.XMLElement(name, attrs, text: text)
+        DrawingMLChartWriter.textElement(name, text: text)
     }
 
     static func color(_ slideColor: SlideColor) -> SwiftOfficeCore.XMLElement {
-        switch slideColor {
-        case .rgb(let r, let g, let b):
-            return SwiftOfficeCore.XMLElement("a:srgbClr", [("val", String(format: "%02X%02X%02X", r, g, b))])
-        case .scheme(let token):
-            return SwiftOfficeCore.XMLElement("a:schemeClr", [("val", token.rawValue)])
-        case .system(let name, let lastRGB):
-            let cleaned = lastRGB.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "#", with: "")
-                .uppercased()
-            let validHex = (cleaned.count == 6 && UInt32(cleaned, radix: 16) != nil) ? cleaned : "000000"
-            return SwiftOfficeCore.XMLElement("a:sysClr", [("val", name.isEmpty ? "windowText" : name), ("lastClr", validHex)])
-        case .preset(let presetName):
-            return SwiftOfficeCore.XMLElement("a:prstClr", [("val", presetName.isEmpty ? "black" : presetName)])
-        case .modified(let base, let transforms):
-            var element = color(base)
-            for transform in transforms {
-                element.append(
-                    SwiftOfficeCore.XMLElement(transform.ooxmlTagName, [("val", String(transform.ooxmlThousandthsValue))])
-                )
-            }
-            return element
-        }
+        DrawingMLChartWriter.colorElement(slideColor)
     }
 
     static func fill(_ fillStyle: FillStyle) -> SwiftOfficeCore.XMLElement {
@@ -157,7 +129,6 @@ enum DrawingMLXML {
 enum ThemeAndMasterSerializer {
     private static let widescreenWidthEmu: Double = 12_192_000.0
     private static let widescreenHeightEmu: Double = 6_858_000.0
-    private static let deterministicEpochISO = "1980-01-01T00:00:00Z"
 
     // MARK: Theme (ppt/theme/theme1.xml & theme2.xml)
 
@@ -1027,68 +998,6 @@ enum ThemeAndMasterSerializer {
         )
     }
 
-    static func buildCorePropertiesDocument(
-        properties: DocumentProperties,
-        generatorName: String,
-        deterministicTimestamps: Bool
-    ) -> SwiftOfficeCore.XMLDocument {
-        let fallbackAuthor = properties.author ?? generatorName
-        let modifiedBy = properties.lastModifiedBy ?? properties.author ?? generatorName
-
-        let createdString: String
-        if let created = properties.created {
-            createdString = formatISO8601UTC(created)
-        } else if deterministicTimestamps {
-            createdString = deterministicEpochISO
-        } else {
-            createdString = formatISO8601UTC(Date())
-        }
-
-        let modifiedString: String
-        if let modified = properties.modified {
-            modifiedString = formatISO8601UTC(modified)
-        } else if deterministicTimestamps {
-            modifiedString = properties.created.map(formatISO8601UTC) ?? deterministicEpochISO
-        } else {
-            modifiedString = formatISO8601UTC(Date())
-        }
-
-        var children: [SwiftOfficeCore.XMLElement] = []
-        if let title = properties.title {
-            children.append(DrawingMLXML.textElement("dc:title", text: title))
-        }
-        if let subject = properties.subject {
-            children.append(DrawingMLXML.textElement("dc:subject", text: subject))
-        }
-        children.append(DrawingMLXML.textElement("dc:creator", text: fallbackAuthor))
-        if !properties.keywords.isEmpty {
-            children.append(DrawingMLXML.textElement("cp:keywords", text: properties.keywords.joined(separator: ", ")))
-        }
-        if let description = properties.description {
-            children.append(DrawingMLXML.textElement("dc:description", text: description))
-        }
-        children.append(DrawingMLXML.textElement("cp:lastModifiedBy", text: modifiedBy))
-        children.append(SwiftOfficeCore.XMLElement("cp:revision", text: "1"))
-        children.append(SwiftOfficeCore.XMLElement("dcterms:created", [("xsi:type", "dcterms:W3CDTF")], text: createdString))
-        children.append(SwiftOfficeCore.XMLElement("dcterms:modified", [("xsi:type", "dcterms:W3CDTF")], text: modifiedString))
-        if let category = properties.category {
-            children.append(DrawingMLXML.textElement("cp:category", text: category))
-        }
-
-        let root = SwiftOfficeCore.XMLElement(
-            "cp:coreProperties",
-            [
-                ("xmlns:cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"),
-                ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
-                ("xmlns:dcterms", "http://purl.org/dc/terms/"),
-                ("xmlns:dcmitype", "http://purl.org/dc/dcmitype/"),
-                ("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
-            ],
-            elements: children
-        )
-        return SwiftOfficeCore.XMLDocument(root: root)
-    }
-
     static func buildExtendedPropertiesDocument(
         presentation: Presentation,
         generatorName: String
@@ -1340,7 +1249,9 @@ enum ThemeAndMasterSerializer {
                         ("hangingPunct", "1")
                     ],
                     elements: [
-                        SwiftOfficeCore.XMLElement("a:spcBef", [], elements: [SwiftOfficeCore.XMLElement("a:spcPts", [("val", String(bodySpacings[idx]))])]),
+                        SwiftOfficeCore.XMLElement("a:spcBef", [], elements: [
+                            SwiftOfficeCore.XMLElement("a:spcPts", [("val", String(bodySpacings[idx]))])
+                        ]),
                         SwiftOfficeCore.XMLElement("a:buFont", [
                             ("typeface", "Arial"), ("panose", "020B0604020202020204"), ("pitchFamily", "34"), ("charset", "0")
                         ]),
@@ -1397,12 +1308,5 @@ enum ThemeAndMasterSerializer {
             )
         }
         return SwiftOfficeCore.XMLElement(tagName, [], elements: children)
-    }
-
-    private static func formatISO8601UTC(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: date)
     }
 }

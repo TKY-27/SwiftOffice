@@ -15,12 +15,18 @@ extension OfficePage {
               width * height <= 32_000_000 else { throw OfficeExportError.invalidImageSize }
 
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: Int(width), height: Int(height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+              let context = CGContext(
+                  data: nil,
+                  width: Int(width),
+                  height: Int(height),
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: space,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              )
         else { throw OfficeExportError.encodingFailed }
         context.scaleBy(x: width / size.width.points, y: height / size.height.points)
-        try draw(in: context)
+        try draw(in: context, linkRecorder: nil)
         guard let image = context.makeImage() else { throw OfficeExportError.encodingFailed }
         return image
     }
@@ -31,11 +37,11 @@ extension OfficePage {
         return try render(scale: Double(maxPixelSize) / longest)
     }
 
-    fileprivate func draw(in context: CGContext) throws {
+    fileprivate func draw(in context: CGContext, linkRecorder: ApplePDFLinkRecorder?) throws {
         let elements = try drawingElements()
         context.translateBy(x: 0, y: size.height.points)
         context.scaleBy(x: 1, y: -1)
-        AppleDrawing(context: context, theme: theme).draw(elements)
+        AppleDrawing(context: context, theme: theme, linkRecorder: linkRecorder).draw(elements)
     }
 
     func imageData(format: OfficeExportFormat) throws -> Data {
@@ -51,7 +57,8 @@ extension OfficePage {
             scale = factor
             type = "public.jpeg"
             properties[kCGImageDestinationLossyCompressionQuality] = quality
-        default: throw OfficeExportError.encodingFailed
+        default:
+            throw OfficeExportError.encodingFailed
         }
         let image = try render(scale: scale)
         let data = NSMutableData()
@@ -65,20 +72,42 @@ extension OfficePage {
 
 extension OfficePages {
     func pdfData() throws -> Data {
+        var resolvedPages: [OfficePage] = []
+        resolvedPages.reserveCapacity(count)
+        var slideIDToIndex: [SlideID: Int] = [:]
+        for index in 0..<count {
+            let p = try page(at: index)
+            guard p.size.width > .zero, p.size.height > .zero else {
+                throw OfficeExportError.invalidPageSize
+            }
+            if let pageID = p.pageID {
+                slideIDToIndex[pageID] = index
+            }
+            resolvedPages.append(p)
+        }
+
         let data = NSMutableData()
         guard let consumer = CGDataConsumer(data: data),
               let context = CGContext(consumer: consumer, mediaBox: nil, nil)
         else { throw OfficeExportError.encodingFailed }
-        for index in 0..<count {
+
+        for (index, page) in resolvedPages.enumerated() {
             try autoreleasepool {
-                let page = try page(at: index)
                 let size = page.size
-                guard size.width > .zero, size.height > .zero else { throw OfficeExportError.invalidPageSize }
                 var rect = CGRect(x: 0, y: 0, width: size.width.points, height: size.height.points)
                 let box = Data(bytes: &rect, count: MemoryLayout<CGRect>.size)
                 context.beginPDFPage([kCGPDFContextMediaBox: box] as CFDictionary)
                 defer { context.endPDFPage() }
-                try page.draw(in: context)
+                context.addDestination(
+                    ApplePDFLinkRecorder.destinationName(for: index),
+                    at: CGPoint(x: 0, y: size.height.points)
+                )
+                let recorder = ApplePDFLinkRecorder(
+                    pageIndex: index,
+                    pageCount: resolvedPages.count,
+                    slideIDToIndex: slideIDToIndex
+                )
+                try page.draw(in: context, linkRecorder: recorder)
             }
         }
         context.closePDF()

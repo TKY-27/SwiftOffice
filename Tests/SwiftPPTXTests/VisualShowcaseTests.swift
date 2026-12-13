@@ -265,7 +265,8 @@ struct VisualShowcaseTests {
         #expect(subtitleLvl1[attribute: "algn"] == "ctr")
         #expect(subtitleLvl1.firstChild(named: "a:buNone") != nil)
 
-        if let exportPath = ProcessInfo.processInfo.environment["SWIFTPPTX_SHOWCASE_OUT"], !exportPath.isEmpty {
+        let env = ProcessInfo.processInfo.environment
+        if let exportPath = env["SWIFTOFFICE_SHOWCASE_OUT"] ?? env["SWIFTPPTX_SHOWCASE_OUT"], !exportPath.isEmpty {
             try deck.write(to: URL(fileURLWithPath: exportPath))
         }
     }

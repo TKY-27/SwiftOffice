@@ -3,18 +3,7 @@ import SwiftOfficeCore
 import SwiftOfficeRender
 
 extension WordDocument {
-    /// Replaces multiple placeholder tokens in order across the document.
-    @discardableResult
-    public mutating func replaceText(_ replacements: [String: String]) -> Int {
-        var total = 0
-        for key in replacements.keys.sorted(by: { $0.count > $1.count }) {
-            guard !key.isEmpty, let value = replacements[key] else { continue }
-            total += replaceText(key, with: value)
-        }
-        return total
-    }
-
-    /// Validates ECMA-376 WordprocessingML structure, links, notes, tables, images, and accessibility.
+    /// Validates ECMA-376 WordprocessingML structure, links, notes, tables, images, math, and accessibility.
     public func validate(limits: SecurityLimits = .standard) -> ValidationReport {
         var issues: [ValidationIssue] = []
         let allSections = sections
@@ -22,10 +11,20 @@ extension WordDocument {
         let endnoteIDs = Set(endnotes.map(\.id))
         let commentIDs = Set(comments.map(\.id))
 
+        if variant.baseFormat != .docx {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "DOCX_INVALID_PACKAGE_VARIANT",
+                location: nil,
+                message: "WordDocument variant '\(variant.rawValue)' is not a WordprocessingML package variant."
+            ))
+        }
+
         if footnoteIDs.count != footnotes.count {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_DUPLICATE_FOOTNOTE_ID",
+                location: .part("/word/footnotes.xml"),
                 message: "Duplicate footnote IDs exist in footnotes collection."
             ))
         }
@@ -33,6 +32,7 @@ extension WordDocument {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_DUPLICATE_ENDNOTE_ID",
+                location: .part("/word/endnotes.xml"),
                 message: "Duplicate endnote IDs exist in endnotes collection."
             ))
         }
@@ -40,6 +40,7 @@ extension WordDocument {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_DUPLICATE_COMMENT_ID",
+                location: .part("/word/comments.xml"),
                 message: "Duplicate comment IDs exist in comments collection."
             ))
         }
@@ -57,7 +58,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_INVALID_PAGE_SETUP",
-                    slideIndex: secIdx,
+                    location: .section(secIdx),
                     message: "Section \(secIdx + 1) has invalid page dimensions or margins leaving no printable body area."
                 ))
             }
@@ -92,10 +93,17 @@ extension WordDocument {
     private static func collectBookmarks(in blocks: [WordBlock], into set: inout Set<String>) {
         for block in blocks {
             switch block {
-            case .pageBreak:
+            case .pageBreak, .preserved:
                 break
             case .paragraph(let p):
-                if let bm = p.bookmarkName, !bm.isEmpty { set.insert(bm) }
+                for bm in p.bookmarks where !bm.isEmpty {
+                    set.insert(bm)
+                }
+                for inline in p.content {
+                    if case .shape(let shape) = inline {
+                        collectBookmarks(in: shape.textBlocks, into: &set)
+                    }
+                }
             case .table(let t):
                 for row in t.rows {
                     for cell in row.cells { collectBookmarks(in: cell.blocks, into: &set) }
@@ -116,7 +124,7 @@ extension WordDocument {
     ) {
         for block in blocks {
             switch block {
-            case .pageBreak:
+            case .pageBreak, .preserved:
                 break
             case .paragraph(let para):
                 validateInlines(
@@ -161,7 +169,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_INVALID_XML_CHAR",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         message: "Run text contains control characters forbidden in XML 1.0."
                     ))
                 }
@@ -173,7 +181,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .warning,
                         code: "DOCX_MISSING_ALT_TEXT",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         elementName: img.asset.suggestedFileName ?? "WordImage",
                         message: "Image has no alternative text description."
                     ))
@@ -182,7 +190,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_INVALID_IMAGE",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         elementName: img.asset.suggestedFileName ?? "WordImage",
                         message: "Image payload is malformed or exceeds configured security limits."
                     ))
@@ -192,7 +200,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_UNRESOLVED_FOOTNOTE",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         message: "Footnote reference \(id) has no matching entry in footnotes."
                     ))
                 }
@@ -201,7 +209,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_UNRESOLVED_ENDNOTE",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         message: "Endnote reference \(id) has no matching entry in endnotes."
                     ))
                 }
@@ -210,7 +218,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .warning,
                         code: "DOCX_UNRESOLVED_COMMENT",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         message: "Comment reference \(id) has no matching entry in comments."
                     ))
                 }
@@ -241,12 +249,31 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .warning,
                         code: "DOCX_EMPTY_CHART",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         elementName: wordChart.chart.title ?? "Chart",
                         message: "Chart contains no data series."
                     ))
                 }
-            case .tab, .lineBreak, .pageBreak, .field, .ruby:
+            case .math(let math):
+                if math.text.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "DOCX_INVALID_XML_CHAR",
+                        location: .section(sectionIndex),
+                        message: "Math text contains control characters forbidden in XML 1.0."
+                    ))
+                }
+            case .ruby(let ruby):
+                let combined = ruby.base + ruby.phonetic
+                if combined.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "DOCX_INVALID_XML_CHAR",
+                        location: .section(sectionIndex),
+                        message: "Ruby annotation contains control characters forbidden in XML 1.0."
+                    ))
+                }
+            case .tab, .lineBreak, .pageBreak, .columnBreak, .field, .preserved:
                 break
             }
         }
@@ -271,7 +298,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_RAGGED_TABLE_ROW",
-                    slideIndex: sectionIndex,
+                    location: .section(sectionIndex),
                     message: "Table row \(rIdx + 1) spans \(rowCols) columns, expected \(expectedCols)."
                 ))
             }
@@ -281,7 +308,7 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_ORPHAN_VERTICAL_MERGE",
-                        slideIndex: sectionIndex,
+                        location: .section(sectionIndex),
                         message: "Table row \(rIdx + 1), column \(colCursor + 1) continues a vertical merge without a preceding restart cell."
                     ))
                 }
@@ -317,7 +344,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_UNRESOLVED_BOOKMARK",
-                    slideIndex: sectionIndex,
+                    location: .section(sectionIndex),
                     message: "Internal hyperlink '#\(target)' does not match any bookmark in the document."
                 ))
             }
@@ -329,7 +356,7 @@ extension WordDocument {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_UNSAFE_HYPERLINK",
-                slideIndex: sectionIndex,
+                location: .section(sectionIndex),
                 message: "Hyperlink uses disallowed URI scheme: \(link)"
             ))
         }

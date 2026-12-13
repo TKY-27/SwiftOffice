@@ -51,21 +51,4 @@ internal enum VisualElements {
             ? .scheme(.tx1).withOpacity(20)
             : .scheme(.tx1).withOpacity(15)
     }
-
-}
-
-/// Normalized DrawingML pie and blockArc parameters, shared by both backends.
-struct CircularSector {
-    let start: Double
-    let end: Double
-    let inner: Double
-
-    init(_ geometry: PresetGeometry, adjustments: [String: Int]) {
-        let unit = Double.pi / 10_800_000
-        start = Double(adjustments["adj1"] ?? 0) * unit
-        let stop = Double(adjustments["adj2"] ?? 16_200_000) * unit
-        let sweep = (stop - start).truncatingRemainder(dividingBy: 2 * .pi)
-        end = start + (sweep > 0 ? sweep : sweep + 2 * .pi)
-        inner = geometry.ooxmlName == "pie" ? 0 : 1 - Double(min(50_000, max(0, adjustments["adj3"] ?? 25_000))) / 50_000
-    }
 }

@@ -1,17 +1,15 @@
 import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
-import SwiftXLSX
 
 extension WordDocument {
-    /// Serializes the document as a .docx package. An imported, unedited document is returned
-    /// byte-for-byte; an edited one keeps unrelated parts while regenerating modeled parts.
+    /// Serializes the document as an OOXML WordprocessingML package. An imported, unedited document
+    /// is returned byte-for-byte; text-only edits patch `<w:t>` nodes in place; structural edits
+    /// preserve unrelated parts, untouched headers/footers/charts, and preserved XML subtrees.
     public func data(limits: SecurityLimits = .standard) throws(OfficeError) -> Data {
         if let sourcePackage {
-            let source = try OPCPackage(data: sourcePackage, limits: limits)
-            let original = try WordReader.read(package: source, data: sourcePackage, limits: limits)
-            if sameContent(as: original) { return sourcePackage }
-            if let patched = try patchedSource(source, limits: limits) { return patched }
+            if isUnmodifiedSinceImport() { return sourcePackage }
+            if let patched = try patchedSource(limits: limits) { return patched }
         }
         var writer = try WordWriter(document: self, limits: limits)
         return try writer.serialize()
@@ -80,24 +78,53 @@ struct WordWriter {
     private let limits: SecurityLimits
     private var package: OPCPackage
     private let mainPath: String
+    private let mainContentType: String
     private let sourceDocumentRoot: SwiftOfficeCore.XMLElement?
 
     private var styles: WordStyleIDs
     private var numbering: WordNumberingBuilder
-    private var mediaPathByData: [Data: String] = [:]
+    private var mediaPathByDigest: [MediaKey: String] = [:]
     private var drawingID = 1
     private var bookmarkID = 1
     private var revisionID = 1
     private var chartIndex = 1
+    private var headerIndex = 1
+    private var footerIndex = 1
+    private var mediaIndex = 1
+    private var usedSDTIDs: Set<Int> = []
+    private var nextSDTID = 1_000_001
+    private var claimedPreservedParts: Set<String> = []
+    private var tocEntries: [(level: Int, title: String, anchor: String)] = []
     /// Parts whose relationships were dropped; removed at the end if nothing else references them.
     private var orphanCandidates: Set<String> = []
+
+    private struct MediaKey: Hashable {
+        let count: Int
+        let head: UInt64
+        let tail: UInt64
+        let bytes: Data
+
+        init(_ data: Data) {
+            self.count = data.count
+            var h: UInt64 = 0
+            for b in data.prefix(8) { h = (h << 8) | UInt64(b) }
+            var t: UInt64 = 0
+            for b in data.suffix(8) { t = (t << 8) | UInt64(b) }
+            self.head = h
+            self.tail = t
+            self.bytes = data
+        }
+    }
 
     init(document: WordDocument, limits: SecurityLimits) throws(OfficeError) {
         self.document = document
         self.limits = limits
+        let effectiveVariant = document.variant.baseFormat == .docx ? document.variant : .docx
+        self.mainContentType = effectiveVariant.mainContentType
+
         if let source = document.sourcePackage {
             package = try OPCPackage(data: source, limits: limits)
-            mainPath = try WordReader.mainDocumentPath(in: package)
+            mainPath = try WordReader.mainDocumentPath(in: package, allowMacroAndTemplateVariants: true)
             sourceDocumentRoot = try package.xmlPart(mainPath, limits: limits)?.root
         } else {
             package = OPCPackage()
@@ -105,7 +132,7 @@ struct WordWriter {
             package.addRelationship(from: "/", type: OPCRelationshipTypes.officeDocument, target: "word/document.xml")
             sourceDocumentRoot = nil
         }
-        package.overrideContentTypes[mainPath] = WordContentTypes.document
+        package.overrideContentTypes[mainPath] = mainContentType
 
         let regenerated = ["/image", "/hyperlink", "/header", "/footer", "/chart", "/footnotes", "/endnotes", "/comments"]
         var kept: [OPCRelationship] = []
@@ -125,45 +152,35 @@ struct WordWriter {
     }
 
     mutating func serialize() throws(OfficeError) -> Data {
-        let allSections = document.sections
-        var body: [SwiftOfficeCore.XMLElement] = []
+        var allSections = document.sections
+        prepareTOCBookmarksIfNeeded(in: &allSections)
 
+        var body: [SwiftOfficeCore.XMLElement] = []
         for (secIdx, section) in allSections.enumerated() {
             let isLastSection = secIdx == allSections.count - 1
             let secElements = try blocks(section.blocks, part: mainPath, pageTextWidth: section.pageSetup.textWidth)
             body += secElements
+            let sectionBreak: WordSectionBreakType? = secIdx > 0 ? section.breakType : nil
+            let sectPr = try sectionProperties(for: section, explicitBreakType: sectionBreak)
+
             if isLastSection {
                 if body.last?.localName != "p" {
                     body.append(SwiftOfficeCore.XMLElement("w:p"))
                 }
-                let nextBreak: WordSectionBreakType? = secIdx > 0 ? section.breakType : nil
-                body.append(try sectionProperties(
-                    for: section,
-                    explicitBreakType: nextBreak,
-                    preserveSourceSectPr: allSections.count == 1
-                ))
+                body.append(sectPr)
             } else {
-                let nextSectionBreak = allSections[secIdx + 1].breakType
-                let sectPr = try sectionProperties(
-                    for: section,
-                    explicitBreakType: secIdx > 0 ? section.breakType : nil,
-                    trailingBreakForThisSection: nextSectionBreak,
-                    preserveSourceSectPr: false
-                )
-                body.append(SwiftOfficeCore.XMLElement("w:p", elements: [SwiftOfficeCore.XMLElement("w:pPr", elements: [sectPr])]))
+                body.append(SwiftOfficeCore.XMLElement("w:p", elements: [
+                    SwiftOfficeCore.XMLElement("w:pPr", elements: [sectPr])
+                ]))
             }
         }
 
-        var rootAttributes = WordNamespaces.declarations.map { SwiftOfficeCore.XMLAttribute($0.0, $0.1) }
-        for attribute in sourceDocumentRoot?.attributes ?? [] where !rootAttributes.contains(where: { $0.name == attribute.name }) {
-            rootAttributes.append(attribute)
-        }
-        let root = SwiftOfficeCore.XMLElement(
+        var root = SwiftOfficeCore.XMLElement(
             "w:document",
-            attributes: rootAttributes,
             children: [.element(SwiftOfficeCore.XMLElement("w:body", elements: body))]
         )
-        try package.setXMLPart(mainPath, contentType: WordContentTypes.document, document: SwiftOfficeCore.XMLDocument(root: root))
+        WordSchema.finalizeRootNamespaces(on: &root, preserving: sourceDocumentRoot)
+        try package.setXMLPart(mainPath, contentType: mainContentType, document: SwiftOfficeCore.XMLDocument(root: root))
 
         try writeNotesPart(kind: "footnote", notes: document.footnotes)
         try writeNotesPart(kind: "endnote", notes: document.endnotes)
@@ -179,26 +196,68 @@ struct WordWriter {
         return try package.serialize(limits: limits)
     }
 
+    private mutating func prepareTOCBookmarksIfNeeded(in allSections: inout [WordSection]) {
+        let hasTOC = allSections.contains { sec in
+            sec.blocks.contains { block in
+                guard case .paragraph(let para) = block else { return false }
+                return para.content.contains { inline in
+                    if case .field(let f) = inline, case .toc = f.kind { return true }
+                    return false
+                }
+            }
+        }
+        guard hasTOC else { return }
+
+        var usedBookmarks = Set<String>()
+        for sec in allSections {
+            for blk in sec.blocks {
+                if case .paragraph(let p) = blk {
+                    for bm in p.bookmarks { usedBookmarks.insert(bm) }
+                }
+            }
+        }
+
+        var tocSeq = 1
+        var collected: [(level: Int, title: String, anchor: String)] = []
+        for sIdx in allSections.indices {
+            for bIdx in allSections[sIdx].blocks.indices {
+                guard case .paragraph(var para) = allSections[sIdx].blocks[bIdx],
+                      case .heading(let rawLvl) = para.style else { continue }
+                let title = para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { continue }
+                let anchor: String
+                if let existing = para.bookmarks.first {
+                    anchor = existing
+                } else {
+                    while usedBookmarks.contains("_Toc\(tocSeq)") { tocSeq += 1 }
+                    anchor = "_Toc\(tocSeq)"
+                    tocSeq += 1
+                    usedBookmarks.insert(anchor)
+                    para.bookmarks.append(anchor)
+                    allSections[sIdx].blocks[bIdx] = .paragraph(para)
+                }
+                collected.append((min(max(rawLvl, 1), 9), title, anchor))
+            }
+        }
+        tocEntries = collected
+    }
+
     // MARK: - Section, Header, Footer, Notes & Comments
 
     private mutating func sectionProperties(
         for section: WordSection,
-        explicitBreakType: WordSectionBreakType?,
-        trailingBreakForThisSection: WordSectionBreakType? = nil,
-        preserveSourceSectPr: Bool
+        explicitBreakType: WordSectionBreakType?
     ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let replaced: Set<String> = [
-            "headerReference", "footerReference", "pgSz", "pgMar", "titlePg", "cols", "type", "pgNumType"
+            "headerReference", "footerReference", "pgSz", "pgMar", "pgBorders",
+            "titlePg", "cols", "type", "pgNumType", "textDirection", "bidi"
         ]
-        let rawPreserved = preserveSourceSectPr
-            ? (sourceDocumentRoot?.firstChild(localName: "body")?.firstChild(localName: "sectPr")?.elementChildren ?? [])
-            : []
-        let preserved = rawPreserved.filter { !replaced.contains($0.localName) }
-        let sourceCols = preserveSourceSectPr
-            ? sourceDocumentRoot?.firstChild(localName: "body")?.firstChild(localName: "sectPr")?.firstChild(localName: "cols")
-            : nil
+        let sourceSectPr = section.preservedSectPr
+        let preserved = (sourceSectPr?.elementChildren ?? []).filter { !replaced.contains($0.localName) }
+        let sourceCols = sourceSectPr?.firstChild(localName: "cols")
 
-        var references: [SwiftOfficeCore.XMLElement] = []
+        var children: [SwiftOfficeCore.XMLElement] = preserved
+
         let headerTriples: [(String, String, [WordBlock]?)] = [
             ("header", "default", section.header),
             ("header", "first", section.firstPageHeader),
@@ -209,78 +268,129 @@ struct WordWriter {
         ]
         for (kind, refType, partBlocks) in headerTriples {
             guard let partBlocks else { continue }
-            let id = try headerFooterPart(kind: kind, blocks: partBlocks, pageTextWidth: section.pageSetup.textWidth)
-            references.append(SwiftOfficeCore.XMLElement("w:\(kind)Reference", [("w:type", refType), ("r:id", id)]))
+            let slotKey = "\(kind):\(refType)"
+            let id = try headerFooterPart(
+                kind: kind,
+                slotKey: slotKey,
+                section: section,
+                blocks: partBlocks,
+                pageTextWidth: section.pageSetup.textWidth
+            )
+            children.append(SwiftOfficeCore.XMLElement("w:\(kind)Reference", [("w:type", refType), ("r:id", id)]))
         }
 
-        var leading: [SwiftOfficeCore.XMLElement] = Array(preserved.prefix { ["footnotePr", "endnotePr"].contains($0.localName) })
-        let restPreserved = Array(preserved.dropFirst(leading.count))
-        let breakToEmit = trailingBreakForThisSection ?? explicitBreakType
-        if let breakToEmit, breakToEmit != .nextPage {
-            leading.append(SwiftOfficeCore.XMLElement("w:type", [("w:val", breakToEmit.rawValue)]))
+        if let explicitBreakType, explicitBreakType != .nextPage {
+            children.append(SwiftOfficeCore.XMLElement("w:type", [("w:val", explicitBreakType.rawValue)]))
         }
 
         let page = section.pageSetup
         let margins = page.margins
-        var geometry: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement(
-                "w:pgSz",
-                [("w:w", WordXML.twips(page.width)), ("w:h", WordXML.twips(page.height))]
-                + (page.isLandscape ? [("w:orient", "landscape")] : [])
-            ),
-            SwiftOfficeCore.XMLElement("w:pgMar", [
-                ("w:top", WordXML.twips(margins.top)),
-                ("w:right", WordXML.twips(margins.right)),
-                ("w:bottom", WordXML.twips(margins.bottom)),
-                ("w:left", WordXML.twips(margins.left)),
-                ("w:header", WordXML.twips(margins.header)),
-                ("w:footer", WordXML.twips(margins.footer)),
-                ("w:gutter", "0")
-            ])
-        ]
+        var pgSzAttrs = [("w:w", WordXML.twips(page.width)), ("w:h", WordXML.twips(page.height))]
+        if page.isLandscape { pgSzAttrs.append(("w:orient", "landscape")) }
+        if let code = sourceSectPr?.firstChild(localName: "pgSz")?.attribute(localName: "w:code")
+            ?? sourceSectPr?.firstChild(localName: "pgSz")?.attribute(localName: "code") {
+            pgSzAttrs.append(("w:code", code))
+        }
+        children.append(SwiftOfficeCore.XMLElement("w:pgSz", pgSzAttrs))
 
-        if section.columnCount > 1 {
-            geometry.append(SwiftOfficeCore.XMLElement("w:cols", [
-                ("w:num", String(section.columnCount)),
-                ("w:space", WordXML.twips(section.columnSpacing))
-            ]))
-        } else if let sourceCols, section.columnSpacing == 36 {
-            geometry.append(sourceCols)
-        } else {
-            geometry.append(SwiftOfficeCore.XMLElement("w:cols", [("w:space", WordXML.twips(section.columnSpacing))]))
+        children.append(SwiftOfficeCore.XMLElement("w:pgMar", [
+            ("w:top", WordXML.twips(margins.top)),
+            ("w:right", WordXML.twips(margins.right)),
+            ("w:bottom", WordXML.twips(margins.bottom)),
+            ("w:left", WordXML.twips(margins.left)),
+            ("w:header", WordXML.twips(margins.header)),
+            ("w:footer", WordXML.twips(margins.footer)),
+            ("w:gutter", WordXML.twips(margins.gutter))
+        ]))
+
+        if let pageBorders = section.pageBorders,
+           var bdrEl = serializeBorders(name: "w:pgBorders", borders: pageBorders, includeInside: false) {
+            let srcPgBdr = sourceSectPr?.firstChild(localName: "pgBorders")
+            let offsetFrom = srcPgBdr?.attribute(localName: "offsetFrom") ?? "page"
+            var bdrAttrs = [("w:offsetFrom", offsetFrom)]
+            if let zOrder = srcPgBdr?.attribute(localName: "zOrder") {
+                bdrAttrs.append(("w:zOrder", zOrder))
+            }
+            if let display = srcPgBdr?.attribute(localName: "display") {
+                bdrAttrs.append(("w:display", display))
+            }
+            bdrEl.attributes = bdrAttrs.map { SwiftOfficeCore.XMLAttribute($0.0, $0.1) }
+            children.append(bdrEl)
+        } else if let srcPgBdr = sourceSectPr?.firstChild(localName: "pgBorders") {
+            children.append(srcPgBdr)
         }
 
         if let start = section.pageNumberStart {
-            geometry.append(SwiftOfficeCore.XMLElement("w:pgNumType", [("w:start", String(start))]))
+            var pgNumAttrs = [("w:start", String(start))]
+            if let fmt = sourceSectPr?.firstChild(localName: "pgNumType")?.attribute(localName: "fmt") {
+                pgNumAttrs.append(("w:fmt", fmt))
+            }
+            children.append(SwiftOfficeCore.XMLElement("w:pgNumType", pgNumAttrs))
+        } else if let srcPgNum = sourceSectPr?.firstChild(localName: "pgNumType") {
+            children.append(srcPgNum)
         }
 
-        var trailing = restPreserved
+        if section.columnCount > 1 {
+            children.append(SwiftOfficeCore.XMLElement("w:cols", [
+                ("w:num", String(section.columnCount)),
+                ("w:space", WordXML.twips(section.columnSpacing))
+            ]))
+        } else if let sourceCols, abs(section.columnSpacing - (sourceCols.points("space") ?? 36)) < 0.05 {
+            children.append(sourceCols)
+        } else {
+            children.append(SwiftOfficeCore.XMLElement("w:cols", [("w:space", WordXML.twips(section.columnSpacing))]))
+        }
+
         if section.differentFirstPage || section.firstPageHeader != nil || section.firstPageFooter != nil {
-            trailing.append(SwiftOfficeCore.XMLElement("w:titlePg"))
+            children.append(SwiftOfficeCore.XMLElement("w:titlePg"))
         }
 
-        return SwiftOfficeCore.XMLElement("w:sectPr", elements: references + leading + geometry + trailing)
+        if let textDir = section.textDirection {
+            children.append(SwiftOfficeCore.XMLElement("w:textDirection", [("w:val", textDir.rawValue)]))
+        }
+        if section.isRightToLeft {
+            children.append(SwiftOfficeCore.XMLElement("w:bidi"))
+        }
+
+        return SwiftOfficeCore.XMLElement("w:sectPr", elements: WordSchema.sortSectPrChildren(children))
     }
 
     private mutating func headerFooterPart(
         kind: String,
+        slotKey: String,
+        section: WordSection,
         blocks: [WordBlock],
         pageTextWidth: Double
     ) throws(OfficeError) -> String {
-        var index = 1
-        while package.partData("/word/\(kind)\(index).xml") != nil && !orphanCandidates.contains("/word/\(kind)\(index).xml") {
+        if let preserved = section.preservedHeaderFooters[slotKey],
+           preserved.blocks == blocks,
+           package.hasPart(preserved.partPath),
+           !claimedPreservedParts.contains(preserved.partPath) {
+            claimedPreservedParts.insert(preserved.partPath)
+            protectPartAndDependencies(preserved.partPath)
+            return package.addRelationship(
+                from: mainPath,
+                type: kind == "header" ? WordRelationshipTypes.header : WordRelationshipTypes.footer,
+                target: OPCPackage.relativeTarget(to: preserved.partPath, from: mainPath)
+            )
+        }
+
+        var index = kind == "header" ? headerIndex : footerIndex
+        while package.hasPart("/word/\(kind)\(index).xml") && !orphanCandidates.contains("/word/\(kind)\(index).xml") {
             index += 1
         }
         let path = "/word/\(kind)\(index).xml"
+        if kind == "header" { headerIndex = index + 1 } else { footerIndex = index + 1 }
+
         orphanCandidates.remove(path)
         package.relationshipsByPart[path] = nil
         var children = try self.blocks(blocks, part: path, pageTextWidth: pageTextWidth)
         if children.last?.localName != "p" { children.append(SwiftOfficeCore.XMLElement("w:p")) }
-        let root = SwiftOfficeCore.XMLElement(
+        var root = SwiftOfficeCore.XMLElement(
             kind == "header" ? "w:hdr" : "w:ftr",
-            attributes: WordNamespaces.declarations.map { SwiftOfficeCore.XMLAttribute($0.0, $0.1) },
             children: children.map { .element($0) }
         )
+        WordSchema.finalizeRootNamespaces(on: &root)
         try package.setXMLPart(
             path,
             contentType: kind == "header" ? WordContentTypes.header : WordContentTypes.footer,
@@ -297,29 +407,62 @@ struct WordWriter {
         guard !notes.isEmpty else { return }
         let plural = kind + "s"
         let path = "/word/\(plural).xml"
+        let existingRoot = try? package.xmlPart(path, limits: limits)?.root
         orphanCandidates.remove(path)
         package.relationshipsByPart[path] = nil
 
-        var children: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "separator"), ("w:id", "-1")], elements: [
-                SwiftOfficeCore.XMLElement("w:p", elements: [SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:separator")])])
-            ]),
-            SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "continuationSeparator"), ("w:id", "0")], elements: [
-                SwiftOfficeCore.XMLElement("w:p", elements: [
-                    SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:continuationSeparator")])
+        let preservedSeparators = (existingRoot?.children(localName: kind) ?? []).filter { el in
+            guard let t = el.attribute(localName: "type") else { return false }
+            return t == "separator" || t == "continuationSeparator" || t == "continuationNotice"
+        }
+
+        var children: [SwiftOfficeCore.XMLElement]
+        if !preservedSeparators.isEmpty {
+            children = preservedSeparators
+        } else {
+            children = [
+                SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "separator"), ("w:id", "-1")], elements: [
+                    SwiftOfficeCore.XMLElement("w:p", elements: [
+                        SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:separator")])
+                    ])
+                ]),
+                SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "continuationSeparator"), ("w:id", "0")], elements: [
+                    SwiftOfficeCore.XMLElement("w:p", elements: [
+                        SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:continuationSeparator")])
+                    ])
                 ])
-            ])
-        ]
+            ]
+        }
+
+        let refStyleID = styles.noteReferenceID(kind: kind)
+        let refMarkerTag = "w:\(kind)Ref"
+        let refMarkerLocal = "\(kind)Ref"
+
         for note in notes {
             var noteBlocks = try blocks(note.blocks, part: path, pageTextWidth: document.pageSetup.textWidth)
             if noteBlocks.isEmpty { noteBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
+            if let firstPIdx = noteBlocks.firstIndex(where: { $0.localName == "p" }) {
+                var firstP = noteBlocks[firstPIdx]
+                if firstP.firstDescendant(localName: refMarkerLocal) == nil {
+                    let markerRun = SwiftOfficeCore.XMLElement("w:r", elements: [
+                        SwiftOfficeCore.XMLElement("w:rPr", elements: [
+                            SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", refStyleID)])
+                        ]),
+                        SwiftOfficeCore.XMLElement(refMarkerTag)
+                    ])
+                    let insertPos = (firstP.firstChild(localName: "pPr") != nil) ? 1 : 0
+                    firstP.children.insert(.element(markerRun), at: min(insertPos, firstP.children.count))
+                    noteBlocks[firstPIdx] = firstP
+                }
+            }
             children.append(SwiftOfficeCore.XMLElement("w:\(kind)", [("w:id", String(note.id))], elements: noteBlocks))
         }
-        let root = SwiftOfficeCore.XMLElement(
+
+        var root = SwiftOfficeCore.XMLElement(
             "w:\(plural)",
-            attributes: WordNamespaces.declarations.map { SwiftOfficeCore.XMLAttribute($0.0, $0.1) },
             children: children.map { .element($0) }
         )
+        WordSchema.finalizeRootNamespaces(on: &root, preserving: existingRoot)
         try package.setXMLPart(
             path,
             contentType: kind == "footnote" ? WordContentTypes.footnotes : WordContentTypes.endnotes,
@@ -335,6 +478,7 @@ struct WordWriter {
     private mutating func writeCommentsPart(_ comments: [WordComment]) throws(OfficeError) {
         guard !comments.isEmpty else { return }
         let path = "/word/comments.xml"
+        let existingRoot = try? package.xmlPart(path, limits: limits)?.root
         orphanCandidates.remove(path)
         package.relationshipsByPart[path] = nil
 
@@ -347,11 +491,11 @@ struct WordWriter {
             if cmBlocks.isEmpty { cmBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
             children.append(SwiftOfficeCore.XMLElement("w:comment", attrs, elements: cmBlocks))
         }
-        let root = SwiftOfficeCore.XMLElement(
+        var root = SwiftOfficeCore.XMLElement(
             "w:comments",
-            attributes: WordNamespaces.declarations.map { SwiftOfficeCore.XMLAttribute($0.0, $0.1) },
             children: children.map { .element($0) }
         )
+        WordSchema.finalizeRootNamespaces(on: &root, preserving: existingRoot)
         try package.setXMLPart(path, contentType: WordContentTypes.comments, document: SwiftOfficeCore.XMLDocument(root: root))
         _ = package.addRelationship(
             from: mainPath,
@@ -362,17 +506,36 @@ struct WordWriter {
 
     private mutating func writeSettingsPartIfNeeded() throws(OfficeError) {
         let rel = package.relationships(for: mainPath).first { !$0.isExternal && $0.type.hasSuffix("/settings") }
-        if rel == nil && !document.evenAndOddHeaders { return }
+        let needsSettings = rel != nil || document.evenAndOddHeaders
+            || !document.footnotes.isEmpty || !document.endnotes.isEmpty
+        guard needsSettings else { return }
+
         let path = rel.map { OPCPackage.resolveTarget($0.target, relativeTo: mainPath) } ?? "/word/settings.xml"
         var root = (try package.xmlPart(path, limits: limits)?.root)
             ?? SwiftOfficeCore.XMLElement("w:settings", [("xmlns:w", WordNamespaces.w)])
+
         root.children.removeAll {
             if case .element(let el) = $0 { return el.localName == "evenAndOddHeaders" }
             return false
         }
         if document.evenAndOddHeaders {
-            root.children.insert(.element(SwiftOfficeCore.XMLElement("w:evenAndOddHeaders")), at: 0)
+            WordSchema.insertSettingElement(SwiftOfficeCore.XMLElement("w:evenAndOddHeaders"), into: &root)
         }
+        if !document.footnotes.isEmpty, root.firstChild(localName: "footnotePr") == nil {
+            let fnPr = SwiftOfficeCore.XMLElement("w:footnotePr", elements: [
+                SwiftOfficeCore.XMLElement("w:footnote", [("w:id", "-1")]),
+                SwiftOfficeCore.XMLElement("w:footnote", [("w:id", "0")])
+            ])
+            WordSchema.insertSettingElement(fnPr, into: &root)
+        }
+        if !document.endnotes.isEmpty, root.firstChild(localName: "endnotePr") == nil {
+            let enPr = SwiftOfficeCore.XMLElement("w:endnotePr", elements: [
+                SwiftOfficeCore.XMLElement("w:endnote", [("w:id", "-1")]),
+                SwiftOfficeCore.XMLElement("w:endnote", [("w:id", "0")])
+            ])
+            WordSchema.insertSettingElement(enPr, into: &root)
+        }
+
         try package.setXMLPart(path, contentType: WordContentTypes.settings, document: SwiftOfficeCore.XMLDocument(root: root))
         if rel == nil {
             _ = package.addRelationship(
@@ -406,23 +569,47 @@ struct WordWriter {
                 elements.append(SwiftOfficeCore.XMLElement("w:p", elements: [
                     SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:br", [("w:type", "page")])])
                 ]))
+            case .preserved(let node):
+                elements.append(emitPreservedElement(node, intoPart: part))
             }
         }
         return elements
     }
 
-    private func wrapSDTIfNeeded(_ element: SwiftOfficeCore.XMLElement, info: WordContentControlInfo?) -> SwiftOfficeCore.XMLElement {
-        guard let info else { return element }
-        var prChildren: [SwiftOfficeCore.XMLElement] = []
-        if info.id != 0 {
-            prChildren.append(SwiftOfficeCore.XMLElement("w:id", [("w:val", String(info.id))]))
+    private mutating func allocateSDTID(_ preferred: Int) -> Int {
+        if preferred != 0 && usedSDTIDs.insert(preferred).inserted {
+            return preferred
         }
+        while !usedSDTIDs.insert(nextSDTID).inserted {
+            nextSDTID += 1
+        }
+        let allocated = nextSDTID
+        nextSDTID += 1
+        return allocated
+    }
+
+    private mutating func wrapSDTIfNeeded(
+        _ element: SwiftOfficeCore.XMLElement,
+        info: WordContentControlInfo?
+    ) -> SwiftOfficeCore.XMLElement {
+        guard let info else { return element }
+        return wrapSDTElements([element], info: info)
+    }
+
+    private mutating func wrapSDTElements(
+        _ elements: [SwiftOfficeCore.XMLElement],
+        info: WordContentControlInfo
+    ) -> SwiftOfficeCore.XMLElement {
+        let uniqueID = allocateSDTID(info.id)
+        var prChildren: [SwiftOfficeCore.XMLElement] = []
         if let alias = info.alias, !alias.isEmpty {
             prChildren.append(SwiftOfficeCore.XMLElement("w:alias", [("w:val", alias)]))
         }
         if let tag = info.tag, !tag.isEmpty {
             prChildren.append(SwiftOfficeCore.XMLElement("w:tag", [("w:val", tag)]))
         }
+        prChildren.append(SwiftOfficeCore.XMLElement("w:id", [("w:val", String(uniqueID))]))
+
         switch info.kind {
         case .plainText:
             prChildren.append(SwiftOfficeCore.XMLElement("w:text"))
@@ -430,7 +617,9 @@ struct WordWriter {
             break
         case .checkbox(let isChecked):
             prChildren.append(SwiftOfficeCore.XMLElement("w14:checkbox", elements: [
-                SwiftOfficeCore.XMLElement("w14:checked", [("w14:val", isChecked ? "1" : "0")])
+                SwiftOfficeCore.XMLElement("w14:checked", [("w14:val", isChecked ? "1" : "0")]),
+                SwiftOfficeCore.XMLElement("w14:checkedState", [("w14:val", "2612"), ("w14:font", "MS Gothic")]),
+                SwiftOfficeCore.XMLElement("w14:uncheckedState", [("w14:val", "2610"), ("w14:font", "MS Gothic")])
             ]))
         case .dropDownList(let options):
             prChildren.append(SwiftOfficeCore.XMLElement("w:dropDownList", elements: options.map {
@@ -442,7 +631,7 @@ struct WordWriter {
         }
         return SwiftOfficeCore.XMLElement("w:sdt", elements: [
             SwiftOfficeCore.XMLElement("w:sdtPr", elements: prChildren),
-            SwiftOfficeCore.XMLElement("w:sdtContent", elements: [element])
+            SwiftOfficeCore.XMLElement("w:sdtContent", elements: elements)
         ])
     }
 
@@ -466,7 +655,8 @@ struct WordWriter {
             numbering.beginSequence()
         }
 
-        if let borders = paragraph.borders, let bdrEl = serializeBorders(name: "w:pBdr", borders: borders, includeInside: false) {
+        if let borders = paragraph.borders,
+           let bdrEl = serializeBorders(name: "w:pBdr", borders: borders, includeInside: false) {
             properties.append(bdrEl)
         }
         if let shd = paragraph.shadingColor.flatMap(WordXML.hexColor) {
@@ -487,6 +677,9 @@ struct WordWriter {
                 return SwiftOfficeCore.XMLElement("w:tab", attrs)
             }
             properties.append(SwiftOfficeCore.XMLElement("w:tabs", elements: tabs))
+        }
+        if paragraph.isRightToLeft {
+            properties.append(SwiftOfficeCore.XMLElement("w:bidi"))
         }
 
         var spacing: [(String, String)] = []
@@ -522,20 +715,29 @@ struct WordWriter {
             properties.append(SwiftOfficeCore.XMLElement("w:jc", [("w:val", value)]))
         }
 
-        var children: [SwiftOfficeCore.XMLElement] = properties.isEmpty ? [] : [SwiftOfficeCore.XMLElement("w:pPr", elements: properties)]
-        let currentBookmarkID: String?
-        if let bm = paragraph.bookmarkName, !bm.isEmpty {
+        if paragraph.content.count == 1,
+           case .math(let singleMath) = paragraph.content[0],
+           singleMath.isDisplay,
+           properties.isEmpty,
+           paragraph.bookmarks.isEmpty {
+            return emitMathElement(singleMath, intoPart: part, forceDisplay: true)
+        }
+
+        var children: [SwiftOfficeCore.XMLElement] = properties.isEmpty
+            ? []
+            : [SwiftOfficeCore.XMLElement("w:pPr", elements: properties)]
+
+        var activeBookmarkIDs: [String] = []
+        for bm in paragraph.bookmarks where !bm.isEmpty {
             let idStr = String(bookmarkID)
             bookmarkID += 1
-            currentBookmarkID = idStr
+            activeBookmarkIDs.append(idStr)
             children.append(SwiftOfficeCore.XMLElement("w:bookmarkStart", [("w:id", idStr), ("w:name", bm)]))
-        } else {
-            currentBookmarkID = nil
         }
 
         children += try serializeInlines(paragraph.content, part: part, inDeletion: false)
 
-        if let idStr = currentBookmarkID {
+        for idStr in activeBookmarkIDs.reversed() {
             children.append(SwiftOfficeCore.XMLElement("w:bookmarkEnd", [("w:id", idStr)]))
         }
         return SwiftOfficeCore.XMLElement("w:p", elements: children)
@@ -558,20 +760,36 @@ struct WordWriter {
                 children.append(hyperlink(link, runs: runs, part: part))
                 continue
             }
+            if case .text(let run) = content[index], run.link == nil, let sdt = run.contentControl {
+                var sdtRuns: [SwiftOfficeCore.XMLElement] = []
+                while index < content.endIndex,
+                      case .text(let grouped) = content[index],
+                      grouped.link == nil,
+                      grouped.contentControl == sdt {
+                    sdtRuns += textRuns(grouped, hyperlink: false, inDeletion: inDeletion)
+                    index += 1
+                }
+                if !sdtRuns.isEmpty {
+                    children.append(wrapSDTElements(sdtRuns, info: sdt))
+                }
+                continue
+            }
+
             switch content[index] {
             case .text(let run):
-                let built = textRuns(run, hyperlink: false, inDeletion: inDeletion)
-                if let sdt = run.contentControl {
-                    children += built.map { wrapSDTIfNeeded($0, info: sdt) }
-                } else {
-                    children += built
-                }
+                children += textRuns(run, hyperlink: false, inDeletion: inDeletion)
             case .tab:
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:tab")]))
             case .lineBreak:
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:br")]))
             case .pageBreak:
-                children.append(SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:br", [("w:type", "page")])]))
+                children.append(SwiftOfficeCore.XMLElement("w:r", elements: [
+                    SwiftOfficeCore.XMLElement("w:br", [("w:type", "page")])
+                ]))
+            case .columnBreak:
+                children.append(SwiftOfficeCore.XMLElement("w:r", elements: [
+                    SwiftOfficeCore.XMLElement("w:br", [("w:type", "column")])
+                ]))
             case .image(let image):
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [try drawing(image, part: part)]))
             case .field(let field):
@@ -579,20 +797,28 @@ struct WordWriter {
             case .ruby(let ruby):
                 children.append(rubyElement(ruby))
             case .footnoteReference(let id):
+                let refStyle = styles.noteReferenceID(kind: "footnote")
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [
-                    SwiftOfficeCore.XMLElement("w:rPr", elements: [SwiftOfficeCore.XMLElement("w:vertAlign", [("w:val", "superscript")])]),
+                    SwiftOfficeCore.XMLElement("w:rPr", elements: [
+                        SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", refStyle)])
+                    ]),
                     SwiftOfficeCore.XMLElement("w:footnoteReference", [("w:id", String(id))])
                 ]))
             case .endnoteReference(let id):
+                let refStyle = styles.noteReferenceID(kind: "endnote")
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [
-                    SwiftOfficeCore.XMLElement("w:rPr", elements: [SwiftOfficeCore.XMLElement("w:vertAlign", [("w:val", "superscript")])]),
+                    SwiftOfficeCore.XMLElement("w:rPr", elements: [
+                        SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", refStyle)])
+                    ]),
                     SwiftOfficeCore.XMLElement("w:endnoteReference", [("w:id", String(id))])
                 ]))
             case .commentReference(let id):
                 let idStr = String(id)
                 children.append(SwiftOfficeCore.XMLElement("w:commentRangeStart", [("w:id", idStr)]))
                 children.append(SwiftOfficeCore.XMLElement("w:commentRangeEnd", [("w:id", idStr)]))
-                children.append(SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:commentReference", [("w:id", idStr)])]))
+                children.append(SwiftOfficeCore.XMLElement("w:r", elements: [
+                    SwiftOfficeCore.XMLElement("w:commentReference", [("w:id", idStr)])
+                ]))
             case .revision(let rev):
                 let idVal = rev.id > 0 ? rev.id : { defer { revisionID += 1 }; return revisionID }()
                 var attrs = [("w:id", String(idVal)), ("w:author", rev.author.isEmpty ? "Author" : rev.author)]
@@ -604,30 +830,129 @@ struct WordWriter {
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [try shapeDrawing(shape, part: part)]))
             case .chart(let chart):
                 children.append(SwiftOfficeCore.XMLElement("w:r", elements: [try chartDrawing(chart, part: part)]))
+            case .math(let math):
+                children.append(emitMathElement(math, intoPart: part, forceDisplay: false))
+            case .preserved(let node):
+                let remapped = emitPreservedElement(node, intoPart: part)
+                if ["drawing", "pict", "object", "sym"].contains(remapped.localName) {
+                    children.append(SwiftOfficeCore.XMLElement("w:r", elements: [remapped]))
+                } else {
+                    children.append(remapped)
+                }
             }
             index += 1
         }
         return children
     }
 
+    private mutating func emitMathElement(
+        _ math: WordMath,
+        intoPart part: String,
+        forceDisplay: Bool
+    ) -> SwiftOfficeCore.XMLElement {
+        if let preserved = math.preservedElement,
+           WordMathCodec.extractText(from: preserved.xml) == math.text {
+            return emitPreservedElement(preserved, intoPart: part)
+        }
+        var adjusted = math
+        if forceDisplay { adjusted.isDisplay = true }
+        return WordMathCodec.buildOMMLElement(for: adjusted)
+    }
+
+    private mutating func emitPreservedElement(
+        _ node: WordPreservedElement,
+        intoPart part: String
+    ) -> SwiftOfficeCore.XMLElement {
+        guard !node.relationships.isEmpty else { return node.xml }
+        var idMap: [String: String] = [:]
+        for rel in node.relationships {
+            if rel.isExternal {
+                let newID = package.addRelationship(from: part, type: rel.type, target: rel.target, isExternal: true)
+                idMap[rel.oldId] = newID
+            } else {
+                protectPartAndDependencies(rel.target)
+                let relTarget = OPCPackage.relativeTarget(to: rel.target, from: part)
+                let newID = package.addRelationship(from: part, type: rel.type, target: relTarget, isExternal: false)
+                idMap[rel.oldId] = newID
+            }
+        }
+        return Self.remapRelationshipAttributes(in: node.xml, using: idMap)
+    }
+
+    private static func remapRelationshipAttributes(
+        in element: SwiftOfficeCore.XMLElement,
+        using idMap: [String: String]
+    ) -> SwiftOfficeCore.XMLElement {
+        var copy = element
+        for idx in copy.attributes.indices {
+            if let mapped = idMap[copy.attributes[idx].value] {
+                copy.attributes[idx].value = mapped
+            }
+        }
+        for idx in copy.children.indices {
+            if case .element(let child) = copy.children[idx] {
+                copy.children[idx] = .element(remapRelationshipAttributes(in: child, using: idMap))
+            }
+        }
+        return copy
+    }
+
+    private mutating func protectPartAndDependencies(_ rootPartPath: String) {
+        var queue = [OPCPackage.normalizePartPath(rootPartPath)]
+        var visited = Set<String>()
+        while let current = queue.popLast() {
+            guard visited.insert(current).inserted else { continue }
+            orphanCandidates.remove(current)
+            for rel in package.relationships(for: current) where !rel.isExternal {
+                queue.append(OPCPackage.resolveTarget(rel.target, relativeTo: current))
+            }
+        }
+    }
+
     private mutating func fieldRuns(_ field: WordField) -> [SwiftOfficeCore.XMLElement] {
         let rPr = runProperties(field.format, hyperlink: false)
         let rPrList = rPr.map { [$0] } ?? []
-        let cached = field.cachedResult ?? field.evaluatedText()
-        var runs: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "begin")])]),
+        var elements: [SwiftOfficeCore.XMLElement] = [
+            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
+                SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "begin")])
+            ]),
             SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
                 SwiftOfficeCore.XMLElement("w:instrText", [("xml:space", "preserve")], text: " \(field.instructionText) ")
             ]),
-            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "separate")])])
+            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
+                SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "separate")])
+            ])
         ]
-        if !cached.isEmpty {
-            runs.append(SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
-                SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: cached)
-            ]))
+
+        if case .toc(let maxLvl) = field.kind, field.cachedResult == nil, !tocEntries.isEmpty {
+            let matching = tocEntries.filter { $0.level <= maxLvl }
+            let hlinkRPr = runProperties(field.format, hyperlink: true).map { [$0] } ?? []
+            for (idx, item) in matching.enumerated() {
+                if idx > 0 {
+                    elements.append(SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:br")]))
+                }
+                let linkRun = SwiftOfficeCore.XMLElement("w:r", elements: hlinkRPr + [
+                    SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: item.title)
+                ])
+                elements.append(SwiftOfficeCore.XMLElement(
+                    "w:hyperlink",
+                    [("w:anchor", item.anchor), ("w:history", "1")],
+                    elements: [linkRun]
+                ))
+            }
+        } else {
+            let cached = field.cachedResult ?? field.evaluatedText()
+            if !cached.isEmpty {
+                elements.append(SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
+                    SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: cached)
+                ]))
+            }
         }
-        runs.append(SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "end")])]))
-        return runs
+
+        elements.append(SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
+            SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "end")])
+        ]))
+        return elements
     }
 
     private mutating func rubyElement(_ ruby: WordRuby) -> SwiftOfficeCore.XMLElement {
@@ -637,7 +962,7 @@ struct WordWriter {
         rtFmt.fontSize = rtSize
         let baseRPr = runProperties(ruby.format, hyperlink: false).map { [$0] } ?? []
         let rtRPr = runProperties(rtFmt, hyperlink: false).map { [$0] } ?? []
-        return SwiftOfficeCore.XMLElement("w:ruby", elements: [
+        let rubyNode = SwiftOfficeCore.XMLElement("w:ruby", elements: [
             SwiftOfficeCore.XMLElement("w:rubyPr", elements: [
                 SwiftOfficeCore.XMLElement("w:rubyAlign", [("w:val", "center")]),
                 SwiftOfficeCore.XMLElement("w:hps", [("w:val", String(Int((rtSize * 2).rounded())))]),
@@ -646,17 +971,30 @@ struct WordWriter {
                 SwiftOfficeCore.XMLElement("w:lid", [("w:val", "ja-JP")])
             ]),
             SwiftOfficeCore.XMLElement("w:rt", elements: [
-                SwiftOfficeCore.XMLElement("w:r", elements: rtRPr + [SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: ruby.phonetic)])
+                SwiftOfficeCore.XMLElement("w:r", elements: rtRPr + [
+                    SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: ruby.phonetic)
+                ])
             ]),
             SwiftOfficeCore.XMLElement("w:rubyBase", elements: [
-                SwiftOfficeCore.XMLElement("w:r", elements: baseRPr + [SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: ruby.base)])
+                SwiftOfficeCore.XMLElement("w:r", elements: baseRPr + [
+                    SwiftOfficeCore.XMLElement("w:t", [("xml:space", "preserve")], text: ruby.base)
+                ])
             ])
         ])
+        return SwiftOfficeCore.XMLElement("w:r", elements: [rubyNode])
     }
 
-    private mutating func hyperlink(_ link: String, runs: [SwiftOfficeCore.XMLElement], part: String) -> SwiftOfficeCore.XMLElement {
+    private mutating func hyperlink(
+        _ link: String,
+        runs: [SwiftOfficeCore.XMLElement],
+        part: String
+    ) -> SwiftOfficeCore.XMLElement {
         if link.hasPrefix("#") {
-            return SwiftOfficeCore.XMLElement("w:hyperlink", [("w:anchor", String(link.dropFirst())), ("w:history", "1")], elements: runs)
+            return SwiftOfficeCore.XMLElement(
+                "w:hyperlink",
+                [("w:anchor", String(link.dropFirst())), ("w:history", "1")],
+                elements: runs
+            )
         }
         let id = package.addRelationship(from: part, type: OPCRelationshipTypes.hyperlink, target: link, isExternal: true)
         return SwiftOfficeCore.XMLElement("w:hyperlink", [("r:id", id), ("w:history", "1")], elements: runs)
@@ -687,7 +1025,11 @@ struct WordWriter {
 
     private mutating func runProperties(_ format: WordRunFormat, hyperlink: Bool) -> SwiftOfficeCore.XMLElement? {
         var properties: [SwiftOfficeCore.XMLElement] = []
-        if hyperlink { properties.append(SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", styles.hyperlinkID())])) }
+        if let customRStyle = format.styleID, !customRStyle.isEmpty {
+            properties.append(SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", customRStyle)]))
+        } else if hyperlink {
+            properties.append(SwiftOfficeCore.XMLElement("w:rStyle", [("w:val", styles.hyperlinkID())]))
+        }
         if format.fontName != nil || format.eastAsianFontName != nil {
             let latin = format.fontName ?? format.eastAsianFontName ?? "Calibri"
             let ea = format.eastAsianFontName ?? latin
@@ -695,10 +1037,16 @@ struct WordWriter {
                 ("w:ascii", latin), ("w:hAnsi", latin), ("w:eastAsia", ea), ("w:cs", latin)
             ]))
         }
-        if format.bold { properties.append(SwiftOfficeCore.XMLElement("w:b")) }
-        if format.italic { properties.append(SwiftOfficeCore.XMLElement("w:i")) }
-        if format.smallCaps { properties.append(SwiftOfficeCore.XMLElement("w:smallCaps")) }
+        if format.bold {
+            properties.append(SwiftOfficeCore.XMLElement("w:b"))
+            properties.append(SwiftOfficeCore.XMLElement("w:bCs"))
+        }
+        if format.italic {
+            properties.append(SwiftOfficeCore.XMLElement("w:i"))
+            properties.append(SwiftOfficeCore.XMLElement("w:iCs"))
+        }
         if format.allCaps { properties.append(SwiftOfficeCore.XMLElement("w:caps")) }
+        if format.smallCaps { properties.append(SwiftOfficeCore.XMLElement("w:smallCaps")) }
         if format.doubleStrikethrough {
             properties.append(SwiftOfficeCore.XMLElement("w:dstrike"))
         } else if format.strikethrough {
@@ -736,10 +1084,23 @@ struct WordWriter {
         if format.verticalPosition != .baseline {
             properties.append(SwiftOfficeCore.XMLElement("w:vertAlign", [("w:val", format.verticalPosition.rawValue)]))
         }
+        if format.isRightToLeft {
+            properties.append(SwiftOfficeCore.XMLElement("w:rtl"))
+        }
         return properties.isEmpty ? nil : SwiftOfficeCore.XMLElement("w:rPr", elements: properties)
     }
 
     // MARK: - Drawings (Images, Shapes, Charts)
+
+    private static func rectangularWrapPolygon() -> SwiftOfficeCore.XMLElement {
+        SwiftOfficeCore.XMLElement("wp:wrapPolygon", [("edited", "0")], elements: [
+            SwiftOfficeCore.XMLElement("wp:start", [("x", "0"), ("y", "0")]),
+            SwiftOfficeCore.XMLElement("wp:lineTo", [("x", "0"), ("y", "21600")]),
+            SwiftOfficeCore.XMLElement("wp:lineTo", [("x", "21600"), ("y", "21600")]),
+            SwiftOfficeCore.XMLElement("wp:lineTo", [("x", "21600"), ("y", "0")]),
+            SwiftOfficeCore.XMLElement("wp:lineTo", [("x", "0"), ("y", "0")])
+        ])
+    }
 
     private mutating func drawing(_ image: WordImage, part: String) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let mediaPath = try mediaPart(for: image.asset)
@@ -795,12 +1156,18 @@ struct WordWriter {
             let posX = String(Int((hOffset * WordXML.emuPerPoint).rounded()))
             let posY = String(Int((vOffset * WordXML.emuPerPoint).rounded()))
             let behindDoc = wrap == .behindText ? "1" : "0"
+            let poly = image.preservedWrapPolygon ?? Self.rectangularWrapPolygon()
             let wrapEl: SwiftOfficeCore.XMLElement = switch wrap {
-            case .square, .inline: SwiftOfficeCore.XMLElement("wp:wrapSquare", [("wrapText", "bothSides")])
-            case .tight: SwiftOfficeCore.XMLElement("wp:wrapTight", [("wrapText", "bothSides")])
-            case .through: SwiftOfficeCore.XMLElement("wp:wrapThrough", [("wrapText", "bothSides")])
-            case .topAndBottom: SwiftOfficeCore.XMLElement("wp:wrapTopAndBottom")
-            case .behindText, .inFrontOfText: SwiftOfficeCore.XMLElement("wp:wrapNone")
+            case .square, .inline:
+                SwiftOfficeCore.XMLElement("wp:wrapSquare", [("wrapText", "bothSides")])
+            case .tight:
+                SwiftOfficeCore.XMLElement("wp:wrapTight", [("wrapText", "bothSides")], elements: [poly])
+            case .through:
+                SwiftOfficeCore.XMLElement("wp:wrapThrough", [("wrapText", "bothSides")], elements: [poly])
+            case .topAndBottom:
+                SwiftOfficeCore.XMLElement("wp:wrapTopAndBottom")
+            case .behindText, .inFrontOfText:
+                SwiftOfficeCore.XMLElement("wp:wrapNone")
             }
             return SwiftOfficeCore.XMLElement("w:drawing", elements: [
                 SwiftOfficeCore.XMLElement("wp:anchor", [
@@ -809,10 +1176,10 @@ struct WordWriter {
                     ("locked", "0"), ("layoutInCell", "1"), ("allowOverlap", "1")
                 ], elements: [
                     SwiftOfficeCore.XMLElement("wp:simplePos", [("x", "0"), ("y", "0")]),
-                    SwiftOfficeCore.XMLElement("wp:positionH", [("relativeFrom", "column")], elements: [
+                    SwiftOfficeCore.XMLElement("wp:positionH", [("relativeFrom", image.horizontalAnchor.rawValue)], elements: [
                         SwiftOfficeCore.XMLElement("wp:posOffset", text: posX)
                     ]),
-                    SwiftOfficeCore.XMLElement("wp:positionV", [("relativeFrom", "paragraph")], elements: [
+                    SwiftOfficeCore.XMLElement("wp:positionV", [("relativeFrom", image.verticalAnchor.rawValue)], elements: [
                         SwiftOfficeCore.XMLElement("wp:posOffset", text: posY)
                     ]),
                     SwiftOfficeCore.XMLElement("wp:extent", [("cx", cx), ("cy", cy)]),
@@ -841,7 +1208,11 @@ struct WordWriter {
         if let custom = shape.customGeometry {
             geomEl = custom.toXMLElement(namespacePrefix: "a")
         } else {
-            geomEl = SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", shape.geometry.ooxmlName)], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
+            geomEl = SwiftOfficeCore.XMLElement(
+                "a:prstGeom",
+                [("prst", shape.geometry.ooxmlName)],
+                elements: [SwiftOfficeCore.XMLElement("a:avLst")]
+            )
         }
 
         var spPrChildren: [SwiftOfficeCore.XMLElement] = [
@@ -852,14 +1223,18 @@ struct WordWriter {
             geomEl
         ]
         if let fill = shape.fillColor.flatMap(WordXML.hexColor) {
-            spPrChildren.append(SwiftOfficeCore.XMLElement("a:solidFill", elements: [SwiftOfficeCore.XMLElement("a:srgbClr", [("val", fill)])]))
+            spPrChildren.append(SwiftOfficeCore.XMLElement("a:solidFill", elements: [
+                SwiftOfficeCore.XMLElement("a:srgbClr", [("val", fill)])
+            ]))
         } else {
             spPrChildren.append(SwiftOfficeCore.XMLElement("a:noFill"))
         }
 
         if let stroke = shape.strokeColor.flatMap(WordXML.hexColor), shape.strokeWidth > 0 {
             var lnChildren: [SwiftOfficeCore.XMLElement] = [
-                SwiftOfficeCore.XMLElement("a:solidFill", elements: [SwiftOfficeCore.XMLElement("a:srgbClr", [("val", stroke)])])
+                SwiftOfficeCore.XMLElement("a:solidFill", elements: [
+                    SwiftOfficeCore.XMLElement("a:srgbClr", [("val", stroke)])
+                ])
             ]
             if shape.isDashed {
                 lnChildren.append(SwiftOfficeCore.XMLElement("a:prstDash", [("val", "dash")]))
@@ -870,8 +1245,10 @@ struct WordWriter {
             spPrChildren.append(SwiftOfficeCore.XMLElement("a:ln", elements: [SwiftOfficeCore.XMLElement("a:noFill")]))
         }
 
+        let isConnector = shape.geometry == .line
+            || shape.geometry.ooxmlName.lowercased().contains("connector")
         var wspChildren: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("wps:cNvSpPr"),
+            SwiftOfficeCore.XMLElement(isConnector ? "wps:cNvCnPr" : "wps:cNvSpPr"),
             SwiftOfficeCore.XMLElement("wps:spPr", elements: spPrChildren)
         ]
         if !shape.textBlocks.isEmpty {
@@ -896,13 +1273,16 @@ struct WordWriter {
             ("bIns", String(Int((shape.padding.bottom * WordXML.emuPerPoint).rounded()))),
             ("anchor", anchorVal),
             ("anchorCtr", "0")
-        ], elements: [SwiftOfficeCore.XMLElement("a:spAutoFit")]))
+        ], elements: [SwiftOfficeCore.XMLElement("a:noAutofit")]))
 
         let wsp = SwiftOfficeCore.XMLElement("wps:wsp", elements: wspChildren)
         return SwiftOfficeCore.XMLElement("w:drawing", elements: [
             SwiftOfficeCore.XMLElement("wp:inline", [("distT", "0"), ("distB", "0"), ("distL", "0"), ("distR", "0")], elements: [
                 SwiftOfficeCore.XMLElement("wp:extent", [("cx", cx), ("cy", cy)]),
-                SwiftOfficeCore.XMLElement("wp:docPr", [("id", id), ("name", name)] + (shape.altText.map { [("descr", $0)] } ?? [])),
+                SwiftOfficeCore.XMLElement(
+                    "wp:docPr",
+                    [("id", id), ("name", name)] + (shape.altText.map { [("descr", $0)] } ?? [])
+                ),
                 SwiftOfficeCore.XMLElement("wp:cNvGraphicFramePr"),
                 SwiftOfficeCore.XMLElement("a:graphic", elements: [
                     SwiftOfficeCore.XMLElement("a:graphicData", [("uri", WordNamespaces.wps)], elements: [wsp])
@@ -912,29 +1292,44 @@ struct WordWriter {
     }
 
     private mutating func chartDrawing(_ wordChart: WordChart, part: String) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
-        while package.partData("/word/charts/chart\(chartIndex).xml") != nil
-            && !orphanCandidates.contains("/word/charts/chart\(chartIndex).xml") {
+        let chartPath: String
+        if let preserved = wordChart.preservedChartPart,
+           preserved.chart == wordChart.chart,
+           package.hasPart(preserved.chartPath),
+           !claimedPreservedParts.contains(preserved.chartPath) {
+            claimedPreservedParts.insert(preserved.chartPath)
+            protectPartAndDependencies(preserved.chartPath)
+            chartPath = preserved.chartPath
+        } else {
+            while package.hasPart("/word/charts/chart\(chartIndex).xml")
+                && !orphanCandidates.contains("/word/charts/chart\(chartIndex).xml") {
+                chartIndex += 1
+            }
+            let idx = chartIndex
             chartIndex += 1
+            let newChartPath = "/word/charts/chart\(idx).xml"
+            let wbPath = "/word/embeddings/Microsoft_Excel_Worksheet\(idx).xlsx"
+            orphanCandidates.remove(newChartPath)
+            orphanCandidates.remove(wbPath)
+            package.relationshipsByPart[newChartPath] = nil
+
+            let wbData = try DrawingMLChartWorkbookCodec.buildWorkbookData(
+                for: wordChart.chart,
+                deterministicTimestamps: true,
+                limits: limits
+            )
+            package.setBinaryPart(wbPath, contentType: WordContentTypes.workbook, data: wbData)
+            package.defaultContentTypes["xlsx"] = WordContentTypes.workbook
+
+            let wbRelID = package.addRelationship(
+                from: newChartPath,
+                type: WordRelationshipTypes.package,
+                target: OPCPackage.relativeTarget(to: wbPath, from: newChartPath)
+            )
+            let chartDoc = DrawingMLChartWriter.buildChartDocument(for: wordChart.chart, workbookRelId: wbRelID)
+            try package.setXMLPart(newChartPath, contentType: WordContentTypes.chart, document: chartDoc)
+            chartPath = newChartPath
         }
-        let idx = chartIndex
-        chartIndex += 1
-        let chartPath = "/word/charts/chart\(idx).xml"
-        let wbPath = "/word/embeddings/Microsoft_Excel_Worksheet\(idx).xlsx"
-        orphanCandidates.remove(chartPath)
-        orphanCandidates.remove(wbPath)
-        package.relationshipsByPart[chartPath] = nil
-
-        let wbData = try Self.buildEmbeddedChartWorkbook(for: wordChart.chart, limits: limits)
-        package.setBinaryPart(wbPath, contentType: WordContentTypes.workbook, data: wbData)
-        package.defaultContentTypes["xlsx"] = WordContentTypes.workbook
-
-        let wbRelID = package.addRelationship(
-            from: chartPath,
-            type: WordRelationshipTypes.package,
-            target: OPCPackage.relativeTarget(to: wbPath, from: chartPath)
-        )
-        let chartDoc = DrawingMLChartWriter.buildChartDocument(for: wordChart.chart, workbookRelId: wbRelID)
-        try package.setXMLPart(chartPath, contentType: WordContentTypes.chart, document: chartDoc)
 
         let chartRelID = package.addRelationship(
             from: part,
@@ -951,89 +1346,38 @@ struct WordWriter {
         return SwiftOfficeCore.XMLElement("w:drawing", elements: [
             SwiftOfficeCore.XMLElement("wp:inline", [("distT", "0"), ("distB", "0"), ("distL", "0"), ("distR", "0")], elements: [
                 SwiftOfficeCore.XMLElement("wp:extent", [("cx", cx), ("cy", cy)]),
-                SwiftOfficeCore.XMLElement("wp:docPr", [("id", id), ("name", name)] + (wordChart.altText.map { [("descr", $0)] } ?? [])),
+                SwiftOfficeCore.XMLElement(
+                    "wp:docPr",
+                    [("id", id), ("name", name)] + (wordChart.altText.map { [("descr", $0)] } ?? [])
+                ),
                 SwiftOfficeCore.XMLElement("wp:cNvGraphicFramePr"),
                 SwiftOfficeCore.XMLElement("a:graphic", elements: [
                     SwiftOfficeCore.XMLElement("a:graphicData", [("uri", WordNamespaces.c)], elements: [
-                        SwiftOfficeCore.XMLElement("c:chart", [
-                            ("xmlns:c", WordNamespaces.c),
-                            ("xmlns:r", OPCNamespaces.relationships),
-                            ("r:id", chartRelID)
-                        ])
+                        SwiftOfficeCore.XMLElement("c:chart", [("r:id", chartRelID)])
                     ])
                 ])
             ])
         ])
     }
 
-    private static func buildEmbeddedChartWorkbook(
-        for chart: SlideChart,
-        limits: SecurityLimits
-    ) throws(OfficeError) -> Data {
-        var sheet = Worksheet(name: "Sheet1")
-        let isXY = chart.kind == .scatter || chart.kind == .scatterLines || chart.kind == .bubble
-        if isXY {
-            sheet[1, 1] = Cell(.text("X"))
-            let maxCount = chart.series.map(\.values.count).max() ?? 0
-            let firstX = chart.series.first?.xValues
-            for row in 0..<maxCount {
-                let xVal = (firstX != nil && row < firstX!.count) ? firstX![row] : Double(row + 1)
-                sheet[row + 2, 1] = Cell(.number(xVal))
-            }
-            var colCursor = 2
-            for series in chart.series {
-                sheet[1, colCursor] = Cell(.text(series.name))
-                for (row, val) in series.values.enumerated() {
-                    sheet[row + 2, colCursor] = Cell(.number(val))
-                }
-                colCursor += 1
-                if chart.kind == .bubble {
-                    sheet[1, colCursor] = Cell(.text("\(series.name) Size"))
-                    for row in 0..<series.values.count {
-                        let bVal = (series.bubbleSizes != nil && row < series.bubbleSizes!.count)
-                            ? series.bubbleSizes![row] : 1.0
-                        sheet[row + 2, colCursor] = Cell(.number(bVal))
-                    }
-                    colCursor += 1
-                }
-            }
-        } else {
-            for (row, cat) in chart.categories.enumerated() {
-                sheet[row + 2, 1] = Cell(.text(cat))
-            }
-            for (col, series) in chart.series.enumerated() {
-                sheet[1, col + 2] = Cell(.text(series.name))
-                for (row, val) in series.values.enumerated() {
-                    sheet[row + 2, col + 2] = Cell(.number(val))
-                }
-            }
-        }
-        do {
-            return try Workbook(sheets: [sheet]).data(deterministicTimestamps: true, limits: limits)
-        } catch let err as OfficeError {
-            throw err
-        } catch {
-            throw .invalidArchive("Cannot encode embedded chart workbook: \(error)")
-        }
-    }
-
     private mutating func mediaPart(for asset: ImageAsset) throws(OfficeError) -> String {
-        if let existing = mediaPathByData[asset.data] { return existing }
+        let key = MediaKey(asset.data)
+        if let existing = mediaPathByDigest[key] { return existing }
         var embedded = asset
         var metadata = try asset.inspectMetadata(limits: limits)
         if !metadata.format.isNativelyEmbeddable {
             (embedded, metadata) = try asset.normalizedForEmbedding(limits: limits)
         }
         let ext = metadata.format.fileExtension
-        var index = 1
-        while package.partData("/word/media/image\(index).\(ext)") != nil
-            && !orphanCandidates.contains("/word/media/image\(index).\(ext)") {
-            index += 1
+        while package.hasPart("/word/media/image\(mediaIndex).\(ext)")
+            && !orphanCandidates.contains("/word/media/image\(mediaIndex).\(ext)") {
+            mediaIndex += 1
         }
-        let path = "/word/media/image\(index).\(ext)"
+        let path = "/word/media/image\(mediaIndex).\(ext)"
+        mediaIndex += 1
         orphanCandidates.remove(path)
         package.setBinaryPart(path, defaultExtensionType: (ext, metadata.format.mimeType), data: embedded.data)
-        mediaPathByData[asset.data] = path
+        mediaPathByDigest[key] = path
         return path
     }
 
@@ -1085,12 +1429,20 @@ struct WordWriter {
             let fill = max(pageTextWidth - used, 36 * remainingCols) / remainingCols
             widths += Array(repeating: fill, count: columns - widths.count)
         }
+        let totalTwips = widths.reduce(0) { $0 + max(0, Int(($1 * 20).rounded())) }
 
         var tableProperties: [SwiftOfficeCore.XMLElement] = []
         if let styleID = table.styleID, !styleID.isEmpty {
             tableProperties.append(SwiftOfficeCore.XMLElement("w:tblStyle", [("w:val", styleID)]))
         }
-        tableProperties.append(SwiftOfficeCore.XMLElement("w:tblW", [("w:w", "0"), ("w:type", "auto")]))
+        if table.isRightToLeft {
+            tableProperties.append(SwiftOfficeCore.XMLElement("w:bidiVisual"))
+        }
+        if totalTwips > 0 {
+            tableProperties.append(SwiftOfficeCore.XMLElement("w:tblW", [("w:w", String(totalTwips)), ("w:type", "dxa")]))
+        } else {
+            tableProperties.append(SwiftOfficeCore.XMLElement("w:tblW", [("w:w", "0"), ("w:type", "auto")]))
+        }
         if let align = table.alignment {
             let jcVal = switch align {
             case .left, .justify: "left"
@@ -1119,7 +1471,9 @@ struct WordWriter {
 
         var children = [
             SwiftOfficeCore.XMLElement("w:tblPr", elements: tableProperties),
-            SwiftOfficeCore.XMLElement("w:tblGrid", elements: widths.map { SwiftOfficeCore.XMLElement("w:gridCol", [("w:w", WordXML.twips($0))]) })
+            SwiftOfficeCore.XMLElement("w:tblGrid", elements: widths.map {
+                SwiftOfficeCore.XMLElement("w:gridCol", [("w:w", WordXML.twips($0))])
+            })
         ]
         for row in table.rows {
             var trPrChildren: [SwiftOfficeCore.XMLElement] = []
@@ -1131,7 +1485,9 @@ struct WordWriter {
                     ("w:hRule", row.isExactHeight ? "exact" : "atLeast")
                 ]))
             }
-            var rowChildren: [SwiftOfficeCore.XMLElement] = trPrChildren.isEmpty ? [] : [SwiftOfficeCore.XMLElement("w:trPr", elements: trPrChildren)]
+            var rowChildren: [SwiftOfficeCore.XMLElement] = trPrChildren.isEmpty
+                ? []
+                : [SwiftOfficeCore.XMLElement("w:trPr", elements: trPrChildren)]
             var column = 0
             for cell in row.cells.isEmpty ? [WordTableCell()] : row.cells {
                 let span = max(1, cell.columnSpan)
@@ -1152,31 +1508,53 @@ struct WordWriter {
                 if let pad = cell.padding {
                     cellProperties.append(serializeCellPadding(name: "w:tcMar", padding: pad))
                 }
+                if let textDir = cell.textDirection {
+                    cellProperties.append(SwiftOfficeCore.XMLElement("w:textDirection", [("w:val", textDir.rawValue)]))
+                }
                 if let vAlign = cell.verticalAlignment {
                     cellProperties.append(SwiftOfficeCore.XMLElement("w:vAlign", [("w:val", vAlign.rawValue)]))
                 }
                 var content = try blocks(cell.blocks, part: part, pageTextWidth: max(18, width - 10.8))
                 if content.last?.localName != "p" { content.append(SwiftOfficeCore.XMLElement("w:p")) }
-                rowChildren.append(SwiftOfficeCore.XMLElement("w:tc", elements: [SwiftOfficeCore.XMLElement("w:tcPr", elements: cellProperties)] + content))
+                rowChildren.append(SwiftOfficeCore.XMLElement(
+                    "w:tc",
+                    elements: [SwiftOfficeCore.XMLElement("w:tcPr", elements: cellProperties)] + content
+                ))
             }
             children.append(SwiftOfficeCore.XMLElement("w:tr", elements: rowChildren))
         }
         return SwiftOfficeCore.XMLElement("w:tbl", elements: children)
     }
 
-    // MARK: - Cleanup
+    // MARK: - Linear-Time Reference-Counted Orphan Cleanup
 
     private mutating func removeOrphans() {
-        var candidates = orphanCandidates
-        while let candidate = candidates.popFirst() {
-            let referenced = package.relationshipsByPart.contains { source, rels in
-                rels.contains { !$0.isExternal && OPCPackage.resolveTarget($0.target, relativeTo: source) == candidate }
+        guard !orphanCandidates.isEmpty else { return }
+        var refCounts: [String: Int] = [:]
+        for (source, rels) in package.relationshipsByPart {
+            for rel in rels where !rel.isExternal {
+                let target = OPCPackage.resolveTarget(rel.target, relativeTo: source)
+                refCounts[target, default: 0] += 1
             }
-            guard !referenced, package.parts[candidate] != nil else { continue }
+        }
+
+        var queue = orphanCandidates.filter { refCounts[$0, default: 0] == 0 }
+        var processed = Set<String>()
+        while let candidate = queue.popFirst() {
+            guard processed.insert(candidate).inserted,
+                  refCounts[candidate, default: 0] == 0,
+                  package.hasPart(candidate) else {
+                continue
+            }
             for rel in package.relationships(for: candidate) where !rel.isExternal {
-                candidates.insert(OPCPackage.resolveTarget(rel.target, relativeTo: candidate))
+                let subTarget = OPCPackage.resolveTarget(rel.target, relativeTo: candidate)
+                let updated = max(0, refCounts[subTarget, default: 0] - 1)
+                refCounts[subTarget] = updated
+                if updated == 0 {
+                    queue.insert(subTarget)
+                }
             }
-            package.parts[candidate] = nil
+            package.removePart(candidate)
             package.overrideContentTypes[candidate] = nil
             package.relationshipsByPart[candidate] = nil
         }
@@ -1258,6 +1636,25 @@ struct WordStyleIDs {
         return id
     }
 
+    mutating func noteReferenceID(kind: String) -> String {
+        let styleName = "\(kind) reference"
+        let preferred = kind == "footnote" ? "FootnoteReference" : "EndnoteReference"
+        if let id = sheet.idByName[styleName] { return id }
+        if sheet.allIDs.contains(preferred) { return preferred }
+        let id = uniqueID(preferred)
+        root.append(SwiftOfficeCore.XMLElement("w:style", [("w:type", "character"), ("w:styleId", id)], elements: [
+            SwiftOfficeCore.XMLElement("w:name", [("w:val", styleName)]),
+            SwiftOfficeCore.XMLElement("w:uiPriority", [("w:val", "99")]),
+            SwiftOfficeCore.XMLElement("w:semiHidden"),
+            SwiftOfficeCore.XMLElement("w:unhideWhenUsed"),
+            SwiftOfficeCore.XMLElement("w:rPr", elements: [
+                SwiftOfficeCore.XMLElement("w:vertAlign", [("w:val", "superscript")])
+            ])
+        ]))
+        register(id: id, name: styleName)
+        return id
+    }
+
     func write(into package: inout OPCPackage) throws(OfficeError) {
         guard changed else { return }
         try package.setXMLPart(path, contentType: WordContentTypes.styles, document: SwiftOfficeCore.XMLDocument(root: root))
@@ -1281,13 +1678,17 @@ struct WordStyleIDs {
         let normalID = sheet.defaultParagraphStyleID
         root.append(SwiftOfficeCore.XMLElement("w:style", [("w:type", "paragraph"), ("w:styleId", id)], elements:
             [SwiftOfficeCore.XMLElement("w:name", [("w:val", name)])]
-            + (normalID.map { [SwiftOfficeCore.XMLElement("w:basedOn", [("w:val", $0)]), SwiftOfficeCore.XMLElement("w:next", [("w:val", $0)])] } ?? [])
+            + (normalID.map { [
+                SwiftOfficeCore.XMLElement("w:basedOn", [("w:val", $0)]),
+                SwiftOfficeCore.XMLElement("w:next", [("w:val", $0)])
+            ] } ?? [])
             + [
                 SwiftOfficeCore.XMLElement("w:uiPriority", [("w:val", outline == nil ? "10" : "9")]),
                 SwiftOfficeCore.XMLElement("w:qFormat"),
                 SwiftOfficeCore.XMLElement("w:pPr", elements: paragraphProperties),
                 SwiftOfficeCore.XMLElement("w:rPr", elements: [
                     SwiftOfficeCore.XMLElement("w:b"),
+                    SwiftOfficeCore.XMLElement("w:bCs"),
                     SwiftOfficeCore.XMLElement("w:sz", [("w:val", String(size))]),
                     SwiftOfficeCore.XMLElement("w:szCs", [("w:val", String(size))])
                 ])
@@ -1422,12 +1823,7 @@ struct WordNumberingBuilder {
     func write(into package: inout OPCPackage, mainPath: String) throws(OfficeError) {
         guard !added.isEmpty else { return }
         var numbering = root ?? SwiftOfficeCore.XMLElement("w:numbering", [("xmlns:w", WordNamespaces.w)])
-        let insertAt = numbering.children.lastIndex {
-            if case .element(let element) = $0 { return element.localName == "abstractNum" }
-            return false
-        }.map { $0 + 1 } ?? 0
-        numbering.children.insert(contentsOf: addedAbstracts.map { .element($0) }, at: insertAt)
-        numbering.children += added.map { .element($0) }
+        WordSchema.insertNumberingElements(abstractNums: addedAbstracts, nums: added, into: &numbering)
         let partPath = path ?? "/word/numbering.xml"
         if path == nil {
             _ = package.addRelationship(

@@ -3,20 +3,52 @@ import SwiftOfficeCore
 import Foundation
 
 extension Presentation {
-    public init(contentsOf url: URL, limits: SecurityLimits = .standard) throws(OfficeError) {
-        try self.init(data: limits.readLocalFile(url), limits: limits)
+    public init(
+        contentsOf url: URL,
+        limits: SecurityLimits = .standard,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws(OfficeError) {
+        try self.init(
+            data: limits.readLocalFile(url),
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
     }
 
-    public init(data: Data, limits: SecurityLimits = .standard) throws(OfficeError) {
-        try self.init(package: OPCPackage(data: data, limits: limits), limits: limits)
+    public init(
+        data: Data,
+        limits: SecurityLimits = .standard,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws(OfficeError) {
+        try self.init(
+            package: OPCPackage(data: data, limits: limits),
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
     }
 
-    package init(package: OPCPackage, limits: SecurityLimits) throws(OfficeError) {
-        self = try PackageReader.read(package: package, limits: limits)
+    package init(
+        package: OPCPackage,
+        limits: SecurityLimits,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws(OfficeError) {
+        self = try PackageReader.read(
+            package: package,
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
     }
 }
 
 enum PackageReader {
+    static let commentAuthorsRelSuffix = "/commentAuthors"
+    static let commentsRelSuffix = "/comments"
+
+    struct CommentAuthorInfo {
+        var name: String
+        var initials: String
+    }
+
     struct SlideEntry {
         var slideID: SlideID
         var xmlNumericID: String?
@@ -36,11 +68,27 @@ enum PackageReader {
         var elementCount: Int = 0
     }
 
-    static func read(package: OPCPackage, limits: SecurityLimits) throws(OfficeError) -> Presentation {
+    static func read(
+        package: OPCPackage,
+        limits: SecurityLimits,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws(OfficeError) -> Presentation {
+        let detectedFormat = try package.officeFormat(allowMacroAndTemplateVariants: allowMacroAndTemplateVariants)
+        guard detectedFormat == .pptx else {
+            throw .invalidArchive("Expected a PresentationML (.pptx) package, found \(detectedFormat.rawValue)")
+        }
+        let variant = try package.officeVariant()
+        if !allowMacroAndTemplateVariants && variant.isMacroEnabled {
+            throw .invalidArchive(
+                "Presentation variant '\(variant.rawValue)' requires allowMacroAndTemplateVariants: true"
+            )
+        }
+
         let rootRels = relationshipsFromRoot(in: package)
         let presPath: String
-        if let officeRel = rootRels.first(where: { isRelType($0.type, matching: OPCRelationshipTypes.officeDocument, suffix: "/officeDocument") }),
-           !officeRel.isExternal {
+        if let officeRel = rootRels.first(where: {
+            isRelType($0.type, matching: OPCRelationshipTypes.officeDocument, suffix: "/officeDocument")
+        }), !officeRel.isExternal {
             presPath = OPCPackage.resolveTarget(officeRel.target, relativeTo: "")
         } else {
             presPath = OPCPackage.normalizePartPath("/ppt/presentation.xml")
@@ -66,10 +114,30 @@ enum PackageReader {
             presRels: presRels,
             limits: limits
         )
+        let (commentAuthors, consumedCommentAuthorPart) = readCommentAuthors(
+            package: package,
+            presPath: presPath,
+            presRels: presRels,
+            limits: limits
+        )
+        let customTableStyles = readCustomTableStyles(
+            package: package,
+            presPath: presPath,
+            presRels: presRels,
+            limits: limits
+        )
 
         let presRoot = presDoc.root
         let slideSize = parseSlideSize(presRoot.firstChild(localName: "sldSz"))
         let defaultLanguage = parseDefaultLanguage(presRoot.firstChild(localName: "defaultTextStyle")) ?? "en-US"
+        let preservedHandoutMasterIdLst = presRoot.firstChild(localName: "handoutMasterIdLst")
+        let handledPresChildren: Set<String> = [
+            "sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst",
+            "sldIdLst", "sldSz", "notesSz"
+        ]
+        let preservedPresentationNodes = presRoot.elementChildren.filter {
+            !handledPresChildren.contains($0.localName)
+        }
 
         let presRelsById = Dictionary(uniqueKeysWithValues: presRels.map { ($0.id, $0) })
         let sldIdElements = presRoot.firstChild(localName: "sldIdLst")?.children(localName: "sldId") ?? []
@@ -112,6 +180,10 @@ enum PackageReader {
         var consumedSlideParts: Set<String> = []
         var consumedNotesParts: Set<String> = []
         var consumedChartParts: Set<String> = []
+        var consumedCommentParts: Set<String> = []
+        if let consumedCommentAuthorPart {
+            consumedCommentParts.insert(consumedCommentAuthorPart)
+        }
         var slideExtraRelationships: [String: [PreservedRelationship]] = [:]
 
         for entry in slideEntries {
@@ -122,11 +194,15 @@ enum PackageReader {
                 theme: theme,
                 slideSize: slideSize,
                 slideIDByPartPath: slideIDByPartPath,
+                commentAuthors: commentAuthors,
                 limits: limits
             )
             slides.append(result.slide)
             if let notesPath = result.notesPartPath {
                 consumedNotesParts.insert(notesPath)
+            }
+            if let commentPath = result.commentsPartPath {
+                consumedCommentParts.insert(commentPath)
             }
             consumedChartParts.formUnion(result.consumedChartParts)
             if !result.extraRelationships.isEmpty {
@@ -143,7 +219,11 @@ enum PackageReader {
             consumedSlideParts: consumedSlideParts,
             consumedNotesParts: consumedNotesParts,
             consumedChartParts: consumedChartParts,
-            slideExtraRelationships: slideExtraRelationships
+            consumedCommentParts: consumedCommentParts,
+            slideExtraRelationships: slideExtraRelationships,
+            preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
+            preservedPresentationNodes: preservedPresentationNodes,
+            customTableStyles: customTableStyles
         )
 
         var presentation = Presentation(
@@ -152,7 +232,8 @@ enum PackageReader {
             defaultLanguage: defaultLanguage,
             properties: properties,
             sections: sections,
-            slides: slides
+            slides: slides,
+            variant: variant
         )
         presentation.preservedStore = preservedStore
         return presentation
@@ -246,7 +327,7 @@ extension PackageReader {
         if props.lastPrinted == nil { props.lastPrinted = unified.lastPrinted }
         props.customProperties = unified.customProperties
         let customPath = OPCPackage.normalizePartPath("/docProps/custom.xml")
-        if package.partData(customPath) != nil {
+        if package.hasPart(customPath) {
             consumed.insert(customPath)
         }
 
@@ -412,6 +493,7 @@ extension PackageReader {
     struct SlideReadResult {
         var slide: Slide
         var notesPartPath: String?
+        var commentsPartPath: String?
         var consumedChartParts: Set<String>
         var extraRelationships: [PreservedRelationship]
     }
@@ -422,6 +504,7 @@ extension PackageReader {
         theme: Theme,
         slideSize: SlideSize,
         slideIDByPartPath: [String: SlideID],
+        commentAuthors: [String: CommentAuthorInfo],
         limits: SecurityLimits
     ) throws(OfficeError) -> SlideReadResult {
         guard let slideDoc = try package.xmlPart(entry.partPath, limits: limits) else {
@@ -446,8 +529,9 @@ extension PackageReader {
 
         var layoutKind: SlideLayoutKind = .blank
         var customLayoutPath: String?
-        if let layoutRel = slideRels.first(where: { isRelType($0.type, matching: OPCRelationshipTypes.slideLayout, suffix: "/slideLayout") }),
-           !layoutRel.isExternal {
+        if let layoutRel = slideRels.first(where: {
+            isRelType($0.type, matching: OPCRelationshipTypes.slideLayout, suffix: "/slideLayout")
+        }), !layoutRel.isExternal {
             context.consumedRelIds.insert(layoutRel.id)
             let resolvedLayout = OPCPackage.resolveTarget(layoutRel.target, relativeTo: entry.partPath)
             customLayoutPath = resolvedLayout
@@ -520,8 +604,9 @@ extension PackageReader {
         }
 
         var notesPartPath: String?
-        if let notesRel = slideRels.first(where: { isRelType($0.type, matching: OPCRelationshipTypes.notesSlide, suffix: "/notesSlide") }),
-           !notesRel.isExternal {
+        if let notesRel = slideRels.first(where: {
+            isRelType($0.type, matching: OPCRelationshipTypes.notesSlide, suffix: "/notesSlide")
+        }), !notesRel.isExternal {
             context.consumedRelIds.insert(notesRel.id)
             let resolvedNotes = OPCPackage.resolveTarget(notesRel.target, relativeTo: entry.partPath)
             notesPartPath = resolvedNotes
@@ -533,9 +618,24 @@ extension PackageReader {
             )
         }
 
+        var commentsPartPath: String?
+        if let commentsRel = slideRels.first(where: { $0.type.hasSuffix(commentsRelSuffix) }),
+           !commentsRel.isExternal {
+            context.consumedRelIds.insert(commentsRel.id)
+            let resolvedComments = OPCPackage.resolveTarget(commentsRel.target, relativeTo: entry.partPath)
+            commentsPartPath = resolvedComments
+            slide.comments = readSlideComments(
+                commentsPath: resolvedComments,
+                package: package,
+                authors: commentAuthors,
+                limits: limits
+            )
+        }
+
         for rel in slideRels where !context.consumedRelIds.contains(rel.id) {
             if isRelType(rel.type, matching: OPCRelationshipTypes.slideLayout, suffix: "/slideLayout")
-                || isRelType(rel.type, matching: OPCRelationshipTypes.notesSlide, suffix: "/notesSlide") {
+                || isRelType(rel.type, matching: OPCRelationshipTypes.notesSlide, suffix: "/notesSlide")
+                || rel.type.hasSuffix(commentsRelSuffix) {
                 continue
             }
             if seenExtraIds.insert(rel.id).inserted {
@@ -553,6 +653,7 @@ extension PackageReader {
         return SlideReadResult(
             slide: slide,
             notesPartPath: notesPartPath,
+            commentsPartPath: commentsPartPath,
             consumedChartParts: context.consumedChartParts,
             extraRelationships: extraRels
         )
@@ -614,12 +715,78 @@ extension PackageReader {
             }
         }
         if let bgRef = bgEl.firstChild(localName: "bgRef"),
-           let idx = bgRef.attribute(localName: "idx"),
-           idx != "0",
-           let color = DrawingMLColorReader.read(bgRef) {
-            return .solid(color)
+           let idxStr = bgRef.attribute(localName: "idx"),
+           let idx = Int(idxStr),
+           idx != 0,
+           let baseColor = DrawingMLColorReader.read(bgRef) {
+            if let themeFill = resolveThemeBackgroundFill(index: idx, phColor: baseColor, package: context.package) {
+                return themeFill
+            }
+            return .solid(baseColor)
         }
         return nil
+    }
+
+    private static func resolveThemeBackgroundFill(
+        index: Int,
+        phColor: SlideColor,
+        package: OPCPackage
+    ) -> Slide.Background? {
+        let listIndex = index >= 1001 ? (index - 1001) : (index - 1)
+        guard listIndex >= 0 else { return nil }
+        let themePath = package.partPaths.sorted().first {
+            $0.hasPrefix("/ppt/theme/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
+        } ?? "/ppt/theme/theme1.xml"
+        guard let themeDoc = try? package.xmlPart(themePath) else { return nil }
+        let styleList = index >= 1001
+            ? themeDoc.root.firstChild(localName: "themeElements")?
+                .firstChild(localName: "fmtScheme")?
+                .firstChild(localName: "bgFillStyleLst")
+            : themeDoc.root.firstChild(localName: "themeElements")?
+                .firstChild(localName: "fmtScheme")?
+                .firstChild(localName: "fillStyleLst")
+        guard let children = styleList?.elementChildren, listIndex < children.count else {
+            return nil
+        }
+        let templateFill = substitutePhColor(in: children[listIndex], with: phColor)
+        if templateFill.localName == "solidFill",
+           let c = DrawingMLColorReader.read(templateFill) {
+            return .solid(c)
+        }
+        if templateFill.localName == "gradFill" {
+            switch parseGradientFill(templateFill) {
+            case .linearGradient(let stops, let angle):
+                return .linearGradient(stops: stops, angleDegrees: angle)
+            case .radialGradient(let stops, let cx, let cy):
+                return .radialGradient(stops: stops, centerX: cx, centerY: cy)
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    private static func substitutePhColor(
+        in element: SwiftOfficeCore.XMLElement,
+        with phColor: SlideColor
+    ) -> SwiftOfficeCore.XMLElement {
+        if element.localName == "schemeClr", element.attribute(localName: "val") == "phClr" {
+            var replacement = DrawingMLXML.color(phColor)
+            for child in element.elementChildren {
+                replacement.append(child)
+            }
+            return replacement
+        }
+        var copy = element
+        copy.children = element.children.map { child in
+            switch child {
+            case .text(let s):
+                return .text(s)
+            case .element(let el):
+                return .element(substitutePhColor(in: el, with: phColor))
+            }
+        }
+        return copy
     }
 
     private static func parseTransition(_ transEl: SwiftOfficeCore.XMLElement) -> Slide.Transition? {
@@ -651,14 +818,34 @@ extension PackageReader {
         }
 
         let effect: Slide.Transition.Effect
+        var direction: Slide.Transition.Direction?
+        var orientation: Slide.Transition.Orientation?
+        var splitDir: Slide.Transition.SplitDirection?
+        var throughBlack = false
+        var morphOption: Slide.Transition.MorphOption?
+
         switch effectEl.localName {
-        case "morph": effect = .morph
-        case "fade": effect = .fade
-        case "cut": effect = .cut
-        case "push": effect = .push
-        case "wipe": effect = .wipe
-        case "split": effect = .split
-        case "dissolve": effect = .dissolve
+        case "morph":
+            effect = .morph
+            morphOption = effectEl.attribute(localName: "option").flatMap(Slide.Transition.MorphOption.init(rawValue:))
+        case "fade":
+            effect = .fade
+            throughBlack = parseOptionalBool(effectEl.attribute(localName: "thruBlk")) == true
+        case "cut":
+            effect = .cut
+            throughBlack = parseOptionalBool(effectEl.attribute(localName: "thruBlk")) == true
+        case "push":
+            effect = .push
+            direction = effectEl.attribute(localName: "dir").flatMap(Slide.Transition.Direction.init(rawValue:))
+        case "wipe":
+            effect = .wipe
+            direction = effectEl.attribute(localName: "dir").flatMap(Slide.Transition.Direction.init(rawValue:))
+        case "split":
+            effect = .split
+            orientation = effectEl.attribute(localName: "orient").flatMap(Slide.Transition.Orientation.init(rawValue:))
+            splitDir = effectEl.attribute(localName: "dir").flatMap(Slide.Transition.SplitDirection.init(rawValue:))
+        case "dissolve":
+            effect = .dissolve
         default:
             return nil
         }
@@ -667,7 +854,12 @@ extension PackageReader {
             effect,
             durationMilliseconds: duration,
             advanceOnClick: advanceOnClick,
-            advanceAfterMilliseconds: advanceAfter
+            advanceAfterMilliseconds: advanceAfter,
+            direction: direction,
+            orientation: orientation,
+            splitDirection: splitDir,
+            throughBlack: throughBlack,
+            morphOption: morphOption
         )
     }
 
@@ -700,7 +892,7 @@ extension PackageReader {
             let ph = sp.firstChild(localName: "nvSpPr")?.firstChild(localName: "nvPr")?.firstChild(localName: "ph")
             let phType = ph?.attribute(localName: "type")
             let phIdx = ph?.attribute(localName: "idx")
-            guard phType == "body" || (phType == nil && phIdx == "1") else {
+            guard phType == "body" || (phType == nil && (phIdx == "1" || phIdx == "3")) else {
                 continue
             }
             if let txBodyEl = sp.firstChild(localName: "txBody") {
@@ -1111,16 +1303,37 @@ extension PackageReader {
            let rel = context.relsById[rId],
            !rel.isExternal {
             let chartPath = OPCPackage.resolveTarget(rel.target, relativeTo: context.slidePath)
-            if let chartDoc = try context.package.xmlPart(chartPath, limits: context.limits),
-               let parsedChart = DrawingMLChartReader.read(chartDoc.root) {
-                context.consumedRelIds.insert(rId)
-                context.consumedChartParts.insert(chartPath)
+            if let chartDoc = try context.package.xmlPart(chartPath, limits: context.limits) {
+                var workbookLookup: (@Sendable (String) -> [String])?
+                var workbookParts: [String] = []
                 for chartRel in context.package.relationships(for: chartPath)
-                where !chartRel.isExternal && isRelType(chartRel.type, matching: OPCRelationshipTypes.package, suffix: "/package") {
+                where !chartRel.isExternal && isRelType(
+                    chartRel.type,
+                    matching: OPCRelationshipTypes.package,
+                    suffix: "/package"
+                ) {
                     let targetPart = OPCPackage.resolveTarget(chartRel.target, relativeTo: chartPath)
-                    context.consumedChartParts.insert(targetPart)
+                    workbookParts.append(targetPart)
+                    if workbookLookup == nil,
+                       let wbData = try? context.package.partData(targetPart, limits: context.limits) {
+                        workbookLookup = DrawingMLChartWorkbookCodec.makeLookup(
+                            workbookData: wbData,
+                            limits: context.limits
+                        )
+                    }
                 }
-                return .chart(ChartElement(parsedChart, frame: frame, name: name, altText: altText))
+                if let parsedChart = DrawingMLChartReader.read(
+                    chartDoc.root,
+                    values: workbookLookup,
+                    preferReferencedValues: false
+                ) {
+                    context.consumedRelIds.insert(rId)
+                    context.consumedChartParts.insert(chartPath)
+                    for wbPart in workbookParts {
+                        context.consumedChartParts.insert(wbPart)
+                    }
+                    return .chart(ChartElement(parsedChart, frame: frame, name: name, altText: altText))
+                }
             }
         }
 
@@ -1156,7 +1369,7 @@ extension PackageReader {
                 }
                 if candidateDrawingPath == nil {
                     let swapped = dataPath.replacingOccurrences(of: "/data", with: "/drawing")
-                    if swapped != dataPath, context.package.partData(swapped) != nil {
+                    if swapped != dataPath, context.package.hasPart(swapped) {
                         candidateDrawingPath = swapped
                     }
                 }
@@ -1329,13 +1542,17 @@ extension PackageReader {
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
         let spPr = cxn.firstChild(localName: "spPr")
         let styleEl = cxn.firstChild(localName: "style")
-        let (frame, _, _, flipH, flipV) = parseTransform(spPr?.firstChild(localName: "xfrm"))
-        let preset = nonEmpty(spPr?.firstChild(localName: "prstGeom")?.attribute(localName: "prst")) ?? "line"
+        let (frame, _, rotation, flipH, flipV) = parseTransform(spPr?.firstChild(localName: "xfrm"))
+        let prstGeomEl = spPr?.firstChild(localName: "prstGeom")
+        let preset = nonEmpty(prstGeomEl?.attribute(localName: "prst")) ?? "line"
+        let adjustments = parseAdjustments(prstGeomEl?.firstChild(localName: "avLst"))
         let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl) ?? StrokeStyle()
         return Connector(
             frame: frame,
             presetGeometry: preset,
             stroke: stroke,
+            rotation: rotation,
+            adjustments: adjustments,
             isFlippedHorizontally: flipH,
             isFlippedVertically: flipV,
             name: name
@@ -1351,7 +1568,7 @@ extension PackageReader {
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
         let altText = nonEmpty(cNvPr?.attribute(localName: "descr"))
         let xfrm = grp.firstChild(localName: "grpSpPr")?.firstChild(localName: "xfrm")
-        let (frame, _, rotation, _, _) = parseTransform(xfrm)
+        let (frame, _, rotation, flipH, flipV) = parseTransform(xfrm)
 
         var childCoordFrame: SlideFrame?
         if let chOff = xfrm?.firstChild(localName: "chOff"),
@@ -1369,6 +1586,8 @@ extension PackageReader {
             childCoordinateFrame: childCoordFrame,
             elements: children,
             rotation: rotation,
+            isFlippedHorizontally: flipH,
+            isFlippedVertically: flipV,
             name: name,
             altText: altText
         )
@@ -1858,6 +2077,138 @@ extension PackageReader {
         return collected
     }
 
+    static func readCommentAuthors(
+        package: OPCPackage,
+        presPath: String,
+        presRels: [OPCRelationship],
+        limits: SecurityLimits
+    ) -> (authors: [String: CommentAuthorInfo], partPath: String?) {
+        let authorPath: String
+        if let rel = presRels.first(where: { !$0.isExternal && $0.type.hasSuffix(commentAuthorsRelSuffix) }) {
+            authorPath = OPCPackage.resolveTarget(rel.target, relativeTo: presPath)
+        } else {
+            let fallback = OPCPackage.normalizePartPath("/ppt/commentAuthors.xml")
+            guard package.hasPart(fallback) else { return ([:], nil) }
+            authorPath = fallback
+        }
+        guard let doc = try? package.xmlPart(authorPath, limits: limits) else {
+            return ([:], package.hasPart(authorPath) ? authorPath : nil)
+        }
+        var map: [String: CommentAuthorInfo] = [:]
+        for cmAuthor in doc.root.children(localName: "cmAuthor") {
+            guard let id = cmAuthor.attribute(localName: "id") else { continue }
+            let name = cmAuthor.attribute(localName: "name") ?? ""
+            let initials = cmAuthor.attribute(localName: "initials") ?? ""
+            map[id] = CommentAuthorInfo(name: name, initials: initials)
+        }
+        return (map, authorPath)
+    }
+
+    static func readSlideComments(
+        commentsPath: String,
+        package: OPCPackage,
+        authors: [String: CommentAuthorInfo],
+        limits: SecurityLimits
+    ) -> [SlideComment] {
+        guard let doc = try? package.xmlPart(commentsPath, limits: limits) else {
+            return []
+        }
+        var comments: [SlideComment] = []
+        for cmEl in doc.root.children(localName: "cm") {
+            let authorID = cmEl.attribute(localName: "authorId") ?? ""
+            let info = authors[authorID] ?? CommentAuthorInfo(name: "", initials: "")
+            let dt = nonEmpty(cmEl.attribute(localName: "dt"))
+            let text = cmEl.firstChild(localName: "text")?.textContent ?? ""
+            let posEl = cmEl.firstChild(localName: "pos")
+            // ECMA-376 ST_Coordinate32Unqualified in p:cm/p:pos is measured in 1/8th points (1587.5 EMU)
+            let rawX = posEl?.attribute(localName: "x").flatMap(Double.init) ?? 0.0
+            let rawY = posEl?.attribute(localName: "y").flatMap(Double.init) ?? 0.0
+            let pt = SlidePoint(x: .pt(rawX / 8.0), y: .pt(rawY / 8.0))
+            comments.append(SlideComment(
+                authorName: info.name,
+                authorInitials: info.initials,
+                text: text,
+                position: pt,
+                createdAt: dt
+            ))
+        }
+        return comments
+    }
+
+    static func readCustomTableStyles(
+        package: OPCPackage,
+        presPath: String,
+        presRels: [OPCRelationship],
+        limits: SecurityLimits
+    ) -> [String: ResolvedTableStylePalette] {
+        let stylesPath: String
+        if let rel = presRels.first(where: {
+            !$0.isExternal && isRelType($0.type, matching: OPCRelationshipTypes.tableStyles, suffix: "/tableStyles")
+        }) {
+            stylesPath = OPCPackage.resolveTarget(rel.target, relativeTo: presPath)
+        } else {
+            stylesPath = OPCPackage.normalizePartPath("/ppt/tableStyles.xml")
+        }
+        guard let doc = try? package.xmlPart(stylesPath, limits: limits) else {
+            return [:]
+        }
+
+        func extractSectionFill(_ section: SwiftOfficeCore.XMLElement?) -> SlideColor? {
+            guard let tcStyle = section?.firstChild(localName: "tcStyle") else { return nil }
+            if let fill = tcStyle.firstChild(localName: "fill") {
+                if fill.firstChild(localName: "noFill") != nil {
+                    return .noneColorPlaceholder
+                }
+                if let solid = fill.firstChild(localName: "solidFill") {
+                    return DrawingMLColorReader.read(solid)
+                }
+            }
+            if let fillRef = tcStyle.firstChild(localName: "fillRef"),
+               fillRef.attribute(localName: "idx") != "0" {
+                return DrawingMLColorReader.read(fillRef)
+            }
+            return nil
+        }
+
+        func extractSectionTextColor(_ section: SwiftOfficeCore.XMLElement?) -> SlideColor? {
+            guard let tcTxStyle = section?.firstChild(localName: "tcTxStyle") else { return nil }
+            return DrawingMLColorReader.read(tcTxStyle)
+        }
+
+        func extractWholeBorder(_ section: SwiftOfficeCore.XMLElement?) -> StrokeStyle? {
+            guard let tcBdr = section?.firstChild(localName: "tcBdr") else { return nil }
+            for tag in ["insideH", "insideV", "top", "bottom", "left", "right"] {
+                if let bdr = tcBdr.firstChild(localName: tag),
+                   let ln = bdr.firstChild(localName: "ln"),
+                   let stroke = parseStroke(ln, styleEl: nil) {
+                    return stroke
+                }
+            }
+            return nil
+        }
+
+        var result: [String: ResolvedTableStylePalette] = [:]
+        for styleEl in doc.root.children(localName: "tblStyle") {
+            guard let styleID = nonEmpty(styleEl.attribute(localName: "styleId"))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            else { continue }
+            let wholeTbl = styleEl.firstChild(localName: "wholeTbl")
+            let firstRow = styleEl.firstChild(localName: "firstRow")
+            let band1H = styleEl.firstChild(localName: "band1H")
+
+            let palette = ResolvedTableStylePalette(
+                wholeFill: extractSectionFill(wholeTbl),
+                headerFill: extractSectionFill(firstRow),
+                headerTextColor: extractSectionTextColor(firstRow) ?? extractSectionTextColor(wholeTbl),
+                bandedFill: extractSectionFill(band1H),
+                gridBorder: extractWholeBorder(wholeTbl)
+            )
+            result[styleID] = palette
+        }
+        return result
+    }
+
     static func buildPreservedStore(
         package: OPCPackage,
         presPath: String,
@@ -1867,7 +2218,11 @@ extension PackageReader {
         consumedSlideParts: Set<String>,
         consumedNotesParts: Set<String>,
         consumedChartParts: Set<String>,
-        slideExtraRelationships: [String: [PreservedRelationship]]
+        consumedCommentParts: Set<String>,
+        slideExtraRelationships: [String: [PreservedRelationship]],
+        preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement?,
+        preservedPresentationNodes: [SwiftOfficeCore.XMLElement],
+        customTableStyles: [String: ResolvedTableStylePalette]
     ) -> PreservedPackageStore {
         var excludedParts: Set<String> = [
             OPCPackage.normalizePartPath("/[Content_Types].xml"),
@@ -1878,30 +2233,37 @@ extension PackageReader {
         excludedParts.formUnion(consumedSlideParts)
         excludedParts.formUnion(consumedNotesParts)
         excludedParts.formUnion(consumedChartParts)
+        excludedParts.formUnion(consumedCommentParts)
 
-        var rawParts: [String: Data] = [:]
-        for (rawPath, partBytes) in package.parts {
+        // Prune consumed parts lazily on a copy of OPCPackage without decompressing untouched payloads!
+        var lazySource = package
+        var keptNormalizedPaths: Set<String> = []
+        for rawPath in package.partPaths {
             let norm = OPCPackage.normalizePartPath(rawPath)
-            if !excludedParts.contains(norm), !norm.hasSuffix(".rels") {
-                rawParts[norm] = partBytes
+            if excludedParts.contains(norm)
+                || norm.hasSuffix(".rels")
+                || norm.hasPrefix("/ppt/comments/")
+                || norm == "/ppt/commentAuthors.xml" {
+                lazySource.removePart(norm)
+            } else {
+                keptNormalizedPaths.insert(norm)
             }
         }
+        lazySource.relationshipsByPart.removeAll()
 
         var preservedRelationshipsByPart: [String: [OPCRelationship]] = [:]
         for (sourcePart, rels) in package.relationshipsByPart where !rels.isEmpty {
             let normSource = sourcePart.isEmpty || sourcePart == "/" ? "" : OPCPackage.normalizePartPath(sourcePart)
-            if normSource.isEmpty || excludedParts.contains(normSource) {
+            if normSource.isEmpty || !keptNormalizedPaths.contains(normSource) {
                 continue
             }
-            if rawParts[normSource] != nil {
-                preservedRelationshipsByPart[normSource] = rels
-            }
+            preservedRelationshipsByPart[normSource] = rels
         }
 
         var contentTypesByPart: [String: String] = [:]
         for (partPath, ct) in package.overrideContentTypes {
             let norm = OPCPackage.normalizePartPath(partPath)
-            if rawParts[norm] != nil {
+            if keptNormalizedPaths.contains(norm) {
                 contentTypesByPart[norm] = ct
             }
         }
@@ -1911,23 +2273,29 @@ extension PackageReader {
                 !isRelType(rel.type, matching: OPCRelationshipTypes.officeDocument, suffix: "/officeDocument")
                     && !isRelType(rel.type, matching: OPCRelationshipTypes.coreProperties, suffix: "/coreProperties")
                     && !isRelType(rel.type, matching: OPCRelationshipTypes.extendedProperties, suffix: "/extendedProperties")
+                    && !rel.type.hasSuffix("/custom-properties")
             }
             .map { PreservedRelationship(oldId: $0.id, type: $0.type, target: $0.target, isExternal: $0.isExternal) }
 
         let preservedPresRels = presRels
             .filter { rel in
                 !isRelType(rel.type, matching: OPCRelationshipTypes.slide, suffix: "/slide")
+                    && !rel.type.hasSuffix(commentAuthorsRelSuffix)
             }
             .map { PreservedRelationship(oldId: $0.id, type: $0.type, target: $0.target, isExternal: $0.isExternal) }
 
         return PreservedPackageStore(
-            rawParts: rawParts,
+            sourcePackage: lazySource,
+            rawParts: [:],
             contentTypesByPart: contentTypesByPart,
             defaultExtensions: package.defaultContentTypes,
             preservedRelationshipsByPart: preservedRelationshipsByPart,
             presentationRelationships: preservedPresRels,
             rootRelationships: preservedRootRels,
-            slideExtraRelationships: slideExtraRelationships
+            slideExtraRelationships: slideExtraRelationships,
+            preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
+            preservedPresentationNodes: preservedPresentationNodes,
+            customTableStyles: customTableStyles
         )
     }
 

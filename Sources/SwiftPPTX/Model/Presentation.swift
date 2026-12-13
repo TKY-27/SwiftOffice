@@ -1,10 +1,12 @@
-import SwiftOfficeRender
-import SwiftOfficeCore
 import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
 
-/// Internal backing bag storing raw parts, content types, and presentation-level relationships
-/// from an opened `.pptx` archive so round-trip saves preserve custom masters, layouts, SmartArt, and media.
-struct PreservedPackageStore: Sendable, Hashable, Codable {
+/// Internal backing bag storing lazy OPC archive payloads, content types, custom table styles,
+/// and presentation-level relationships from an opened `.pptx` archive so round-trip saves
+/// preserve custom masters, layouts, SmartArt, handout masters, and media without eager recompression.
+struct PreservedPackageStore: Sendable, Equatable {
+    var sourcePackage: OPCPackage?
     var rawParts: [String: Data]
     var contentTypesByPart: [String: String]
     var defaultExtensions: [String: String]
@@ -12,16 +14,24 @@ struct PreservedPackageStore: Sendable, Hashable, Codable {
     var presentationRelationships: [PreservedRelationship]
     var rootRelationships: [PreservedRelationship]
     var slideExtraRelationships: [String: [PreservedRelationship]]
+    var preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement?
+    var preservedPresentationNodes: [SwiftOfficeCore.XMLElement]
+    var customTableStyles: [String: ResolvedTableStylePalette]
 
     init(
+        sourcePackage: OPCPackage? = nil,
         rawParts: [String: Data] = [:],
         contentTypesByPart: [String: String] = [:],
         defaultExtensions: [String: String] = [:],
         preservedRelationshipsByPart: [String: [OPCRelationship]] = [:],
         presentationRelationships: [PreservedRelationship] = [],
         rootRelationships: [PreservedRelationship] = [],
-        slideExtraRelationships: [String: [PreservedRelationship]] = [:]
+        slideExtraRelationships: [String: [PreservedRelationship]] = [:],
+        preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement? = nil,
+        preservedPresentationNodes: [SwiftOfficeCore.XMLElement] = [],
+        customTableStyles: [String: ResolvedTableStylePalette] = [:]
     ) {
+        self.sourcePackage = sourcePackage
         self.rawParts = rawParts
         self.contentTypesByPart = contentTypesByPart
         self.defaultExtensions = defaultExtensions
@@ -29,10 +39,51 @@ struct PreservedPackageStore: Sendable, Hashable, Codable {
         self.presentationRelationships = presentationRelationships
         self.rootRelationships = rootRelationships
         self.slideExtraRelationships = slideExtraRelationships
+        self.preservedHandoutMasterIdLst = preservedHandoutMasterIdLst
+        self.preservedPresentationNodes = preservedPresentationNodes
+        self.customTableStyles = customTableStyles
+    }
+
+    var allPreservedPartPaths: [String] {
+        var set = Set(rawParts.keys)
+        if let pkg = sourcePackage {
+            for p in pkg.partPaths {
+                set.insert(p)
+            }
+        }
+        return Array(set)
+    }
+
+    func hasPart(_ path: String) -> Bool {
+        let norm = OPCPackage.normalizePartPath(path)
+        if rawParts[norm] != nil { return true }
+        return sourcePackage?.hasPart(norm) ?? false
+    }
+
+    func partData(_ path: String, limits: SecurityLimits = .standard) -> Data? {
+        let norm = OPCPackage.normalizePartPath(path)
+        if let explicit = rawParts[norm] { return explicit }
+        return try? sourcePackage?.partData(norm, limits: limits)
+    }
+
+    func entryPayload(for path: String) -> ZIPEntryPayload? {
+        let norm = OPCPackage.normalizePartPath(path)
+        if let explicit = rawParts[norm] {
+            return .uncompressed(explicit)
+        }
+        return sourcePackage?.entryPayload(for: norm)
+    }
+
+    mutating func removePart(_ path: String) {
+        let norm = OPCPackage.normalizePartPath(path)
+        rawParts.removeValue(forKey: norm)
+        sourcePackage?.removePart(norm)
+        contentTypesByPart.removeValue(forKey: norm)
+        preservedRelationshipsByPart.removeValue(forKey: norm)
     }
 }
 
-public struct Presentation: Sendable, Hashable, Codable {
+public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible {
     public struct Section: Sendable, Hashable, Codable {
         public var name: String
         public var slideIDs: [SlideID]
@@ -49,7 +100,7 @@ public struct Presentation: Sendable, Hashable, Codable {
     public var sections: [Section]
     public var properties: DocumentProperties
     public var defaultLanguage: String
-    /// Internal backing archive state when opened from an existing `.pptx` template.
+    public var variant: OfficePackageVariant
     var preservedStore: PreservedPackageStore?
 
     private enum CodingKeys: String, CodingKey {
@@ -59,6 +110,7 @@ public struct Presentation: Sendable, Hashable, Codable {
         case sections
         case properties
         case defaultLanguage
+        case variant
     }
 
     public init(
@@ -67,7 +119,8 @@ public struct Presentation: Sendable, Hashable, Codable {
         defaultLanguage: String = "en-US",
         properties: DocumentProperties = DocumentProperties(),
         sections: [Section] = [],
-        slides: [Slide] = []
+        slides: [Slide] = [],
+        variant: OfficePackageVariant = .pptx
     ) {
         self.slideSize = slideSize
         self.theme = theme
@@ -75,6 +128,7 @@ public struct Presentation: Sendable, Hashable, Codable {
         self.sections = sections
         self.properties = properties
         self.defaultLanguage = defaultLanguage
+        self.variant = variant
         self.preservedStore = nil
         if usesCustomLayout {
             self.slides = slides.map(resolvedSlide)
@@ -89,6 +143,7 @@ public struct Presentation: Sendable, Hashable, Codable {
         self.sections = try container.decode([Section].self, forKey: .sections)
         self.properties = try container.decode(DocumentProperties.self, forKey: .properties)
         self.defaultLanguage = try container.decode(String.self, forKey: .defaultLanguage)
+        self.variant = try container.decodeIfPresent(OfficePackageVariant.self, forKey: .variant) ?? .pptx
         self.preservedStore = nil
     }
 
@@ -100,6 +155,34 @@ public struct Presentation: Sendable, Hashable, Codable {
         try container.encode(sections, forKey: .sections)
         try container.encode(properties, forKey: .properties)
         try container.encode(defaultLanguage, forKey: .defaultLanguage)
+        if variant != .pptx {
+            try container.encode(variant, forKey: .variant)
+        }
+    }
+
+    public var description: String {
+        let titlePart = properties.title.map { "\"\($0)\", " } ?? ""
+        return "Presentation(\(titlePart)slides: \(slides.count), variant: \(variant.rawValue))"
+    }
+
+    public static func == (lhs: Presentation, rhs: Presentation) -> Bool {
+        lhs.slideSize == rhs.slideSize
+            && lhs.theme == rhs.theme
+            && lhs.slides == rhs.slides
+            && lhs.sections == rhs.sections
+            && lhs.properties == rhs.properties
+            && lhs.defaultLanguage == rhs.defaultLanguage
+            && lhs.variant == rhs.variant
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(slideSize)
+        hasher.combine(theme)
+        hasher.combine(slides)
+        hasher.combine(sections)
+        hasher.combine(properties)
+        hasher.combine(defaultLanguage)
+        hasher.combine(variant)
     }
 
     private var usesCustomLayout: Bool {
@@ -114,11 +197,31 @@ public struct Presentation: Sendable, Hashable, Codable {
     }
 
     public mutating func addSlide(_ slide: Slide) {
-        slides.append(resolvedSlide(slide))
+        let resolved = resolvedSlide(slide)
+        slides.append(resolved)
+        if !sections.isEmpty && !sections.contains(where: { $0.slideIDs.contains(resolved.id) }) {
+            sections[sections.count - 1].slideIDs.append(resolved.id)
+        }
     }
 
     public mutating func insertSlide(_ slide: Slide, at index: Int) {
-        slides.insert(resolvedSlide(slide), at: min(max(index, 0), slides.count))
+        let clamped = min(max(index, 0), slides.count)
+        let resolved = resolvedSlide(slide)
+        let prevID = clamped > 0 ? slides[clamped - 1].id : nil
+        slides.insert(resolved, at: clamped)
+
+        guard !sections.isEmpty,
+              !sections.contains(where: { $0.slideIDs.contains(resolved.id) })
+        else {
+            return
+        }
+        if let prevID,
+           let sIdx = sections.firstIndex(where: { $0.slideIDs.contains(prevID) }),
+           let pos = sections[sIdx].slideIDs.firstIndex(of: prevID) {
+            sections[sIdx].slideIDs.insert(resolved.id, at: pos + 1)
+        } else {
+            sections[0].slideIDs.insert(resolved.id, at: 0)
+        }
     }
 
     @discardableResult

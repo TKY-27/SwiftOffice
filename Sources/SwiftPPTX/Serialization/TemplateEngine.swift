@@ -1,24 +1,24 @@
-import SwiftOfficeRender
-import SwiftOfficeCore
 import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
 
 extension Presentation {
     @discardableResult
     public mutating func replaceText(_ replacements: [String: String]) -> Int {
-        let plan = TemplateReplacementPlan(replacements)
-        guard !plan.isEmpty else { return 0 }
+        let engine = CrossRunReplacementEngine(replacements)
+        guard !engine.isEmpty else { return 0 }
 
         var total = 0
         if var title = properties.title {
-            total += plan.replace(in: &title)
+            total += engine.replace(in: &title)
             properties.title = title
         }
         if var subject = properties.subject {
-            total += plan.replace(in: &subject)
+            total += engine.replace(in: &subject)
             properties.subject = subject
         }
         for idx in slides.indices {
-            total += slides[idx].applyReplacementPlan(plan)
+            total += slides[idx].applyReplacementEngine(engine)
         }
         return total
     }
@@ -30,7 +30,7 @@ extension Presentation {
             .joined(separator: "\n\n")
     }
 
-    public func extractMarkdown(includeNotes: Bool = true) -> String {
+    public func extractMarkdown(includeNotes: Bool = false) -> String {
         slides
             .enumerated()
             .map { idx, slide in
@@ -43,9 +43,9 @@ extension Presentation {
 extension Slide {
     @discardableResult
     public mutating func replaceText(_ replacements: [String: String]) -> Int {
-        let plan = TemplateReplacementPlan(replacements)
-        guard !plan.isEmpty else { return 0 }
-        return applyReplacementPlan(plan)
+        let engine = CrossRunReplacementEngine(replacements)
+        guard !engine.isEmpty else { return 0 }
+        return applyReplacementEngine(engine)
     }
 
     public func extractPlainText(includeNotes: Bool = false) -> String {
@@ -68,102 +68,63 @@ extension Slide {
             TemplateExtractor.appendPlainText(from: element, into: &blocks)
         }
 
-        if includeNotes, let notesText = notes?.plainText, !notesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if includeNotes,
+           let notesText = notes?.plainText,
+           !notesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             blocks.append(notesText)
         }
 
         return blocks.joined(separator: "\n")
     }
 
-    public func extractMarkdown(includeNotes: Bool = true) -> String {
+    public func extractMarkdown(includeNotes: Bool = false) -> String {
         renderMarkdown(slideNumber: nil, includeNotes: includeNotes)
     }
 }
 
-// MARK: - Cross-Run Replacement Engine
+// MARK: - Cross-Run Replacement Wrapper around SwiftOfficeCore.TemplateReplacementPlan
 
-private struct TemplateReplacementPlan {
-    struct Rule {
-        let key: String
+private struct CrossRunReplacementEngine {
+    struct SpanRule {
         let keyChars: [Character]
         let value: String
     }
 
-    let rulesByFirstChar: [Character: [Rule]]
-    let isEmpty: Bool
+    let corePlan: SwiftOfficeCore.TemplateReplacementPlan
+    private let rulesByFirstChar: [Character: [SpanRule]]
+
+    var isEmpty: Bool { corePlan.isEmpty }
 
     init(_ replacements: [String: String]) {
-        let valid = replacements
+        self.corePlan = SwiftOfficeCore.TemplateReplacementPlan(replacements)
+        if corePlan.isEmpty {
+            self.rulesByFirstChar = [:]
+            return
+        }
+        let sorted = replacements
             .filter { !$0.key.isEmpty }
-            .map { Rule(key: $0.key, keyChars: Array($0.key), value: $0.value) }
+            .map { (key: $0.key, chars: Array($0.key), value: $0.value) }
             .sorted { lhs, rhs in
-                if lhs.keyChars.count != rhs.keyChars.count {
-                    return lhs.keyChars.count > rhs.keyChars.count
+                if lhs.chars.count != rhs.chars.count {
+                    return lhs.chars.count > rhs.chars.count
                 }
                 return lhs.key < rhs.key
             }
-
-        self.isEmpty = valid.isEmpty
-        var grouped: [Character: [Rule]] = [:]
-        for rule in valid {
-            if let first = rule.keyChars.first {
-                grouped[first, default: []].append(rule)
+        var grouped: [Character: [SpanRule]] = [:]
+        for item in sorted {
+            if let first = item.chars.first {
+                grouped[first, default: []].append(SpanRule(keyChars: item.chars, value: item.value))
             }
         }
         self.rulesByFirstChar = grouped
     }
 
-    struct Match {
-        let start: Int
-        let end: Int
-        let replacement: String
-    }
-
-    func findMatches(in chars: [Character]) -> [Match] {
-        guard !isEmpty, !chars.isEmpty else { return [] }
-        var matches: [Match] = []
-        var cursor = 0
-        let count = chars.count
-
-        while cursor < count {
-            let ch = chars[cursor]
-            if let candidates = rulesByFirstChar[ch],
-               let matchedRule = candidates.first(where: { rule in
-                   let end = cursor + rule.keyChars.count
-                   guard end <= count else { return false }
-                   return chars[cursor..<end].elementsEqual(rule.keyChars)
-               }) {
-                let end = cursor + matchedRule.keyChars.count
-                matches.append(Match(start: cursor, end: end, replacement: matchedRule.value))
-                cursor = end
-            } else {
-                cursor += 1
-            }
-        }
-        return matches
-    }
-
     func replace(in string: inout String) -> Int {
-        guard !isEmpty, !string.isEmpty else { return 0 }
-        let chars = Array(string)
-        let matches = findMatches(in: chars)
-        guard !matches.isEmpty else { return 0 }
-
-        var output = ""
-        output.reserveCapacity(string.count)
-        var cursor = 0
-        for match in matches {
-            if cursor < match.start {
-                output.append(contentsOf: chars[cursor..<match.start])
-            }
-            output.append(match.replacement)
-            cursor = match.end
+        let (updated, count) = corePlan.apply(to: string)
+        if count > 0 {
+            string = updated
         }
-        if cursor < chars.count {
-            output.append(contentsOf: chars[cursor..<chars.count])
-        }
-        string = output
-        return matches.count
+        return count
     }
 
     func replace(in body: inout TextBody) -> Int {
@@ -200,9 +161,19 @@ private struct TemplateReplacementPlan {
             }
 
             let slice = Array(paragraph.runs[segStart..<segEnd])
-            let (replacedSlice, matchCount) = replaceAcrossTextRunSlice(slice)
-            newRuns.append(contentsOf: replacedSlice)
-            totalMatches += matchCount
+            if slice.count == 1, case .text(let singleText) = slice[0].content {
+                let (replaced, count) = corePlan.apply(to: singleText)
+                if count > 0 {
+                    newRuns.append(contentsOf: Self.splitMultilineRun(replaced, template: slice[0]))
+                    totalMatches += count
+                } else {
+                    newRuns.append(slice[0])
+                }
+            } else {
+                let (replacedSlice, matchCount) = replaceAcrossTextRunSlice(slice)
+                newRuns.append(contentsOf: replacedSlice)
+                totalMatches += matchCount
+            }
             idx = segEnd
         }
 
@@ -212,9 +183,43 @@ private struct TemplateReplacementPlan {
         return totalMatches
     }
 
+    private static func splitMultilineRun(_ raw: String, template: TextRun) -> [TextRun] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard normalized.contains("\n") else {
+            return [TextRun(normalized, style: template.style, hyperlink: template.hyperlink)]
+        }
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var out: [TextRun] = []
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 {
+                out.append(TextRun(content: .lineBreak, style: template.style, hyperlink: template.hyperlink))
+            }
+            if !line.isEmpty {
+                out.append(TextRun(line, style: template.style, hyperlink: template.hyperlink))
+            }
+        }
+        return out
+    }
+
     private func replaceAcrossTextRunSlice(_ slice: [TextRun]) -> ([TextRun], Int) {
+        var combined = ""
+        for run in slice {
+            if case .text(let s) = run.content {
+                combined += s
+            }
+        }
+        // Fast O(N) byte-trie check via SwiftOfficeCore.TemplateReplacementPlan
+        let (_, fastCount) = corePlan.apply(to: combined)
+        guard fastCount > 0 else {
+            return (slice, 0)
+        }
+
         var segmentChars: [Character] = []
         var charOwnerRunOffset: [Int] = []
+        segmentChars.reserveCapacity(combined.count)
+        charOwnerRunOffset.reserveCapacity(combined.count)
 
         for (offset, run) in slice.enumerated() {
             if case .text(let s) = run.content {
@@ -225,16 +230,36 @@ private struct TemplateReplacementPlan {
             }
         }
 
-        let matches = findMatches(in: segmentChars)
-        guard !matches.isEmpty else {
-            return (slice, 0)
+        struct Match {
+            let start: Int
+            let end: Int
+            let replacement: String
         }
+
+        var matches: [Match] = []
+        var cursor = 0
+        let count = segmentChars.count
+        while cursor < count {
+            let ch = segmentChars[cursor]
+            if let candidates = rulesByFirstChar[ch],
+               let matched = candidates.first(where: { rule in
+                   let end = cursor + rule.keyChars.count
+                   guard end <= count else { return false }
+                   return segmentChars[cursor..<end].elementsEqual(rule.keyChars)
+               }) {
+                let end = cursor + matched.keyChars.count
+                matches.append(Match(start: cursor, end: end, replacement: matched.value))
+                cursor = end
+            } else {
+                cursor += 1
+            }
+        }
+        guard !matches.isEmpty else { return (slice, 0) }
 
         enum Piece {
             case text(ownerOffset: Int, text: String)
             case lineBreak(ownerOffset: Int)
         }
-
         var pieces: [Piece] = []
 
         func appendText(_ str: String, owner: Int) {
@@ -277,17 +302,17 @@ private struct TemplateReplacementPlan {
             }
         }
 
-        var cursor = 0
+        var pos = 0
         for match in matches {
-            if cursor < match.start {
-                appendUnmatchedRange(cursor..<match.start)
+            if pos < match.start {
+                appendUnmatchedRange(pos..<match.start)
             }
             let firstOwner = charOwnerRunOffset[match.start]
             appendReplacement(match.replacement, owner: firstOwner)
-            cursor = match.end
+            pos = match.end
         }
-        if cursor < segmentChars.count {
-            appendUnmatchedRange(cursor..<segmentChars.count)
+        if pos < segmentChars.count {
+            appendUnmatchedRange(pos..<segmentChars.count)
         }
 
         let builtRuns: [TextRun] = pieces.map { piece in
@@ -300,7 +325,6 @@ private struct TemplateReplacementPlan {
                 return TextRun(content: .lineBreak, style: source.style, hyperlink: source.hyperlink)
             }
         }
-
         return (builtRuns, matches.count)
     }
 
@@ -365,13 +389,13 @@ private struct TemplateReplacementPlan {
 // MARK: - Slide Replacement & Extraction Helpers
 
 extension Slide {
-    fileprivate mutating func applyReplacementPlan(_ plan: TemplateReplacementPlan) -> Int {
+    fileprivate mutating func applyReplacementEngine(_ engine: CrossRunReplacementEngine) -> Int {
         let preTitlePlaceholderText = firstPlaceholderPlainText(types: ["title", "ctrTitle"])
         let preSubtitlePlaceholderText = firstPlaceholderPlainText(types: ["subTitle"])
 
         var total = 0
         for idx in elements.indices {
-            total += plan.replace(in: &elements[idx])
+            total += engine.replace(in: &elements[idx])
         }
 
         let postTitlePlaceholderText = firstPlaceholderPlainText(types: ["title", "ctrTitle"])
@@ -380,7 +404,7 @@ extension Slide {
            title == preTitle {
             title = postTitle
         } else if var currentTitle = title {
-            total += plan.replace(in: &currentTitle)
+            total += engine.replace(in: &currentTitle)
             title = currentTitle
         }
 
@@ -390,16 +414,20 @@ extension Slide {
            subtitle == preSub {
             subtitle = postSub
         } else if var currentSub = subtitle {
-            total += plan.replace(in: &currentSub)
+            total += engine.replace(in: &currentSub)
             subtitle = currentSub
         }
 
         if var currentNotes = notes {
-            let c = plan.replace(in: &currentNotes.body)
+            let c = engine.replace(in: &currentNotes.body)
             if c > 0 {
                 notes = currentNotes
                 total += c
             }
+        }
+
+        for cIdx in comments.indices {
+            total += engine.replace(in: &comments[cIdx].text)
         }
 
         return total
@@ -474,7 +502,9 @@ extension Slide {
     fileprivate func renderMarkdown(slideNumber: Int?, includeNotes: Bool) -> String {
         var sections: [String] = []
 
-        let resolvedTitle = effectiveTitleText?.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        let resolvedTitle = effectiveTitleText?
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
         if let slideNumber {
             if let resolvedTitle, !resolvedTitle.isEmpty {
                 sections.append("## Slide \(slideNumber): \(resolvedTitle)")
@@ -629,7 +659,11 @@ private enum TemplateExtractor {
             case .inherited:
                 numberedCounters[level] = nil
                 if defaultBulleted || level > 0 {
-                    lines.append(formatMultilineListItem(trimmed, prefix: "\(indent)- ", continuationIndent: "\(indent)  "))
+                    lines.append(formatMultilineListItem(
+                        trimmed,
+                        prefix: "\(indent)- ",
+                        continuationIndent: "\(indent)  "
+                    ))
                 } else {
                     lines.append(trimmed)
                 }
@@ -699,28 +733,20 @@ private enum TemplateExtractor {
 
     private static func renderTableMarkdown(_ table: SlideTable) -> String? {
         guard !table.rows.isEmpty else { return nil }
-        let logicalMaxCols = table.rows.map { row in
-            row.cells.reduce(0) { $0 + max(1, $1.columnSpan) }
-        }.max() ?? 0
-        let colCount = max(table.columnWidths.count, logicalMaxCols)
+        let grid = ResolvedTableGrid(table: table)
+        let colCount = grid.colCount
         guard colCount > 0 else { return nil }
 
         var gfmRows: [[String]] = []
-        for row in table.rows {
+        for r in 0..<grid.rowCount {
             var rowCells: [String] = []
-            for cell in row.cells {
-                rowCells.append(escapePipeCell(cell.text.plainText))
-                if cell.columnSpan > 1 {
-                    for _ in 1..<cell.columnSpan {
-                        rowCells.append("")
-                    }
+            for c in 0..<colCount {
+                switch grid.slots[r][c] {
+                case .origin(let cell, _, _):
+                    rowCells.append(escapePipeCell(cell.text.plainText))
+                case .empty, .continuation:
+                    rowCells.append("")
                 }
-            }
-            while rowCells.count < colCount {
-                rowCells.append("")
-            }
-            if rowCells.count > colCount {
-                rowCells = Array(rowCells.prefix(colCount))
             }
             gfmRows.append(rowCells)
         }
@@ -747,7 +773,7 @@ private enum TemplateExtractor {
             return lines.joined(separator: "\n\n")
         }
 
-        let rowCount = max(chart.categories.count, chart.series.map({ $0.values.count }).max() ?? 0)
+        let rowCount = max(chart.categories.count, chart.series.map(\.values.count).max() ?? 0)
         guard rowCount > 0 else {
             return lines.joined(separator: "\n\n")
         }

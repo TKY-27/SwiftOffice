@@ -94,16 +94,23 @@ struct OfficeDocumentTests {
         #expect(try sheet.cell(at: "B3")?.value == .number(-8))
     }
 
-    #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
     @Test func mixedPageSizes() throws {
         let pages = OfficePages([
             OfficePage(size: .pt(width: 612, height: 792), elements: []),
             OfficePage(size: .pt(width: 960, height: 540), elements: [])
         ])
-        let source = try #require(CGDataProvider(data: pages.export(.pdf) as CFData))
+        let pdfBytes = try pages.export(.pdf)
+        let pdfAscii = String(decoding: pdfBytes.prefix(16), as: UTF8.self)
+        #expect(pdfAscii.hasPrefix("%PDF-1."))
+        #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+        let source = try #require(CGDataProvider(data: pdfBytes as CFData))
         let pdf = try #require(CGPDFDocument(source))
         #expect(pdf.page(at: 1)?.getBoxRect(.mediaBox).size == CGSize(width: 612, height: 792))
         #expect(pdf.page(at: 2)?.getBoxRect(.mediaBox).size == CGSize(width: 960, height: 540))
+        #else
+        let fullText = String(pdfBytes.map { Character(UnicodeScalar($0)) })
+        #expect(fullText.contains("/MediaBox [0 0 612 792]"))
+        #expect(fullText.contains("/MediaBox [0 0 960 540]"))
+        #endif
     }
-    #endif
 }

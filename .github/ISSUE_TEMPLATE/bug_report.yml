@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please remove personal data from examples and attachments. [Report security issues privately](https://github.com/TKY-27/SwiftPPTX/security/advisories/new).
+        Please remove personal data from examples and attachments. [Report security issues privately](https://github.com/TKY-27/SwiftOffice/security/advisories/new).
         サンプルや添付資料から個人情報を取り除いてください。脆弱性は上記の非公開窓口へご報告ください。
   - type: textarea
     attributes:

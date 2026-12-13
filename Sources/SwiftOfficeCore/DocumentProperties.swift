@@ -91,8 +91,11 @@ extension OPCPackage {
         let rootRels = relationships(for: "/")
 
         func resolvedPart(matching suffix: String, fallback: String) -> String {
-            if let rel = rootRels.first(where: { !$0.isExternal && $0.type.hasSuffix(suffix) }) {
-                return Self.resolveTarget(rel.target, relativeTo: "/")
+            if let rel = rootRels.first(where: { !$0.isExternal && !Self.hasURIScheme($0.target) && $0.type.hasSuffix(suffix) }) {
+                let target = Self.resolveTarget(rel.target, relativeTo: "/")
+                if target != "/" {
+                    return target
+                }
             }
             return fallback
         }
@@ -160,19 +163,19 @@ extension OPCPackage {
                 case "lpwstr", "lpstr", "bstr":
                     props.customProperties[name] = .string(text)
                 case "i1", "i2", "i4", "i8", "int", "ui1", "ui2", "ui4", "ui8", "uint":
-                    if let v = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                        props.customProperties[name] = .integer(v)
+                    if let val = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        props.customProperties[name] = .integer(val)
                     }
                 case "r4", "r8", "decimal":
-                    if let v = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite {
-                        props.customProperties[name] = .double(v)
+                    if let val = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)), val.isFinite {
+                        props.customProperties[name] = .double(val)
                     }
                 case "bool":
                     let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     props.customProperties[name] = .boolean(lower == "true" || lower == "1")
                 case "filetime", "date":
-                    if let d = Self.parseW3CDTF(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                        props.customProperties[name] = .date(d)
+                    if let parsed = Self.parseW3CDTF(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        props.customProperties[name] = .date(parsed)
                     }
                 default:
                     props.customProperties[name] = .string(text)
@@ -196,7 +199,7 @@ extension OPCPackage {
             || props.lastModifiedBy != nil || !props.keywords.isEmpty || props.description != nil
             || props.category != nil || props.contentStatus != nil || props.revision != nil
             || props.created != nil || props.modified != nil || props.lastPrinted != nil
-        let existingCoreRel = rootRels.first { !$0.isExternal && $0.type.hasSuffix("/core-properties") }
+        let existingCoreRel = rootRels.first { !$0.isExternal && !Self.hasURIScheme($0.target) && $0.type.hasSuffix("/core-properties") }
         if hasCoreFields || existingCoreRel != nil {
             let corePath = existingCoreRel.map { Self.resolveTarget($0.target, relativeTo: "/") } ?? "/docProps/core.xml"
             if existingCoreRel == nil {
@@ -245,7 +248,7 @@ extension OPCPackage {
         // 2. Extended properties (merge into existing app.xml if present so format-specific fields survive)
         let hasAppFields = props.company != nil || props.manager != nil
             || props.application != nil || props.appVersion != nil || props.totalEditingMinutes != nil
-        let existingAppRel = rootRels.first { !$0.isExternal && $0.type.hasSuffix("/extended-properties") }
+        let existingAppRel = rootRels.first { !$0.isExternal && !Self.hasURIScheme($0.target) && $0.type.hasSuffix("/extended-properties") }
         if hasAppFields || existingAppRel != nil {
             let appPath = existingAppRel.map { Self.resolveTarget($0.target, relativeTo: "/") } ?? "/docProps/app.xml"
             if existingAppRel == nil {
@@ -255,7 +258,7 @@ extension OPCPackage {
                     target: ZIPArchive.stripLeadingSlashes(appPath)
                 )
             }
-            var appRoot = (try? xmlPart(appPath, limits: limits))?.root ?? XMLElement(
+            var appRoot = try xmlPart(appPath, limits: limits)?.root ?? XMLElement(
                 "Properties",
                 [
                     ("xmlns", OPCNamespaces.extendedProperties),
@@ -285,7 +288,7 @@ extension OPCPackage {
         }
 
         // 3. Custom properties (`docProps/custom.xml`)
-        let existingCustomRel = rootRels.first { !$0.isExternal && $0.type.hasSuffix("/custom-properties") }
+        let existingCustomRel = rootRels.first { !$0.isExternal && !Self.hasURIScheme($0.target) && $0.type.hasSuffix("/custom-properties") }
         if !props.customProperties.isEmpty {
             let customPath = existingCustomRel.map { Self.resolveTarget($0.target, relativeTo: "/") } ?? "/docProps/custom.xml"
             if existingCustomRel == nil {
@@ -302,11 +305,17 @@ extension OPCPackage {
                 guard let val = props.customProperties[key] else { continue }
                 let valueEl: XMLElement
                 switch val {
-                case .string(let s): valueEl = XMLElement("vt:lpwstr", text: s)
-                case .integer(let i): valueEl = XMLElement("vt:i4", text: String(i))
-                case .double(let d): valueEl = XMLElement("vt:r8", text: d.isFinite ? String(d) : "0")
-                case .boolean(let b): valueEl = XMLElement("vt:bool", text: b ? "true" : "false")
-                case .date(let d): valueEl = XMLElement("vt:filetime", text: Self.formatW3CDTF(d))
+                case .string(let str):
+                    valueEl = XMLElement("vt:lpwstr", text: str)
+                case .integer(let intVal):
+                    let intTag = (intVal < Int(Int32.min) || intVal > Int(Int32.max)) ? "vt:i8" : "vt:i4"
+                    valueEl = XMLElement(intTag, text: String(intVal))
+                case .double(let dbl):
+                    valueEl = XMLElement("vt:r8", text: dbl.isFinite ? String(dbl) : "0")
+                case .boolean(let flag):
+                    valueEl = XMLElement("vt:bool", text: flag ? "true" : "false")
+                case .date(let date):
+                    valueEl = XMLElement("vt:filetime", text: Self.formatW3CDTF(date))
                 }
                 propElements.append(XMLElement(
                     "property",
@@ -326,34 +335,233 @@ extension OPCPackage {
             try setXMLPart(customPath, contentType: Self.customPropertiesContentType, document: XMLDocument(root: customRoot))
         } else if let existingCustomRel {
             let customPath = Self.resolveTarget(existingCustomRel.target, relativeTo: "/")
-            parts[customPath] = nil
-            overrideContentTypes[customPath] = nil
-            relationshipsByPart["/"]?.removeAll { $0.id == existingCustomRel.id }
+            removePart(customPath)
+            if let rootKey = Self.existingCaseInsensitiveKey(for: "/", in: relationshipsByPart) {
+                relationshipsByPart[rootKey]?.removeAll { $0.id == existingCustomRel.id }
+            }
         }
     }
 
+    // MARK: - Zero-Formatter Pure-Swift W3CDTF (ISO 8601) Parser & Formatter
+
     public static func parseW3CDTF(_ string: String) -> Date? {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFrac.date(from: trimmed) { return d }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: trimmed) { return d }
-        let dateOnly = ISO8601DateFormatter()
-        dateOnly.formatOptions = [.withFullDate]
-        if trimmed.count == 10, let d = dateOnly.date(from: trimmed) { return d }
-        if !trimmed.hasSuffix("Z") && !trimmed.dropFirst(10).contains(where: { "+-".contains($0) }) {
-            if let d = isoFrac.date(from: trimmed + "Z") ?? iso.date(from: trimmed + "Z") { return d }
+        let bytes = Array(string.utf8)
+        var start = 0
+        var end = bytes.count
+        while start < end && isASCIIWhitespace(bytes[start]) { start += 1 }
+        while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
+        let len = end - start
+        guard len >= 4 else { return nil }
+
+        func digit(_ pos: Int) -> Int? {
+            let b = bytes[pos]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            return Int(b - 0x30)
         }
-        return nil
+
+        func parse2(_ pos: Int) -> Int? {
+            guard pos + 2 <= end, let d0 = digit(pos), let d1 = digit(pos + 1) else { return nil }
+            return d0 * 10 + d1
+        }
+
+        func parse4(_ pos: Int) -> Int? {
+            guard pos + 4 <= end,
+                  let d0 = digit(pos), let d1 = digit(pos + 1),
+                  let d2 = digit(pos + 2), let d3 = digit(pos + 3) else { return nil }
+            return d0 * 1000 + d1 * 100 + d2 * 10 + d3
+        }
+
+        var cursor = start
+        var yearSign = 1
+        if bytes[cursor] == 0x2D { // '-'
+            yearSign = -1
+            cursor += 1
+        } else if bytes[cursor] == 0x2B { // '+'
+            cursor += 1
+        }
+        guard let rawYear = parse4(cursor) else { return nil }
+        let year = rawYear * yearSign
+        cursor += 4
+
+        if cursor == end {
+            guard let days = daysSince1970(year: year, month: 1, day: 1) else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(days * 86_400))
+        }
+
+        guard bytes[cursor] == 0x2D, let month = parse2(cursor + 1), (1...12).contains(month) else {
+            return nil
+        }
+        cursor += 3
+
+        if cursor == end {
+            guard let days = daysSince1970(year: year, month: month, day: 1) else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(days * 86_400))
+        }
+
+        guard bytes[cursor] == 0x2D, let day = parse2(cursor + 1) else {
+            return nil
+        }
+        cursor += 3
+        guard let epochDays = daysSince1970(year: year, month: month, day: day) else {
+            return nil
+        }
+
+        if cursor == end {
+            return Date(timeIntervalSince1970: TimeInterval(epochDays * 86_400))
+        }
+
+        let sep = bytes[cursor]
+        guard sep == 0x54 || sep == 0x74 || sep == 0x20 else { // 'T', 't', ' '
+            return nil
+        }
+        cursor += 1
+
+        guard let hour = parse2(cursor), (0...23).contains(hour),
+              cursor + 2 < end, bytes[cursor + 2] == 0x3A,
+              let minute = parse2(cursor + 3), (0...59).contains(minute) else {
+            return nil
+        }
+        cursor += 5
+
+        var second = 0
+        var fracSeconds: Double = 0
+        if cursor < end && bytes[cursor] == 0x3A {
+            guard let sec = parse2(cursor + 1), (0...60).contains(sec) else { return nil }
+            second = sec
+            cursor += 3
+
+            if cursor < end && (bytes[cursor] == 0x2E || bytes[cursor] == 0x2C) { // '.' or ','
+                cursor += 1
+                let fracStart = cursor
+                var scale = 0.1
+                while cursor < end, let d = digit(cursor) {
+                    fracSeconds += Double(d) * scale
+                    scale *= 0.1
+                    cursor += 1
+                }
+                guard cursor > fracStart else { return nil }
+            }
+        }
+
+        var tzOffsetSeconds = 0
+        if cursor < end {
+            let tzByte = bytes[cursor]
+            if tzByte == 0x5A || tzByte == 0x7A { // 'Z' or 'z'
+                cursor += 1
+            } else if tzByte == 0x2B || tzByte == 0x2D {
+                let tzSign = tzByte == 0x2D ? -1 : 1
+                cursor += 1
+                guard let tzHour = parse2(cursor), (0...23).contains(tzHour) else { return nil }
+                cursor += 2
+                var tzMin = 0
+                if cursor < end {
+                    if bytes[cursor] == 0x3A {
+                        cursor += 1
+                    }
+                    if cursor < end {
+                        guard let parsedMin = parse2(cursor), (0...59).contains(parsedMin) else { return nil }
+                        tzMin = parsedMin
+                        cursor += 2
+                    }
+                }
+                tzOffsetSeconds = tzSign * (tzHour * 3600 + tzMin * 60)
+            } else {
+                return nil
+            }
+        }
+
+        guard cursor == end else { return nil }
+        let totalSeconds = Double(epochDays * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fracSeconds
+        return Date(timeIntervalSince1970: totalSeconds)
     }
 
     public static func formatW3CDTF(_ date: Date) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        iso.timeZone = TimeZone(secondsFromGMT: 0)
-        return iso.string(from: date)
+        let wholeSeconds = Int64(date.timeIntervalSince1970.rounded(.towardZero))
+        var dayNumber = wholeSeconds / 86_400
+        var secOfDay = Int(wholeSeconds % 86_400)
+        if secOfDay < 0 {
+            secOfDay += 86_400
+            dayNumber -= 1
+        }
+        let hour = secOfDay / 3600
+        let minute = (secOfDay % 3600) / 60
+        let second = secOfDay % 60
+        let (year, month, day) = civilFromDays(dayNumber)
+
+        var out: [UInt8] = []
+        out.reserveCapacity(20)
+        if year < 0 {
+            out.append(0x2D)
+        }
+        let absYear = abs(year)
+        if absYear >= 10_000 {
+            out.append(contentsOf: String(absYear).utf8)
+        } else {
+            append4Digits(absYear, into: &out)
+        }
+        out.append(0x2D)
+        append2Digits(month, into: &out)
+        out.append(0x2D)
+        append2Digits(day, into: &out)
+        out.append(0x54)
+        append2Digits(hour, into: &out)
+        out.append(0x3A)
+        append2Digits(minute, into: &out)
+        out.append(0x3A)
+        append2Digits(second, into: &out)
+        out.append(0x5A)
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    @inline(__always)
+    private static func isLeapYear(_ year: Int) -> Bool {
+        (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0))
+    }
+
+    private static func daysSince1970(year: Int, month: Int, day: Int) -> Int? {
+        guard (1...12).contains(month), day >= 1 else { return nil }
+        let monthLengths = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        guard day <= monthLengths[month - 1] else { return nil }
+
+        let adjYear = year - (month <= 2 ? 1 : 0)
+        let era = (adjYear >= 0 ? adjYear : adjYear - 399) / 400
+        let yoe = adjYear - era * 400
+        let adjMonth = month + (month > 2 ? -3 : 9)
+        let doy = (153 * adjMonth + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+
+    private static func civilFromDays(_ daysSince1970: Int64) -> (year: Int, month: Int, day: Int) {
+        let shifted = daysSince1970 + 719_468
+        let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+        let doe = shifted - era * 146_097
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+        let yr = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let day = Int(doy - (153 * mp + 2) / 5 + 1)
+        let month = Int(mp + (mp < 10 ? 3 : -9))
+        let year = Int(yr + (month <= 2 ? 1 : 0))
+        return (year, month, day)
+    }
+
+    @inline(__always)
+    private static func append2Digits(_ val: Int, into out: inout [UInt8]) {
+        out.append(UInt8(0x30 + ((val / 10) % 10)))
+        out.append(UInt8(0x30 + (val % 10)))
+    }
+
+    @inline(__always)
+    private static func append4Digits(_ val: Int, into out: inout [UInt8]) {
+        out.append(UInt8(0x30 + ((val / 1000) % 10)))
+        out.append(UInt8(0x30 + ((val / 100) % 10)))
+        out.append(UInt8(0x30 + ((val / 10) % 10)))
+        out.append(UInt8(0x30 + (val % 10)))
     }
 }

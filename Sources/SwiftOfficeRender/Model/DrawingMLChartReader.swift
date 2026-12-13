@@ -4,7 +4,8 @@ import SwiftOfficeCore
 package enum DrawingMLChartReader {
     package static func read(
         _ chartSpaceRoot: SwiftOfficeCore.XMLElement,
-        values: ((String) -> [String])? = nil
+        values: ((String) -> [String])? = nil,
+        preferReferencedValues: Bool = true
     ) -> SlideChart? {
         guard let chartEl = chartSpaceRoot.firstChild(localName: "chart"),
               let plotArea = chartEl.firstChild(localName: "plotArea") else {
@@ -15,74 +16,59 @@ package enum DrawingMLChartReader {
             "layout", "catAx", "valAx", "dateAx", "serAx", "spPr", "dTable", "extLst"
         ]
         let plotCharts = plotArea.elementChildren.filter { !ignoredPlotChildren.contains($0.localName) }
-        guard let plotEl = plotCharts.first else {
-            return nil
-        }
-
-        let kind: ChartKind
-        switch plotEl.localName {
-        case "barChart", "bar3DChart":
-            let dir = plotEl.firstChild(localName: "barDir")?.attribute(localName: "val") ?? "col"
-            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "clustered"
-            if dir == "bar" {
-                switch grouping {
-                case "percentStacked": kind = .barPercentStacked
-                case "stacked": kind = .barStacked
-                default: kind = .barClustered
-                }
-            } else {
-                switch grouping {
-                case "percentStacked": kind = .columnPercentStacked
-                case "stacked": kind = .columnStacked
-                default: kind = .columnClustered
-                }
-            }
-        case "lineChart", "line3DChart":
-            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "standard"
-            switch grouping {
-            case "percentStacked": kind = .linePercentStacked
-            case "stacked": kind = .lineStacked
-            default: kind = .line
-            }
-        case "areaChart", "area3DChart":
-            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "standard"
-            switch grouping {
-            case "percentStacked": kind = .areaPercentStacked
-            case "stacked": kind = .areaStacked
-            default: kind = .area
-            }
-        case "pieChart", "pie3DChart", "ofPieChart":
-            kind = .pie
-        case "doughnutChart":
-            kind = .doughnut
-        case "scatterChart":
-            let style = plotEl.firstChild(localName: "scatterStyle")?.attribute(localName: "val") ?? "lineMarker"
-            let hasLine = ["line", "lineMarker", "smooth", "smoothMarker"].contains(style)
-            kind = hasLine ? .scatterLines : .scatter
-        case "bubbleChart":
-            kind = .bubble
-        case "radarChart":
-            let radarStyle = plotEl.firstChild(localName: "radarStyle")?.attribute(localName: "val") ?? "standard"
-            kind = radarStyle == "filled" ? .radarFilled : .radar
-        default:
+        guard let firstPlotEl = plotCharts.first,
+              let primaryKind = parseChartKind(firstPlotEl) else {
             return nil
         }
 
         func referenced(_ container: SwiftOfficeCore.XMLElement?) -> [String]? {
-            guard let values, let reference = container?.firstChild(localName: "strRef")
-                ?? container?.firstChild(localName: "numRef"),
-                let formula = reference.firstChild(localName: "f")?.textContent else { return nil }
+            guard let values,
+                  let reference = container?.firstChild(localName: "strRef")
+                    ?? container?.firstChild(localName: "numRef"),
+                  let formula = reference.firstChild(localName: "f")?.textContent else { return nil }
             let entries = values(formula)
             return entries.isEmpty ? nil : entries
         }
 
-        let titleNode = chartEl.firstChild(localName: "title")
-        let title = referenced(titleNode?.firstChild(localName: "tx"))?.first ?? parseChartTitle(titleNode)
+        func resolvePoints(_ container: SwiftOfficeCore.XMLElement?, cached: [String]) -> [String] {
+            if preferReferencedValues {
+                return referenced(container) ?? cached
+            }
+            return cached.isEmpty ? (referenced(container) ?? []) : cached
+        }
 
-        let catAxisTitle = (plotArea.firstChild(localName: "catAx") ?? plotArea.firstChild(localName: "dateAx"))
-            .flatMap { parseChartTitle($0.firstChild(localName: "title")) }
-        let valAxisTitle = plotArea.children(localName: "valAx").last
-            .flatMap { parseChartTitle($0.firstChild(localName: "title")) }
+        let titleNode = chartEl.firstChild(localName: "title")
+        let inlineTitle = parseChartTitle(titleNode)
+        let title: String? = preferReferencedValues
+            ? (referenced(titleNode?.firstChild(localName: "tx"))?.first ?? inlineTitle)
+            : (inlineTitle ?? referenced(titleNode?.firstChild(localName: "tx"))?.first)
+
+        let catAxes = plotArea.children(localName: "catAx") + plotArea.children(localName: "dateAx")
+        let valAxes = plotArea.children(localName: "valAx")
+        let isXYPrimary = primaryKind == .scatter || primaryKind == .scatterLines || primaryKind == .bubble
+
+        let catAxisTitle: String?
+        let valAxisTitle: String?
+        var secondaryValAxisTitle: String?
+        var secondaryAxisIDs: Set<String> = []
+
+        if isXYPrimary {
+            catAxisTitle = valAxes.first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
+            valAxisTitle = valAxes.dropFirst().first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
+        } else {
+            catAxisTitle = catAxes.first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
+            valAxisTitle = valAxes.first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
+            if valAxes.count >= 2 {
+                for secAx in valAxes.dropFirst() {
+                    if let axID = nonEmpty(secAx.firstChild(localName: "axId")?.attribute(localName: "val")) {
+                        secondaryAxisIDs.insert(axID)
+                    }
+                    if secondaryValAxisTitle == nil {
+                        secondaryValAxisTitle = parseChartTitle(secAx.firstChild(localName: "title"))
+                    }
+                }
+            }
+        }
 
         let legendPosition: ChartLegendPosition
         if let legendEl = chartEl.firstChild(localName: "legend") {
@@ -97,11 +83,20 @@ package enum DrawingMLChartReader {
         }
 
         var showsDataLabels = false
-        if let dLbls = plotEl.firstChild(localName: "dLbls") {
-            let flags = ["showVal", "showPercent", "showCatName", "showSerName", "showBubbleSize"]
-            for flag in flags where parseOptionalBool(dLbls.firstChild(localName: flag)?.attribute(localName: "val")) == true {
-                showsDataLabels = true
-                break
+        var showsPercentLabels = false
+        for chartNode in plotCharts {
+            if let dLbls = chartNode.firstChild(localName: "dLbls") {
+                let showVal = parseOptionalBool(dLbls.firstChild(localName: "showVal")?.attribute(localName: "val")) == true
+                let showPct = parseOptionalBool(dLbls.firstChild(localName: "showPercent")?.attribute(localName: "val")) == true
+                let showOther = ["showCatName", "showSerName", "showBubbleSize"].contains {
+                    parseOptionalBool(dLbls.firstChild(localName: $0)?.attribute(localName: "val")) == true
+                }
+                if showVal || showPct || showOther {
+                    showsDataLabels = true
+                }
+                if showPct && !showVal {
+                    showsPercentLabels = true
+                }
             }
         }
 
@@ -109,12 +104,19 @@ package enum DrawingMLChartReader {
         var series: [ChartSeries] = []
         var numberFormat = "General"
 
-        // Support combo charts (e.g. barChart + lineChart) by reading additional plot charts' series too
         for (pIdx, chartNode) in plotCharts.enumerated() {
+            let nodeKind = parseChartKind(chartNode) ?? primaryKind
+            let seriesKindOverride: ChartKind? = (pIdx > 0 && nodeKind != primaryKind) ? nodeKind : nil
+            let nodeAxIDs = Set(chartNode.children(localName: "axId").compactMap { nonEmpty($0.attribute(localName: "val")) })
+            let usesSecondary = !secondaryAxisIDs.isDisjoint(with: nodeAxIDs)
             let isXY = chartNode.localName == "scatterChart" || chartNode.localName == "bubbleChart"
+
             for serEl in chartNode.children(localName: "ser") {
                 let nameNode = serEl.firstChild(localName: "tx")
-                let serName = referenced(nameNode)?.first ?? parseChartSeriesName(nameNode) ?? ""
+                let inlineName = parseChartSeriesName(nameNode)
+                let serName = (preferReferencedValues
+                    ? (referenced(nameNode)?.first ?? inlineName)
+                    : (inlineName ?? referenced(nameNode)?.first)) ?? ""
                 let spPr = serEl.firstChild(localName: "spPr")
                 let serColor = spPr?.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
                     ?? spPr?.firstChild(localName: "ln")?.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
@@ -124,11 +126,11 @@ package enum DrawingMLChartReader {
                     let yNode = serEl.firstChild(localName: "yVal")
                     let bNode = serEl.firstChild(localName: "bubbleSize")
 
-                    let xPts = referenced(xNode) ?? parseChartStringPoints(xNode)
+                    let xPts = resolvePoints(xNode, cached: parseChartStringPoints(xNode))
                     let yCache = yNode?.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
                         ?? yNode?.firstChild(localName: "numLit")
-                    let yPts = referenced(yNode) ?? extractCachedStringPoints(from: yCache)
-                    let bPts = referenced(bNode) ?? parseChartStringPoints(bNode)
+                    let yPts = resolvePoints(yNode, cached: extractCachedStringPoints(from: yCache))
+                    let bPts = resolvePoints(bNode, cached: parseChartStringPoints(bNode))
 
                     if let fmt = nonEmptyElementText(yCache?.firstChild(localName: "formatCode")), numberFormat == "General" {
                         numberFormat = fmt
@@ -150,33 +152,41 @@ package enum DrawingMLChartReader {
                         values: yVals,
                         xValues: xVals,
                         bubbleSizes: bVals,
-                        color: serColor
+                        color: serColor,
+                        seriesKind: seriesKindOverride,
+                        usesSecondaryAxis: usesSecondary
                     ))
                 } else {
-                    if pIdx == 0, categories.isEmpty, let catEl = serEl.firstChild(localName: "cat") {
-                        categories = referenced(catEl) ?? parseChartStringPoints(catEl)
+                    if categories.isEmpty, let catEl = serEl.firstChild(localName: "cat") {
+                        categories = resolvePoints(catEl, cached: parseChartStringPoints(catEl))
                     }
                     let valueNode = serEl.firstChild(localName: "val")
                     let cache = valueNode?.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
                         ?? valueNode?.firstChild(localName: "numLit")
                     let fmt = nonEmptyElementText(cache?.firstChild(localName: "formatCode"))
-                    let points = referenced(valueNode) ?? extractCachedStringPoints(from: cache)
+                    let points = resolvePoints(valueNode, cached: extractCachedStringPoints(from: cache))
                     let vals = points.map { Double($0) ?? 0 }
-                    if let fmt, numberFormat == "General" {
+                    if let fmt, !usesSecondary, numberFormat == "General" {
                         numberFormat = fmt
                     }
-                    series.append(ChartSeries(name: serName, values: vals, color: serColor))
+                    series.append(ChartSeries(
+                        name: serName,
+                        values: vals,
+                        color: serColor,
+                        seriesKind: seriesKindOverride,
+                        usesSecondaryAxis: usesSecondary
+                    ))
                 }
             }
         }
 
-        if categories.isEmpty, kind != .scatter, kind != .scatterLines, kind != .bubble,
+        if categories.isEmpty, !isXYPrimary,
            let maxLen = series.map({ $0.values.count }).max(), maxLen > 0 {
             categories = (1...maxLen).map { "\($0)" }
         }
 
         return SlideChart(
-            kind,
+            primaryKind,
             title: title,
             categories: categories,
             series: series,
@@ -184,8 +194,60 @@ package enum DrawingMLChartReader {
             showsDataLabels: showsDataLabels,
             numberFormat: numberFormat,
             categoryAxisTitle: catAxisTitle,
-            valueAxisTitle: valAxisTitle
+            valueAxisTitle: valAxisTitle,
+            secondaryValueAxisTitle: secondaryValAxisTitle,
+            showsPercentDataLabels: showsPercentLabels
         )
+    }
+
+    private static func parseChartKind(_ plotEl: SwiftOfficeCore.XMLElement) -> ChartKind? {
+        switch plotEl.localName {
+        case "barChart", "bar3DChart":
+            let dir = plotEl.firstChild(localName: "barDir")?.attribute(localName: "val") ?? "col"
+            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "clustered"
+            if dir == "bar" {
+                switch grouping {
+                case "percentStacked": return .barPercentStacked
+                case "stacked": return .barStacked
+                default: return .barClustered
+                }
+            } else {
+                switch grouping {
+                case "percentStacked": return .columnPercentStacked
+                case "stacked": return .columnStacked
+                default: return .columnClustered
+                }
+            }
+        case "lineChart", "line3DChart":
+            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "standard"
+            switch grouping {
+            case "percentStacked": return .linePercentStacked
+            case "stacked": return .lineStacked
+            default: return .line
+            }
+        case "areaChart", "area3DChart":
+            let grouping = plotEl.firstChild(localName: "grouping")?.attribute(localName: "val") ?? "standard"
+            switch grouping {
+            case "percentStacked": return .areaPercentStacked
+            case "stacked": return .areaStacked
+            default: return .area
+            }
+        case "pieChart", "pie3DChart", "ofPieChart":
+            return .pie
+        case "doughnutChart":
+            return .doughnut
+        case "scatterChart":
+            let style = plotEl.firstChild(localName: "scatterStyle")?.attribute(localName: "val") ?? "lineMarker"
+            let hasLine = ["line", "lineMarker", "smooth", "smoothMarker"].contains(style)
+            return hasLine ? .scatterLines : .scatter
+        case "bubbleChart":
+            return .bubble
+        case "radarChart":
+            let radarStyle = plotEl.firstChild(localName: "radarStyle")?.attribute(localName: "val") ?? "standard"
+            return radarStyle == "filled" ? .radarFilled : .radar
+        default:
+            return nil
+        }
     }
 
     private static func parseChartTitle(_ titleEl: SwiftOfficeCore.XMLElement?) -> String? {

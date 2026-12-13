@@ -1,5 +1,5 @@
-import SwiftOfficeCore
 import Foundation
+import SwiftOfficeCore
 #if canImport(ImageIO) && canImport(CoreGraphics)
 import CoreGraphics
 import ImageIO
@@ -156,9 +156,61 @@ extension ImageAsset {
                 "Format \(metadata.format.rawValue) requires conversion to PNG or JPEG on non-Apple platforms"
             )
         }
+        if metadata.format == .png, let maxPixelDimension, exceedsMaxDimension {
+            let decoded = try PNGCodec.decode(data, limits: limits)
+            let scale = Double(max(1, maxPixelDimension)) / Double(max(decoded.width, decoded.height))
+            let dstW = max(1, Int((Double(decoded.width) * scale).rounded()))
+            let dstH = max(1, Int((Double(decoded.height) * scale).rounded()))
+            let resizedRGBA = Self.downsamplePNG(decoded: decoded, targetWidth: dstW, targetHeight: dstH)
+            let encoded = try PNGCodec.encodeRGBA(width: dstW, height: dstH, rgba: resizedRGBA)
+            let normalizedAsset = ImageAsset(data: encoded, formatHint: .png, suggestedFileName: suggestedFileName)
+            let normalizedMetadata = try normalizedAsset.inspectMetadata(limits: limits)
+            return (normalizedAsset, normalizedMetadata)
+        }
         return (self, metadata)
         #endif
     }
+
+    #if !(canImport(ImageIO) && canImport(CoreGraphics))
+    private static func downsamplePNG(decoded: PNGDecodedImage, targetWidth: Int, targetHeight: Int) -> [UInt8] {
+        let srcW = decoded.width
+        let srcH = decoded.height
+        let colorBytes = Array(decoded.colorData)
+        let alphaBytes = decoded.alphaData.map(Array.init)
+        var srcRGBA = [UInt8](repeating: 255, count: srcW * srcH * 4)
+        for idx in 0..<(srcW * srcH) {
+            if decoded.colorComponents == 3 {
+                srcRGBA[idx * 4] = colorBytes[idx * 3]
+                srcRGBA[idx * 4 + 1] = colorBytes[idx * 3 + 1]
+                srcRGBA[idx * 4 + 2] = colorBytes[idx * 3 + 2]
+            } else {
+                let g = colorBytes[idx]
+                srcRGBA[idx * 4] = g
+                srcRGBA[idx * 4 + 1] = g
+                srcRGBA[idx * 4 + 2] = g
+            }
+            if let alpha = alphaBytes {
+                srcRGBA[idx * 4 + 3] = alpha[idx]
+            }
+        }
+        var out = [UInt8](repeating: 0, count: targetWidth * targetHeight * 4)
+        let xScale = Double(srcW) / Double(targetWidth)
+        let yScale = Double(srcH) / Double(targetHeight)
+        for dy in 0..<targetHeight {
+            let sy = min(srcH - 1, Int((Double(dy) + 0.5) * yScale))
+            for dx in 0..<targetWidth {
+                let sx = min(srcW - 1, Int((Double(dx) + 0.5) * xScale))
+                let sOff = (sy * srcW + sx) * 4
+                let dOff = (dy * targetWidth + dx) * 4
+                out[dOff] = srcRGBA[sOff]
+                out[dOff + 1] = srcRGBA[sOff + 1]
+                out[dOff + 2] = srcRGBA[sOff + 2]
+                out[dOff + 3] = srcRGBA[sOff + 3]
+            }
+        }
+        return out
+    }
+    #endif
 
     /// Computes the resolved DrawingML frame and `a:srcRect` crop percentages for `placement`.
     public static func computePlacement(
@@ -270,9 +322,9 @@ extension ImageAsset {
     }
 }
 
-// MARK: - Pure-Swift SHA-256
+// MARK: - Zero-Copy Streaming SHA-256
 
-private enum SHA256Hasher {
+package enum SHA256Hasher {
     private static let k: [UInt32] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -286,87 +338,42 @@ private enum SHA256Hasher {
 
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
-    static func hashHex(_ data: Data) -> String {
-        var h0: UInt32 = 0x6a09e667
-        var h1: UInt32 = 0xbb67ae85
-        var h2: UInt32 = 0x3c6ef372
-        var h3: UInt32 = 0xa54ff53a
-        var h4: UInt32 = 0x510e527f
-        var h5: UInt32 = 0x9b05688c
-        var h6: UInt32 = 0x1f83d9ab
-        var h7: UInt32 = 0x5be0cd19
-
-        let byteCount = data.count
-        let bitLength = UInt64(byteCount) &* 8
-        let rem = (byteCount + 1) % 64
-        let zeroPad = rem <= 56 ? (56 - rem) : (120 - rem)
-        let paddedCount = byteCount + 1 + zeroPad + 8
-
-        var padded = [UInt8](repeating: 0, count: paddedCount)
-        if byteCount > 0 {
-            data.copyBytes(to: &padded, count: byteCount)
-        }
-        padded[byteCount] = 0x80
-        for i in 0..<8 {
-            padded[paddedCount - 8 + i] = UInt8((bitLength >> (56 - i * 8)) & 0xFF)
-        }
-
+    package static func hashHex(_ data: Data) -> String {
+        var state: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) = (
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        )
         var w = [UInt32](repeating: 0, count: 64)
-        var blockOffset = 0
-        while blockOffset < paddedCount {
-            for i in 0..<16 {
-                let idx = blockOffset + i * 4
-                w[i] = (UInt32(padded[idx]) << 24)
-                    | (UInt32(padded[idx + 1]) << 16)
-                    | (UInt32(padded[idx + 2]) << 8)
-                    | UInt32(padded[idx + 3])
-            }
-            for i in 16..<64 {
-                let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
-                let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
-                w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+
+        data.withUnsafeBytes { rawBuffer in
+            let byteCount = rawBuffer.count
+            let fullBlockLimit = (byteCount / 64) * 64
+            var blockOffset = 0
+            while blockOffset < fullBlockLimit {
+                processBlock(rawBuffer, offset: blockOffset, state: &state, schedule: &w)
+                blockOffset += 64
             }
 
-            var a = h0
-            var b = h1
-            var c = h2
-            var d = h3
-            var e = h4
-            var f = h5
-            var g = h6
-            var h = h7
-
-            for i in 0..<64 {
-                let S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-                let ch = (e & f) ^ ((~e) & g)
-                let temp1 = h &+ S1 &+ ch &+ k[i] &+ w[i]
-                let S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-                let maj = (a & b) ^ (a & c) ^ (b & c)
-                let temp2 = S0 &+ maj
-
-                h = g
-                g = f
-                f = e
-                e = d &+ temp1
-                d = c
-                c = b
-                b = a
-                a = temp1 &+ temp2
+            let remainder = byteCount - fullBlockLimit
+            let tailLen = remainder < 56 ? 64 : 128
+            var tail = [UInt8](repeating: 0, count: tailLen)
+            for idx in 0..<remainder {
+                tail[idx] = rawBuffer[fullBlockLimit + idx]
             }
-
-            h0 = h0 &+ a
-            h1 = h1 &+ b
-            h2 = h2 &+ c
-            h3 = h3 &+ d
-            h4 = h4 &+ e
-            h5 = h5 &+ f
-            h6 = h6 &+ g
-            h7 = h7 &+ h
-
-            blockOffset += 64
+            tail[remainder] = 0x80
+            let bitLength = UInt64(byteCount) &* 8
+            for idx in 0..<8 {
+                tail[tailLen - 8 + idx] = UInt8((bitLength >> (56 - idx * 8)) & 0xFF)
+            }
+            tail.withUnsafeBytes { tailBuf in
+                processBlock(tailBuf, offset: 0, state: &state, schedule: &w)
+                if tailLen == 128 {
+                    processBlock(tailBuf, offset: 64, state: &state, schedule: &w)
+                }
+            }
         }
 
-        let words = [h0, h1, h2, h3, h4, h5, h6, h7]
+        let words = [state.0, state.1, state.2, state.3, state.4, state.5, state.6, state.7]
         var hexBytes = [UInt8]()
         hexBytes.reserveCapacity(64)
         for word in words {
@@ -376,6 +383,63 @@ private enum SHA256Hasher {
             }
         }
         return String(decoding: hexBytes, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func processBlock(
+        _ buffer: UnsafeRawBufferPointer,
+        offset: Int,
+        state: inout (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32),
+        schedule w: inout [UInt32]
+    ) {
+        for i in 0..<16 {
+            let idx = offset + i * 4
+            w[i] = (UInt32(buffer[idx]) << 24)
+                | (UInt32(buffer[idx + 1]) << 16)
+                | (UInt32(buffer[idx + 2]) << 8)
+                | UInt32(buffer[idx + 3])
+        }
+        for i in 16..<64 {
+            let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+        }
+
+        var a = state.0
+        var b = state.1
+        var c = state.2
+        var d = state.3
+        var e = state.4
+        var f = state.5
+        var g = state.6
+        var h = state.7
+
+        for i in 0..<64 {
+            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = h &+ s1 &+ ch &+ k[i] &+ w[i]
+            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 &+ maj
+
+            h = g
+            g = f
+            f = e
+            e = d &+ temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 &+ temp2
+        }
+
+        state.0 = state.0 &+ a
+        state.1 = state.1 &+ b
+        state.2 = state.2 &+ c
+        state.3 = state.3 &+ d
+        state.4 = state.4 &+ e
+        state.5 = state.5 &+ f
+        state.6 = state.6 &+ g
+        state.7 = state.7 &+ h
     }
 
     @inline(__always)
@@ -470,12 +534,10 @@ private struct ByteReader {
         guard offset >= 0, length >= 0, offset <= count, length <= count - offset else {
             return nil
         }
-        var bytes = [UInt8]()
-        bytes.reserveCapacity(length)
-        for i in 0..<length {
-            bytes.append(base[startOffset + offset + i])
-        }
-        return String(decoding: bytes, as: UTF8.self)
+        let sub = UnsafeRawBufferPointer(
+            rebasing: base[(startOffset + offset)..<(startOffset + offset + length)]
+        )
+        return String(decoding: sub, as: UTF8.self)
     }
 }
 
@@ -484,6 +546,36 @@ private struct ByteReader {
 private enum MediaHeaderParser {
     private static let maxSegmentIterations = 1_000
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    private static let gif87a: [UInt8] = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]
+    private static let gif89a: [UInt8] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]
+
+    private static let tagIHDR: UInt32 = 0x49484452 // "IHDR"
+    private static let tagPHYs: UInt32 = 0x70485973 // "pHYs"
+    private static let tagIDAT: UInt32 = 0x49444154 // "IDAT"
+    private static let tagIEND: UInt32 = 0x49454E44 // "IEND"
+    private static let tagRIFF: UInt32 = 0x52494646 // "RIFF"
+    private static let tagWEBP: UInt32 = 0x57454250 // "WEBP"
+    private static let tagVP8X: UInt32 = 0x56503858 // "VP8X"
+    private static let tagVP8L: UInt32 = 0x5650384C // "VP8L"
+    private static let tagVP8S: UInt32 = 0x56503820 // "VP8 "
+    private static let tagEXIF: UInt32 = 0x45584946 // "EXIF"
+    private static let tagFtyp: UInt32 = 0x66747970 // "ftyp"
+    private static let tagMeta: UInt32 = 0x6D657461 // "meta"
+    private static let tagPitm: UInt32 = 0x7069746D // "pitm"
+    private static let tagIprp: UInt32 = 0x69707270 // "iprp"
+    private static let tagIpco: UInt32 = 0x6970636F // "ipco"
+    private static let tagIpma: UInt32 = 0x69706D61 // "ipma"
+    private static let tagIspe: UInt32 = 0x69737065 // "ispe"
+    private static let tagIrot: UInt32 = 0x69726F74 // "irot"
+
+    private static let heicBrands: Set<UInt32> = [
+        0x68656963, // "heic"
+        0x68656978, // "heix"
+        0x6D696631, // "mif1"
+        0x68657663, // "hevc"
+        0x68657678, // "hevx"
+        0x6D736631  // "msf1"
+    ]
 
     static func parse(reader: ByteReader) throws(OfficeError) -> ImageMetadata {
         if reader.matches(pngSignature) {
@@ -492,7 +584,7 @@ private enum MediaHeaderParser {
         if reader.matches([0xFF, 0xD8]) {
             return try parseJPEG(reader)
         }
-        if reader.matches(Array("GIF87a".utf8)) || reader.matches(Array("GIF89a".utf8)) {
+        if reader.matches(gif87a) || reader.matches(gif89a) {
             return try parseGIF(reader)
         }
         if reader.matches([0x42, 0x4D]) {
@@ -501,7 +593,7 @@ private enum MediaHeaderParser {
         if reader.matches([0x49, 0x49, 0x2A, 0x00]) || reader.matches([0x4D, 0x4D, 0x00, 0x2A]) {
             return try parseTIFF(reader)
         }
-        if reader.matches(Array("RIFF".utf8), at: 0) && reader.matches(Array("WEBP".utf8), at: 8) {
+        if reader.u32BE(at: 0) == tagRIFF && reader.u32BE(at: 8) == tagWEBP {
             return try parseWebP(reader)
         }
         if isHEICContainer(reader) {
@@ -529,7 +621,7 @@ private enum MediaHeaderParser {
         for iteration in 0..<maxSegmentIterations {
             guard offset + 12 <= reader.count,
                   let len32 = reader.u32BE(at: offset),
-                  let chunkType = reader.ascii(at: offset + 4, count: 4)
+                  let chunkTag = reader.u32BE(at: offset + 4)
             else {
                 if width != nil { break }
                 throw .unsupportedMediaFormat("Malformed PNG chunk header")
@@ -541,12 +633,12 @@ private enum MediaHeaderParser {
             let chunkLen = Int(len32)
             guard chunkLen <= reader.count - (offset + 12) else {
                 if width != nil { break }
-                throw .unsupportedMediaFormat("Truncated PNG chunk \(chunkType)")
+                throw .unsupportedMediaFormat("Truncated PNG chunk")
             }
 
             let payloadOffset = offset + 8
             if iteration == 0 {
-                guard chunkType == "IHDR", chunkLen >= 13,
+                guard chunkTag == tagIHDR, chunkLen >= 13,
                       let w32 = reader.u32BE(at: payloadOffset),
                       let h32 = reader.u32BE(at: payloadOffset + 4),
                       w32 > 0, h32 > 0,
@@ -556,7 +648,7 @@ private enum MediaHeaderParser {
                 }
                 width = Int(w32)
                 height = Int(h32)
-            } else if chunkType == "pHYs" && chunkLen == 9 {
+            } else if chunkTag == tagPHYs && chunkLen == 9 {
                 if let ppuX = reader.u32BE(at: payloadOffset),
                    let ppuY = reader.u32BE(at: payloadOffset + 4),
                    let unit = reader.u8(at: payloadOffset + 8),
@@ -564,7 +656,7 @@ private enum MediaHeaderParser {
                     if ppuX > 0 { dpiX = Double(ppuX) * 0.0254 }
                     if ppuY > 0 { dpiY = Double(ppuY) * 0.0254 }
                 }
-            } else if chunkType == "IDAT" || chunkType == "IEND" {
+            } else if chunkTag == tagIDAT || chunkTag == tagIEND {
                 break
             }
 
@@ -617,7 +709,6 @@ private enum MediaHeaderParser {
             }
 
             if marker == 0xE0 {
-                // APP0 JFIF
                 if payload.count >= 12,
                    payload.matches([0x4A, 0x46, 0x49, 0x46, 0x00], at: 0),
                    let units = payload.u8(at: 7),
@@ -635,7 +726,6 @@ private enum MediaHeaderParser {
                     }
                 }
             } else if marker == 0xE1 {
-                // APP1 Exif
                 if payload.count >= 14,
                    payload.matches([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], at: 0),
                    let tiffSlice = payload.slice(offset: 6, length: payload.count - 6),
@@ -812,7 +902,7 @@ private enum MediaHeaderParser {
         var fields = TIFFParsedFields()
         var xRes: Double?
         var yRes: Double?
-        var resUnit: Int = 2 // TIFF default: 2 = inch
+        var resUnit: Int = 2
 
         let entriesStart = ifdOffset + 2
         for i in 0..<entryCount {
@@ -831,11 +921,11 @@ private enum MediaHeaderParser {
             func readScalarInt() -> Int? {
                 guard count >= 1 else { return nil }
                 switch fieldType {
-                case 1: // BYTE
+                case 1:
                     return reader.u8(at: entryPos + 8).map(Int.init)
-                case 3: // SHORT
+                case 3:
                     return readU16(at: entryPos + 8).map(Int.init)
-                case 4: // LONG
+                case 4:
                     guard let v = readU32(at: entryPos + 8), v <= UInt32(Int32.max) else { return nil }
                     return Int(v)
                 default:
@@ -858,17 +948,17 @@ private enum MediaHeaderParser {
             }
 
             switch tag {
-            case 0x0100: // ImageWidth
+            case 0x0100:
                 if let v = readScalarInt(), v > 0 { fields.width = v }
-            case 0x0101: // ImageLength
+            case 0x0101:
                 if let v = readScalarInt(), v > 0 { fields.height = v }
-            case 0x0112: // Orientation
+            case 0x0112:
                 if let v = readScalarInt(), (1...8).contains(v) { fields.orientation = v }
-            case 0x011A: // XResolution
+            case 0x011A:
                 if let r = readRational(), r > 0 { xRes = r }
-            case 0x011B: // YResolution
+            case 0x011B:
                 if let r = readRational(), r > 0 { yRes = r }
-            case 0x0128: // ResolutionUnit
+            case 0x0128:
                 if let v = readScalarInt() { resUnit = v }
             default:
                 break
@@ -902,7 +992,7 @@ private enum MediaHeaderParser {
 
         for _ in 0..<maxSegmentIterations {
             guard offset <= reader.count - 8,
-                  let fourCC = reader.ascii(at: offset, count: 4),
+                  let fourCC = reader.u32BE(at: offset),
                   let chunkLen32 = reader.u32LE(at: offset + 4),
                   chunkLen32 <= UInt32(Int32.max)
             else {
@@ -913,11 +1003,11 @@ private enum MediaHeaderParser {
             let payloadStart = offset + 8
             guard let payload = reader.slice(offset: payloadStart, length: chunkLen) else {
                 if width != nil { break }
-                throw .unsupportedMediaFormat("Truncated WebP chunk \(fourCC)")
+                throw .unsupportedMediaFormat("Truncated WebP chunk")
             }
 
             if width == nil {
-                if fourCC == "VP8X" {
+                if fourCC == tagVP8X {
                     guard payload.count >= 10,
                           let wMinus1 = payload.u24LE(at: 4),
                           let hMinus1 = payload.u24LE(at: 7)
@@ -926,7 +1016,7 @@ private enum MediaHeaderParser {
                     }
                     width = wMinus1 + 1
                     height = hMinus1 + 1
-                } else if fourCC == "VP8L" {
+                } else if fourCC == tagVP8L {
                     guard payload.count >= 5,
                           payload.u8(at: 0) == 0x2F,
                           let bits = payload.u32LE(at: 1)
@@ -935,7 +1025,7 @@ private enum MediaHeaderParser {
                     }
                     width = Int(bits & 0x3FFF) + 1
                     height = Int((bits >> 14) & 0x3FFF) + 1
-                } else if fourCC == "VP8 " {
+                } else if fourCC == tagVP8S {
                     guard payload.count >= 10,
                           let frameTag0 = payload.u8(at: 0),
                           (frameTag0 & 0x01) == 0,
@@ -950,7 +1040,7 @@ private enum MediaHeaderParser {
                 }
             }
 
-            if fourCC == "EXIF" {
+            if fourCC == tagEXIF {
                 let tiffSlice: ByteReader?
                 if payload.matches([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]) {
                     tiffSlice = payload.slice(offset: 6, length: payload.count - 6)
@@ -975,24 +1065,22 @@ private enum MediaHeaderParser {
 
     // MARK: HEIC (ISO BMFF)
 
-    private static let heicBrands: Set<String> = ["heic", "heix", "mif1", "hevc", "hevx", "msf1"]
-
     private static func isHEICContainer(_ reader: ByteReader) -> Bool {
         guard reader.count >= 12,
-              reader.ascii(at: 4, count: 4) == "ftyp",
+              reader.u32BE(at: 4) == tagFtyp,
               let boxHeader = readISOBMFFBox(in: reader, at: 0),
               boxHeader.payload.count >= 4
         else {
             return false
         }
 
-        if let majorBrand = boxHeader.payload.ascii(at: 0, count: 4), heicBrands.contains(majorBrand) {
+        if let majorBrand = boxHeader.payload.u32BE(at: 0), heicBrands.contains(majorBrand) {
             return true
         }
         var off = 8
         var checked = 0
         while off <= boxHeader.payload.count - 4 && checked < 64 {
-            if let compat = boxHeader.payload.ascii(at: off, count: 4), heicBrands.contains(compat) {
+            if let compat = boxHeader.payload.u32BE(at: off), heicBrands.contains(compat) {
                 return true
             }
             off += 4
@@ -1002,7 +1090,7 @@ private enum MediaHeaderParser {
     }
 
     private struct ISOBMFFBox {
-        let type: String
+        let type: UInt32
         let payload: ByteReader
         let nextOffset: Int
     }
@@ -1010,7 +1098,7 @@ private enum MediaHeaderParser {
     private static func readISOBMFFBox(in reader: ByteReader, at offset: Int) -> ISOBMFFBox? {
         guard offset <= reader.count - 8,
               let size32 = reader.u32BE(at: offset),
-              let boxType = reader.ascii(at: offset + 4, count: 4)
+              let boxType = reader.u32BE(at: offset + 4)
         else {
             return nil
         }
@@ -1054,7 +1142,7 @@ private enum MediaHeaderParser {
             else {
                 break
             }
-            if box.type == "meta" {
+            if box.type == tagMeta {
                 metaPayload = box.payload
                 break
             }
@@ -1066,7 +1154,6 @@ private enum MediaHeaderParser {
             throw .unsupportedMediaFormat("HEIC container missing meta box")
         }
 
-        // ISO/IEC 14496-12 `meta` is a FullBox (4-byte version/flags header).
         let metaChildren: ByteReader
         if let afterFullBox = rawMeta.slice(offset: 4, length: rawMeta.count - 4),
            readISOBMFFBox(in: afterFullBox, at: 0) != nil {
@@ -1084,13 +1171,13 @@ private enum MediaHeaderParser {
             else {
                 break
             }
-            if box.type == "pitm", let version = box.payload.u8(at: 0) {
+            if box.type == tagPitm, let version = box.payload.u8(at: 0) {
                 if version == 0, let id16 = box.payload.u16BE(at: 4) {
                     primaryItemID = UInt32(id16)
                 } else if version >= 1, let id32 = box.payload.u32BE(at: 4) {
                     primaryItemID = id32
                 }
-            } else if box.type == "iprp" {
+            } else if box.type == tagIprp {
                 iprpPayload = box.payload
             }
             guard box.nextOffset > mOff else { break }
@@ -1116,7 +1203,7 @@ private enum MediaHeaderParser {
             else {
                 break
             }
-            if box.type == "ipco" {
+            if box.type == tagIpco {
                 var cOff = 0
                 for _ in 0..<maxSegmentIterations {
                     guard cOff <= box.payload.count - 8,
@@ -1124,14 +1211,14 @@ private enum MediaHeaderParser {
                     else {
                         break
                     }
-                    if propBox.type == "ispe",
+                    if propBox.type == tagIspe,
                        propBox.payload.count >= 12,
                        let w32 = propBox.payload.u32BE(at: 4),
                        let h32 = propBox.payload.u32BE(at: 8),
                        w32 > 0, h32 > 0,
                        w32 <= UInt32(Int32.max), h32 <= UInt32(Int32.max) {
                         properties.append(.ispe(width: Int(w32), height: Int(h32)))
-                    } else if propBox.type == "irot",
+                    } else if propBox.type == tagIrot,
                               let angleByte = propBox.payload.u8(at: 0) {
                         let ccw90 = angleByte & 0x03
                         let exif: Int
@@ -1148,7 +1235,7 @@ private enum MediaHeaderParser {
                     guard propBox.nextOffset > cOff else { break }
                     cOff = propBox.nextOffset
                 }
-            } else if box.type == "ipma" {
+            } else if box.type == tagIpma {
                 ipmaPayload = box.payload
             }
             guard box.nextOffset > pOff else { break }
@@ -1255,9 +1342,8 @@ private enum MediaHeaderParser {
             || lower.hasPrefix("<?xml")
             || lower.hasPrefix("<!doctype")
             || lower.hasPrefix("<!--")
-        guard startsLikeXMLOrSVG else { return nil }
+        guard startsLikeXMLOrSVG, let svgRange = lower.range(of: "<svg") else { return nil }
 
-        guard let svgRange = lower.range(of: "<svg") else { return nil }
         let afterSVG = lower[svgRange.upperBound...]
         if let nextChar = afterSVG.first {
             guard nextChar.isWhitespace || nextChar == ">" || nextChar == "/" else {

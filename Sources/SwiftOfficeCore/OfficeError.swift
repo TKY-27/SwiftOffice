@@ -1,5 +1,32 @@
 import Foundation
 
+public enum ValidationLocation: Sendable, Hashable, Codable, CustomStringConvertible {
+    case slide(Int)
+    case section(Int)
+    case sheet(Int, name: String? = nil, cell: String? = nil)
+    case part(String)
+
+    public var description: String {
+        switch self {
+        case .slide(let index):
+            return "slide \(index + 1)"
+        case .section(let index):
+            return "section \(index + 1)"
+        case .sheet(let index, let name, let cell):
+            var label = "sheet \(index + 1)"
+            if let name, !name.isEmpty {
+                label += " \"\(name)\""
+            }
+            if let cell, !cell.isEmpty {
+                label += " (\(cell))"
+            }
+            return label
+        case .part(let partPath):
+            return partPath
+        }
+    }
+}
+
 public struct ValidationIssue: Sendable, Hashable, Codable, CustomStringConvertible {
     public enum Severity: String, Sendable, Hashable, Codable, Comparable, CaseIterable {
         case info
@@ -21,9 +48,25 @@ public struct ValidationIssue: Sendable, Hashable, Codable, CustomStringConverti
 
     public var severity: Severity
     public var code: String
-    public var slideIndex: Int?
+    public var location: ValidationLocation?
     public var elementName: String?
     public var message: String
+
+    public var slideIndex: Int? {
+        get {
+            if case .slide(let index) = location {
+                return index
+            }
+            return nil
+        }
+        set {
+            if let newValue {
+                location = .slide(newValue)
+            } else if case .slide = location {
+                location = nil
+            }
+        }
+    }
 
     public init(
         severity: Severity,
@@ -34,20 +77,34 @@ public struct ValidationIssue: Sendable, Hashable, Codable, CustomStringConverti
     ) {
         self.severity = severity
         self.code = code
-        self.slideIndex = slideIndex
+        self.location = slideIndex.map { .slide($0) }
+        self.elementName = elementName
+        self.message = message
+    }
+
+    public init(
+        severity: Severity,
+        code: String,
+        location: ValidationLocation?,
+        elementName: String? = nil,
+        message: String
+    ) {
+        self.severity = severity
+        self.code = code
+        self.location = location
         self.elementName = elementName
         self.message = message
     }
 
     public var description: String {
-        var location = ""
-        if let slideIndex {
-            location += "slide \(slideIndex + 1)"
+        var locText = ""
+        if let location {
+            locText += location.description
         }
         if let elementName, !elementName.isEmpty {
-            location += location.isEmpty ? "\"\(elementName)\"" : ", \"\(elementName)\""
+            locText += locText.isEmpty ? "\"\(elementName)\"" : ", \"\(elementName)\""
         }
-        let prefix = location.isEmpty ? "" : " (\(location))"
+        let prefix = locText.isEmpty ? "" : " (\(locText))"
         return "[\(severity.rawValue.uppercased())] \(code)\(prefix): \(message)"
     }
 }

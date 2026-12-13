@@ -2,21 +2,20 @@ import Foundation
 
 public enum XMLWriter {
     public static func serialize(_ document: XMLDocument) throws(OfficeError) -> Data {
-        let xml = try serializeToString(document)
-        return Data(xml.utf8)
+        let bytes = try serializeDocumentBytes(document)
+        return Data(bytes)
     }
 
     public static func serializeToString(_ document: XMLDocument) throws(OfficeError) -> String {
-        let standaloneValue = document.standalone ? "yes" : "no"
-        var buffer = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"\(standaloneValue)\"?>\n"
-        try writeElement(document.root, into: &buffer)
-        return buffer
+        let bytes = try serializeDocumentBytes(document)
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func serializeElement(_ element: XMLElement) throws(OfficeError) -> String {
-        var buffer = ""
-        try writeElement(element, into: &buffer)
-        return buffer
+        var out: [UInt8] = []
+        out.reserveCapacity(256)
+        try writeElementIterative(element, into: &out)
+        return String(decoding: out, as: UTF8.self)
     }
 
     public static func containsInvalidXMLCharacters(_ text: String) -> Unicode.Scalar? {
@@ -38,102 +37,344 @@ public enum XMLWriter {
         }
     }
 
-    private static func writeElement(_ element: XMLElement, into buffer: inout String) throws(OfficeError) {
-        if element.name.isEmpty {
-            throw .malformedXML(part: "xml", reason: "XML element name cannot be empty")
+    package static func isValidXMLNameStartScalar(_ value: UInt32) -> Bool {
+        switch value {
+        case 0x3A,
+             0x41...0x5A,
+             0x5F,
+             0x61...0x7A,
+             0xC0...0xD6,
+             0xD8...0xF6,
+             0xF8...0x2FF,
+             0x370...0x37D,
+             0x37F...0x1FFF,
+             0x200C...0x200D,
+             0x2070...0x218F,
+             0x2C00...0x2FEF,
+             0x3001...0xD7FF,
+             0xF900...0xFDCF,
+             0xFDF0...0xFFFD,
+             0x10000...0xEFFFF:
+            return true
+        default:
+            return false
         }
-        if let invalid = containsInvalidXMLCharacters(element.name) {
-            throw .malformedXML(
-                part: element.name,
-                reason: "Illegal XML character \(formatScalar(invalid)) in element name"
-            )
+    }
+
+    package static func isValidXMLNameScalar(_ value: UInt32) -> Bool {
+        if isValidXMLNameStartScalar(value) { return true }
+        switch value {
+        case 0x2D,
+             0x2E,
+             0x30...0x39,
+             0xB7,
+             0x0300...0x036F,
+             0x203F...0x2040:
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Single-Buffer Iterative Byte Writer
+
+    private static let declYesBytes = Array("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n".utf8)
+    private static let declNoBytes = Array("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n".utf8)
+    private static let ampBytes: [UInt8] = [0x26, 0x61, 0x6D, 0x70, 0x3B]       // &amp;
+    private static let ltBytes: [UInt8] = [0x26, 0x6C, 0x74, 0x3B]              // &lt;
+    private static let gtBytes: [UInt8] = [0x26, 0x67, 0x74, 0x3B]              // &gt;
+    private static let quotBytes: [UInt8] = [0x26, 0x71, 0x75, 0x6F, 0x74, 0x3B] // &quot;
+    private static let tabBytes: [UInt8] = [0x26, 0x23, 0x39, 0x3B]             // &#9;
+    private static let lfBytes: [UInt8] = [0x26, 0x23, 0x31, 0x30, 0x3B]        // &#10;
+    private static let crBytes: [UInt8] = [0x26, 0x23, 0x31, 0x33, 0x3B]        // &#13;
+
+    private static func serializeDocumentBytes(_ document: XMLDocument) throws(OfficeError) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(4096)
+        out.append(contentsOf: document.standalone ? declYesBytes : declNoBytes)
+        try writeElementIterative(document.root, into: &out)
+        return out
+    }
+
+    private enum WriteStep {
+        case open(XMLElement)
+        case children(name: String, list: [XMLChild], index: Int)
+    }
+
+    private static func writeElementIterative(_ root: XMLElement, into out: inout [UInt8]) throws(OfficeError) {
+        var stack: [WriteStep] = [.open(root)]
+        stack.reserveCapacity(16)
+
+        while !stack.isEmpty {
+            let top = stack.count - 1
+            switch stack[top] {
+            case .open(let element):
+                stack.removeLast()
+                try validateXMLName(element.name, part: element.name.isEmpty ? "xml" : element.name, label: "element name")
+
+                out.append(0x3C) // '<'
+                appendRawUTF8(element.name, into: &out)
+
+                for attr in element.attributes {
+                    try validateXMLName(attr.name, part: element.name, label: "attribute name")
+                    out.append(0x20) // ' '
+                    appendRawUTF8(attr.name, into: &out)
+                    out.append(0x3D) // '='
+                    out.append(0x22) // '"'
+                    try appendEscapedUTF8(
+                        attr.value,
+                        isAttribute: true,
+                        part: element.name,
+                        contextLabel: "attribute '\(attr.name)'",
+                        into: &out
+                    )
+                    out.append(0x22) // '"'
+                }
+
+                if element.children.isEmpty {
+                    out.append(0x2F) // '/'
+                    out.append(0x3E) // '>'
+                } else {
+                    out.append(0x3E) // '>'
+                    stack.append(.children(name: element.name, list: element.children, index: 0))
+                }
+
+            case .children(let name, let list, let idx):
+                if idx >= list.count {
+                    stack.removeLast()
+                    out.append(0x3C) // '<'
+                    out.append(0x2F) // '/'
+                    appendRawUTF8(name, into: &out)
+                    out.append(0x3E) // '>'
+                    continue
+                }
+                stack[top] = .children(name: name, list: list, index: idx + 1)
+                switch list[idx] {
+                case .text(let text):
+                    try appendEscapedUTF8(
+                        text,
+                        isAttribute: false,
+                        part: name,
+                        contextLabel: "text content",
+                        into: &out
+                    )
+                case .element(let childEl):
+                    stack.append(.open(childEl))
+                }
+            }
+        }
+    }
+
+    private static func validateXMLName(_ name: String, part: String, label: String) throws(OfficeError) {
+        if name.isEmpty {
+            throw .malformedXML(part: part, reason: "XML \(label) cannot be empty")
+        }
+        var copy = name
+        let asciiResult: Int = copy.withUTF8 { buf in
+            let count = buf.count
+            guard !buf.isEmpty else { return -1 }
+            let first = buf[0]
+            if first >= 0x80 {
+                return 0 // fallback to scalar check
+            }
+            let validStart = (first >= 0x41 && first <= 0x5A)
+                || (first >= 0x61 && first <= 0x7A)
+                || first == 0x5F || first == 0x3A
+            if !validStart { return -1 }
+
+            for idx in 1..<count {
+                let byte = buf[idx]
+                if byte >= 0x80 {
+                    return 0 // fallback to scalar check
+                }
+                let validChar = (byte >= 0x41 && byte <= 0x5A)
+                    || (byte >= 0x61 && byte <= 0x7A)
+                    || (byte >= 0x30 && byte <= 0x39)
+                    || byte == 0x5F || byte == 0x3A
+                    || byte == 0x2D || byte == 0x2E
+                if !validChar { return -1 }
+            }
+            return 1
         }
 
-        buffer.append("<")
-        buffer.append(element.name)
-
-        for attr in element.attributes {
-            if attr.name.isEmpty {
-                throw .malformedXML(part: element.name, reason: "XML attribute name cannot be empty")
-            }
-            if let invalid = containsInvalidXMLCharacters(attr.name) {
-                throw .malformedXML(
-                    part: element.name,
-                    reason: "Illegal XML character \(formatScalar(invalid)) in attribute name"
-                )
-            }
-            if let invalid = containsInvalidXMLCharacters(attr.value) {
-                throw .malformedXML(
-                    part: element.name,
-                    reason: "Illegal XML character \(formatScalar(invalid)) in attribute '\(attr.name)'"
-                )
-            }
-            buffer.append(" ")
-            buffer.append(attr.name)
-            buffer.append("=\"")
-            appendEscapedAttribute(attr.value, into: &buffer)
-            buffer.append("\"")
-        }
-
-        if element.children.isEmpty {
-            buffer.append("/>")
+        if asciiResult == 1 {
             return
         }
+        if asciiResult < 0 {
+            if let invalid = containsInvalidXMLCharacters(name) {
+                throw .malformedXML(part: part, reason: "Illegal XML character \(formatScalar(invalid)) in \(label)")
+            }
+            throw .malformedXML(part: part, reason: "Invalid XML \(label) '\(name)'")
+        }
 
-        buffer.append(">")
-        for child in element.children {
-            switch child {
-            case .text(let text):
-                if let invalid = containsInvalidXMLCharacters(text) {
-                    throw .malformedXML(
-                        part: element.name,
-                        reason: "Illegal XML character \(formatScalar(invalid)) in text content"
-                    )
+        var isFirst = true
+        for scalar in name.unicodeScalars {
+            if !isValidXMLScalar(scalar.value) {
+                throw .malformedXML(part: part, reason: "Illegal XML character \(formatScalar(scalar)) in \(label)")
+            }
+            let valid = isFirst ? isValidXMLNameStartScalar(scalar.value) : isValidXMLNameScalar(scalar.value)
+            if !valid {
+                throw .malformedXML(part: part, reason: "Invalid XML \(label) '\(name)'")
+            }
+            isFirst = false
+        }
+    }
+
+    @inline(__always)
+    private static func appendRawUTF8(_ str: String, into out: inout [UInt8]) {
+        var copy = str
+        copy.withUTF8 { buf in
+            out.append(contentsOf: buf)
+        }
+    }
+
+    private static func appendEscapedUTF8(
+        _ str: String,
+        isAttribute: Bool,
+        part: String,
+        contextLabel: String,
+        into out: inout [UInt8]
+    ) throws(OfficeError) {
+        if str.isEmpty { return }
+        var copy = str
+        try copy.withTypedUTF8 { (buf: UnsafeBufferPointer<UInt8>) throws(OfficeError) in
+            guard let base = buf.baseAddress else { return }
+            let total = buf.count
+
+            let vSpace = SIMD16<UInt8>(repeating: 0x20)
+            let vDel = SIMD16<UInt8>(repeating: 0x7F)
+            let vAmp = SIMD16<UInt8>(repeating: 0x26)
+            let vLt = SIMD16<UInt8>(repeating: 0x3C)
+            let vGt = SIMD16<UInt8>(repeating: 0x3E)
+            let vQuot = SIMD16<UInt8>(repeating: isAttribute ? 0x22 : 0x26)
+
+            var pos = 0
+            var chunkStart = 0
+
+            while pos < total {
+                while pos + 16 <= total {
+                    let vec = UnsafeRawPointer(base + pos).loadUnaligned(as: SIMD16<UInt8>.self)
+                    let stop = (vec .< vSpace)
+                        .| (vec .>= vDel)
+                        .| (vec .== vAmp)
+                        .| (vec .== vLt)
+                        .| (vec .== vGt)
+                        .| (vec .== vQuot)
+                    if !any(stop) {
+                        pos += 16
+                    } else {
+                        break
+                    }
                 }
-                appendEscapedText(text, into: &buffer)
-            case .element(let childElement):
-                try writeElement(childElement, into: &buffer)
-            }
-        }
-        buffer.append("</")
-        buffer.append(element.name)
-        buffer.append(">")
-    }
 
-    private static func appendEscapedText(_ text: String, into buffer: inout String) {
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 0x26: // &
-                buffer.append("&amp;")
-            case 0x3C: // <
-                buffer.append("&lt;")
-            case 0x3E: // >
-                buffer.append("&gt;")
-            default:
-                buffer.unicodeScalars.append(scalar)
-            }
-        }
-    }
+                guard pos < total else { break }
+                let byte = base[pos]
 
-    private static func appendEscapedAttribute(_ value: String, into buffer: inout String) {
-        for scalar in value.unicodeScalars {
-            switch scalar.value {
-            case 0x26: // &
-                buffer.append("&amp;")
-            case 0x3C: // <
-                buffer.append("&lt;")
-            case 0x3E: // >
-                buffer.append("&gt;")
-            case 0x22: // "
-                buffer.append("&quot;")
-            case 0x09: // \t
-                buffer.append("&#9;")
-            case 0x0A: // \n
-                buffer.append("&#10;")
-            case 0x0D: // \r
-                buffer.append("&#13;")
-            default:
-                buffer.unicodeScalars.append(scalar)
+                if byte < 0x80 {
+                    switch byte {
+                    case 0x26: // &
+                        if chunkStart < pos {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                        }
+                        out.append(contentsOf: ampBytes)
+                        pos += 1
+                        chunkStart = pos
+
+                    case 0x3C: // <
+                        if chunkStart < pos {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                        }
+                        out.append(contentsOf: ltBytes)
+                        pos += 1
+                        chunkStart = pos
+
+                    case 0x3E: // >
+                        if chunkStart < pos {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                        }
+                        out.append(contentsOf: gtBytes)
+                        pos += 1
+                        chunkStart = pos
+
+                    case 0x22 where isAttribute: // "
+                        if chunkStart < pos {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                        }
+                        out.append(contentsOf: quotBytes)
+                        pos += 1
+                        chunkStart = pos
+
+                    case 0x0D: // \r -> &#13; in both attributes and text (preserves \r across XML 1.0 §2.11 normalization)
+                        if chunkStart < pos {
+                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                        }
+                        out.append(contentsOf: crBytes)
+                        pos += 1
+                        chunkStart = pos
+
+                    case 0x09: // \t
+                        if isAttribute {
+                            if chunkStart < pos {
+                                out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                            }
+                            out.append(contentsOf: tabBytes)
+                            pos += 1
+                            chunkStart = pos
+                        } else {
+                            pos += 1
+                        }
+
+                    case 0x0A: // \n
+                        if isAttribute {
+                            if chunkStart < pos {
+                                out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+                            }
+                            out.append(contentsOf: lfBytes)
+                            pos += 1
+                            chunkStart = pos
+                        } else {
+                            pos += 1
+                        }
+
+                    default:
+                        if byte < 0x20 {
+                            let scalar = Unicode.Scalar(byte)
+                            throw .malformedXML(
+                                part: part,
+                                reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
+                            )
+                        }
+                        pos += 1
+                    }
+                    continue
+                }
+
+                // Multi-byte UTF-8 sequence in guaranteed-valid Swift String:
+                // Check only for U+FFFE (EF BF BE) and U+FFFF (EF BF BF); all other valid String scalars >= 0x80 are legal XML 1.0.
+                if byte == 0xEF && pos + 2 < total && base[pos + 1] == 0xBF {
+                    let b2 = base[pos + 2]
+                    if b2 == 0xBE || b2 == 0xBF {
+                        let code: UInt32 = b2 == 0xBE ? 0xFFFE : 0xFFFF
+                        if let scalar = Unicode.Scalar(code) {
+                            throw .malformedXML(
+                                part: part,
+                                reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
+                            )
+                        }
+                    }
+                }
+
+                if byte < 0xE0 {
+                    pos += min(2, total - pos)
+                } else if byte < 0xF0 {
+                    pos += min(3, total - pos)
+                } else {
+                    pos += min(4, total - pos)
+                }
+            }
+
+            if chunkStart < total {
+                out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: total - chunkStart))
             }
         }
     }

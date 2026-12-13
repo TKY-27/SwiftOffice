@@ -46,6 +46,34 @@ extension SpreadsheetCellRepresentable {
     public var epoch1904: Bool { false }
 }
 
+// MARK: - Thread-Safe ParsedFormat Cache
+
+private final class ParsedFormatCache: @unchecked Sendable {
+    static let shared = ParsedFormatCache()
+    private let lock = NSLock()
+    private var entries: [String: ParsedFormat] = [:]
+    private let maxEntries = 2048
+
+    func get(_ code: String) -> ParsedFormat {
+        lock.lock()
+        if let hit = entries[code] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let parsed = ParsedFormat.parseUncached(code)
+
+        lock.lock()
+        if entries.count >= maxEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[code] = parsed
+        lock.unlock()
+        return parsed
+    }
+}
+
 // MARK: - ECMA-376 / MS-OE376 Spreadsheet Custom Formatter
 
 /// Complete ECMA-376 & MS-OE376 compliant Excel custom number, date, time, Japanese era,
@@ -58,8 +86,6 @@ public struct SpreadsheetFormat: Sendable, Equatable {
         self.customFormats = customFormats
         self.epoch1904 = epoch1904
     }
-
-    // MARK: Instance Cell Formatting API
 
     public func format<C: SpreadsheetCellRepresentable>(_ cell: C) -> FormattedDisplay {
         formatCell(cell)
@@ -90,8 +116,6 @@ public struct SpreadsheetFormat: Sendable, Equatable {
         return Self.formatValue(cell.formatValue, formatCode: code, epoch1904: use1904)
     }
 
-    // MARK: Static Cell & TEXT() Formatting API
-
     public static func format<C: SpreadsheetCellRepresentable>(_ cell: C) -> FormattedDisplay {
         SpreadsheetFormat(epoch1904: cell.epoch1904).format(cell)
     }
@@ -100,8 +124,6 @@ public struct SpreadsheetFormat: Sendable, Equatable {
         format(cell).text
     }
 
-    /// Formats a typed spreadsheet value using an ECMA-376 custom format string.
-    /// Directly callable from Excel's `TEXT(value, format_text)` evaluation or rendering pipelines.
     public static func formatValue(
         _ value: SpreadsheetValue,
         formatCode: String,
@@ -124,7 +146,9 @@ public struct SpreadsheetFormat: Sendable, Equatable {
             if parsed.sections.count >= 4 {
                 return renderTextSection(parsed.sections[3], text: literal, fillWidth: fillWidth)
             }
-            if parsed.sections.count == 1, parsed.sections[0].containsTextPlaceholder, parsed.sections[0].condition == nil {
+            if parsed.sections.count == 1,
+               parsed.sections[0].containsTextPlaceholder,
+               parsed.sections[0].condition == nil {
                 return renderTextSection(parsed.sections[0], text: literal, fillWidth: fillWidth)
             }
             return FormattedDisplay(text: literal, colorHex: nil)
@@ -209,8 +233,6 @@ public struct SpreadsheetFormat: Sendable, Equatable {
 // MARK: - Built-in Number Format Table (ECMA-376 & MS-OE376 Japanese/East Asian 0...58)
 
 extension SpreadsheetFormat {
-    /// Complete built-in `numFmtId` mapping (`0...58`), including ECMA-376 standard IDs (`0...49`)
-    /// and MS-OE376 Japanese (`0x0411`) / East Asian reserved IDs (`27...36`, `50...58`).
     public static let builtInFormats: [Int: String] = [
         0: "General",
         1: "0",
@@ -273,6 +295,17 @@ extension SpreadsheetFormat {
         58: "[$-411]ggge\"年\"m\"月\"d\"日\""
     ]
 
+    /// Deterministic lowest-ID reverse lookup (`"m/d/yy"` -> `14`, `"[$-411]ge.m.d"` -> `27`).
+    package static let canonicalBuiltInCodeToID: [String: Int] = {
+        var map: [String: Int] = [:]
+        for id in 0...58 {
+            if let code = builtInFormats[id], map[code] == nil {
+                map[code] = id
+            }
+        }
+        return map
+    }()
+
     public static func builtInFormatCode(for numFmtId: Int) -> String? {
         builtInFormats[numFmtId]
     }
@@ -281,64 +314,14 @@ extension SpreadsheetFormat {
 // MARK: - Excel 56-Color Indexed Palette & Named Color Resolution
 
 extension SpreadsheetFormat {
-    /// Excel standard 56-color `ColorIndex` RGB palette (`1...56`, 0-indexed array).
     public static let excel56ColorPalette: [String] = [
-        "#000000", // 1: Black
-        "#FFFFFF", // 2: White
-        "#FF0000", // 3: Red
-        "#00FF00", // 4: Green
-        "#0000FF", // 5: Blue
-        "#FFFF00", // 6: Yellow
-        "#FF00FF", // 7: Magenta
-        "#00FFFF", // 8: Cyan
-        "#800000", // 9
-        "#008000", // 10
-        "#000080", // 11
-        "#808000", // 12
-        "#800080", // 13
-        "#008080", // 14
-        "#C0C0C0", // 15
-        "#808080", // 16
-        "#9999FF", // 17
-        "#993366", // 18
-        "#FFFFCC", // 19
-        "#CCFFFF", // 20
-        "#660066", // 21
-        "#FF8080", // 22
-        "#0066CC", // 23
-        "#CCCCFF", // 24
-        "#000080", // 25
-        "#FF00FF", // 26
-        "#FFFF00", // 27
-        "#00FFFF", // 28
-        "#800080", // 29
-        "#800000", // 30
-        "#008080", // 31
-        "#0000FF", // 32
-        "#00CCFF", // 33
-        "#CCFFFF", // 34
-        "#CCFFCC", // 35
-        "#FFFF99", // 36
-        "#99CCFF", // 37
-        "#FF99CC", // 38
-        "#CC99FF", // 39
-        "#FFCC99", // 40
-        "#3366FF", // 41
-        "#33CCCC", // 42
-        "#99CC00", // 43
-        "#FFCC00", // 44
-        "#FF9900", // 45
-        "#FF6600", // 46
-        "#666699", // 47
-        "#969696", // 48
-        "#003366", // 49
-        "#339966", // 50
-        "#003300", // 51
-        "#333300", // 52
-        "#993300", // 53
-        "#993366", // 54
-        "#333399", // 55
-        "#333333"  // 56
+        "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF",
+        "#800000", "#008000", "#000080", "#808000", "#800080", "#008080", "#C0C0C0", "#808080",
+        "#9999FF", "#993366", "#FFFFCC", "#CCFFFF", "#660066", "#FF8080", "#0066CC", "#CCCCFF",
+        "#000080", "#FF00FF", "#FFFF00", "#00FFFF", "#800080", "#800000", "#008080", "#0000FF",
+        "#00CCFF", "#CCFFFF", "#CCFFCC", "#FFFF99", "#99CCFF", "#FF99CC", "#CC99FF", "#FFCC99",
+        "#3366FF", "#33CCCC", "#99CC00", "#FFCC00", "#FF9900", "#FF6600", "#666699", "#969696",
+        "#003366", "#339966", "#003300", "#333300", "#993300", "#993366", "#333399", "#333333"
     ]
 
     private static let namedColorMap: [String: String] = [
@@ -352,8 +335,6 @@ extension SpreadsheetFormat {
         "cyan": "#00FFFF", "水": "#00FFFF"
     ]
 
-    /// Resolves a bracketed color token name (without `[` and `]`, e.g. `"Red"`, `"Color1"`, `"Color 56"`, `"赤"`, `"色3"`)
-    /// to an `#RRGGBB` hex string.
     public static func colorHex(forToken rawToken: String) -> String? {
         let trimmed = rawToken.trimmingCharacters(in: .whitespaces)
         let lower = trimmed.lowercased()
@@ -378,12 +359,7 @@ extension SpreadsheetFormat {
 // MARK: - Format AST & Section Tokenizer
 
 private enum ComparisonOperator: Sendable, Equatable {
-    case equal
-    case notEqual
-    case lessThan
-    case lessOrEqual
-    case greaterThan
-    case greaterOrEqual
+    case equal, notEqual, lessThan, lessOrEqual, greaterThan, greaterOrEqual
 
     func evaluate(_ lhs: Double, _ rhs: Double) -> Bool {
         switch self {
@@ -396,7 +372,6 @@ private enum ComparisonOperator: Sendable, Equatable {
         }
     }
 
-    /// True if every value matching `value <op> threshold` is strictly negative.
     func isExclusivelyNegative(threshold: Double) -> Bool {
         switch self {
         case .lessThan: return threshold <= 0.0
@@ -406,7 +381,6 @@ private enum ComparisonOperator: Sendable, Equatable {
         }
     }
 
-    /// True if no negative value can ever match `value <op> threshold`.
     func excludesAllNegatives(threshold: Double) -> Bool {
         switch self {
         case .greaterThan, .greaterOrEqual, .equal: return threshold >= 0.0
@@ -419,48 +393,31 @@ private struct SectionCondition: Sendable, Equatable {
     let op: ComparisonOperator
     let threshold: Double
 
-    func matches(_ value: Double) -> Bool {
-        op.evaluate(value, threshold)
-    }
-
-    var isExclusivelyNegative: Bool {
-        op.isExclusivelyNegative(threshold: threshold)
-    }
-
-    var excludesAllNegatives: Bool {
-        op.excludesAllNegatives(threshold: threshold)
-    }
+    func matches(_ value: Double) -> Bool { op.evaluate(value, threshold) }
+    var isExclusivelyNegative: Bool { op.isExclusivelyNegative(threshold: threshold) }
+    var excludesAllNegatives: Bool { op.excludesAllNegatives(threshold: threshold) }
 
     static func parse(_ content: String) -> SectionCondition? {
         let s = content.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return nil }
-
         let op: ComparisonOperator
         let rest: Substring
         if s.hasPrefix("<>") {
-            op = .notEqual
-            rest = s.dropFirst(2)
+            op = .notEqual; rest = s.dropFirst(2)
         } else if s.hasPrefix("<=") {
-            op = .lessOrEqual
-            rest = s.dropFirst(2)
+            op = .lessOrEqual; rest = s.dropFirst(2)
         } else if s.hasPrefix(">=") {
-            op = .greaterOrEqual
-            rest = s.dropFirst(2)
+            op = .greaterOrEqual; rest = s.dropFirst(2)
         } else if s.hasPrefix("<") {
-            op = .lessThan
-            rest = s.dropFirst(1)
+            op = .lessThan; rest = s.dropFirst(1)
         } else if s.hasPrefix(">") {
-            op = .greaterThan
-            rest = s.dropFirst(1)
+            op = .greaterThan; rest = s.dropFirst(1)
         } else if s.hasPrefix("=") {
-            op = .equal
-            rest = s.dropFirst(1)
+            op = .equal; rest = s.dropFirst(1)
         } else {
             return nil
         }
-
-        let numStr = rest.trimmingCharacters(in: .whitespaces)
-        guard let value = Double(numStr), !value.isNaN, !value.isInfinite else {
+        guard let value = Double(rest.trimmingCharacters(in: .whitespaces)), value.isFinite else {
             return nil
         }
         return SectionCondition(op: op, threshold: value)
@@ -468,9 +425,7 @@ private struct SectionCondition: Sendable, Equatable {
 }
 
 private enum NumeralTransliteration: Sendable, Equatable {
-    case dbNum1 // 漢数字 (〇一二三四五六七八九)
-    case dbNum2 // 大字 (〇壱弐参四伍六七八九)
-    case dbNum3 // 全角 (０１２３４５６７８９)
+    case dbNum1, dbNum2, dbNum3
 
     func apply(to text: String) -> String {
         let table: [Character]
@@ -514,11 +469,7 @@ private enum NumeralTransliteration: Sendable, Equatable {
             remaining /= 10_000
             if chunk > 0 {
                 var s = ""
-                let d3 = chunk / 1000
-                let d2 = (chunk / 100) % 10
-                let d1 = (chunk / 10) % 10
-                let d0 = chunk % 10
-                for (d, uIdx) in [(d3, 3), (d2, 2), (d1, 1), (d0, 0)] where d > 0 {
+                for (d, uIdx) in [(chunk / 1000, 3), ((chunk / 100) % 10, 2), ((chunk / 10) % 10, 1), (chunk % 10, 0)] where d > 0 {
                     if uIdx > 0 && d == 1 && !isDaiji {
                         s += smallUnits[uIdx]
                     } else {
@@ -536,34 +487,34 @@ private enum NumeralTransliteration: Sendable, Equatable {
 
 private enum RawToken: Sendable, Equatable {
     case literal(String)
-    case padding(Character)     // _x -> 1 space
-    case repeatFill(Character)  // *x -> empty in TEXT(), repeated to fillWidth if provided
-    case textPlaceholder        // @
-    case general                // General
-    case elapsedHours(Int)      // [h], [hh], ...
-    case elapsedMinutes(Int)    // [m], [mm], ...
-    case elapsedSeconds(Int)    // [s], [ss], ...
-    case unquoted(String)       // Raw unquoted characters to be classified by Date vs Number analyzer
+    case padding(Character)
+    case repeatFill(Character)
+    case textPlaceholder
+    case general
+    case elapsedHours(Int)
+    case elapsedMinutes(Int)
+    case elapsedSeconds(Int)
+    case unquoted(String)
 }
 
 private enum DateToken: Sendable, Equatable {
     case literal(String)
     case padding(Character)
     case repeatFill(Character)
-    case year(Int)                          // y, yy, yyy, yyyy
-    case month(Int)                         // m, mm, mmm, mmmm, mmmmm
-    case day(Int)                           // d, dd, ddd, dddd
-    case japaneseWeekday(Int)               // aaa (3), aaaa (4)
-    case eraName(Int)                       // g (1), gg (2), ggg (3)
-    case eraYear(Int)                       // e (1), ee (2)
-    case hour(Int)                          // h (1), hh (2)
-    case minute(Int)                        // m (1), mm (2) when disambiguated as minute
-    case second(Int)                        // s (1), ss (2)
-    case fractionalSecond(Int)              // .0, .00, .000 (digit count)
-    case elapsedHours(Int)                  // [h], [hh]
-    case elapsedMinutes(Int)                // [m], [mm]
-    case elapsedSeconds(Int)                // [s], [ss]
-    case amPm(amText: String, pmText: String) // AM/PM, am/pm, A/P, a/p
+    case year(Int)
+    case month(Int)
+    case day(Int)
+    case japaneseWeekday(Int)
+    case eraName(Int)
+    case eraYear(Int)
+    case hour(Int)
+    case minute(Int)
+    case second(Int)
+    case fractionalSecond(Int)
+    case elapsedHours(Int)
+    case elapsedMinutes(Int)
+    case elapsedSeconds(Int)
+    case amPm(amText: String, pmText: String)
 }
 
 private enum SectionKind: Sendable, Equatable {
@@ -576,9 +527,7 @@ private enum SectionKind: Sendable, Equatable {
 }
 
 private enum PlaceholderKind: Sendable, Equatable {
-    case zero       // 0
-    case hash       // #
-    case question   // ?
+    case zero, hash, question
 }
 
 private enum AffixPiece: Sendable, Equatable {
@@ -649,13 +598,15 @@ private struct ParsedFormat: Sendable, Equatable {
     let sections: [FormatSection]
 
     static func parse(_ formatCode: String) -> ParsedFormat {
-        let rawSections = splitSections(formatCode)
-        let limited = Array(rawSections.prefix(4))
-        let parsedSections = limited.map { parseSection($0) }
-        return ParsedFormat(sections: parsedSections)
+        ParsedFormatCache.shared.get(formatCode)
     }
 
-    /// Splits a format code on top-level `;` while respecting `"..."`, `\x`, `_x`, `*x`, and `[...]`.
+    static func parseUncached(_ formatCode: String) -> ParsedFormat {
+        let rawSections = splitSections(formatCode)
+        let limited = Array(rawSections.prefix(4))
+        return ParsedFormat(sections: limited.map { parseSection($0) })
+    }
+
     static func splitSections(_ formatCode: String) -> [String] {
         var result: [String] = []
         var current = String()
@@ -670,49 +621,31 @@ private struct ParsedFormat: Sendable, Equatable {
                 current.append(ch)
                 if ch == "\"" {
                     if i + 1 < chars.count && chars[i + 1] == "\"" {
-                        current.append("\"")
-                        i += 2
-                        continue
+                        current.append("\""); i += 2; continue
                     }
                     inQuotes = false
                 }
                 i += 1
                 continue
             }
-
             if inBrackets {
                 current.append(ch)
-                if ch == "]" {
-                    inBrackets = false
-                }
+                if ch == "]" { inBrackets = false }
                 i += 1
                 continue
             }
-
             switch ch {
             case "\"":
-                inQuotes = true
-                current.append(ch)
-                i += 1
+                inQuotes = true; current.append(ch); i += 1
             case "[":
-                inBrackets = true
-                current.append(ch)
-                i += 1
+                inBrackets = true; current.append(ch); i += 1
             case "\\", "_", "*":
                 current.append(ch)
-                if i + 1 < chars.count {
-                    current.append(chars[i + 1])
-                    i += 2
-                } else {
-                    i += 1
-                }
+                if i + 1 < chars.count { current.append(chars[i + 1]); i += 2 } else { i += 1 }
             case ";":
-                result.append(current)
-                current = ""
-                i += 1
+                result.append(current); current = ""; i += 1
             default:
-                current.append(ch)
-                i += 1
+                current.append(ch); i += 1
             }
         }
         result.append(current)
@@ -745,57 +678,31 @@ private struct ParsedFormat: Sendable, Equatable {
                 while i < chars.count {
                     if chars[i] == "\"" {
                         if i + 1 < chars.count && chars[i + 1] == "\"" {
-                            lit.append("\"")
-                            i += 2
-                            continue
+                            lit.append("\""); i += 2; continue
                         }
-                        i += 1
-                        break
+                        i += 1; break
                     }
-                    lit.append(chars[i])
-                    i += 1
+                    lit.append(chars[i]); i += 1
                 }
-                if !lit.isEmpty {
-                    rawTokens.append(.literal(lit))
-                }
+                if !lit.isEmpty { rawTokens.append(.literal(lit)) }
             } else if ch == "\\" {
                 flushUnquoted()
-                if i + 1 < chars.count {
-                    rawTokens.append(.literal(String(chars[i + 1])))
-                    i += 2
-                } else {
-                    i += 1
-                }
+                if i + 1 < chars.count { rawTokens.append(.literal(String(chars[i + 1]))); i += 2 } else { i += 1 }
             } else if ch == "_" {
                 flushUnquoted()
-                if i + 1 < chars.count {
-                    rawTokens.append(.padding(chars[i + 1]))
-                    i += 2
-                } else {
-                    i += 1
-                }
+                if i + 1 < chars.count { rawTokens.append(.padding(chars[i + 1])); i += 2 } else { i += 1 }
             } else if ch == "*" {
                 flushUnquoted()
-                if i + 1 < chars.count {
-                    rawTokens.append(.repeatFill(chars[i + 1]))
-                    i += 2
-                } else {
-                    i += 1
-                }
+                if i + 1 < chars.count { rawTokens.append(.repeatFill(chars[i + 1])); i += 2 } else { i += 1 }
             } else if ch == "@" {
-                flushUnquoted()
-                rawTokens.append(.textPlaceholder)
-                i += 1
+                flushUnquoted(); rawTokens.append(.textPlaceholder); i += 1
             } else if ch == "[" {
                 flushUnquoted()
                 var end = i + 1
-                while end < chars.count && chars[end] != "]" {
-                    end += 1
-                }
+                while end < chars.count && chars[end] != "]" { end += 1 }
                 if end < chars.count {
-                    let content = String(chars[(i + 1)..<end])
                     classifyBracketContent(
-                        content,
+                        String(chars[(i + 1)..<end]),
                         colorHex: &colorHex,
                         condition: &condition,
                         localeCodeHex: &localeCodeHex,
@@ -805,12 +712,10 @@ private struct ParsedFormat: Sendable, Equatable {
                     )
                     i = end + 1
                 } else {
-                    unquotedBuffer.append(ch)
-                    i += 1
+                    unquotedBuffer.append(ch); i += 1
                 }
             } else {
-                unquotedBuffer.append(ch)
-                i += 1
+                unquotedBuffer.append(ch); i += 1
             }
         }
         flushUnquoted()
@@ -843,12 +748,9 @@ private struct ParsedFormat: Sendable, Equatable {
         let target: [Character] = ["g", "e", "n", "e", "r", "a", "l"]
         var i = 0
         var runStart = 0
-
         while i <= chars.count - target.count {
             if Array(lower[i..<(i + target.count)]) == target {
-                if runStart < i {
-                    tokens.append(.unquoted(String(chars[runStart..<i])))
-                }
+                if runStart < i { tokens.append(.unquoted(String(chars[runStart..<i]))) }
                 tokens.append(.general)
                 i += target.count
                 runStart = i
@@ -872,163 +774,65 @@ private struct ParsedFormat: Sendable, Equatable {
     ) {
         let trimmed = content.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-
-        // 1. Elapsed time: [h], [hh], [m], [mm], [s], [ss]
         let lower = trimmed.lowercased()
-        if lower.allSatisfy({ $0 == "h" }) {
-            rawTokens.append(.elapsedHours(lower.count))
-            return
-        }
-        if lower.allSatisfy({ $0 == "m" }) {
-            rawTokens.append(.elapsedMinutes(lower.count))
-            return
-        }
-        if lower.allSatisfy({ $0 == "s" }) {
-            rawTokens.append(.elapsedSeconds(lower.count))
-            return
-        }
 
-        // 2. Currency & Locale tag: [$¥-411], [$$-409], [$EUR], [$-411], [$-80411]
+        if lower.allSatisfy({ $0 == "h" }) { rawTokens.append(.elapsedHours(lower.count)); return }
+        if lower.allSatisfy({ $0 == "m" }) { rawTokens.append(.elapsedMinutes(lower.count)); return }
+        if lower.allSatisfy({ $0 == "s" }) { rawTokens.append(.elapsedSeconds(lower.count)); return }
+
         if content.hasPrefix("$") {
             let afterDollar = content.dropFirst()
             if let dashIdx = afterDollar.firstIndex(of: "-") {
                 let currencySymbol = String(afterDollar[..<dashIdx])
                 let localePart = String(afterDollar[afterDollar.index(after: dashIdx)...]).trimmingCharacters(in: .whitespaces)
-                if !currencySymbol.isEmpty {
-                    rawTokens.append(.literal(currencySymbol))
-                }
+                if !currencySymbol.isEmpty { rawTokens.append(.literal(currencySymbol)) }
                 if !localePart.isEmpty {
                     localeCodeHex = localePart
                     if let lcid = UInt64(localePart, radix: 16), (lcid & 0x0008_0000) != 0 {
                         useGannen = true
                     }
                 }
-            } else {
-                let currencySymbol = String(afterDollar)
-                if !currencySymbol.isEmpty {
-                    rawTokens.append(.literal(currencySymbol))
-                }
+            } else if !afterDollar.isEmpty {
+                rawTokens.append(.literal(String(afterDollar)))
             }
             return
         }
 
-        // 3. East Asian DBNum numeral modifiers
-        if lower == "dbnum1" {
-            transliteration = .dbNum1
-            return
-        }
-        if lower == "dbnum2" {
-            transliteration = .dbNum2
-            return
-        }
-        if lower == "dbnum3" {
-            transliteration = .dbNum3
-            return
+        switch lower {
+        case "dbnum1": transliteration = .dbNum1; return
+        case "dbnum2": transliteration = .dbNum2; return
+        case "dbnum3": transliteration = .dbNum3; return
+        default: break
         }
 
-        // 4. Named or indexed color: [Red], [Color1]..[Color56], [赤], [色1]..[色56]
         if let resolvedColor = SpreadsheetFormat.colorHex(forToken: trimmed) {
             colorHex = resolvedColor
             return
         }
-
-        // 5. Conditional expression: [>100], [<=0], [<>0], [=0]
         if condition == nil, let parsedCond = SectionCondition.parse(trimmed) {
             condition = parsedCond
-            return
         }
     }
 
-    // MARK: Section Classification (Date/Time vs Scientific vs Fraction vs Decimal vs General)
+    // MARK: Section Classification
 
     private static func classifySectionKind(_ rawTokens: [RawToken]) -> SectionKind {
-        var hasGeneral = false
-        var hasElapsedTime = false
-        for token in rawTokens {
-            switch token {
-            case .general:
-                hasGeneral = true
-            case .elapsedHours, .elapsedMinutes, .elapsedSeconds:
-                hasElapsedTime = true
-            default:
-                break
-            }
-        }
-        if hasGeneral {
+        if rawTokens.contains(.general) {
             return .general
         }
-
-        if hasElapsedTime || containsDateTimeTokens(rawTokens) {
-            return buildDateTimeSectionKind(rawTokens)
+        if let dt = tryBuildDateTimeSectionKind(rawTokens) {
+            return dt
         }
-
         if let sci = tryBuildScientificSpec(rawTokens) {
             return .scientific(sci)
         }
-
         if let frac = tryBuildFractionSpec(rawTokens) {
             return .fraction(frac)
         }
-
         if let dec = tryBuildDecimalSpec(rawTokens) {
             return .decimal(dec)
         }
-
         return .literalOrTextOnly
-    }
-
-    private static func containsDateTimeTokens(_ rawTokens: [RawToken]) -> Bool {
-        var seenDigitPlaceholder = false
-        for token in rawTokens {
-            switch token {
-            case .elapsedHours, .elapsedMinutes, .elapsedSeconds:
-                return true
-            case .unquoted(let str):
-                let chars = Array(str)
-                var i = 0
-                while i < chars.count {
-                    let ch = chars[i]
-                    let lower = ch.lowercased()
-
-                    if ch == "0" || ch == "#" || ch == "?" {
-                        seenDigitPlaceholder = true
-                        i += 1
-                        continue
-                    }
-
-                    // Scientific E+ / E- with preceding and succeeding placeholders is NOT Japanese era `e`
-                    if (ch == "E" || ch == "e") && seenDigitPlaceholder {
-                        if i + 1 < chars.count && (chars[i + 1] == "+" || chars[i + 1] == "-") {
-                            i += 2
-                            continue
-                        }
-                    }
-
-                    if lower == "a" {
-                        if matchesAmPm(chars, at: i) != nil {
-                            return true
-                        }
-                        var run = 1
-                        while i + run < chars.count && chars[i + run].lowercased() == "a" {
-                            run += 1
-                        }
-                        if run >= 3 {
-                            return true
-                        }
-                        i += run
-                        continue
-                    }
-
-                    if lower == "y" || lower == "m" || lower == "d" || lower == "h" || lower == "s" || lower == "g" || lower == "e" {
-                        return true
-                    }
-                    i += 1
-                }
-            default:
-                break
-            }
-        }
-        return false
     }
 
     private static func matchesAmPm(_ chars: [Character], at index: Int) -> (length: Int, am: String, pm: String)? {
@@ -1047,10 +851,13 @@ private struct ParsedFormat: Sendable, Equatable {
         return nil
     }
 
-    private static func buildDateTimeSectionKind(_ rawTokens: [RawToken]) -> SectionKind {
+    /// Single-pass Date/Time recognizer & builder (disambiguates scientific `0.00E+00` from Japanese era `e`).
+    private static func tryBuildDateTimeSectionKind(_ rawTokens: [RawToken]) -> SectionKind? {
         var tokens: [DateToken] = []
         var is12Hour = false
         var maxFracSecondDigits = 0
+        var hasDateOrElapsedField = false
+        var seenDigitPlaceholder = false
 
         func canPrecedeSubseconds(_ last: DateToken?) -> Bool {
             guard let last else { return false }
@@ -1062,27 +869,21 @@ private struct ParsedFormat: Sendable, Equatable {
 
         for raw in rawTokens {
             switch raw {
-            case .literal(let s):
-                tokens.append(.literal(s))
-            case .padding(let c):
-                tokens.append(.padding(c))
-            case .repeatFill(let c):
-                tokens.append(.repeatFill(c))
-            case .textPlaceholder:
-                break
-            case .general:
-                tokens.append(.literal("General"))
+            case .literal(let s): tokens.append(.literal(s))
+            case .padding(let c): tokens.append(.padding(c))
+            case .repeatFill(let c): tokens.append(.repeatFill(c))
+            case .textPlaceholder: break
+            case .general: tokens.append(.literal("General"))
             case .elapsedHours(let n):
-                tokens.append(.elapsedHours(n))
+                hasDateOrElapsedField = true; tokens.append(.elapsedHours(n))
             case .elapsedMinutes(let n):
-                tokens.append(.elapsedMinutes(n))
+                hasDateOrElapsedField = true; tokens.append(.elapsedMinutes(n))
             case .elapsedSeconds(let n):
-                tokens.append(.elapsedSeconds(n))
+                hasDateOrElapsedField = true; tokens.append(.elapsedSeconds(n))
             case .unquoted(let str):
                 let chars = Array(str)
                 var i = 0
                 var literalBuf = String()
-
                 func flushLit() {
                     if !literalBuf.isEmpty {
                         tokens.append(.literal(literalBuf))
@@ -1094,6 +895,17 @@ private struct ParsedFormat: Sendable, Equatable {
                     let ch = chars[i]
                     let lower = ch.lowercased()
 
+                    if ch == "0" || ch == "#" || ch == "?" {
+                        seenDigitPlaceholder = true
+                    }
+
+                    // Scientific E+ / E- after digit placeholders is NOT Japanese era `e`
+                    if (ch == "E" || ch == "e") && seenDigitPlaceholder &&
+                       i + 1 < chars.count && (chars[i + 1] == "+" || chars[i + 1] == "-") &&
+                       !hasDateOrElapsedField {
+                        return nil
+                    }
+
                     if ch == "." && literalBuf.isEmpty && canPrecedeSubseconds(tokens.last) {
                         var zeroCount = 0
                         while i + 1 + zeroCount < chars.count && chars[i + 1 + zeroCount] == "0" {
@@ -1102,9 +914,7 @@ private struct ParsedFormat: Sendable, Equatable {
                         if zeroCount > 0 {
                             let clamped = min(zeroCount, 9)
                             tokens.append(.fractionalSecond(clamped))
-                            if clamped > maxFracSecondDigits {
-                                maxFracSecondDigits = clamped
-                            }
+                            if clamped > maxFracSecondDigits { maxFracSecondDigits = clamped }
                             i += 1 + zeroCount
                             continue
                         }
@@ -1114,16 +924,16 @@ private struct ParsedFormat: Sendable, Equatable {
                         if let ampm = matchesAmPm(chars, at: i) {
                             flushLit()
                             is12Hour = true
+                            hasDateOrElapsedField = true
                             tokens.append(.amPm(amText: ampm.am, pmText: ampm.pm))
                             i += ampm.length
                             continue
                         }
                         var run = 1
-                        while i + run < chars.count && chars[i + run].lowercased() == "a" {
-                            run += 1
-                        }
+                        while i + run < chars.count && chars[i + run].lowercased() == "a" { run += 1 }
                         if run >= 3 {
                             flushLit()
+                            hasDateOrElapsedField = true
                             tokens.append(.japaneseWeekday(min(run, 4)))
                         } else {
                             literalBuf.append(String(chars[i..<(i + run)]))
@@ -1134,10 +944,9 @@ private struct ParsedFormat: Sendable, Equatable {
 
                     if lower == "y" || lower == "m" || lower == "d" || lower == "h" || lower == "s" || lower == "g" || lower == "e" {
                         flushLit()
+                        hasDateOrElapsedField = true
                         var run = 1
-                        while i + run < chars.count && chars[i + run].lowercased() == lower {
-                            run += 1
-                        }
+                        while i + run < chars.count && chars[i + run].lowercased() == lower { run += 1 }
                         switch lower {
                         case "y": tokens.append(.year(run))
                         case "m": tokens.append(.month(run))
@@ -1159,9 +968,8 @@ private struct ParsedFormat: Sendable, Equatable {
             }
         }
 
-        // Disambiguate `m` and `mm` (Month vs Minute):
-        // Minute when the immediately preceding date/time field token is `h`/`hh`/`[h]`
-        // OR the immediately following date/time field token is `s`/`ss`/`[s]`.
+        guard hasDateOrElapsedField else { return nil }
+
         func isDateTimeField(_ tok: DateToken) -> Bool {
             switch tok {
             case .year, .month, .day, .japaneseWeekday, .eraName, .eraYear,
@@ -1174,39 +982,28 @@ private struct ParsedFormat: Sendable, Equatable {
 
         for idx in tokens.indices {
             guard case .month(let count) = tokens[idx], count <= 2 else { continue }
-
             var prevField: DateToken?
             if idx > 0 {
                 for j in stride(from: idx - 1, through: 0, by: -1) where isDateTimeField(tokens[j]) {
-                    prevField = tokens[j]
-                    break
+                    prevField = tokens[j]; break
                 }
             }
-
             var nextField: DateToken?
             if idx + 1 < tokens.count {
                 for j in (idx + 1)..<tokens.count where isDateTimeField(tokens[j]) {
-                    nextField = tokens[j]
-                    break
+                    nextField = tokens[j]; break
                 }
             }
-
             let precededByHour: Bool = {
-                guard let prevField else { return false }
-                switch prevField {
-                case .hour, .elapsedHours: return true
-                default: return false
-                }
+                if case .hour = prevField { return true }
+                if case .elapsedHours = prevField { return true }
+                return false
             }()
-
             let followedBySecond: Bool = {
-                guard let nextField else { return false }
-                switch nextField {
-                case .second, .elapsedSeconds: return true
-                default: return false
-                }
+                if case .second = nextField { return true }
+                if case .elapsedSeconds = nextField { return true }
+                return false
             }()
-
             if precededByHour || followedBySecond {
                 tokens[idx] = .minute(count)
             }
@@ -1235,18 +1032,12 @@ private struct ParsedFormat: Sendable, Equatable {
 
         for raw in rawTokens {
             switch raw {
-            case .literal(let s):
-                items.append(.affix(.literal(s)))
-            case .padding(let c):
-                items.append(.affix(.padding(c)))
-            case .repeatFill(let c):
-                items.append(.affix(.repeatFill(c)))
-            case .textPlaceholder:
-                items.append(.affix(.textPlaceholder))
-            case .general:
-                items.append(.affix(.literal("General")))
-            case .elapsedHours, .elapsedMinutes, .elapsedSeconds:
-                break
+            case .literal(let s): items.append(.affix(.literal(s)))
+            case .padding(let c): items.append(.affix(.padding(c)))
+            case .repeatFill(let c): items.append(.affix(.repeatFill(c)))
+            case .textPlaceholder: items.append(.affix(.textPlaceholder))
+            case .general: items.append(.affix(.literal("General")))
+            case .elapsedHours, .elapsedMinutes, .elapsedSeconds: break
             case .unquoted(let str):
                 let chars = Array(str)
                 var i = 0
@@ -1257,18 +1048,13 @@ private struct ParsedFormat: Sendable, Equatable {
                         if allowFixedDigitsAfterSlash && seenSlash {
                             items.append(.digitLiteral("0"))
                         } else {
-                            items.append(.placeholder(.zero))
-                            seenPlaceholderBeforeExp = true
+                            items.append(.placeholder(.zero)); seenPlaceholderBeforeExp = true
                         }
                         i += 1
                     case "#":
-                        items.append(.placeholder(.hash))
-                        seenPlaceholderBeforeExp = true
-                        i += 1
+                        items.append(.placeholder(.hash)); seenPlaceholderBeforeExp = true; i += 1
                     case "?":
-                        items.append(.placeholder(.question))
-                        seenPlaceholderBeforeExp = true
-                        i += 1
+                        items.append(.placeholder(.question)); seenPlaceholderBeforeExp = true; i += 1
                     case "1"..."9":
                         if allowFixedDigitsAfterSlash && seenSlash {
                             items.append(.digitLiteral(ch))
@@ -1276,33 +1062,22 @@ private struct ParsedFormat: Sendable, Equatable {
                             items.append(.affix(.literal(String(ch))))
                         }
                         i += 1
-                    case ".":
-                        items.append(.dot)
-                        i += 1
-                    case ",":
-                        items.append(.comma)
-                        i += 1
-                    case "%":
-                        items.append(.percent)
-                        i += 1
-                    case "/":
-                        items.append(.slash)
-                        seenSlash = true
-                        i += 1
+                    case ".": items.append(.dot); i += 1
+                    case ",": items.append(.comma); i += 1
+                    case "%": items.append(.percent); i += 1
+                    case "/": items.append(.slash); seenSlash = true; i += 1
                     case "E", "e":
                         if seenPlaceholderBeforeExp && i + 1 < chars.count && (chars[i + 1] == "+" || chars[i + 1] == "-") {
-                            let hasExpPlaceholder = chars[(i + 2)...].contains(where: { $0 == "0" || $0 == "#" || $0 == "?" })
+                            let hasExpPlaceholder = chars[(i + 2)...].contains { $0 == "0" || $0 == "#" || $0 == "?" }
                             if hasExpPlaceholder {
                                 items.append(.exponent(char: ch, alwaysPlus: chars[i + 1] == "+"))
                                 i += 2
                                 continue
                             }
                         }
-                        items.append(.affix(.literal(String(ch))))
-                        i += 1
+                        items.append(.affix(.literal(String(ch)))); i += 1
                     default:
-                        items.append(.affix(.literal(String(ch))))
-                        i += 1
+                        items.append(.affix(.literal(String(ch)))); i += 1
                     }
                 }
             }
@@ -1310,11 +1085,21 @@ private struct ParsedFormat: Sendable, Equatable {
         return items
     }
 
+    private static func appendItemAsAffix(_ item: FlatNumItem, into target: inout [AffixPiece], percentCount: inout Int) {
+        switch item {
+        case .affix(let piece): target.append(piece)
+        case .percent: percentCount += 1; target.append(.percent)
+        case .comma: target.append(.literal(","))
+        case .slash: target.append(.literal("/"))
+        case .dot: target.append(.literal("."))
+        case .digitLiteral(let ch): target.append(.literal(String(ch)))
+        case .placeholder, .exponent: break
+        }
+    }
+
     private static func hasExplicitLeadingMinus(_ prefix: [AffixPiece]) -> Bool {
         for piece in prefix {
-            if case .literal(let s) = piece, s.contains("-") {
-                return true
-            }
+            if case .literal(let s) = piece, s.contains("-") { return true }
         }
         return false
     }
@@ -1323,14 +1108,10 @@ private struct ParsedFormat: Sendable, Equatable {
 
     private static func tryBuildScientificSpec(_ rawTokens: [RawToken]) -> ScientificSpec? {
         let items = flattenNumericItems(rawTokens, allowFixedDigitsAfterSlash: false)
-        guard let expIdx = items.firstIndex(where: {
-            if case .exponent = $0 { return true }
-            return false
-        }) else {
+        guard let expIdx = items.firstIndex(where: { if case .exponent = $0 { return true } else { return false } }),
+              case .exponent(let expChar, let alwaysPlus) = items[expIdx] else {
             return nil
         }
-
-        guard case .exponent(let expChar, let alwaysPlus) = items[expIdx] else { return nil }
 
         let beforeExp = Array(items[..<expIdx])
         let afterExp = Array(items[(expIdx + 1)...])
@@ -1348,89 +1129,40 @@ private struct ParsedFormat: Sendable, Equatable {
             switch item {
             case .placeholder(let p):
                 seenMantissaPlaceholder = true
-                if seenDot {
-                    fracPlaceholders.append(p)
-                } else {
-                    intPlaceholders.append(p)
-                }
+                if seenDot { fracPlaceholders.append(p) } else { intPlaceholders.append(p) }
             case .dot:
-                if !seenDot {
-                    seenDot = true
+                seenDot = true
+            case .comma where seenMantissaPlaceholder && !seenDot:
+                let hasLaterInt = beforeExp[(idx + 1)...].contains {
+                    if case .dot = $0 { return false }
+                    if case .placeholder = $0 { return true }
+                    return false
                 }
-            case .comma:
-                if seenMantissaPlaceholder && !seenDot {
-                    let hasLaterIntPlaceholder = beforeExp[(idx + 1)...].contains {
-                        if case .dot = $0 { return false }
-                        if case .placeholder = $0 { return true }
-                        return false
-                    }
-                    if hasLaterIntPlaceholder {
-                        useGrouping = true
-                    }
-                } else if !seenMantissaPlaceholder && !seenDot {
-                    prefix.append(.literal(","))
-                }
-            case .percent:
-                percentCount += 1
+                if hasLaterInt { useGrouping = true }
+            default:
                 if !seenMantissaPlaceholder && !seenDot {
-                    prefix.append(.percent)
+                    appendItemAsAffix(item, into: &prefix, percentCount: &percentCount)
                 }
-            case .slash:
-                if !seenMantissaPlaceholder && !seenDot {
-                    prefix.append(.literal("/"))
-                }
-            case .affix(let piece):
-                if !seenMantissaPlaceholder && !seenDot {
-                    prefix.append(piece)
-                }
-            case .digitLiteral(let d):
-                if !seenMantissaPlaceholder && !seenDot {
-                    prefix.append(.literal(String(d)))
-                }
-            case .exponent:
-                break
             }
         }
 
         var expPlaceholders: [PlaceholderKind] = []
         var suffix: [AffixPiece] = []
-        var finishedExpPlaceholders = false
+        var finishedExp = false
         for item in afterExp {
-            switch item {
-            case .placeholder(let p) where !finishedExpPlaceholders:
+            if case .placeholder(let p) = item, !finishedExp {
                 expPlaceholders.append(p)
-            case .placeholder:
+            } else if case .placeholder = item {
                 break
-            case .percent:
-                finishedExpPlaceholders = !expPlaceholders.isEmpty
-                percentCount += 1
-                suffix.append(.percent)
-            case .dot:
-                finishedExpPlaceholders = !expPlaceholders.isEmpty
-                suffix.append(.literal("."))
-            case .comma:
-                finishedExpPlaceholders = !expPlaceholders.isEmpty
-                suffix.append(.literal(","))
-            case .slash:
-                finishedExpPlaceholders = !expPlaceholders.isEmpty
-                suffix.append(.literal("/"))
-            case .affix(let piece):
-                if !expPlaceholders.isEmpty {
-                    finishedExpPlaceholders = true
-                }
-                suffix.append(piece)
-            case .digitLiteral(let d):
-                finishedExpPlaceholders = !expPlaceholders.isEmpty
-                suffix.append(.literal(String(d)))
-            case .exponent:
-                break
+            } else {
+                if !expPlaceholders.isEmpty { finishedExp = true }
+                appendItemAsAffix(item, into: &suffix, percentCount: &percentCount)
             }
         }
 
-        guard !intPlaceholders.isEmpty || !fracPlaceholders.isEmpty, !expPlaceholders.isEmpty else {
+        guard (!intPlaceholders.isEmpty || !fracPlaceholders.isEmpty) && !expPlaceholders.isEmpty else {
             return nil
         }
-
         return ScientificSpec(
             prefix: prefix,
             integerPlaceholders: intPlaceholders,
@@ -1450,19 +1182,12 @@ private struct ParsedFormat: Sendable, Equatable {
 
     private static func tryBuildFractionSpec(_ rawTokens: [RawToken]) -> FractionSpec? {
         let items = flattenNumericItems(rawTokens, allowFixedDigitsAfterSlash: true)
-        guard let slashIdx = items.firstIndex(of: .slash) else { return nil }
-        if items.contains(.dot) { return nil }
+        guard let slashIdx = items.firstIndex(of: .slash), !items.contains(.dot) else { return nil }
 
         let beforeSlash = Array(items[..<slashIdx])
         let afterSlash = Array(items[(slashIdx + 1)...])
-
-        let prePlaceholderIndices = beforeSlash.indices.filter {
-            if case .placeholder = beforeSlash[$0] { return true }
-            return false
-        }
-        guard let firstPreIdx = prePlaceholderIndices.first, let lastPreIdx = prePlaceholderIndices.last else {
-            return nil
-        }
+        let preIndices = beforeSlash.indices.filter { if case .placeholder = beforeSlash[$0] { return true } else { return false } }
+        guard let firstPreIdx = preIndices.first, let lastPreIdx = preIndices.last else { return nil }
 
         var postSlashAffix: [AffixPiece] = []
         var denomPlaceholders: [PlaceholderKind] = []
@@ -1473,43 +1198,20 @@ private struct ParsedFormat: Sendable, Equatable {
         enum DenomState: Sendable { case beforeDenom, inPlaceholders, inFixedDigits, inSuffix }
         var state: DenomState = .beforeDenom
 
-        func itemToAffix(_ item: FlatNumItem) -> AffixPiece? {
-            switch item {
-            case .affix(let p): return p
-            case .percent:
-                percentCount += 1
-                return .percent
-            case .comma: return .literal(",")
-            case .slash: return .literal("/")
-            case .dot: return .literal(".")
-            case .digitLiteral(let c): return .literal(String(c))
-            case .placeholder, .exponent: return nil
-            }
-        }
-
         for item in afterSlash {
             switch state {
             case .beforeDenom:
                 switch item {
-                case .placeholder(let p):
-                    denomPlaceholders.append(p)
-                    state = .inPlaceholders
-                case .digitLiteral(let d):
-                    fixedDigits.append(d)
-                    state = .inFixedDigits
-                default:
-                    if let aff = itemToAffix(item) {
-                        postSlashAffix.append(aff)
-                    }
+                case .placeholder(let p): denomPlaceholders.append(p); state = .inPlaceholders
+                case .digitLiteral(let d): fixedDigits.append(d); state = .inFixedDigits
+                default: appendItemAsAffix(item, into: &postSlashAffix, percentCount: &percentCount)
                 }
             case .inPlaceholders:
                 if case .placeholder(let p) = item {
                     denomPlaceholders.append(p)
                 } else {
                     state = .inSuffix
-                    if let aff = itemToAffix(item) {
-                        suffix.append(aff)
-                    }
+                    appendItemAsAffix(item, into: &suffix, percentCount: &percentCount)
                 }
             case .inFixedDigits:
                 if case .digitLiteral(let d) = item {
@@ -1521,14 +1223,10 @@ private struct ParsedFormat: Sendable, Equatable {
                     state = .inPlaceholders
                 } else {
                     state = .inSuffix
-                    if let aff = itemToAffix(item) {
-                        suffix.append(aff)
-                    }
+                    appendItemAsAffix(item, into: &suffix, percentCount: &percentCount)
                 }
             case .inSuffix:
-                if let aff = itemToAffix(item) {
-                    suffix.append(aff)
-                }
+                appendItemAsAffix(item, into: &suffix, percentCount: &percentCount)
             }
         }
 
@@ -1549,35 +1247,23 @@ private struct ParsedFormat: Sendable, Equatable {
         }
 
         var prefix: [AffixPiece] = []
-        for idx in 0..<firstPreIdx {
-            if let aff = itemToAffix(beforeSlash[idx]) {
-                prefix.append(aff)
-            }
-        }
+        for idx in 0..<firstPreIdx { appendItemAsAffix(beforeSlash[idx], into: &prefix, percentCount: &percentCount) }
 
         var preSlashAffix: [AffixPiece] = []
         if lastPreIdx + 1 < beforeSlash.count {
             for idx in (lastPreIdx + 1)..<beforeSlash.count {
-                if let aff = itemToAffix(beforeSlash[idx]) {
-                    preSlashAffix.append(aff)
-                }
+                appendItemAsAffix(beforeSlash[idx], into: &preSlashAffix, percentCount: &percentCount)
             }
         }
 
         var numStart = lastPreIdx
         while numStart > firstPreIdx {
-            if case .placeholder = beforeSlash[numStart - 1] {
-                numStart -= 1
-            } else {
-                break
-            }
+            if case .placeholder = beforeSlash[numStart - 1] { numStart -= 1 } else { break }
         }
 
         var numeratorPlaceholders: [PlaceholderKind] = []
         for idx in numStart...lastPreIdx {
-            if case .placeholder(let p) = beforeSlash[idx] {
-                numeratorPlaceholders.append(p)
-            }
+            if case .placeholder(let p) = beforeSlash[idx] { numeratorPlaceholders.append(p) }
         }
 
         var intPlaceholders: [PlaceholderKind] = []
@@ -1592,19 +1278,14 @@ private struct ParsedFormat: Sendable, Equatable {
             if let lastIntIdx = intIndices.last {
                 for idx in firstPreIdx...lastIntIdx {
                     switch beforeSlash[idx] {
-                    case .placeholder(let p):
-                        intPlaceholders.append(p)
-                    case .comma:
-                        useGrouping = true
-                    default:
-                        break
+                    case .placeholder(let p): intPlaceholders.append(p)
+                    case .comma: useGrouping = true
+                    default: break
                     }
                 }
                 if lastIntIdx + 1 < numStart {
                     for idx in (lastIntIdx + 1)..<numStart {
-                        if let aff = itemToAffix(beforeSlash[idx]) {
-                            separator.append(aff)
-                        }
+                        appendItemAsAffix(beforeSlash[idx], into: &separator, percentCount: &percentCount)
                     }
                 }
             }
@@ -1630,11 +1311,9 @@ private struct ParsedFormat: Sendable, Equatable {
 
     private static func tryBuildDecimalSpec(_ rawTokens: [RawToken]) -> DecimalSpec? {
         let items = flattenNumericItems(rawTokens, allowFixedDigitsAfterSlash: false)
-        let hasAnyPlaceholder = items.contains {
-            if case .placeholder = $0 { return true }
-            return false
+        guard items.contains(where: { if case .placeholder = $0 { return true } else { return false } }) else {
+            return nil
         }
-        guard hasAnyPlaceholder else { return nil }
 
         let dotIndex = items.firstIndex(of: .dot)
         let intSlice = dotIndex.map { Array(items[..<$0]) } ?? items
@@ -1647,83 +1326,35 @@ private struct ParsedFormat: Sendable, Equatable {
         var thousandScaleCount = 0
         var percentCount = 0
 
-        let intPlaceholderPositions = intSlice.indices.filter {
-            if case .placeholder = intSlice[$0] { return true }
-            return false
-        }
-        let firstIntPos = intPlaceholderPositions.first
-        let lastIntPos = intPlaceholderPositions.last
-
-        var idx = 0
-        while idx < intSlice.count {
-            let item = intSlice[idx]
-            if let first = firstIntPos, let last = lastIntPos {
+        let intPositions = intSlice.indices.filter { if case .placeholder = intSlice[$0] { return true } else { return false } }
+        if let first = intPositions.first, let last = intPositions.last {
+            var idx = 0
+            while idx < intSlice.count {
+                let item = intSlice[idx]
                 if idx < first {
-                    switch item {
-                    case .affix(let p): prefix.append(p)
-                    case .percent:
-                        percentCount += 1
-                        prefix.append(.percent)
-                    case .comma: prefix.append(.literal(","))
-                    case .slash: prefix.append(.literal("/"))
-                    default: break
-                    }
+                    appendItemAsAffix(item, into: &prefix, percentCount: &percentCount)
                     idx += 1
-                    continue
-                }
-                if idx <= last {
-                    switch item {
-                    case .placeholder(let p):
+                } else if idx <= last {
+                    if case .placeholder(let p) = item {
                         intPlaceholders.append(p)
                         intInterleaved.append([])
-                    case .comma:
+                    } else if item == .comma {
                         useGrouping = true
-                    case .percent:
-                        percentCount += 1
-                        intInterleaved[intInterleaved.count - 1].append(.percent)
-                    case .slash:
-                        intInterleaved[intInterleaved.count - 1].append(.literal("/"))
-                    case .affix(let piece):
-                        intInterleaved[intInterleaved.count - 1].append(piece)
-                    default:
-                        break
+                    } else {
+                        appendItemAsAffix(item, into: &intInterleaved[intInterleaved.count - 1], percentCount: &percentCount)
                     }
                     idx += 1
-                    continue
-                }
-                if idx == last + 1 && item == .comma {
+                } else if idx == last + 1 && item == .comma {
                     while idx < intSlice.count && intSlice[idx] == .comma {
-                        thousandScaleCount += 1
-                        idx += 1
+                        thousandScaleCount += 1; idx += 1
                     }
-                    continue
+                } else {
+                    appendItemAsAffix(item, into: &intInterleaved[intInterleaved.count - 1], percentCount: &percentCount)
+                    idx += 1
                 }
-                switch item {
-                case .affix(let p):
-                    intInterleaved[intInterleaved.count - 1].append(p)
-                case .percent:
-                    percentCount += 1
-                    intInterleaved[intInterleaved.count - 1].append(.percent)
-                case .comma:
-                    intInterleaved[intInterleaved.count - 1].append(.literal(","))
-                case .slash:
-                    intInterleaved[intInterleaved.count - 1].append(.literal("/"))
-                default:
-                    break
-                }
-                idx += 1
-            } else {
-                switch item {
-                case .affix(let p): prefix.append(p)
-                case .percent:
-                    percentCount += 1
-                    prefix.append(.percent)
-                case .comma: prefix.append(.literal(","))
-                case .slash: prefix.append(.literal("/"))
-                default: break
-                }
-                idx += 1
             }
+        } else {
+            for item in intSlice { appendItemAsAffix(item, into: &prefix, percentCount: &percentCount) }
         }
 
         var affixAfterDot: [AffixPiece] = []
@@ -1732,88 +1363,38 @@ private struct ParsedFormat: Sendable, Equatable {
         var suffix: [AffixPiece] = []
 
         if dotIndex != nil {
-            let fracPositions = fracSlice.indices.filter {
-                if case .placeholder = fracSlice[$0] { return true }
-                return false
-            }
+            let fracPositions = fracSlice.indices.filter { if case .placeholder = fracSlice[$0] { return true } else { return false } }
             if let firstFrac = fracPositions.first, let lastFrac = fracPositions.last {
                 var fIdx = 0
                 while fIdx < fracSlice.count {
                     let item = fracSlice[fIdx]
                     if fIdx < firstFrac {
-                        switch item {
-                        case .affix(let p): affixAfterDot.append(p)
-                        case .percent:
-                            percentCount += 1
-                            affixAfterDot.append(.percent)
-                        case .comma: affixAfterDot.append(.literal(","))
-                        case .slash: affixAfterDot.append(.literal("/"))
-                        case .dot: affixAfterDot.append(.literal("."))
-                        default: break
-                        }
+                        appendItemAsAffix(item, into: &affixAfterDot, percentCount: &percentCount)
                         fIdx += 1
-                        continue
-                    }
-                    if fIdx <= lastFrac {
-                        switch item {
-                        case .placeholder(let p):
+                    } else if fIdx <= lastFrac {
+                        if case .placeholder(let p) = item {
                             fracPlaceholders.append(p)
                             fracInterleaved.append([])
-                        case .affix(let piece):
-                            fracInterleaved[fracInterleaved.count - 1].append(piece)
-                        case .percent:
-                            percentCount += 1
-                            fracInterleaved[fracInterleaved.count - 1].append(.percent)
-                        case .comma:
-                            fracInterleaved[fracInterleaved.count - 1].append(.literal(","))
-                        case .slash:
-                            fracInterleaved[fracInterleaved.count - 1].append(.literal("/"))
-                        case .dot:
-                            fracInterleaved[fracInterleaved.count - 1].append(.literal("."))
-                        default:
-                            break
+                        } else {
+                            appendItemAsAffix(item, into: &fracInterleaved[fracInterleaved.count - 1], percentCount: &percentCount)
                         }
                         fIdx += 1
-                        continue
-                    }
-                    if fIdx == lastFrac + 1 && item == .comma {
+                    } else if fIdx == lastFrac + 1 && item == .comma {
                         while fIdx < fracSlice.count && fracSlice[fIdx] == .comma {
-                            thousandScaleCount += 1
-                            fIdx += 1
+                            thousandScaleCount += 1; fIdx += 1
                         }
-                        continue
+                    } else {
+                        appendItemAsAffix(item, into: &suffix, percentCount: &percentCount)
+                        fIdx += 1
                     }
-                    switch item {
-                    case .affix(let p): suffix.append(p)
-                    case .percent:
-                        percentCount += 1
-                        suffix.append(.percent)
-                    case .comma: suffix.append(.literal(","))
-                    case .slash: suffix.append(.literal("/"))
-                    case .dot: suffix.append(.literal("."))
-                    default: break
-                    }
-                    fIdx += 1
                 }
             } else {
                 var fIdx = 0
-                if fIdx < fracSlice.count && fracSlice[fIdx] == .comma {
-                    while fIdx < fracSlice.count && fracSlice[fIdx] == .comma {
-                        thousandScaleCount += 1
-                        fIdx += 1
-                    }
+                while fIdx < fracSlice.count && fracSlice[fIdx] == .comma {
+                    thousandScaleCount += 1; fIdx += 1
                 }
                 while fIdx < fracSlice.count {
-                    switch fracSlice[fIdx] {
-                    case .affix(let p): suffix.append(p)
-                    case .percent:
-                        percentCount += 1
-                        suffix.append(.percent)
-                    case .comma: suffix.append(.literal(","))
-                    case .slash: suffix.append(.literal("/"))
-                    case .dot: suffix.append(.literal("."))
-                    default: break
-                    }
+                    appendItemAsAffix(fracSlice[fIdx], into: &suffix, percentCount: &percentCount)
                     fIdx += 1
                 }
             }
@@ -1866,16 +1447,10 @@ extension SpreadsheetFormat {
 
             for idx in 0..<numericSectionCount {
                 if let cond = sections[idx].condition {
-                    if cond.matches(value) {
-                        matchedIndex = idx
-                        break
-                    }
-                    if !cond.excludesAllNegatives {
-                        allPriorExcludedNegatives = false
-                    }
+                    if cond.matches(value) { matchedIndex = idx; break }
+                    if !cond.excludesAllNegatives { allPriorExcludedNegatives = false }
                 } else {
-                    matchedIndex = idx
-                    break
+                    matchedIndex = idx; break
                 }
             }
 
@@ -1889,12 +1464,8 @@ extension SpreadsheetFormat {
             selectedSection = sections[chosenIdx]
             if value < 0 {
                 let sectionHasExplicitMinus = sectionContainsExplicitMinus(selectedSection)
-                let isDedicatedNegativeBranch: Bool
-                if let cond = selectedSection.condition {
-                    isDedicatedNegativeBranch = cond.isExclusivelyNegative
-                } else {
-                    isDedicatedNegativeBranch = (chosenIdx >= 1 && allPriorExcludedNegatives)
-                }
+                let isDedicatedNegativeBranch = selectedSection.condition?.isExclusivelyNegative
+                    ?? (chosenIdx >= 1 && allPriorExcludedNegatives)
                 effectiveMagnitude = abs(value)
                 prependMinus = !(isDedicatedNegativeBranch || sectionHasExplicitMinus)
             } else {
@@ -1908,29 +1479,18 @@ extension SpreadsheetFormat {
                 effectiveMagnitude = abs(value)
                 prependMinus = (value < 0)
             case 2:
-                if value >= 0 {
-                    selectedSection = sections[0]
-                    effectiveMagnitude = value
-                    prependMinus = false
-                } else {
-                    selectedSection = sections[1]
-                    effectiveMagnitude = abs(value)
-                    prependMinus = false
-                }
+                selectedSection = value >= 0 ? sections[0] : sections[1]
+                effectiveMagnitude = abs(value)
+                prependMinus = false
             default:
                 if value > 0 {
-                    selectedSection = sections[0]
-                    effectiveMagnitude = value
-                    prependMinus = false
+                    selectedSection = sections[0]; effectiveMagnitude = value
                 } else if value < 0 {
-                    selectedSection = sections[1]
-                    effectiveMagnitude = abs(value)
-                    prependMinus = false
+                    selectedSection = sections[1]; effectiveMagnitude = abs(value)
                 } else {
-                    selectedSection = sections[2]
-                    effectiveMagnitude = 0.0
-                    prependMinus = false
+                    selectedSection = sections[2]; effectiveMagnitude = 0.0
                 }
+                prependMinus = false
             }
         }
 
@@ -1958,42 +1518,34 @@ extension SpreadsheetFormat {
             let generalStr = selectedSection.transliteration?.formatPositionalGeneral(
                 effectiveMagnitude, fallback: rawGeneral
             ) ?? rawGeneral
-            return renderGeneralSection(
-                selectedSection,
-                renderedValue: generalStr,
-                prependMinus: prependMinus,
-                fillWidth: fillWidth
-            )
+            return renderGeneralSection(selectedSection, renderedValue: generalStr, prependMinus: prependMinus, fillWidth: fillWidth)
 
         case .decimal(let spec):
-            let text = renderDecimal(
-                absValue: effectiveMagnitude,
-                spec: spec,
-                prependMinus: prependMinus,
-                transliteration: selectedSection.transliteration,
-                fillWidth: fillWidth
+            return FormattedDisplay(
+                text: renderDecimal(
+                    absValue: effectiveMagnitude, spec: spec, prependMinus: prependMinus,
+                    transliteration: selectedSection.transliteration, fillWidth: fillWidth
+                ),
+                colorHex: selectedSection.colorHex
             )
-            return FormattedDisplay(text: text, colorHex: selectedSection.colorHex)
 
         case .scientific(let spec):
-            let text = renderScientific(
-                absValue: effectiveMagnitude,
-                spec: spec,
-                prependMinus: prependMinus,
-                transliteration: selectedSection.transliteration,
-                fillWidth: fillWidth
+            return FormattedDisplay(
+                text: renderScientific(
+                    absValue: effectiveMagnitude, spec: spec, prependMinus: prependMinus,
+                    transliteration: selectedSection.transliteration, fillWidth: fillWidth
+                ),
+                colorHex: selectedSection.colorHex
             )
-            return FormattedDisplay(text: text, colorHex: selectedSection.colorHex)
 
         case .fraction(let spec):
-            let text = renderFraction(
-                absValue: effectiveMagnitude,
-                spec: spec,
-                prependMinus: prependMinus,
-                transliteration: selectedSection.transliteration,
-                fillWidth: fillWidth
+            return FormattedDisplay(
+                text: renderFraction(
+                    absValue: effectiveMagnitude, spec: spec, prependMinus: prependMinus,
+                    transliteration: selectedSection.transliteration, fillWidth: fillWidth
+                ),
+                colorHex: selectedSection.colorHex
             )
-            return FormattedDisplay(text: text, colorHex: selectedSection.colorHex)
 
         case .literalOrTextOnly:
             if selectedSection.containsTextPlaceholder {
@@ -2013,64 +1565,45 @@ extension SpreadsheetFormat {
         case .scientific(let s): return s.hasExplicitMinusInPrefix
         case .fraction(let s): return s.hasExplicitMinusInPrefix
         default:
-            for tok in section.rawTokens {
-                switch tok {
-                case .literal(let s) where s.contains("-"): return true
-                case .unquoted(let s) where s.contains("-"): return true
-                default: break
+            return section.rawTokens.contains {
+                switch $0 {
+                case .literal(let s), .unquoted(let s): return s.contains("-")
+                default: return false
                 }
             }
-            return false
         }
     }
-
-    // MARK: Text, Literal & General Section Renderers
 
     private static func renderTextSection(_ section: FormatSection, text: String, fillWidth: Int?) -> FormattedDisplay {
         var out = FillCollector()
         for tok in section.rawTokens {
             switch tok {
-            case .literal(let s), .unquoted(let s):
-                out.append(s)
-            case .padding:
-                out.append(" ")
-            case .repeatFill(let ch):
-                out.setFill(ch)
-            case .textPlaceholder, .general:
-                out.append(text)
-            case .elapsedHours(let n):
-                out.append("[" + String(repeating: "h", count: n) + "]")
-            case .elapsedMinutes(let n):
-                out.append("[" + String(repeating: "m", count: n) + "]")
-            case .elapsedSeconds(let n):
-                out.append("[" + String(repeating: "s", count: n) + "]")
+            case .literal(let s), .unquoted(let s): out.append(s)
+            case .padding: out.append(" ")
+            case .repeatFill(let ch): out.setFill(ch)
+            case .textPlaceholder, .general: out.append(text)
+            case .elapsedHours(let n): out.append("[" + String(repeating: "h", count: n) + "]")
+            case .elapsedMinutes(let n): out.append("[" + String(repeating: "m", count: n) + "]")
+            case .elapsedSeconds(let n): out.append("[" + String(repeating: "s", count: n) + "]")
             }
         }
         let assembled = out.build(fillWidth: fillWidth)
-        let final = section.transliteration?.apply(to: assembled) ?? assembled
-        return FormattedDisplay(text: final, colorHex: section.colorHex)
+        return FormattedDisplay(text: section.transliteration?.apply(to: assembled) ?? assembled, colorHex: section.colorHex)
     }
 
     private static func renderLiteralOnlySection(_ section: FormatSection, prependMinus: Bool, fillWidth: Int?) -> FormattedDisplay {
         var out = FillCollector()
         for tok in section.rawTokens {
             switch tok {
-            case .literal(let s), .unquoted(let s):
-                out.append(s)
-            case .padding:
-                out.append(" ")
-            case .repeatFill(let ch):
-                out.setFill(ch)
-            default:
-                break
+            case .literal(let s), .unquoted(let s): out.append(s)
+            case .padding: out.append(" ")
+            case .repeatFill(let ch): out.setFill(ch)
+            default: break
             }
         }
         var assembled = out.build(fillWidth: fillWidth)
-        if prependMinus && !assembled.isEmpty {
-            assembled = "-" + assembled
-        }
-        let final = section.transliteration?.apply(to: assembled) ?? assembled
-        return FormattedDisplay(text: final, colorHex: section.colorHex)
+        if prependMinus && !assembled.isEmpty { assembled = "-" + assembled }
+        return FormattedDisplay(text: section.transliteration?.apply(to: assembled) ?? assembled, colorHex: section.colorHex)
     }
 
     private static func renderGeneralSection(
@@ -2081,34 +1614,30 @@ extension SpreadsheetFormat {
     ) -> FormattedDisplay {
         var out = FillCollector()
         var insertedMinus = false
-
         for tok in section.rawTokens {
             switch tok {
-            case .literal(let s), .unquoted(let s):
-                out.append(s)
-            case .padding:
-                out.append(" ")
-            case .repeatFill(let ch):
-                out.setFill(ch)
+            case .literal(let s), .unquoted(let s): out.append(s)
+            case .padding: out.append(" ")
+            case .repeatFill(let ch): out.setFill(ch)
             case .general, .textPlaceholder:
-                let val = (prependMinus && !insertedMinus ? "-" : "") + renderedValue
+                out.append((prependMinus && !insertedMinus ? "-" : "") + renderedValue)
                 insertedMinus = true
-                out.append(val)
-            default:
-                break
+            default: break
             }
         }
-
         let assembled = out.build(fillWidth: fillWidth)
-        let final = section.transliteration?.apply(to: assembled) ?? assembled
-        return FormattedDisplay(text: final, colorHex: section.colorHex)
+        return FormattedDisplay(text: section.transliteration?.apply(to: assembled) ?? assembled, colorHex: section.colorHex)
     }
 }
 
 // MARK: - Exact 15-Significant-Digit Decimal Engine & General Number Formatter
 
-/// Base-10 floating-point representation matching Excel's 15-significant-digit precision model.
-/// Avoids binary64 `Double * pow(10, k)` overflow and midpoint rounding drift (e.g. `1.005 -> 1.01`).
+package enum DecimalRoundingMode: Sendable {
+    case halfAwayFromZero
+    case awayFromZero
+    case towardZero
+}
+
 private struct DecimalDigits: Sendable, Equatable {
     var digits: [Int]
     var exponent: Int
@@ -2117,13 +1646,10 @@ private struct DecimalDigits: Sendable, Equatable {
 
     init(_ absValue: Double) {
         if absValue == 0.0 || absValue.isNaN || absValue.isInfinite {
-            self.digits = [0]
-            self.exponent = 0
-            return
+            self.digits = [0]; self.exponent = 0; return
         }
-        let formatted = String(format: "%.14e", abs(absValue))
-        let lower = formatted.lowercased()
-        let parts = lower.split(separator: "e", maxSplits: 1)
+        let formatted = String(format: "%.14e", abs(absValue)).lowercased()
+        let parts = formatted.split(separator: "e", maxSplits: 1)
         var parsedDigits: [Int] = []
         parsedDigits.reserveCapacity(15)
         if let mantissa = parts.first {
@@ -2138,11 +1664,9 @@ private struct DecimalDigits: Sendable, Equatable {
             parsedDigits.removeLast()
         }
         if parsedDigits.isEmpty || (parsedDigits.count == 1 && parsedDigits[0] == 0) {
-            self.digits = [0]
-            self.exponent = 0
+            self.digits = [0]; self.exponent = 0
         } else {
-            self.digits = parsedDigits
-            self.exponent = exp
+            self.digits = parsedDigits; self.exponent = exp
         }
     }
 
@@ -2159,27 +1683,31 @@ private struct DecimalDigits: Sendable, Equatable {
 
     private mutating func normalize() {
         while digits.count > 1 && digits.first == 0 {
-            digits.removeFirst()
-            exponent -= 1
+            digits.removeFirst(); exponent -= 1
         }
         while digits.count > 1 && digits.last == 0 {
             digits.removeLast()
         }
         if digits.isEmpty || (digits.count == 1 && digits[0] == 0) {
-            digits = [0]
-            exponent = 0
+            digits = [0]; exponent = 0
         }
     }
 
-    func roundedToSignificantDigits(_ significantDigits: Int) -> DecimalDigits {
+    func roundedToSignificantDigits(_ significantDigits: Int, mode: DecimalRoundingMode = .halfAwayFromZero) -> DecimalDigits {
         guard !isZero, significantDigits >= 1 else { return self }
-        if digits.count <= significantDigits {
-            return self
-        }
+        if digits.count <= significantDigits { return self }
         var kept = Array(digits.prefix(significantDigits))
-        let nextDigit = digits[significantDigits]
+        let shouldIncrement: Bool
+        switch mode {
+        case .halfAwayFromZero:
+            shouldIncrement = digits[significantDigits] >= 5
+        case .awayFromZero:
+            shouldIncrement = digits[significantDigits...].contains { $0 > 0 }
+        case .towardZero:
+            shouldIncrement = false
+        }
         var exp = exponent
-        if nextDigit >= 5 {
+        if shouldIncrement {
             var carry = 1
             for i in stride(from: kept.count - 1, through: 0, by: -1) {
                 let sum = kept[i] + carry
@@ -2196,82 +1724,143 @@ private struct DecimalDigits: Sendable, Equatable {
         return DecimalDigits(digits: kept, exponent: exp)
     }
 
-    func roundedFixed(decimalPlaces: Int) -> (integerDigits: String, fractionalDigits: [Int]) {
+    func roundedFixed(decimalPlaces: Int, mode: DecimalRoundingMode = .halfAwayFromZero) -> (integerDigits: String, fractionalDigits: [Int]) {
         let places = max(0, decimalPlaces)
-        if isZero {
-            return ("", Array(repeating: 0, count: places))
-        }
+        if isZero { return ("", Array(repeating: 0, count: places)) }
 
         let keptCount = exponent + places + 1
         if keptCount <= 0 {
             var frac = Array(repeating: 0, count: places)
-            if keptCount == 0 && digits[0] >= 5 {
-                if places == 0 {
-                    return ("1", [])
-                } else {
-                    frac[places - 1] = 1
-                }
+            let shouldBump: Bool
+            switch mode {
+            case .halfAwayFromZero:
+                shouldBump = (keptCount == 0 && digits[0] >= 5)
+            case .awayFromZero:
+                shouldBump = true
+            case .towardZero:
+                shouldBump = false
+            }
+            if shouldBump {
+                if places == 0 { return ("1", []) }
+                frac[places - 1] = 1
             }
             return ("", frac)
         }
 
-        let rounded: DecimalDigits
-        if keptCount < digits.count {
-            rounded = roundedToSignificantDigits(keptCount)
-        } else {
-            rounded = self
-        }
-
-        if rounded.isZero {
-            return ("", Array(repeating: 0, count: places))
-        }
+        let rounded = keptCount < digits.count ? roundedToSignificantDigits(keptCount, mode: mode) : self
+        if rounded.isZero { return ("", Array(repeating: 0, count: places)) }
 
         func digit(atPower power: Int) -> Int {
             let idx = rounded.exponent - power
-            if idx >= 0 && idx < rounded.digits.count {
-                return rounded.digits[idx]
-            }
-            return 0
+            return (idx >= 0 && idx < rounded.digits.count) ? rounded.digits[idx] : 0
         }
 
         var intStr = String()
         if rounded.exponent >= 0 {
             intStr.reserveCapacity(rounded.exponent + 1)
             for p in stride(from: rounded.exponent, through: 0, by: -1) {
-                intStr.append(Character(UnicodeScalar(48 + digit(atPower: p))!))
+                intStr.append(Character(UnicodeScalar(UInt8(48 + digit(atPower: p)))))
             }
         }
-
         var frac: [Int] = []
         frac.reserveCapacity(places)
         if places > 0 {
-            for p in 1...places {
-                frac.append(digit(atPower: -p))
-            }
+            for p in 1...places { frac.append(digit(atPower: -p)) }
         }
         return (intStr, frac)
+    }
+
+    func toDouble() -> Double {
+        if isZero { return 0.0 }
+        var s = String(digits[0])
+        if digits.count > 1 {
+            s.append(".")
+            for d in digits.dropFirst() {
+                s.append(Character(UnicodeScalar(UInt8(48 + d))))
+            }
+        }
+        s.append("e\(exponent)")
+        return Double(s) ?? 0.0
     }
 }
 
 extension SpreadsheetFormat {
-    /// Formats a number according to Excel's `General` rules (11-character unsigned display budget,
-    /// automatic scientific switching, 2-digit minimum exponent, and trailing zero stripping).
-    static func formatGeneralNumber(_ value: Double) -> String {
-        guard !value.isNaN && !value.isInfinite else { return "#NUM!" }
-        if value == 0.0 { return "0" }
+    /// Exact 15-significant-digit base-10 rounding for `ROUND`, `ROUNDUP`, `ROUNDDOWN`, and `TRUNC`.
+    package static func roundDecimal(_ value: Double, digits: Int, mode: DecimalRoundingMode) -> Double {
+        guard value.isFinite, value != 0.0 else { return value == 0.0 ? 0.0 : value }
+        if digits > 15 { return value }
+        let sign = value < 0 ? -1.0 : 1.0
+        let dec = DecimalDigits(abs(value))
+        let keptCount = dec.exponent + digits + 1
+        if keptCount <= 0 {
+            switch mode {
+            case .halfAwayFromZero:
+                if keptCount == 0 && dec.digits[0] >= 5 {
+                    return sign * DecimalDigits(digits: [1], exponent: -digits).toDouble()
+                }
+                return 0.0
+            case .awayFromZero:
+                return sign * DecimalDigits(digits: [1], exponent: -digits).toDouble()
+            case .towardZero:
+                return 0.0
+            }
+        }
+        if keptCount >= dec.digits.count {
+            let quantized = dec.toDouble()
+            return quantized == 0.0 ? 0.0 : sign * quantized
+        }
+        let rounded = dec.roundedToSignificantDigits(keptCount, mode: mode).toDouble()
+        return rounded == 0.0 ? 0.0 : sign * rounded
+    }
 
+    /// Quantizes a finite `Double` to Excel's 15-significant-digit identity (so `0.1 + 0.2` and `0.3` share the same bit pattern).
+    package static func canonical15DigitBits(_ value: Double) -> UInt64 {
+        guard value.isFinite, value != 0.0 else { return 0 }
+        let sign = value < 0 ? -1.0 : 1.0
+        let q = sign * DecimalDigits(abs(value)).toDouble()
+        return (q == 0.0 ? 0.0 : q).bitPattern
+    }
+
+    /// Exact 15-significant-digit string serializer for `<v>`, CSV, chart caches, and formula `coerceToString`
+    /// (eliminating IEEE-754 artifacts such as `"0.30000000000000004"`).
+    package static func canonicalNumberString(_ value: Double) -> String {
+        guard value.isFinite else { return "#NUM!" }
+        if value == 0.0 { return "0" }
         let sign = value < 0 ? "-" : ""
         let dec = DecimalDigits(abs(value))
         if dec.isZero { return "0" }
+        if dec.exponent >= 0 && dec.exponent < 15 {
+            let maxFrac = max(0, 14 - dec.exponent)
+            let (intStr, frac) = dec.roundedFixed(decimalPlaces: maxFrac)
+            let trimmed = trimTrailingZeroDigits(frac)
+            let base = intStr.isEmpty ? "0" : intStr
+            return trimmed.isEmpty ? (sign + base) : (sign + base + "." + trimmed)
+        }
+        if dec.exponent >= -4 && dec.exponent < 0 {
+            let maxFrac = min(18, 14 - dec.exponent)
+            let (_, frac) = dec.roundedFixed(decimalPlaces: maxFrac)
+            let trimmed = trimTrailingZeroDigits(frac)
+            return trimmed.isEmpty ? "0" : (sign + "0." + trimmed)
+        }
+        let lead = String(dec.digits[0])
+        let rest = trimTrailingZeroDigits(Array(dec.digits.dropFirst()))
+        let expSign = dec.exponent >= 0 ? "+" : "-"
+        let expDigits = zeroPad(abs(dec.exponent), minDigits: 2)
+        return rest.isEmpty ? "\(sign)\(lead)E\(expSign)\(expDigits)" : "\(sign)\(lead).\(rest)E\(expSign)\(expDigits)"
+    }
 
+    static func formatGeneralNumber(_ value: Double) -> String {
+        guard !value.isNaN && !value.isInfinite else { return "#NUM!" }
+        if value == 0.0 { return "0" }
+        let sign = value < 0 ? "-" : ""
+        let dec = DecimalDigits(abs(value))
+        if dec.isZero { return "0" }
         let exp = dec.exponent
 
         if exp >= 0 && exp <= 10 {
             if exp == 10 {
                 let rounded = dec.roundedToSignificantDigits(11)
-                if rounded.exponent >= 11 {
-                    return sign + formatGeneralScientific(rounded)
-                }
+                if rounded.exponent >= 11 { return sign + formatGeneralScientific(rounded) }
                 let (intStr, _) = rounded.roundedFixed(decimalPlaces: 0)
                 return sign + (intStr.isEmpty ? "0" : intStr)
             } else {
@@ -2284,10 +1873,7 @@ extension SpreadsheetFormat {
                 let (intStr, frac) = rounded.roundedFixed(decimalPlaces: maxFrac)
                 let trimmedFrac = trimTrailingZeroDigits(frac)
                 let baseInt = intStr.isEmpty ? "0" : intStr
-                if trimmedFrac.isEmpty {
-                    return sign + baseInt
-                }
-                return sign + baseInt + "." + trimmedFrac
+                return trimmedFrac.isEmpty ? (sign + baseInt) : (sign + baseInt + "." + trimmedFrac)
             }
         }
 
@@ -2300,10 +1886,7 @@ extension SpreadsheetFormat {
             }
             let (_, frac) = rounded.roundedFixed(decimalPlaces: 9)
             let trimmedFrac = trimTrailingZeroDigits(frac)
-            if trimmedFrac.isEmpty {
-                return "0"
-            }
-            return sign + "0." + trimmedFrac
+            return trimmedFrac.isEmpty ? "0" : (sign + "0." + trimmedFrac)
         }
 
         if exp >= -9 && exp <= -5 {
@@ -2316,7 +1899,6 @@ extension SpreadsheetFormat {
                 }
             }
         }
-
         return sign + formatGeneralScientific(dec)
     }
 
@@ -2325,43 +1907,33 @@ extension SpreadsheetFormat {
         let expWidth = max(2, prelimExpDigits) + 2
         let sigBudget = max(1, 11 - expWidth - 1)
         let rounded = dec.roundedToSignificantDigits(sigBudget)
-
         let lead = String(rounded.digits[0])
-        let restDigits = Array(rounded.digits.dropFirst())
-        let trimmedFrac = trimTrailingZeroDigits(restDigits)
+        let trimmedFrac = trimTrailingZeroDigits(Array(rounded.digits.dropFirst()))
         let expSign = rounded.exponent >= 0 ? "+" : "-"
         let absExpStr = zeroPad(abs(rounded.exponent), minDigits: 2)
-
-        if trimmedFrac.isEmpty {
-            return "\(lead)E\(expSign)\(absExpStr)"
-        }
-        return "\(lead).\(trimmedFrac)E\(expSign)\(absExpStr)"
+        return trimmedFrac.isEmpty ? "\(lead)E\(expSign)\(absExpStr)" : "\(lead).\(trimmedFrac)E\(expSign)\(absExpStr)"
     }
 
     private static func trimTrailingZeroDigits(_ digits: [Int]) -> String {
         var lastNonZero = digits.count - 1
-        while lastNonZero >= 0 && digits[lastNonZero] == 0 {
-            lastNonZero -= 1
-        }
+        while lastNonZero >= 0 && digits[lastNonZero] == 0 { lastNonZero -= 1 }
         guard lastNonZero >= 0 else { return "" }
         var out = String()
         out.reserveCapacity(lastNonZero + 1)
         for idx in 0...lastNonZero {
-            out.append(Character(UnicodeScalar(48 + digits[idx])!))
+            out.append(Character(UnicodeScalar(UInt8(48 + digits[idx]))))
         }
         return out
     }
 
     fileprivate static func zeroPad(_ value: Int, minDigits: Int) -> String {
         let raw = String(abs(value))
-        if raw.count >= minDigits { return raw }
-        return String(repeating: "0", count: minDigits - raw.count) + raw
+        return raw.count >= minDigits ? raw : String(repeating: "0", count: minDigits - raw.count) + raw
     }
 
     fileprivate static func zeroPad64(_ value: Int64, minDigits: Int) -> String {
         let raw = String(abs(value))
-        if raw.count >= minDigits { return raw }
-        return String(repeating: "0", count: minDigits - raw.count) + raw
+        return raw.count >= minDigits ? raw : String(repeating: "0", count: minDigits - raw.count) + raw
     }
 }
 
@@ -2374,47 +1946,31 @@ extension SpreadsheetFormat {
         var fillChar: Character?
 
         mutating func append(_ text: String) {
-            if fillChar == nil {
-                before.append(text)
-            } else {
-                after.append(text)
-            }
+            if fillChar == nil { before.append(text) } else { after.append(text) }
         }
 
         mutating func setFill(_ ch: Character) {
-            if fillChar == nil {
-                fillChar = ch
-            }
+            if fillChar == nil { fillChar = ch }
         }
 
         mutating func appendAffixes(_ pieces: [AffixPiece], textReplacement: String = "") {
             for piece in pieces {
                 switch piece {
-                case .literal(let s):
-                    append(s)
-                case .padding:
-                    append(" ")
-                case .repeatFill(let ch):
-                    setFill(ch)
-                case .percent:
-                    append("%")
-                case .textPlaceholder:
-                    append(textReplacement)
+                case .literal(let s): append(s)
+                case .padding: append(" ")
+                case .repeatFill(let ch): setFill(ch)
+                case .percent: append("%")
+                case .textPlaceholder: append(textReplacement)
                 }
             }
         }
 
         func build(fillWidth: Int?) -> String {
-            guard let fillChar, let width = fillWidth else {
-                return before + after
-            }
+            guard let fillChar, let width = fillWidth else { return before + after }
             let repeatCount = max(0, width - before.count - after.count)
-            if repeatCount == 0 { return before + after }
-            return before + String(repeating: fillChar, count: repeatCount) + after
+            return repeatCount == 0 ? (before + after) : (before + String(repeating: fillChar, count: repeatCount) + after)
         }
     }
-
-    // MARK: Standard Decimal Renderer
 
     private static func renderDecimal(
         absValue: Double,
@@ -2424,41 +1980,25 @@ extension SpreadsheetFormat {
         fillWidth: Int?
     ) -> String {
         var dec = DecimalDigits(absValue)
-        if spec.percentCount > 0 {
-            dec.shiftExponent(by: 2 * spec.percentCount)
-        }
-        if spec.thousandScaleCount > 0 {
-            dec.shiftExponent(by: -3 * spec.thousandScaleCount)
-        }
-
-        let fracCount = spec.fractionalPlaceholders.count
-        let (intDigitsStr, fracDigits) = dec.roundedFixed(decimalPlaces: fracCount)
+        if spec.percentCount > 0 { dec.shiftExponent(by: 2 * spec.percentCount) }
+        if spec.thousandScaleCount > 0 { dec.shiftExponent(by: -3 * spec.thousandScaleCount) }
+        let (intDigitsStr, fracDigits) = dec.roundedFixed(decimalPlaces: spec.fractionalPlaceholders.count)
 
         var out = FillCollector()
-        if prependMinus {
-            out.append("-")
-        }
+        if prependMinus { out.append("-") }
         out.appendAffixes(spec.prefix)
-
         renderIntegerPlaceholders(
-            digitsString: intDigitsStr,
-            placeholders: spec.integerPlaceholders,
-            interleavedAfter: spec.integerInterleavedAfter,
-            useGrouping: spec.useGrouping,
-            into: &out
+            digitsString: intDigitsStr, placeholders: spec.integerPlaceholders,
+            interleavedAfter: spec.integerInterleavedAfter, useGrouping: spec.useGrouping, into: &out
         )
-
         if spec.hasDecimalPoint {
             out.append(".")
             out.appendAffixes(spec.affixImmediatelyAfterDot)
             renderFractionalPlaceholders(
-                fracDigits: fracDigits,
-                placeholders: spec.fractionalPlaceholders,
-                interleavedAfter: spec.fractionalInterleavedAfter,
-                into: &out
+                fracDigits: fracDigits, placeholders: spec.fractionalPlaceholders,
+                interleavedAfter: spec.fractionalInterleavedAfter, into: &out
             )
         }
-
         out.appendAffixes(spec.suffix)
         let built = out.build(fillWidth: fillWidth)
         return transliteration?.apply(to: built) ?? built
@@ -2472,24 +2012,17 @@ extension SpreadsheetFormat {
         into out: inout FillCollector
     ) {
         guard !placeholders.isEmpty else {
-            if !digitsString.isEmpty {
-                out.append(useGrouping ? groupDigits3(digitsString) : digitsString)
-            }
+            if !digitsString.isEmpty { out.append(useGrouping ? groupDigits3(digitsString) : digitsString) }
             return
         }
-
         let digitChars = Array(digitsString)
         let pCount = placeholders.count
-
         let firstForcedZeroIdx = placeholders.firstIndex(of: .zero)
         let forcedZeroDigitsCount = firstForcedZeroIdx.map { pCount - $0 } ?? 0
         let totalActiveDigits = max(digitChars.count, forcedZeroDigitsCount)
 
-        func formatDigitWithGrouping(_ ch: Character, remainingDigitsToRight: Int) -> String {
-            if useGrouping && remainingDigitsToRight > 0 && remainingDigitsToRight % 3 == 0 {
-                return String(ch) + ","
-            }
-            return String(ch)
+        func formatDigit(_ ch: Character, rem: Int) -> String {
+            (useGrouping && rem > 0 && rem % 3 == 0) ? (String(ch) + ",") : String(ch)
         }
 
         if digitChars.count > pCount {
@@ -2497,13 +2030,11 @@ extension SpreadsheetFormat {
             for idx in 0..<pCount {
                 if idx == 0 {
                     for dIdx in 0...overflowCount {
-                        let rem = digitChars.count - 1 - dIdx
-                        out.append(formatDigitWithGrouping(digitChars[dIdx], remainingDigitsToRight: rem))
+                        out.append(formatDigit(digitChars[dIdx], rem: digitChars.count - 1 - dIdx))
                     }
                 } else {
                     let dIdx = overflowCount + idx
-                    let rem = digitChars.count - 1 - dIdx
-                    out.append(formatDigitWithGrouping(digitChars[dIdx], remainingDigitsToRight: rem))
+                    out.append(formatDigit(digitChars[dIdx], rem: digitChars.count - 1 - dIdx))
                 }
                 if let interleaved = interleavedAfter, idx < interleaved.count {
                     out.appendAffixes(interleaved[idx])
@@ -2513,26 +2044,16 @@ extension SpreadsheetFormat {
             let padSlots = pCount - digitChars.count
             for idx in 0..<pCount {
                 if idx < padSlots {
-                    let distanceToUnits = pCount - 1 - idx
-                    let withinActiveZeroSpan = distanceToUnits < totalActiveDigits
+                    let dist = pCount - 1 - idx
+                    let active = dist < totalActiveDigits
                     switch placeholders[idx] {
-                    case .zero:
-                        out.append(formatDigitWithGrouping("0", remainingDigitsToRight: distanceToUnits))
-                    case .question:
-                        if withinActiveZeroSpan {
-                            out.append(formatDigitWithGrouping("0", remainingDigitsToRight: distanceToUnits))
-                        } else {
-                            out.append(" ")
-                        }
-                    case .hash:
-                        if withinActiveZeroSpan {
-                            out.append(formatDigitWithGrouping("0", remainingDigitsToRight: distanceToUnits))
-                        }
+                    case .zero: out.append(formatDigit("0", rem: dist))
+                    case .question: out.append(active ? formatDigit("0", rem: dist) : " ")
+                    case .hash: if active { out.append(formatDigit("0", rem: dist)) }
                     }
                 } else {
                     let dIdx = idx - padSlots
-                    let rem = digitChars.count - 1 - dIdx
-                    out.append(formatDigitWithGrouping(digitChars[dIdx], remainingDigitsToRight: rem))
+                    out.append(formatDigit(digitChars[dIdx], rem: digitChars.count - 1 - dIdx))
                 }
                 if let interleaved = interleavedAfter, idx < interleaved.count {
                     out.appendAffixes(interleaved[idx])
@@ -2548,22 +2069,16 @@ extension SpreadsheetFormat {
         into out: inout FillCollector
     ) {
         var lastNonZero = -1
-        for i in fracDigits.indices where fracDigits[i] != 0 {
-            lastNonZero = i
-        }
-
+        for i in fracDigits.indices where fracDigits[i] != 0 { lastNonZero = i }
         for idx in placeholders.indices {
             let d = idx < fracDigits.count ? fracDigits[idx] : 0
             if idx <= lastNonZero {
                 out.append(String(d))
             } else {
                 switch placeholders[idx] {
-                case .zero:
-                    out.append("0")
-                case .question:
-                    out.append(" ")
-                case .hash:
-                    break
+                case .zero: out.append("0")
+                case .question: out.append(" ")
+                case .hash: break
                 }
             }
             if let interleaved = interleavedAfter, idx < interleaved.count {
@@ -2580,14 +2095,10 @@ extension SpreadsheetFormat {
         for (i, ch) in chars.enumerated() {
             out.append(ch)
             let rem = chars.count - 1 - i
-            if rem > 0 && rem % 3 == 0 {
-                out.append(",")
-            }
+            if rem > 0 && rem % 3 == 0 { out.append(",") }
         }
         return out
     }
-
-    // MARK: Scientific / Engineering Notation Renderer
 
     private static func renderScientific(
         absValue: Double,
@@ -2597,87 +2108,50 @@ extension SpreadsheetFormat {
         fillWidth: Int?
     ) -> String {
         var dec = DecimalDigits(absValue)
-        if spec.percentCount > 0 {
-            dec.shiftExponent(by: 2 * spec.percentCount)
-        }
-
+        if spec.percentCount > 0 { dec.shiftExponent(by: 2 * spec.percentCount) }
         let intPCount = spec.integerPlaceholders.count
         let fracPCount = spec.fractionalPlaceholders.count
         let hasFlexibleIntBlock = spec.integerPlaceholders.contains { $0 == .hash || $0 == .question }
 
         var chosenExp = 0
         var mantissa = dec
-
         if !dec.isZero {
             if intPCount == 0 {
-                chosenExp = dec.exponent + 1
-                mantissa.exponent = -1
+                chosenExp = dec.exponent + 1; mantissa.exponent = -1
             } else if hasFlexibleIntBlock && intPCount > 1 {
-                let block = intPCount
-                let q = floorDiv(dec.exponent, block)
-                chosenExp = q * block
+                chosenExp = floorDiv(dec.exponent, intPCount) * intPCount
                 mantissa.exponent = dec.exponent - chosenExp
             } else {
                 chosenExp = dec.exponent - (intPCount - 1)
                 mantissa.exponent = intPCount - 1
             }
-
             let (prelimInt, _) = mantissa.roundedFixed(decimalPlaces: fracPCount)
-            let maxAllowedIntDigits = max(1, intPCount)
-            if intPCount == 0 {
-                if !prelimInt.isEmpty {
-                    mantissa.shiftExponent(by: -1)
-                    chosenExp += 1
-                }
-            } else if prelimInt.count > maxAllowedIntDigits {
+            if intPCount == 0 && !prelimInt.isEmpty {
+                mantissa.shiftExponent(by: -1); chosenExp += 1
+            } else if intPCount > 0 && prelimInt.count > max(1, intPCount) {
                 let step = (hasFlexibleIntBlock && intPCount > 1) ? intPCount : 1
-                mantissa.shiftExponent(by: -step)
-                chosenExp += step
+                mantissa.shiftExponent(by: -step); chosenExp += step
             }
         }
 
         let (intDigitsStr, fracDigits) = mantissa.roundedFixed(decimalPlaces: fracPCount)
-
         var out = FillCollector()
-        if prependMinus {
-            out.append("-")
-        }
+        if prependMinus { out.append("-") }
         out.appendAffixes(spec.prefix)
-
         renderIntegerPlaceholders(
-            digitsString: intDigitsStr,
-            placeholders: spec.integerPlaceholders,
-            interleavedAfter: nil,
-            useGrouping: spec.useGrouping,
-            into: &out
+            digitsString: intDigitsStr, placeholders: spec.integerPlaceholders,
+            interleavedAfter: nil, useGrouping: spec.useGrouping, into: &out
         )
-
         if spec.hasDecimalPoint {
             out.append(".")
-            renderFractionalPlaceholders(
-                fracDigits: fracDigits,
-                placeholders: spec.fractionalPlaceholders,
-                interleavedAfter: nil,
-                into: &out
-            )
+            renderFractionalPlaceholders(fracDigits: fracDigits, placeholders: spec.fractionalPlaceholders, interleavedAfter: nil, into: &out)
         }
-
         out.append(String(spec.exponentChar))
-        if chosenExp < 0 {
-            out.append("-")
-        } else if spec.alwaysShowExponentSign {
-            out.append("+")
-        }
-
-        let expDigitsStr = chosenExp == 0 ? "" : String(abs(chosenExp))
+        if chosenExp < 0 { out.append("-") } else if spec.alwaysShowExponentSign { out.append("+") }
         renderIntegerPlaceholders(
-            digitsString: expDigitsStr,
-            placeholders: spec.exponentPlaceholders,
-            interleavedAfter: nil,
-            useGrouping: false,
-            into: &out
+            digitsString: chosenExp == 0 ? "" : String(abs(chosenExp)),
+            placeholders: spec.exponentPlaceholders, interleavedAfter: nil, useGrouping: false, into: &out
         )
-
         out.appendAffixes(spec.suffix)
         let built = out.build(fillWidth: fillWidth)
         return transliteration?.apply(to: built) ?? built
@@ -2689,8 +2163,6 @@ extension SpreadsheetFormat {
         return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q
     }
 
-    // MARK: Fraction Renderer (Stern-Brocot / Continued-Fraction Mediant + Fixed Denominator)
-
     private static func renderFraction(
         absValue: Double,
         spec: FractionSpec,
@@ -2699,9 +2171,7 @@ extension SpreadsheetFormat {
         fillWidth: Int?
     ) -> String {
         var scaled = absValue
-        if spec.percentCount > 0 {
-            for _ in 0..<spec.percentCount { scaled *= 100.0 }
-        }
+        for _ in 0..<spec.percentCount { scaled *= 100.0 }
 
         let hasIntegerPart = !spec.integerPlaceholders.isEmpty
         var wholePart: Int64 = 0
@@ -2714,12 +2184,8 @@ extension SpreadsheetFormat {
             if hasIntegerPart {
                 let w = scaled.rounded(.down)
                 wholePart = Int64(w)
-                let rem = max(0.0, scaled - w)
-                numerator = Int64((rem * Double(d) + 0.5 + 1e-11).rounded(.down))
-                if numerator >= d {
-                    wholePart += 1
-                    numerator -= d
-                }
+                numerator = Int64((max(0.0, scaled - w) * Double(d) + 0.5 + 1e-11).rounded(.down))
+                if numerator >= d { wholePart += 1; numerator -= d }
             } else {
                 numerator = Int64((scaled * Double(d) + 0.5 + 1e-11).rounded(.down))
             }
@@ -2728,77 +2194,48 @@ extension SpreadsheetFormat {
             var maxDen = 1
             for _ in 0..<denomDigits { maxDen *= 10 }
             maxDen -= 1
-
             let w = scaled.rounded(.down)
             let baseWhole = Int64(w)
-            let rem = max(0.0, scaled - w)
-            let (p, q) = bestRationalApproximation(of: rem, maxDenominator: maxDen)
-
+            let (p, q) = bestRationalApproximation(of: max(0.0, scaled - w), maxDenominator: maxDen)
             if hasIntegerPart {
-                if p >= q {
-                    wholePart = baseWhole + 1
-                    numerator = 0
-                    denominator = 1
-                } else {
-                    wholePart = baseWhole
-                    numerator = Int64(p)
-                    denominator = Int64(q)
+                if p >= q { wholePart = baseWhole + 1; numerator = 0; denominator = 1 } else {
+                    wholePart = baseWhole; numerator = Int64(p); denominator = Int64(q)
                 }
             } else {
-                denominator = Int64(q)
-                numerator = baseWhole * Int64(q) + Int64(p)
+                denominator = Int64(q); numerator = baseWhole * Int64(q) + Int64(p)
             }
         }
 
         var out = FillCollector()
-        if prependMinus {
-            out.append("-")
-        }
+        if prependMinus { out.append("-") }
         out.appendAffixes(spec.prefix)
 
         if hasIntegerPart {
-            let numeratorHasZeroPlaceholder = spec.numeratorPlaceholders.contains(.zero)
-
-            if numerator == 0 && !numeratorHasZeroPlaceholder {
+            if numerator == 0 && !spec.numeratorPlaceholders.contains(.zero) {
                 let intStr = wholePart == 0 ? "0" : String(wholePart)
                 if wholePart == 0 && !spec.integerPlaceholders.contains(.zero) {
                     let padSpaces = spec.integerPlaceholders.dropLast().filter { $0 == .question }.count
-                    if padSpaces > 0 {
-                        out.append(String(repeating: " ", count: padSpaces))
-                    }
+                    if padSpaces > 0 { out.append(String(repeating: " ", count: padSpaces)) }
                     out.append("0")
                 } else {
                     renderIntegerPlaceholders(
-                        digitsString: wholePart == 0 ? "" : intStr,
-                        placeholders: spec.integerPlaceholders,
-                        interleavedAfter: nil,
-                        useGrouping: spec.useGrouping,
-                        into: &out
+                        digitsString: wholePart == 0 ? "" : intStr, placeholders: spec.integerPlaceholders,
+                        interleavedAfter: nil, useGrouping: spec.useGrouping, into: &out
                     )
                 }
-
-                let questionSpacesInNum = spec.numeratorPlaceholders.filter { $0 == .question }.count
-                let questionSpacesInDen: Int
-                if let fixed = spec.fixedDenominator {
-                    questionSpacesInDen = questionSpacesInNum > 0 ? String(fixed).count : 0
-                } else {
-                    questionSpacesInDen = spec.denominatorPlaceholders.filter { $0 == .question }.count
-                }
-                if questionSpacesInNum > 0 || questionSpacesInDen > 0 {
+                let qNum = spec.numeratorPlaceholders.filter { $0 == .question }.count
+                let qDen = spec.fixedDenominator.map { qNum > 0 ? String($0).count : 0 }
+                    ?? spec.denominatorPlaceholders.filter { $0 == .question }.count
+                if qNum > 0 || qDen > 0 {
                     out.appendAffixes(spec.separatorBetweenIntAndNum)
                     out.appendAffixes(spec.preSlashAffix)
-                    let blankCount = questionSpacesInNum + 1 + questionSpacesInDen
-                    out.append(String(repeating: " ", count: blankCount))
+                    out.append(String(repeating: " ", count: qNum + 1 + qDen))
                     out.appendAffixes(spec.postSlashAffix)
                 }
             } else {
-                let intDigitsStr = wholePart == 0 ? "" : String(wholePart)
                 renderIntegerPlaceholders(
-                    digitsString: intDigitsStr,
-                    placeholders: spec.integerPlaceholders,
-                    interleavedAfter: nil,
-                    useGrouping: spec.useGrouping,
-                    into: &out
+                    digitsString: wholePart == 0 ? "" : String(wholePart), placeholders: spec.integerPlaceholders,
+                    interleavedAfter: nil, useGrouping: spec.useGrouping, into: &out
                 )
                 out.appendAffixes(spec.separatorBetweenIntAndNum)
                 renderNumeratorAndDenominator(numerator: numerator, denominator: denominator, spec: spec, into: &out)
@@ -2820,20 +2257,14 @@ extension SpreadsheetFormat {
     ) {
         if numerator == 0 && !spec.numeratorPlaceholders.contains(.zero) {
             let leadSpaces = max(0, spec.numeratorPlaceholders.filter { $0 == .question }.count - 1)
-            if leadSpaces > 0 {
-                out.append(String(repeating: " ", count: leadSpaces))
-            }
+            if leadSpaces > 0 { out.append(String(repeating: " ", count: leadSpaces)) }
             out.append("0")
         } else {
             renderIntegerPlaceholders(
-                digitsString: numerator == 0 ? "" : String(numerator),
-                placeholders: spec.numeratorPlaceholders,
-                interleavedAfter: nil,
-                useGrouping: false,
-                into: &out
+                digitsString: numerator == 0 ? "" : String(numerator), placeholders: spec.numeratorPlaceholders,
+                interleavedAfter: nil, useGrouping: false, into: &out
             )
         }
-
         out.appendAffixes(spec.preSlashAffix)
         out.append("/")
         out.appendAffixes(spec.postSlashAffix)
@@ -2846,83 +2277,58 @@ extension SpreadsheetFormat {
             if denStr.count >= pList.count {
                 out.append(denStr)
             } else {
-                let deficit = pList.count - denStr.count
-                var leadingZeros = 0
-                var trailingSpaces = 0
-                for idx in 0..<deficit {
+                var leadingZeros = 0, trailingSpaces = 0
+                for idx in 0..<(pList.count - denStr.count) {
                     switch pList[idx] {
                     case .zero: leadingZeros += 1
                     case .question: trailingSpaces += 1
                     case .hash: break
                     }
                 }
-                if leadingZeros > 0 {
-                    out.append(String(repeating: "0", count: leadingZeros))
-                }
+                if leadingZeros > 0 { out.append(String(repeating: "0", count: leadingZeros)) }
                 out.append(denStr)
-                if trailingSpaces > 0 {
-                    out.append(String(repeating: " ", count: trailingSpaces))
-                }
+                if trailingSpaces > 0 { out.append(String(repeating: " ", count: trailingSpaces)) }
             }
         }
     }
 
-    /// Continued-fraction / Stern-Brocot best rational approximation of `x` in `[0, 1]`
-    /// among all fractions `p / q` with `1 <= q <= maxDenominator`.
     static func bestRationalApproximation(of x: Double, maxDenominator: Int) -> (numerator: Int, denominator: Int) {
         let maxDen = max(1, maxDenominator)
         if x <= 0.0 { return (0, 1) }
         if x >= 1.0 { return (1, 1) }
-
-        var p0 = 0, q0 = 1
-        var p1 = 1, q1 = 0
+        var p0 = 0, q0 = 1, p1 = 1, q1 = 0
         var r = x
-
         for _ in 0..<64 {
             let aDouble = r.rounded(.down)
             if aDouble > Double(Int.max / 2) { break }
             let a = Int(aDouble)
-
             if q1 > 0 && a > (maxDen - q0) / q1 {
                 let k = (maxDen - q0) / q1
                 if k > 0 {
-                    let pk = k * p1 + p0
-                    let qk = k * q1 + q0
-                    let errSemi = abs(x - Double(pk) / Double(qk))
-                    let errConv = abs(x - Double(p1) / Double(q1))
-                    if errSemi < errConv - 1e-15 {
+                    let pk = k * p1 + p0, qk = k * q1 + q0
+                    if abs(x - Double(pk) / Double(qk)) < abs(x - Double(p1) / Double(q1)) - 1e-15 {
                         return (pk, qk)
                     }
                 }
                 return (p1, max(1, q1))
             }
-
-            let p2 = a * p1 + p0
-            let q2 = a * q1 + q0
-            if q2 > maxDen {
-                break
-            }
-
-            p0 = p1; q0 = q1
-            p1 = p2; q1 = q2
-
+            let p2 = a * p1 + p0, q2 = a * q1 + q0
+            if q2 > maxDen { break }
+            p0 = p1; q0 = q1; p1 = p2; q1 = q2
             let rem = r - Double(a)
-            if rem < 1e-12 {
-                break
-            }
+            if rem < 1e-12 { break }
             r = 1.0 / rem
         }
-
         return (p1, max(1, q1))
     }
 }
 
-// MARK: - Date, Time, Elapsed Time, Lotus 1900 Bug & Japanese Era (Wareki) Engine
+// MARK: - Unified O(1) Hinnant Civil Date, Lotus 1900 Bug & Japanese Era Engine
 
 private struct JapaneseEra: Sendable, Equatable {
-    let latinInitial: String // g:   M, T, S, H, R
-    let shortKanji: String   // gg:  明, 大, 昭, 平, 令
-    let fullKanji: String    // ggg: 明治, 大正, 昭和, 平成, 令和
+    let latinInitial: String
+    let shortKanji: String
+    let fullKanji: String
     let startYear: Int
     let startMonth: Int
     let startDay: Int
@@ -2938,7 +2344,6 @@ private struct ExcelCalendarDate: Sendable, Equatable {
     let year: Int
     let month: Int
     let day: Int
-    /// `0 = Sunday ... 6 = Saturday`
     let weekdayIndex: Int
     let hour24: Int
     let minute: Int
@@ -2957,53 +2362,36 @@ extension SpreadsheetFormat {
         JapaneseEra(latinInitial: "M", shortKanji: "明", fullKanji: "明治", startYear: 1868, startMonth: 9, startDay: 8)
     ]
 
-    private static let shortMonthNames = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-    ]
-
-    private static let fullMonthNames = [
+    fileprivate static let shortMonthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    fileprivate static let fullMonthNames = [
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December"
     ]
-
-    private static let narrowMonthNames = [
-        "J", "F", "M", "A", "M", "J",
-        "J", "A", "S", "O", "N", "D"
-    ]
-
+    private static let narrowMonthNames = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]
     private static let shortWeekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     private static let fullWeekdayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     private static let shortJapaneseWeekdays = ["日", "月", "火", "水", "木", "金", "土"]
     private static let fullJapaneseWeekdays = ["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"]
 
     private static func resolveJapaneseEra(year: Int, month: Int, day: Int) -> (era: JapaneseEra, eraYear: Int)? {
-        for era in japaneseEras where era.contains(year: year, month: month, day: day) {
+        for era in japaneseEras where era.contains(year: year, month: day == 0 ? 1 : month, day: max(1, day)) {
             return (era, year - era.startYear + 1)
         }
         return nil
     }
 
-    /// Converts an Excel serial number into date/time components with exact sub-second rounding carry-over
-    /// across seconds -> minutes -> hours -> days -> months -> years, supporting both the 1900 date system
-    /// (including Lotus 1-2-3's `serial == 60` -> `1900-02-29` bug) and the 1904 date system.
     private static func decodeExcelSerial(_ serial: Double, fractionalSecondDigits: Int, epoch1904: Bool) -> ExcelCalendarDate? {
-        guard serial >= 0.0, !serial.isNaN, !serial.isInfinite else { return nil }
+        guard serial >= 0.0, serial.isFinite else { return nil }
 
         var scale = 1
-        for _ in 0..<max(0, min(fractionalSecondDigits, 9)) {
-            scale *= 10
-        }
-
+        for _ in 0..<max(0, min(fractionalSecondDigits, 9)) { scale *= 10 }
         let ticksPerSecond = Int64(scale)
         let ticksPerDay = Int64(86_400) * ticksPerSecond
 
         let wholeDaysFloor = serial.rounded(.down)
         guard wholeDaysFloor < Double(Int64.max / ticksPerDay) else { return nil }
         let wholeDays = Int64(wholeDaysFloor)
-        let dayFraction = max(0.0, serial - wholeDaysFloor)
-
-        let dayTicks = Int64((dayFraction * Double(ticksPerDay) + 0.5 + 1e-9).rounded(.down))
+        let dayTicks = Int64((max(0.0, serial - wholeDaysFloor) * Double(ticksPerDay) + 0.5 + 1e-9).rounded(.down))
         let carryDays = dayTicks / ticksPerDay
         let remTicks = dayTicks % ticksPerDay
         let totalTicks = wholeDays * ticksPerDay + dayTicks
@@ -3011,56 +2399,37 @@ extension SpreadsheetFormat {
 
         let totalSecondsInDay = Int(remTicks / ticksPerSecond)
         let fractionalTicks = Int(remTicks % ticksPerSecond)
-
         let hour24 = totalSecondsInDay / 3600
         let minute = (totalSecondsInDay % 3600) / 60
         let second = totalSecondsInDay % 60
 
-        let year: Int
-        let month: Int
-        let day: Int
-        let weekdayIndex: Int // 0 = Sun ... 6 = Sat
-
+        let year: Int, month: Int, day: Int, weekdayIndex: Int
         if epoch1904 {
-            let effective1900Serial = daySerial + 1462
-            (year, month, day) = civilFromExcel1899Dec30Offset(effective1900Serial)
-            weekdayIndex = ((effective1900Serial % 7) + 6) % 7
+            let eff = daySerial + 1462
+            (year, month, day) = civilFromExcel1899Dec30Offset(eff)
+            weekdayIndex = ((eff % 7) + 6) % 7
         } else {
             if daySerial == 0 {
-                year = 1900; month = 1; day = 0
-                weekdayIndex = 6
+                year = 1900; month = 1; day = 0; weekdayIndex = 6
             } else if daySerial < 60 {
-                if daySerial <= 31 {
-                    year = 1900; month = 1; day = daySerial
-                } else {
-                    year = 1900; month = 2; day = daySerial - 31
-                }
+                if daySerial <= 31 { year = 1900; month = 1; day = daySerial } else { year = 1900; month = 2; day = daySerial - 31 }
                 weekdayIndex = ((daySerial % 7) + 6) % 7
             } else if daySerial == 60 {
-                year = 1900; month = 2; day = 29
-                weekdayIndex = 3
+                year = 1900; month = 2; day = 29; weekdayIndex = 3
             } else {
                 (year, month, day) = civilFromExcel1899Dec30Offset(daySerial)
                 weekdayIndex = ((daySerial % 7) + 6) % 7
             }
         }
-
         return ExcelCalendarDate(
-            year: year,
-            month: month,
-            day: day,
-            weekdayIndex: weekdayIndex,
-            hour24: hour24,
-            minute: minute,
-            second: second,
-            fractionalTicks: fractionalTicks,
-            fractionalScale: scale,
-            totalTicks: totalTicks
+            year: year, month: month, day: day, weekdayIndex: weekdayIndex,
+            hour24: hour24, minute: minute, second: second,
+            fractionalTicks: fractionalTicks, fractionalScale: scale, totalTicks: totalTicks
         )
     }
 
     /// Howard Hinnant's O(1) proleptic Gregorian `civil_from_days`, anchored at `1899-12-30` (`offset == 0`).
-    private static func civilFromExcel1899Dec30Offset(_ daysSince1899Dec30: Int) -> (year: Int, month: Int, day: Int) {
+    static func civilFromExcel1899Dec30Offset(_ daysSince1899Dec30: Int) -> (year: Int, month: Int, day: Int) {
         let z = daysSince1899Dec30 - 25_569 + 719_468
         let era = (z >= 0 ? z : z - 146_096) / 146_097
         let doe = z - era * 146_097
@@ -3070,8 +2439,17 @@ extension SpreadsheetFormat {
         let mp = (5 * doy + 2) / 153
         let d = doy - (153 * mp + 2) / 5 + 1
         let m = mp + (mp < 10 ? 3 : -9)
-        let year = y + (m <= 2 ? 1 : 0)
-        return (year, m, d)
+        return (y + (m <= 2 ? 1 : 0), m, d)
+    }
+
+    /// Howard Hinnant's O(1) `days_from_civil`, returning days relative to `1970-01-01` (`0`).
+    static func daysSince1970(year: Int, month: Int, day: Int) -> Int {
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
     }
 
     private static func renderDateTimeSection(
@@ -3087,28 +2465,17 @@ extension SpreadsheetFormat {
         guard let dt = decodeExcelSerial(serial, fractionalSecondDigits: fractionalSecondDigits, epoch1904: epoch1904) else {
             return "#####"
         }
-
         let eraInfo = resolveJapaneseEra(year: dt.year, month: dt.month, day: max(1, dt.day))
         let ticksPerSecond = Int64(dt.fractionalScale)
-
         var out = FillCollector()
 
         for token in tokens {
             switch token {
-            case .literal(let s):
-                out.append(s)
-            case .padding:
-                out.append(" ")
-            case .repeatFill(let ch):
-                out.setFill(ch)
-
+            case .literal(let s): out.append(s)
+            case .padding: out.append(" ")
+            case .repeatFill(let ch): out.setFill(ch)
             case .year(let count):
-                if count <= 2 {
-                    out.append(zeroPad(dt.year % 100, minDigits: 2))
-                } else {
-                    out.append(zeroPad(dt.year, minDigits: 4))
-                }
-
+                out.append(count <= 2 ? zeroPad(dt.year % 100, minDigits: 2) : zeroPad(dt.year, minDigits: 4))
             case .month(let count):
                 let mIndex = max(0, min(11, dt.month - 1))
                 switch count {
@@ -3118,7 +2485,6 @@ extension SpreadsheetFormat {
                 case 4: out.append(fullMonthNames[mIndex])
                 default: out.append(narrowMonthNames[mIndex])
                 }
-
             case .day(let count):
                 switch count {
                 case 1: out.append(String(dt.day))
@@ -3126,14 +2492,8 @@ extension SpreadsheetFormat {
                 case 3: out.append(shortWeekdayNames[dt.weekdayIndex])
                 default: out.append(fullWeekdayNames[dt.weekdayIndex])
                 }
-
             case .japaneseWeekday(let count):
-                if count <= 3 {
-                    out.append(shortJapaneseWeekdays[dt.weekdayIndex])
-                } else {
-                    out.append(fullJapaneseWeekdays[dt.weekdayIndex])
-                }
-
+                out.append(count <= 3 ? shortJapaneseWeekdays[dt.weekdayIndex] : fullJapaneseWeekdays[dt.weekdayIndex])
             case .eraName(let count):
                 if let (era, _) = eraInfo {
                     switch count {
@@ -3142,63 +2502,404 @@ extension SpreadsheetFormat {
                     default: out.append(era.fullKanji)
                     }
                 }
-
             case .eraYear(let count):
                 if let (_, eraYear) = eraInfo {
                     if useGannen && eraYear == 1 {
                         out.append("元")
-                    } else if count == 1 {
-                        out.append(String(eraYear))
                     } else {
-                        out.append(zeroPad(eraYear, minDigits: 2))
+                        out.append(count == 1 ? String(eraYear) : zeroPad(eraYear, minDigits: 2))
                     }
                 } else {
                     out.append(count == 1 ? String(dt.year) : zeroPad(dt.year, minDigits: 4))
                 }
-
             case .hour(let count):
-                let displayHour: Int
-                if is12Hour {
-                    let mod = dt.hour24 % 12
-                    displayHour = (mod == 0) ? 12 : mod
-                } else {
-                    displayHour = dt.hour24
-                }
+                let displayHour = is12Hour ? ((dt.hour24 % 12 == 0) ? 12 : (dt.hour24 % 12)) : dt.hour24
                 out.append(count == 1 ? String(displayHour) : zeroPad(displayHour, minDigits: 2))
-
             case .minute(let count):
                 out.append(count == 1 ? String(dt.minute) : zeroPad(dt.minute, minDigits: 2))
-
             case .second(let count):
                 out.append(count == 1 ? String(dt.second) : zeroPad(dt.second, minDigits: 2))
-
             case .fractionalSecond(let digits):
                 var divisor = 1
                 if fractionalSecondDigits > digits {
                     for _ in 0..<(fractionalSecondDigits - digits) { divisor *= 10 }
                 }
-                let subVal = dt.fractionalTicks / divisor
-                out.append("." + zeroPad(subVal, minDigits: digits))
-
+                out.append("." + zeroPad(dt.fractionalTicks / divisor, minDigits: digits))
             case .elapsedHours(let width):
-                let totalHours = dt.totalTicks / (Int64(3600) * ticksPerSecond)
-                out.append(zeroPad64(totalHours, minDigits: width))
-
+                out.append(zeroPad64(dt.totalTicks / (Int64(3600) * ticksPerSecond), minDigits: width))
             case .elapsedMinutes(let width):
-                let totalMinutes = dt.totalTicks / (Int64(60) * ticksPerSecond)
-                out.append(zeroPad64(totalMinutes, minDigits: width))
-
+                out.append(zeroPad64(dt.totalTicks / (Int64(60) * ticksPerSecond), minDigits: width))
             case .elapsedSeconds(let width):
-                let totalSeconds = dt.totalTicks / ticksPerSecond
-                out.append(zeroPad64(totalSeconds, minDigits: width))
-
+                out.append(zeroPad64(dt.totalTicks / ticksPerSecond, minDigits: width))
             case .amPm(let amText, let pmText):
                 out.append(dt.hour24 < 12 ? amText : pmText)
             }
         }
-
         let built = out.build(fillWidth: fillWidth)
         return transliteration?.apply(to: built) ?? built
+    }
+}
+
+// MARK: - O(1) Civil Date/Serial Engine (Shared by Reader, Writer, Formatter & Formula Engine)
+
+public enum ExcelDateEngine {
+    public struct DateTimeParts: Equatable, Sendable {
+        public let year: Int
+        public let month: Int
+        public let day: Int
+        public let hour: Int
+        public let minute: Int
+        public let second: Int
+    }
+
+    private static let secondsPerDay: Double = 86_400.0
+    private static let epoch1900ZeroTimestamp: TimeInterval = -2_209_075_200.0 // 1899-12-31 00:00:00 UTC
+    private static let epoch1904ZeroTimestamp: TimeInterval = -2_082_844_800.0 // 1904-01-01 00:00:00 UTC
+
+    public static func utcCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        return cal
+    }
+
+    public static func dateToSerial(_ date: Date, uses1904: Bool) -> Double {
+        let ts = date.timeIntervalSince1970
+        if uses1904 {
+            return (ts - epoch1904ZeroTimestamp) / secondsPerDay
+        }
+        let rawDays = (ts - epoch1900ZeroTimestamp) / secondsPerDay
+        return rawDays >= 60.0 ? (rawDays + 1.0) : rawDays
+    }
+
+    public static func serialToDate(_ serial: Double, uses1904: Bool) -> Date? {
+        guard serial.isFinite, serial >= 0 else { return nil }
+        if uses1904 {
+            return Date(timeIntervalSince1970: epoch1904ZeroTimestamp + serial * secondsPerDay)
+        }
+        let adjusted = serial >= 61.0 ? (serial - 1.0) : (serial >= 60.0 ? 59.0 + (serial - 60.0) : serial)
+        return Date(timeIntervalSince1970: epoch1900ZeroTimestamp + adjusted * secondsPerDay)
+    }
+
+    /// Exact O(1) Excel `DATE(year, month, day)` supporting 1900 fictional leap day rollover
+    /// (`DATE(1900, 1, 60) == 60`, `DATE(1900, 3, 0) == 60`, `DATE(1900, 2, 29) == 60`).
+    public static func makeSerial<E: Error>(
+        year: Int,
+        month: Int,
+        day: Int,
+        uses1904: Bool,
+        numError: E
+    ) -> Result<Double, E> {
+        var y = year
+        if y >= 0 && y < 1900 { y += 1900 }
+        guard y >= 1900 && y <= 9999 else { return .failure(numError) }
+
+        let totalMonths = y * 12 + (month - 1)
+        let normYear = totalMonths >= 0 ? (totalMonths / 12) : ((totalMonths - 11) / 12)
+        let normMonth = totalMonths - normYear * 12 + 1
+        guard normYear >= 1899 && normYear <= 9999 else { return .failure(numError) }
+
+        if uses1904 {
+            // 1904-01-01 is -24107 days since 1970-01-01
+            let firstOfMonth = SpreadsheetFormat.daysSince1970(year: normYear, month: normMonth, day: 1) + 24_107
+            let serial = firstOfMonth + (day - 1)
+            guard serial >= 0, normYear < 9999 || serial <= 2_957_003 else { return .failure(numError) }
+            return .success(Double(serial))
+        } else {
+            // 1899-12-31 is -25568 days since 1970-01-01
+            let gDays1st = SpreadsheetFormat.daysSince1970(year: normYear, month: normMonth, day: 1) + 25_568
+            let serial: Int
+            if normYear < 1900 || (normYear == 1900 && normMonth <= 2) {
+                serial = gDays1st + (day - 1)
+            } else {
+                // On/after 1900-03-01, Excel's fictional 1900-02-29 shifts the 1st of the month by +1
+                serial = (gDays1st + 1) + (day - 1)
+            }
+            guard serial >= 0 && serial <= 2_958_465 else { return .failure(numError) }
+            return .success(Double(serial))
+        }
+    }
+
+    public static func components<E: Error>(
+        fromSerial serial: Double,
+        uses1904: Bool,
+        numError: E
+    ) -> Result<DateTimeParts, E> {
+        guard serial.isFinite && serial >= 0 else { return .failure(numError) }
+        var wholeDays = Int(floor(serial + 1e-11))
+        let frac = max(0.0, serial - Double(wholeDays))
+        var totalSeconds = Int((frac * secondsPerDay).rounded())
+        if totalSeconds >= 86_400 {
+            wholeDays += 1
+            totalSeconds -= 86_400
+        }
+        let hour = (totalSeconds / 3600) % 24
+        let minute = (totalSeconds % 3600) / 60
+        let second = totalSeconds % 60
+
+        if uses1904 {
+            let (y, m, d) = SpreadsheetFormat.civilFromExcel1899Dec30Offset(wholeDays + 1462)
+            return .success(DateTimeParts(year: y, month: m, day: d, hour: hour, minute: minute, second: second))
+        } else {
+            if wholeDays == 0 {
+                return .success(DateTimeParts(year: 1900, month: 1, day: 0, hour: hour, minute: minute, second: second))
+            }
+            if wholeDays == 60 {
+                return .success(DateTimeParts(year: 1900, month: 2, day: 29, hour: hour, minute: minute, second: second))
+            }
+            if wholeDays < 60 {
+                let m = wholeDays <= 31 ? 1 : 2
+                let d = wholeDays <= 31 ? wholeDays : (wholeDays - 31)
+                return .success(DateTimeParts(year: 1900, month: 2 == m ? 2 : 1, day: d, hour: hour, minute: minute, second: second))
+            }
+            let (y, m, d) = SpreadsheetFormat.civilFromExcel1899Dec30Offset(wholeDays)
+            return .success(DateTimeParts(year: y, month: m, day: d, hour: hour, minute: minute, second: second))
+        }
+    }
+
+    /// Fast pure-Swift ISO-8601 parser for SpreadsheetML `t="d"` cells (`YYYY-MM-DD`, optional `THH:MM[:SS[.sss]]`, optional `Z`/`±HH:MM`).
+    package static func parseISO8601Date(_ text: String) -> Date? {
+        var copy = text
+        return copy.withUTF8 { buf in
+            var i = 0
+            var end = buf.count
+            while i < end && (buf[i] == 32 || buf[i] == 9 || buf[i] == 10 || buf[i] == 13) { i += 1 }
+            while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9 || buf[end - 1] == 10 || buf[end - 1] == 13) { end -= 1 }
+            guard end - i >= 10 else { return nil }
+
+            func readDigits(_ count: Int) -> Int? {
+                guard i + count <= end else { return nil }
+                var val = 0
+                for _ in 0..<count {
+                    let b = buf[i]
+                    guard b >= 48 && b <= 57 else { return nil }
+                    val = val * 10 + Int(b - 48)
+                    i += 1
+                }
+                return val
+            }
+
+            guard let year = readDigits(4), i < end, buf[i] == 45 else { return nil }
+            i += 1
+            guard let month = readDigits(2), (1...12).contains(month), i < end, buf[i] == 45 else { return nil }
+            i += 1
+            guard let day = readDigits(2), (1...Self.daysInCivilMonth(year: year, month: month)).contains(day) else { return nil }
+
+            let days = SpreadsheetFormat.daysSince1970(year: year, month: month, day: day)
+            if i == end {
+                return Date(timeIntervalSince1970: Double(days) * secondsPerDay)
+            }
+            guard buf[i] == 84 || buf[i] == 116 || buf[i] == 32 else { return nil } // 'T', 't', or ' '
+            i += 1
+            guard let hour = readDigits(2), (0...23).contains(hour), i < end, buf[i] == 58 else { return nil }
+            i += 1
+            guard let minute = readDigits(2), (0...59).contains(minute) else { return nil }
+
+            var second = 0
+            var fracSeconds = 0.0
+            if i < end && buf[i] == 58 {
+                i += 1
+                guard let sec = readDigits(2), (0...60).contains(sec) else { return nil }
+                second = min(59, sec)
+                if i < end && buf[i] == 46 {
+                    i += 1
+                    var scale = 0.1
+                    var sawDigit = false
+                    while i < end && buf[i] >= 48 && buf[i] <= 57 {
+                        sawDigit = true
+                        fracSeconds += Double(buf[i] - 48) * scale
+                        scale *= 0.1
+                        i += 1
+                    }
+                    guard sawDigit else { return nil }
+                }
+            }
+
+            var tzOffsetSeconds = 0
+            if i < end {
+                let tz = buf[i]
+                if tz == 90 || tz == 122 { // 'Z' or 'z'
+                    i += 1
+                } else if tz == 43 || tz == 45 { // '+' or '-'
+                    let sign = (tz == 43) ? 1 : -1
+                    i += 1
+                    guard let tzH = readDigits(2), (0...23).contains(tzH) else { return nil }
+                    var tzM = 0
+                    if i < end {
+                        if buf[i] == 58 { i += 1 }
+                        guard let m = readDigits(2), (0...59).contains(m) else { return nil }
+                        tzM = m
+                    }
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                } else {
+                    return nil
+                }
+            }
+            guard i == end else { return nil }
+            let total = Double(days) * secondsPerDay + Double(hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fracSeconds
+            return Date(timeIntervalSince1970: total)
+        }
+    }
+
+    package static func formatISO8601UTC(_ date: Date) -> String {
+        let totalSecs = Int64(floor(date.timeIntervalSince1970))
+        let dayOffset = Int(totalSecs >= 0 ? (totalSecs / 86_400) : ((totalSecs - 86_399) / 86_400))
+        let secInDay = Int(totalSecs - Int64(dayOffset) * 86_400)
+        let (y, m, d) = SpreadsheetFormat.civilFromExcel1899Dec30Offset(dayOffset + 25_569)
+        let hr = secInDay / 3600
+        let mn = (secInDay % 3600) / 60
+        let sc = secInDay % 60
+        let yStr = SpreadsheetFormat.zeroPad(y, minDigits: 4)
+        let mStr = SpreadsheetFormat.zeroPad(m, minDigits: 2)
+        let dStr = SpreadsheetFormat.zeroPad(d, minDigits: 2)
+        let hStr = SpreadsheetFormat.zeroPad(hr, minDigits: 2)
+        let minStr = SpreadsheetFormat.zeroPad(mn, minDigits: 2)
+        let sStr = SpreadsheetFormat.zeroPad(sc, minDigits: 2)
+        return "\(yStr)-\(mStr)-\(dStr)T\(hStr):\(minStr):\(sStr)Z"
+    }
+
+    private static func daysInCivilMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+        default: return 30
+        }
+    }
+
+    private static func monthIndexFromName(_ raw: String) -> Int? {
+        let lower = raw.lowercased()
+        for (idx, name) in SpreadsheetFormat.shortMonthNames.enumerated() where name.lowercased() == lower {
+            return idx + 1
+        }
+        for (idx, name) in SpreadsheetFormat.fullMonthNames.enumerated() where name.lowercased() == lower {
+            return idx + 1
+        }
+        return nil
+    }
+
+    public static func parseDateString(_ text: String, uses1904: Bool) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Separate optional trailing time (`YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DDTHH:MM:SS`)
+        let datePart: String
+        var timeFraction = 0.0
+        if let tSep = trimmed.firstIndex(where: { $0 == "T" || $0 == "t" }),
+           trimmed.distance(from: trimmed.startIndex, to: tSep) >= 8 {
+            datePart = String(trimmed[..<tSep])
+            let timeStr = String(trimmed[trimmed.index(after: tSep)...])
+            guard let tf = parsePureTimeTokens(timeStr) else { return nil }
+            timeFraction = tf
+        } else if let spaceIdx = trimmed.firstIndex(of: " "),
+                  trimmed[trimmed.index(after: spaceIdx)...].contains(":") {
+            datePart = String(trimmed[..<spaceIdx]).trimmingCharacters(in: .whitespaces)
+            let timeStr = String(trimmed[trimmed.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+            guard let tf = parsePureTimeTokens(timeStr) else { return nil }
+            timeFraction = tf
+        } else {
+            datePart = trimmed
+        }
+
+        guard let (y, m, d) = parseDateOnlyTokens(datePart) else { return nil }
+        if !uses1904 && y == 1900 && m == 2 && d == 29 {
+            return 60.0 + timeFraction
+        }
+        guard (1...daysInCivilMonth(year: y, month: m)).contains(d) else { return nil }
+        struct DummyErr: Error {}
+        guard case .success(let baseSerial) = makeSerial(year: y, month: m, day: d, uses1904: uses1904, numError: DummyErr()) else {
+            return nil
+        }
+        return baseSerial + timeFraction
+    }
+
+    private static func parseDateOnlyTokens(_ s: String) -> (Int, Int, Int)? {
+        if s.contains("-") && !s.contains(",") {
+            let parts = s.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 3 else { return nil }
+            if let y = Int(parts[0]), parts[0].count == 4, let m = Int(parts[1]), let d = Int(parts[2]),
+               (1...12).contains(m) {
+                return (y, m, d)
+            }
+            if let d = Int(parts[0]), let m = monthIndexFromName(parts[1]), let y = Int(parts[2]) {
+                let fullY = (y >= 0 && y < 100) ? (y < 30 ? 2000 + y : 1900 + y) : y
+                return (fullY, m, d)
+            }
+            return nil
+        }
+        if s.contains("/") {
+            let parts = s.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 3,
+                  let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]) else { return nil }
+            if parts[0].count == 4 {
+                guard (1...12).contains(b) else { return nil }
+                return (a, b, c)
+            }
+            let fullY = (c >= 0 && c < 100) ? (c < 30 ? 2000 + c : 1900 + c) : c
+            guard (1...12).contains(a) else { return nil }
+            return (fullY, a, b)
+        }
+        if let commaIdx = s.firstIndex(of: ",") {
+            let left = s[..<commaIdx].trimmingCharacters(in: .whitespaces)
+            let right = s[s.index(after: commaIdx)...].trimmingCharacters(in: .whitespaces)
+            let leftParts = left.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard leftParts.count == 2,
+                  let m = monthIndexFromName(leftParts[0]),
+                  let d = Int(leftParts[1]),
+                  let y = Int(right) else { return nil }
+            return (y, m, d)
+        }
+        return nil
+    }
+
+    public static func parseTimeString(_ text: String) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let spaceIdx = trimmed.firstIndex(of: " "),
+           trimmed[trimmed.index(after: spaceIdx)...].contains(":") {
+            let dateCandidate = String(trimmed[..<spaceIdx]).trimmingCharacters(in: .whitespaces)
+            if parseDateOnlyTokens(dateCandidate) != nil {
+                let timePart = String(trimmed[trimmed.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+                return parsePureTimeTokens(timePart)
+            }
+        }
+        return parsePureTimeTokens(trimmed)
+    }
+
+    private static func parsePureTimeTokens(_ raw: String) -> Double? {
+        var body = raw.trimmingCharacters(in: .whitespaces)
+        var ampm: Int? // 0 = AM, 1 = PM
+        let upper = body.uppercased()
+        if upper.hasSuffix("AM") {
+            ampm = 0
+            body = String(body.dropLast(2)).trimmingCharacters(in: .whitespaces)
+        } else if upper.hasSuffix("PM") {
+            ampm = 1
+            body = String(body.dropLast(2)).trimmingCharacters(in: .whitespaces)
+        }
+        guard body.contains(":") else { return nil }
+        let parts = body.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2 || parts.count == 3,
+              var hr = Int(parts[0]),
+              let mn = Int(parts[1]),
+              hr >= 0, mn >= 0, mn < 60 else { return nil }
+
+        if let ampm {
+            guard hr >= 1 && hr <= 12 else { return nil }
+            if ampm == 0 {
+                if hr == 12 { hr = 0 }
+            } else if hr < 12 {
+                hr += 12
+            }
+        } else {
+            guard hr < 24 else { return nil }
+        }
+
+        var sec = 0.0
+        if parts.count == 3 {
+            guard let sVal = Double(parts[2]), sVal >= 0.0 && sVal < 60.0 else { return nil }
+            sec = sVal
+        }
+        return (Double(hr * 3600 + mn * 60) + sec) / secondsPerDay
     }
 }
 
@@ -3207,30 +2908,20 @@ extension SpreadsheetFormat {
 extension Cell: SpreadsheetCellRepresentable {
     public var formatValue: SpreadsheetValue {
         switch value {
-        case .blank:
-            return .empty
-        case .text(let s):
-            return .text(s)
-        case .number(let n):
-            return .number(n)
-        case .boolean(let b):
-            return .boolean(b)
-        case .date(let d):
-            return .number(SpreadsheetFormat.serial(d, epoch1904: false))
-        case .error(let e):
-            return .error(e)
+        case .blank: return .empty
+        case .text(let s): return .text(s)
+        case .number(let n): return .number(n)
+        case .boolean(let b): return .boolean(b)
+        case .date(let d): return .number(SpreadsheetFormat.serial(d, epoch1904: false))
+        case .error(let e): return .error(e)
         }
     }
 
     public var numFmtId: Int? { nil }
 
     public var formatCode: String? {
-        if let nf = style.numberFormat, !nf.isEmpty {
-            return nf
-        }
-        if case .date = value {
-            return SpreadsheetFormat.dateFormat
-        }
+        if let nf = style.numberFormat, !nf.isEmpty { return nf }
+        if case .date = value { return SpreadsheetFormat.dateFormat }
         return nil
     }
 }
@@ -3247,15 +2938,13 @@ extension SpreadsheetFormat {
         guard let code, !code.isEmpty else { return false }
         let parsed = ParsedFormat.parse(code)
         guard let first = parsed.sections.first else { return false }
-        if case .dateTime = first.kind {
-            return true
-        }
+        if case .dateTime = first.kind { return true }
         return false
     }
 
-    /// Excel pretends that 1900 was a leap year. Serial 60 has no corresponding Gregorian Date.
+    /// Excel pretends that 1900 was a leap year. Serial 60 has no corresponding Gregorian Date; negative serials are invalid dates.
     public static func date(_ serial: Double, epoch1904: Bool) -> Date? {
-        guard serial.isFinite, abs(serial) < 4_000_000,
+        guard serial.isFinite, serial >= 0.0, serial < 4_000_000,
               epoch1904 || !(60..<61).contains(serial) else { return nil }
         let offset: Double = epoch1904 ? 24_107 : (serial < 60 ? 25_568 : 25_569)
         return Date(timeIntervalSince1970: (serial - offset) * 86_400)
@@ -3296,7 +2985,6 @@ extension SpreadsheetFormat {
     }
 
     static func general(_ value: Double) -> String {
-        let s = String(value)
-        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+        canonicalNumberString(value)
     }
 }

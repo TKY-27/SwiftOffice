@@ -141,17 +141,24 @@ struct OfficeExportTests {
         #expect(throws: OfficeExportError.invalidImageSize) { try deck.renderSlide(at: 0, scale: .infinity) }
         #expect(throws: OfficeExportError.invalidQuality) { try deck.export(.jpeg(quality: -1), slideAt: 0) }
     }
+    #endif
 
     @Test func pdfPages() throws {
         let deck = try imported()
         for (index, count) in [(nil as Int?, 2), (1, 1)] {
             let bytes = try deck.export(.pdf, slideAt: index)
+            #expect(bytes.starts(with: Data("%PDF-1.".utf8)))
+            #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
             let provider = try #require(CGDataProvider(data: bytes as CFData))
             let pdf = try #require(CGPDFDocument(provider))
             #expect(pdf.numberOfPages == count)
             let page = try #require(pdf.page(at: count))
             #expect(page.getBoxRect(.mediaBox) == CGRect(x: 0, y: 0, width: 960, height: 540))
+            #else
+            let latin1 = String(bytes.map { Character(UnicodeScalar($0)) })
+            #expect(latin1.contains("/Count \(count)"))
+            #expect(latin1.contains("/MediaBox [0 0 960 540]"))
+            #endif
         }
     }
-    #endif
 }

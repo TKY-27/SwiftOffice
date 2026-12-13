@@ -600,12 +600,14 @@ public struct DrawingMLGeometryEngine: Sendable {
 
     @inline(__always)
     private static func resolveToken(_ token: Substring, environment: [String: Double]) -> Double {
-        let key = String(token)
-        if let value = environment[key] {
-            return DrawingMLUnits.sanitize(value)
+        if let first = token.utf8.first,
+           (first >= 0x30 && first <= 0x39) || first == 0x2D || first == 0x2B || first == 0x2E {
+            if let literal = Double(token), literal.isFinite {
+                return literal
+            }
         }
-        if let literal = Double(key), literal.isFinite {
-            return literal
+        if let value = environment[String(token)] {
+            return DrawingMLUnits.sanitize(value)
         }
         return 0.0
     }
@@ -864,6 +866,17 @@ public struct CustomGeometry: Sendable, Hashable, Codable {
     public var guides: [GeometryGuide]
     public var paths: [CustomPath]
     public var textRect: CustomTextRect?
+    package var adjustHandlesXML: SwiftOfficeCore.XMLElement?
+    package var connectionSitesXML: SwiftOfficeCore.XMLElement?
+
+    private enum CodingKeys: String, CodingKey {
+        case adjustValues
+        case guides
+        case paths
+        case textRect
+        case adjustHandlesXML
+        case connectionSitesXML
+    }
 
     public init(
         adjustValues: [GeometryGuide] = [],
@@ -875,6 +888,31 @@ public struct CustomGeometry: Sendable, Hashable, Codable {
         self.guides = guides
         self.paths = paths
         self.textRect = textRect
+        self.adjustHandlesXML = nil
+        self.connectionSitesXML = nil
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.adjustValues = try container.decodeIfPresent([GeometryGuide].self, forKey: .adjustValues) ?? []
+        self.guides = try container.decodeIfPresent([GeometryGuide].self, forKey: .guides) ?? []
+        self.paths = try container.decodeIfPresent([CustomPath].self, forKey: .paths) ?? []
+        self.textRect = try container.decodeIfPresent(CustomTextRect.self, forKey: .textRect)
+        self.adjustHandlesXML = try container.decodeIfPresent(SwiftOfficeCore.XMLElement.self, forKey: .adjustHandlesXML)
+        self.connectionSitesXML = try container.decodeIfPresent(
+            SwiftOfficeCore.XMLElement.self,
+            forKey: .connectionSitesXML
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(adjustValues, forKey: .adjustValues)
+        try container.encode(guides, forKey: .guides)
+        try container.encode(paths, forKey: .paths)
+        try container.encodeIfPresent(textRect, forKey: .textRect)
+        try container.encodeIfPresent(adjustHandlesXML, forKey: .adjustHandlesXML)
+        try container.encodeIfPresent(connectionSitesXML, forKey: .connectionSitesXML)
     }
 
     // MARK: Geometry Resolution
@@ -1088,6 +1126,8 @@ extension CustomGeometry {
         var parsedGuides: [GeometryGuide] = []
         var parsedPaths: [CustomPath] = []
         var parsedTextRect: CustomTextRect?
+        var parsedAhLst: SwiftOfficeCore.XMLElement?
+        var parsedCxnLst: SwiftOfficeCore.XMLElement?
 
         for child in xmlElement.elementChildren {
             switch child.localName {
@@ -1095,6 +1135,10 @@ extension CustomGeometry {
                 parsedAdjusts = try Self.parseGuideList(child)
             case "gdLst":
                 parsedGuides = try Self.parseGuideList(child)
+            case "ahLst":
+                parsedAhLst = child
+            case "cxnLst":
+                parsedCxnLst = child
             case "rect":
                 parsedTextRect = try Self.parseTextRect(child)
             case "pathLst":
@@ -1110,6 +1154,8 @@ extension CustomGeometry {
             paths: parsedPaths,
             textRect: parsedTextRect
         )
+        self.adjustHandlesXML = parsedAhLst
+        self.connectionSitesXML = parsedCxnLst
     }
 
     /// Serializes `CustomGeometry` into an OOXML `<a:custGeom>` `SwiftOfficeCore.XMLElement`
@@ -1129,8 +1175,8 @@ extension CustomGeometry {
         var rootChildren: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement(qName("avLst"), elements: avChildren),
             SwiftOfficeCore.XMLElement(qName("gdLst"), elements: gdChildren),
-            SwiftOfficeCore.XMLElement(qName("ahLst")),
-            SwiftOfficeCore.XMLElement(qName("cxnLst"))
+            Self.rewrittenPrefix(adjustHandlesXML, defaultLocal: "ahLst", qName: qName),
+            Self.rewrittenPrefix(connectionSitesXML, defaultLocal: "cxnLst", qName: qName)
         ]
 
         if let rect = textRect {
@@ -1292,6 +1338,29 @@ extension CustomGeometry {
         )
     }
 
+    private static func rewrittenPrefix(
+        _ element: SwiftOfficeCore.XMLElement?,
+        defaultLocal: String,
+        qName: (String) -> String
+    ) -> SwiftOfficeCore.XMLElement {
+        guard let element else {
+            return SwiftOfficeCore.XMLElement(qName(defaultLocal))
+        }
+        let children: [SwiftOfficeCore.XMLChild] = element.children.map { child in
+            switch child {
+            case .text(let s):
+                return .text(s)
+            case .element(let el):
+                return .element(rewrittenPrefix(el, defaultLocal: el.localName, qName: qName))
+            }
+        }
+        return SwiftOfficeCore.XMLElement(
+            qName(element.localName),
+            attributes: element.attributes,
+            children: children
+        )
+    }
+
     private static func attribute(_ name: String, on element: SwiftOfficeCore.XMLElement) -> String? {
         element[attribute: name] ?? element.attribute(localName: name)
     }
@@ -1417,6 +1486,15 @@ public enum DrawingMLPresetShape: String, Sendable, Hashable, Codable, CaseItera
     case mathDivide
     case mathEqual
     case mathNotEqual
+
+    // Circular Sectors & Callouts
+    case pie
+    case blockArc
+    case chord
+    case arc
+    case wedgeRoundRectCallout
+    case wedgeRectCallout
+    case cloud
 }
 
 extension DrawingMLPresetShape {
@@ -1639,69 +1717,31 @@ extension DrawingMLPresetShape {
                 ResolvedPoint(x: 0, y: h)
             ])]
 
-        case .rightArrow:
-            let maxAdj2 = (ss > 0) ? (100_000.0 * w / ss) : 100_000.0
+        case .rightArrow, .leftArrow, .upArrow, .downArrow:
+            let vertical = self == .upArrow || self == .downArrow
+            let reversed = self == .leftArrow || self == .upArrow
+            let alongLen = vertical ? h : w
+            let acrossLen = vertical ? w : h
+            let maxAdj2 = (ss > 0) ? (100_000.0 * alongLen / ss) : 100_000.0
             let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
             let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dy = h * a1 / 200_000.0
-            let xHead = w - min(w, ss * a2 / 100_000.0)
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: 0, y: vc - dy),
-                ResolvedPoint(x: xHead, y: vc - dy),
-                ResolvedPoint(x: xHead, y: 0),
-                ResolvedPoint(x: w, y: vc),
-                ResolvedPoint(x: xHead, y: h),
-                ResolvedPoint(x: xHead, y: vc + dy),
-                ResolvedPoint(x: 0, y: vc + dy)
-            ])]
-
-        case .leftArrow:
-            let maxAdj2 = (ss > 0) ? (100_000.0 * w / ss) : 100_000.0
-            let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
-            let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dy = h * a1 / 200_000.0
-            let xHead = min(w, ss * a2 / 100_000.0)
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: 0, y: vc),
-                ResolvedPoint(x: xHead, y: 0),
-                ResolvedPoint(x: xHead, y: vc - dy),
-                ResolvedPoint(x: w, y: vc - dy),
-                ResolvedPoint(x: w, y: vc + dy),
-                ResolvedPoint(x: xHead, y: vc + dy),
-                ResolvedPoint(x: xHead, y: h)
-            ])]
-
-        case .upArrow:
-            let maxAdj2 = (ss > 0) ? (100_000.0 * h / ss) : 100_000.0
-            let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
-            let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dx = w * a1 / 200_000.0
-            let yHead = min(h, ss * a2 / 100_000.0)
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: hc, y: 0),
-                ResolvedPoint(x: w, y: yHead),
-                ResolvedPoint(x: hc + dx, y: yHead),
-                ResolvedPoint(x: hc + dx, y: h),
-                ResolvedPoint(x: hc - dx, y: h),
-                ResolvedPoint(x: hc - dx, y: yHead),
-                ResolvedPoint(x: 0, y: yHead)
-            ])]
-
-        case .downArrow:
-            let maxAdj2 = (ss > 0) ? (100_000.0 * h / ss) : 100_000.0
-            let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
-            let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dx = w * a1 / 200_000.0
-            let yHead = h - min(h, ss * a2 / 100_000.0)
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: hc - dx, y: 0),
-                ResolvedPoint(x: hc + dx, y: 0),
-                ResolvedPoint(x: hc + dx, y: yHead),
-                ResolvedPoint(x: w, y: yHead),
-                ResolvedPoint(x: hc, y: h),
-                ResolvedPoint(x: 0, y: yHead),
-                ResolvedPoint(x: hc - dx, y: yHead)
-            ])]
+            let halfShaft = acrossLen * a1 / 200_000.0
+            let headLen = min(alongLen, ss * a2 / 100_000.0)
+            let mid = acrossLen * 0.5
+            let base = alongLen - headLen
+            let local: [(Double, Double)] = [
+                (0, mid - halfShaft),
+                (base, mid - halfShaft),
+                (base, 0),
+                (alongLen, mid),
+                (base, acrossLen),
+                (base, mid + halfShaft),
+                (0, mid + halfShaft)
+            ]
+            return [Self.polygonSubpath(local.map { along, side in
+                let a = reversed ? (alongLen - along) : along
+                return vertical ? ResolvedPoint(x: side, y: a) : ResolvedPoint(x: a, y: side)
+            })]
 
         case .heart:
             let ops: [ResolvedPathOp] = [
@@ -1996,49 +2036,31 @@ extension DrawingMLPresetShape {
 
         // MARK: Extended Arrows
 
-        case .leftRightArrow:
-            let maxAdj2 = (ss > 0.0) ? (50_000.0 * w / ss) : 50_000.0
+        case .leftRightArrow, .upDownArrow:
+            let vertical = self == .upDownArrow
+            let alongLen = vertical ? h : w
+            let acrossLen = vertical ? w : h
+            let maxAdj2 = (ss > 0.0) ? (50_000.0 * alongLen / ss) : 50_000.0
             let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
             let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dy = h * a1 / 200_000.0
-            let x1 = min(hc, ss * a2 / 100_000.0)
-            let x2 = w - x1
-            let y1 = vc - dy
-            let y2 = vc + dy
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: 0.0, y: vc),
-                ResolvedPoint(x: x1, y: 0.0),
-                ResolvedPoint(x: x1, y: y1),
-                ResolvedPoint(x: x2, y: y1),
-                ResolvedPoint(x: x2, y: 0.0),
-                ResolvedPoint(x: w, y: vc),
-                ResolvedPoint(x: x2, y: h),
-                ResolvedPoint(x: x2, y: y2),
-                ResolvedPoint(x: x1, y: y2),
-                ResolvedPoint(x: x1, y: h)
-            ])]
-
-        case .upDownArrow:
-            let maxAdj2 = (ss > 0.0) ? (50_000.0 * h / ss) : 50_000.0
-            let a1 = adj("adj1", default: 50_000, min: 0, max: 100_000)
-            let a2 = adj("adj2", default: 50_000, min: 0, max: maxAdj2)
-            let dx = w * a1 / 200_000.0
-            let y1 = min(vc, ss * a2 / 100_000.0)
-            let y2 = h - y1
-            let x1 = hc - dx
-            let x2 = hc + dx
-            return [Self.polygonSubpath([
-                ResolvedPoint(x: hc, y: 0.0),
-                ResolvedPoint(x: w, y: y1),
-                ResolvedPoint(x: x2, y: y1),
-                ResolvedPoint(x: x2, y: y2),
-                ResolvedPoint(x: w, y: y2),
-                ResolvedPoint(x: hc, y: h),
-                ResolvedPoint(x: 0.0, y: y2),
-                ResolvedPoint(x: x1, y: y2),
-                ResolvedPoint(x: x1, y: y1),
-                ResolvedPoint(x: 0.0, y: y1)
-            ])]
+            let halfShaft = acrossLen * a1 / 200_000.0
+            let headLen = min(alongLen * 0.5, ss * a2 / 100_000.0)
+            let mid = acrossLen * 0.5
+            let local: [(Double, Double)] = [
+                (0.0, mid),
+                (headLen, 0.0),
+                (headLen, mid - halfShaft),
+                (alongLen - headLen, mid - halfShaft),
+                (alongLen - headLen, 0.0),
+                (alongLen, mid),
+                (alongLen - headLen, acrossLen),
+                (alongLen - headLen, mid + halfShaft),
+                (headLen, mid + halfShaft),
+                (headLen, acrossLen)
+            ]
+            return [Self.polygonSubpath(local.map { along, side in
+                vertical ? ResolvedPoint(x: side, y: along) : ResolvedPoint(x: along, y: side)
+            })]
 
         case .quadArrow:
             let a2 = adj("adj2", default: 22_500, min: 0, max: 50_000)
@@ -3041,6 +3063,35 @@ extension DrawingMLPresetShape {
                 ResolvedPoint(x: xLeft(at: y1b), y: y1b),
                 ResolvedPoint(x: x1, y: y1b)
             ])]
+
+        // MARK: Circular Sectors & Callouts
+
+        case .pie, .blockArc, .chord, .arc:
+            return Self.circularSectorSubpaths(
+                kind: self,
+                w: w,
+                h: h,
+                adjustValues: adjustValues
+            )
+
+        case .wedgeRectCallout, .wedgeRoundRectCallout:
+            let a1 = DrawingMLUnits.sanitize(adjustValues["adj1"] ?? -20_833.0)
+            let a2 = DrawingMLUnits.sanitize(adjustValues["adj2"] ?? 62_500.0)
+            let cornerRadius: Double
+            if self == .wedgeRoundRectCallout {
+                let a3 = adj("adj3", default: 16_667, min: 0, max: 50_000)
+                cornerRadius = ss * a3 / 100_000.0
+            } else {
+                cornerRadius = 0.0
+            }
+            let tip = ResolvedPoint(
+                x: hc + w * a1 / 100_000.0,
+                y: vc + h * a2 / 100_000.0
+            )
+            return [Self.wedgeCalloutSubpath(w: w, h: h, radius: cornerRadius, tip: tip)]
+
+        case .cloud:
+            return [Self.cloudSubpath(w: w, h: h)]
         }
     }
 
@@ -3067,10 +3118,15 @@ extension DrawingMLPresetShape {
         switch self {
         case .diamond, .flowChartDecision:
             return ResolvedRect(x: w * 0.25, y: h * 0.25, width: w * 0.5, height: h * 0.5)
-        case .ellipse, .flowChartConnector, .donut, .noSmoking:
+        case .ellipse, .flowChartConnector, .donut, .noSmoking, .pie, .chord:
             let insetX = w * (1.0 - 1.0 / 2.0.squareRoot()) * 0.5
             let insetY = h * (1.0 - 1.0 / 2.0.squareRoot()) * 0.5
             return ResolvedRect(x: insetX, y: insetY, width: w - 2.0 * insetX, height: h - 2.0 * insetY)
+        case .cloud:
+            return ResolvedRect(x: w * 0.14, y: h * 0.18, width: w * 0.72, height: h * 0.64)
+        case .wedgeRoundRectCallout:
+            let inset = ss * 0.06
+            return ResolvedRect(x: inset, y: inset, width: max(0.0, w - 2.0 * inset), height: max(0.0, h - 2.0 * inset))
         case .flowChartPredefinedProcess:
             return ResolvedRect(x: w / 8.0, y: 0.0, width: w * 0.75, height: h)
         case .flowChartTerminator:
@@ -3307,24 +3363,20 @@ extension DrawingMLPresetShape {
     }
 
     private static func singleBracketCurve(w: Double, h: Double, ry: Double, isLeft: Bool) -> [ResolvedPathOp] {
+        let cx = isLeft ? w : 0.0
+        let sign = isLeft ? -1.0 : 1.0
+        let edgeX = isLeft ? 0.0 : w
+        let bottomStart = isLeft ? Double.pi : 0.0
         var ops: [ResolvedPathOp] = []
-        if isLeft {
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: w, cy: ry, rx: w, ry: ry, startPsi: -.pi * 0.5, deltaPsi: -.pi * 0.5, startAction: .moveTo
-            )
-            ops.append(.lineTo(ResolvedPoint(x: 0.0, y: h - ry)))
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: w, cy: h - ry, rx: w, ry: ry, startPsi: .pi, deltaPsi: -.pi * 0.5, startAction: .continueFromCurrent
-            )
-        } else {
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: 0.0, cy: ry, rx: w, ry: ry, startPsi: -.pi * 0.5, deltaPsi: .pi * 0.5, startAction: .moveTo
-            )
-            ops.append(.lineTo(ResolvedPoint(x: w, y: h - ry)))
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: 0.0, cy: h - ry, rx: w, ry: ry, startPsi: 0.0, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
-            )
-        }
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: cx, cy: ry, rx: w, ry: ry,
+            startPsi: -.pi * 0.5, deltaPsi: sign * .pi * 0.5, startAction: .moveTo
+        )
+        ops.append(.lineTo(ResolvedPoint(x: edgeX, y: h - ry)))
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: cx, cy: h - ry, rx: w, ry: ry,
+            startPsi: bottomStart, deltaPsi: sign * .pi * 0.5, startAction: .continueFromCurrent
+        )
         return ops
     }
 
@@ -3339,47 +3391,483 @@ extension DrawingMLPresetShape {
     ) -> [ResolvedPathOp] {
         let rxOuter = abs(xOuter - xSpine)
         let rxTip = abs(xSpine - xTip)
+        let outerSign = isLeft ? -1.0 : 1.0
+        let tipSign = isLeft ? 1.0 : -1.0
+        let upperTipStart = isLeft ? 0.0 : Double.pi
+        let bottomStart = isLeft ? Double.pi : 0.0
         var ops: [ResolvedPathOp] = []
 
-        if isLeft {
-            // Top corner: (xOuter, 0) -> (xSpine, qy)
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xOuter, cy: qy, rx: rxOuter, ry: qy, startPsi: -.pi * 0.5, deltaPsi: -.pi * 0.5, startAction: .moveTo
-            )
-            ops.append(.lineTo(ResolvedPoint(x: xSpine, y: yTip - qy)))
-            // Upper tip bend: (xSpine, yTip - qy) -> (xTip, yTip)
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xTip, cy: yTip - qy, rx: rxTip, ry: qy, startPsi: 0.0, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
-            )
-            // Lower tip bend: (xTip, yTip) -> (xSpine, yTip + qy)
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xTip, cy: yTip + qy, rx: rxTip, ry: qy, startPsi: -.pi * 0.5, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
-            )
-            ops.append(.lineTo(ResolvedPoint(x: xSpine, y: h - qy)))
-            // Bottom corner: (xSpine, h - qy) -> (xOuter, h)
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xOuter, cy: h - qy, rx: rxOuter, ry: qy, startPsi: .pi, deltaPsi: -.pi * 0.5, startAction: .continueFromCurrent
-            )
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: xOuter, cy: qy, rx: rxOuter, ry: qy,
+            startPsi: -.pi * 0.5, deltaPsi: outerSign * .pi * 0.5, startAction: .moveTo
+        )
+        ops.append(.lineTo(ResolvedPoint(x: xSpine, y: yTip - qy)))
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: xTip, cy: yTip - qy, rx: rxTip, ry: qy,
+            startPsi: upperTipStart, deltaPsi: tipSign * .pi * 0.5, startAction: .continueFromCurrent
+        )
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: xTip, cy: yTip + qy, rx: rxTip, ry: qy,
+            startPsi: -.pi * 0.5, deltaPsi: tipSign * .pi * 0.5, startAction: .continueFromCurrent
+        )
+        ops.append(.lineTo(ResolvedPoint(x: xSpine, y: h - qy)))
+        DrawingMLArcBuilder.appendCenteredParametricArc(
+            to: &ops, cx: xOuter, cy: h - qy, rx: rxOuter, ry: qy,
+            startPsi: bottomStart, deltaPsi: outerSign * .pi * 0.5, startAction: .continueFromCurrent
+        )
+        return ops
+    }
+
+    private static func circularSectorSubpaths(
+        kind: DrawingMLPresetShape,
+        w: Double,
+        h: Double,
+        adjustValues: [String: Double]
+    ) -> [ResolvedSubpath] {
+        let hc = w * 0.5
+        let vc = h * 0.5
+        let ss = min(w, h)
+        let defaultStart: Double
+        let defaultEnd: Double
+        switch kind {
+        case .pie:
+            defaultStart = 0.0
+            defaultEnd = 16_200_000.0
+        case .blockArc:
+            defaultStart = 10_800_000.0
+            defaultEnd = 0.0
+        case .chord:
+            defaultStart = 2_700_000.0
+            defaultEnd = 16_200_000.0
+        default: // .arc
+            defaultStart = 16_200_000.0
+            defaultEnd = 0.0
+        }
+
+        let startUnits = DrawingMLUnits.sanitize(adjustValues["adj1"] ?? defaultStart)
+        let endUnits = DrawingMLUnits.sanitize(adjustValues["adj2"] ?? defaultEnd)
+        let startRad = DrawingMLUnits.unitsToRadians(startUnits)
+        let endRad = DrawingMLUnits.unitsToRadians(endUnits)
+        let rawSweep = (endRad - startRad).truncatingRemainder(dividingBy: 2.0 * .pi)
+        let sweep = rawSweep > 0.0 ? rawSweep : (rawSweep + 2.0 * .pi)
+
+        let psi1 = DrawingMLArcBuilder.continuousParametricAngle(geometricRadians: startRad, rx: hc, ry: vc)
+        let isFullTurn = sweep >= (2.0 * .pi - 1e-7)
+        let deltaPsi: Double
+        if isFullTurn {
+            deltaPsi = 2.0 * .pi
         } else {
-            // Top corner: (xOuter, 0) -> (xSpine, qy)
-            DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xOuter, cy: qy, rx: rxOuter, ry: qy, startPsi: -.pi * 0.5, deltaPsi: .pi * 0.5, startAction: .moveTo
+            let psi2 = DrawingMLArcBuilder.continuousParametricAngle(
+                geometricRadians: startRad + sweep,
+                rx: hc,
+                ry: vc
             )
-            ops.append(.lineTo(ResolvedPoint(x: xSpine, y: yTip - qy)))
-            // Upper tip bend: (xSpine, yTip - qy) -> (xTip, yTip)
+            var d = psi2 - psi1
+            while d <= 0.0 { d += 2.0 * .pi }
+            deltaPsi = min(d, 2.0 * .pi)
+        }
+
+        switch kind {
+        case .pie:
+            var ops: [ResolvedPathOp] = []
             DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xTip, cy: yTip - qy, rx: rxTip, ry: qy, startPsi: .pi, deltaPsi: -.pi * 0.5, startAction: .continueFromCurrent
+                to: &ops, cx: hc, cy: vc, rx: hc, ry: vc,
+                startPsi: psi1, deltaPsi: deltaPsi, startAction: .moveTo
             )
-            // Lower tip bend: (xTip, yTip) -> (xSpine, yTip + qy)
+            if !isFullTurn {
+                ops.append(.lineTo(ResolvedPoint(x: hc, y: vc)))
+            }
+            ops.append(.close)
+            return [ResolvedSubpath(operations: ops)]
+
+        case .blockArc:
+            let a3 = min(max(DrawingMLUnits.sanitize(adjustValues["adj3"] ?? 25_000.0), 0.0), 50_000.0)
+            let dr = ss * a3 / 100_000.0
+            let irx = max(0.0, hc - dr)
+            let iry = max(0.0, vc - dr)
+            var ops: [ResolvedPathOp] = []
+            if isFullTurn {
+                DrawingMLArcBuilder.appendCenteredParametricArc(
+                    to: &ops, cx: hc, cy: vc, rx: hc, ry: vc,
+                    startPsi: 0.0, deltaPsi: 2.0 * .pi, startAction: .moveTo
+                )
+                ops.append(.close)
+                if irx > 0.0 && iry > 0.0 {
+                    DrawingMLArcBuilder.appendCenteredParametricArc(
+                        to: &ops, cx: hc, cy: vc, rx: irx, ry: iry,
+                        startPsi: 0.0, deltaPsi: -2.0 * .pi, startAction: .moveTo
+                    )
+                    ops.append(.close)
+                }
+            } else {
+                DrawingMLArcBuilder.appendCenteredParametricArc(
+                    to: &ops, cx: hc, cy: vc, rx: hc, ry: vc,
+                    startPsi: psi1, deltaPsi: deltaPsi, startAction: .moveTo
+                )
+                if irx > 0.0 && iry > 0.0 {
+                    DrawingMLArcBuilder.appendCenteredParametricArc(
+                        to: &ops, cx: hc, cy: vc, rx: irx, ry: iry,
+                        startPsi: psi1 + deltaPsi, deltaPsi: -deltaPsi, startAction: .lineTo
+                    )
+                } else {
+                    ops.append(.lineTo(ResolvedPoint(x: hc, y: vc)))
+                }
+                ops.append(.close)
+            }
+            return [ResolvedSubpath(operations: ops)]
+
+        case .chord:
+            var ops: [ResolvedPathOp] = []
             DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xTip, cy: yTip + qy, rx: rxTip, ry: qy, startPsi: -.pi * 0.5, deltaPsi: -.pi * 0.5, startAction: .continueFromCurrent
+                to: &ops, cx: hc, cy: vc, rx: hc, ry: vc,
+                startPsi: psi1, deltaPsi: deltaPsi, startAction: .moveTo
             )
-            ops.append(.lineTo(ResolvedPoint(x: xSpine, y: h - qy)))
-            // Bottom corner: (xSpine, h - qy) -> (xOuter, h)
+            ops.append(.close)
+            return [ResolvedSubpath(operations: ops)]
+
+        default: // .arc
+            var strokeOps: [ResolvedPathOp] = []
             DrawingMLArcBuilder.appendCenteredParametricArc(
-                to: &ops, cx: xOuter, cy: h - qy, rx: rxOuter, ry: qy, startPsi: 0.0, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
+                to: &strokeOps, cx: hc, cy: vc, rx: hc, ry: vc,
+                startPsi: psi1, deltaPsi: deltaPsi, startAction: .moveTo
+            )
+            var fillOps = strokeOps
+            if !isFullTurn {
+                fillOps.append(.lineTo(ResolvedPoint(x: hc, y: vc)))
+            }
+            fillOps.append(.close)
+            return [
+                ResolvedSubpath(operations: fillOps, fillMode: .norm, stroke: false),
+                ResolvedSubpath(operations: strokeOps, fillMode: .none, stroke: true)
+            ]
+        }
+    }
+
+    private static func wedgeCalloutSubpath(
+        w: Double,
+        h: Double,
+        radius: Double,
+        tip: ResolvedPoint
+    ) -> ResolvedSubpath {
+        let rr = min(max(0.0, radius), min(w, h) * 0.5)
+        let inside = tip.x >= 0.0 && tip.x <= w && tip.y >= 0.0 && tip.y <= h
+        let dx = (tip.x - w * 0.5) / max(w, 1.0)
+        let dy = (tip.y - h * 0.5) / max(h, 1.0)
+        enum Edge { case top, right, bottom, left }
+        let edge: Edge = abs(dy) >= abs(dx) ? (dy > 0.0 ? .bottom : .top) : (dx > 0.0 ? .right : .left)
+
+        func baseSpan(_ length: Double, nearStart: Bool) -> (Double, Double) {
+            let lo = max(rr, nearStart ? (length * 2.0 / 12.0) : (length * 7.0 / 12.0))
+            let hi = min(length - rr, nearStart ? (length * 5.0 / 12.0) : (length * 10.0 / 12.0))
+            return lo <= hi ? (lo, hi) : (length * 0.5, length * 0.5)
+        }
+
+        var ops: [ResolvedPathOp] = [.moveTo(ResolvedPoint(x: rr, y: 0.0))]
+        if !inside && edge == .top {
+            let (a, b) = baseSpan(w, nearStart: tip.x < w * 0.5)
+            ops.append(.lineTo(ResolvedPoint(x: a, y: 0.0)))
+            ops.append(.lineTo(tip))
+            ops.append(.lineTo(ResolvedPoint(x: b, y: 0.0)))
+        }
+        ops.append(.lineTo(ResolvedPoint(x: w - rr, y: 0.0)))
+        if rr > 0.0 {
+            DrawingMLArcBuilder.appendCenteredParametricArc(
+                to: &ops, cx: w - rr, cy: rr, rx: rr, ry: rr,
+                startPsi: -.pi * 0.5, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
             )
         }
-        return ops
+        if !inside && edge == .right {
+            let (a, b) = baseSpan(h, nearStart: tip.y < h * 0.5)
+            ops.append(.lineTo(ResolvedPoint(x: w, y: a)))
+            ops.append(.lineTo(tip))
+            ops.append(.lineTo(ResolvedPoint(x: w, y: b)))
+        }
+        ops.append(.lineTo(ResolvedPoint(x: w, y: h - rr)))
+        if rr > 0.0 {
+            DrawingMLArcBuilder.appendCenteredParametricArc(
+                to: &ops, cx: w - rr, cy: h - rr, rx: rr, ry: rr,
+                startPsi: 0.0, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
+            )
+        }
+        if !inside && edge == .bottom {
+            let (a, b) = baseSpan(w, nearStart: tip.x < w * 0.5)
+            ops.append(.lineTo(ResolvedPoint(x: b, y: h)))
+            ops.append(.lineTo(tip))
+            ops.append(.lineTo(ResolvedPoint(x: a, y: h)))
+        }
+        ops.append(.lineTo(ResolvedPoint(x: rr, y: h)))
+        if rr > 0.0 {
+            DrawingMLArcBuilder.appendCenteredParametricArc(
+                to: &ops, cx: rr, cy: h - rr, rx: rr, ry: rr,
+                startPsi: .pi * 0.5, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
+            )
+        }
+        if !inside && edge == .left {
+            let (a, b) = baseSpan(h, nearStart: tip.y < h * 0.5)
+            ops.append(.lineTo(ResolvedPoint(x: 0.0, y: b)))
+            ops.append(.lineTo(tip))
+            ops.append(.lineTo(ResolvedPoint(x: 0.0, y: a)))
+        }
+        ops.append(.lineTo(ResolvedPoint(x: 0.0, y: rr)))
+        if rr > 0.0 {
+            DrawingMLArcBuilder.appendCenteredParametricArc(
+                to: &ops, cx: rr, cy: rr, rx: rr, ry: rr,
+                startPsi: .pi, deltaPsi: .pi * 0.5, startAction: .continueFromCurrent
+            )
+        }
+        ops.append(.close)
+        return ResolvedSubpath(operations: ops)
+    }
+
+    private static func cloudSubpath(w: Double, h: Double) -> ResolvedSubpath {
+        let bumps = 10
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let rx = w * 0.40
+        let ry = h * 0.38
+        var points: [ResolvedPoint] = []
+        points.reserveCapacity(bumps)
+        for i in 0..<bumps {
+            let angle = (Double(i) / Double(bumps)) * 2.0 * .pi
+            points.append(ResolvedPoint(x: cx + cos(angle) * rx, y: cy + sin(angle) * ry))
+        }
+        var ops: [ResolvedPathOp] = [.moveTo(points[0])]
+        for i in 0..<bumps {
+            let a = points[i]
+            let b = points[(i + 1) % bumps]
+            let mid = ((Double(i) + 0.5) / Double(bumps)) * 2.0 * .pi
+            let peakX = cx + cos(mid) * (w * 0.5)
+            let peakY = cy + sin(mid) * (h * 0.5)
+            let ctrl = ResolvedPoint(
+                x: 2.0 * peakX - (a.x + b.x) * 0.5,
+                y: 2.0 * peakY - (a.y + b.y) * 0.5
+            )
+            ops.append(.quadTo(control: ctrl, end: b))
+        }
+        ops.append(.close)
+        return ResolvedSubpath(operations: ops)
+    }
+}
+
+// MARK: - 4. Shared Connector & Arrowhead Geometry (`a:cxnSp` / `line`)
+
+package struct ResolvedArrowHead: Sendable {
+    package var operations: [ResolvedPathOp]
+    package var isFilled: Bool
+}
+
+package struct ResolvedConnectorPath: Sendable {
+    package var lineOperations: [ResolvedPathOp]
+    package var headArrow: ResolvedArrowHead?
+    package var tailArrow: ResolvedArrowHead?
+}
+
+package enum DrawingMLConnectorGeometry {
+    package static func resolve(
+        preset: String,
+        width rawW: Double,
+        height rawH: Double,
+        flipH: Bool,
+        flipV: Bool,
+        adjustments: [String: Int] = [:],
+        strokeWidth rawStrokeWidth: Double,
+        headArrow: ArrowHead = .none,
+        tailArrow: ArrowHead = .none
+    ) -> ResolvedConnectorPath {
+        let w = max(0.0, DrawingMLUnits.sanitize(rawW))
+        let h = max(0.0, DrawingMLUnits.sanitize(rawH))
+        let strokeWidth = max(DrawingMLUnits.sanitize(rawStrokeWidth), 0.25)
+
+        func adj(_ key: String, default fallback: Int = 50_000) -> Double {
+            Double(adjustments[key] ?? fallback) / 100_000.0
+        }
+
+        func pt(_ fx: Double, _ fy: Double) -> ResolvedPoint {
+            ResolvedPoint(
+                x: (flipH ? (1.0 - fx) : fx) * w,
+                y: (flipV ? (1.0 - fy) : fy) * h
+            )
+        }
+
+        let isCurved = preset.hasPrefix("curvedConnector")
+        var waypoints: [ResolvedPoint]
+        switch preset {
+        case "bentConnector2", "curvedConnector2":
+            waypoints = [pt(0, 0), pt(1, 0), pt(1, 1)]
+        case "bentConnector4", "curvedConnector4":
+            let x1 = adj("adj1")
+            let y2 = adj("adj2")
+            waypoints = [pt(0, 0), pt(x1, 0), pt(x1, y2), pt(1, y2), pt(1, 1)]
+        case "bentConnector5", "curvedConnector5":
+            let x1 = adj("adj1")
+            let y2 = adj("adj2")
+            let x3 = adj("adj3")
+            waypoints = [pt(0, 0), pt(x1, 0), pt(x1, y2), pt(x3, y2), pt(x3, 1), pt(1, 1)]
+        default:
+            if preset.hasPrefix("bentConnector") || isCurved {
+                let x1 = adj("adj1")
+                waypoints = [pt(0, 0), pt(x1, 0), pt(x1, 1), pt(1, 1)]
+            } else {
+                waypoints = [pt(0, 0), pt(1, 1)]
+            }
+        }
+
+        let headTip = waypoints[0]
+        let tailTip = waypoints[waypoints.count - 1]
+        let headDir = firstDirection(in: waypoints, fromHead: true)
+        let tailDir = firstDirection(in: waypoints, fromHead: false)
+
+        if let headDir {
+            waypoints[0] = offset(headTip, along: headDir, by: -arrowInset(headArrow, lineWidth: strokeWidth))
+        }
+        if let tailDir {
+            waypoints[waypoints.count - 1] = offset(
+                tailTip,
+                along: tailDir,
+                by: -arrowInset(tailArrow, lineWidth: strokeWidth)
+            )
+        }
+
+        var lineOps: [ResolvedPathOp] = [.moveTo(waypoints[0])]
+        if isCurved && waypoints.count >= 3 {
+            if waypoints.count == 3 {
+                lineOps.append(.quadTo(control: waypoints[1], end: waypoints[2]))
+            } else {
+                for idx in 1..<(waypoints.count - 2) {
+                    let ctrl = waypoints[idx]
+                    let next = waypoints[idx + 1]
+                    let mid = ResolvedPoint(x: (ctrl.x + next.x) * 0.5, y: (ctrl.y + next.y) * 0.5)
+                    lineOps.append(.quadTo(control: ctrl, end: mid))
+                }
+                lineOps.append(.quadTo(
+                    control: waypoints[waypoints.count - 2],
+                    end: waypoints[waypoints.count - 1]
+                ))
+            }
+        } else {
+            for p in waypoints.dropFirst() {
+                lineOps.append(.lineTo(p))
+            }
+        }
+
+        let resolvedHead = headDir.flatMap { buildArrowHead(headArrow, tip: headTip, dir: $0, lineWidth: strokeWidth) }
+        let resolvedTail = tailDir.flatMap { buildArrowHead(tailArrow, tip: tailTip, dir: $0, lineWidth: strokeWidth) }
+        return ResolvedConnectorPath(
+            lineOperations: lineOps,
+            headArrow: resolvedHead,
+            tailArrow: resolvedTail
+        )
+    }
+
+    private static func firstDirection(in points: [ResolvedPoint], fromHead: Bool) -> ResolvedPoint? {
+        guard points.count >= 2 else { return nil }
+        if fromHead {
+            for idx in 1..<points.count {
+                if let d = unitVector(from: points[idx], to: points[0]) { return d }
+            }
+        } else {
+            let last = points[points.count - 1]
+            for idx in stride(from: points.count - 2, through: 0, by: -1) {
+                if let d = unitVector(from: points[idx], to: last) { return d }
+            }
+        }
+        return nil
+    }
+
+    private static func unitVector(from a: ResolvedPoint, to b: ResolvedPoint) -> ResolvedPoint? {
+        let len = hypot(b.x - a.x, b.y - a.y)
+        guard len > 1e-6 else { return nil }
+        return ResolvedPoint(x: (b.x - a.x) / len, y: (b.y - a.y) / len)
+    }
+
+    private static func offset(_ p: ResolvedPoint, along d: ResolvedPoint, by amount: Double) -> ResolvedPoint {
+        ResolvedPoint(x: p.x + d.x * amount, y: p.y + d.y * amount)
+    }
+
+    private static func arrowSize(_ lineWidth: Double) -> Double {
+        max(lineWidth * 3.0, 7.0)
+    }
+
+    private static func arrowInset(_ head: ArrowHead, lineWidth: Double) -> Double {
+        switch head {
+        case .triangle:
+            return arrowSize(lineWidth) * 0.9
+        case .stealth:
+            return arrowSize(lineWidth) * 0.55
+        case .none, .diamond, .oval, .arrow:
+            return 0.0
+        }
+    }
+
+    private static func buildArrowHead(
+        _ head: ArrowHead,
+        tip: ResolvedPoint,
+        dir d: ResolvedPoint,
+        lineWidth: Double
+    ) -> ResolvedArrowHead? {
+        guard head != .none else { return nil }
+        let size = arrowSize(lineWidth)
+        let perp = ResolvedPoint(x: -d.y, y: d.x)
+        func at(_ along: Double, _ across: Double) -> ResolvedPoint {
+            ResolvedPoint(
+                x: tip.x + d.x * along + perp.x * across,
+                y: tip.y + d.y * along + perp.y * across
+            )
+        }
+
+        switch head {
+        case .none:
+            return nil
+        case .triangle:
+            return ResolvedArrowHead(
+                operations: [
+                    .moveTo(tip),
+                    .lineTo(at(-size, size * 0.5)),
+                    .lineTo(at(-size, -size * 0.5)),
+                    .close
+                ],
+                isFilled: true
+            )
+        case .stealth:
+            return ResolvedArrowHead(
+                operations: [
+                    .moveTo(tip),
+                    .lineTo(at(-size, size * 0.5)),
+                    .lineTo(at(-size * 0.6, 0.0)),
+                    .lineTo(at(-size, -size * 0.5)),
+                    .close
+                ],
+                isFilled: true
+            )
+        case .diamond:
+            return ResolvedArrowHead(
+                operations: [
+                    .moveTo(at(size * 0.5, 0.0)),
+                    .lineTo(at(0.0, size * 0.5)),
+                    .lineTo(at(-size * 0.5, 0.0)),
+                    .lineTo(at(0.0, -size * 0.5)),
+                    .close
+                ],
+                isFilled: true
+            )
+        case .oval:
+            var ops: [ResolvedPathOp] = []
+            let r = size * 0.5
+            DrawingMLArcBuilder.appendCenteredParametricArc(
+                to: &ops, cx: tip.x, cy: tip.y, rx: r, ry: r,
+                startPsi: 0.0, deltaPsi: 2.0 * .pi, startAction: .moveTo
+            )
+            ops.append(.close)
+            return ResolvedArrowHead(operations: ops, isFilled: true)
+        case .arrow:
+            return ResolvedArrowHead(
+                operations: [
+                    .moveTo(at(-size, size * 0.5)),
+                    .lineTo(tip),
+                    .lineTo(at(-size, -size * 0.5))
+                ],
+                isFilled: false
+            )
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Please [report vulnerabilities privately](https://github.com/TKY-27/SwiftPPTX/security/advisories/new) through GitHub. Share the affected revision, Swift version, platform, and a minimal reproduction privately. Remove confidential content from any example files.
+Please [report vulnerabilities privately](https://github.com/TKY-27/SwiftOffice/security/advisories/new) through GitHub. Share the affected revision, Swift version, platform, and a minimal reproduction privately. Remove confidential content from any example files.
 
 ## Handling untrusted files
 
@@ -19,8 +19,8 @@ Use trusted local file URLs for `OfficeDocument(contentsOf:)`, the format-specif
 | Input archive | 512 MiB |
 | ZIP entries | 32,768 |
 | Uncompressed data | 256 MiB per entry, 1 GiB total |
-| Compression ratio | 200:1 for expanded data over 1 MiB |
-| XML per part | 64 levels, 250,000 nodes |
+| Compression ratio | 200:1 for expanded entry data over 64 KiB (256 KiB archive total) |
+| XML per part | 64 levels, 250,000 elements, 1,024 attributes per element (1,000,000 attributes total) |
 | Image dimensions | 30,000 pixels per axis, 250 million pixels total |
 | Presentation | 5,000 slides, 5,000 elements per slide |
 

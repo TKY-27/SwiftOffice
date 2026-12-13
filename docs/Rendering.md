@@ -1,22 +1,22 @@
 # Rendering and Exporting Pages and Slides
 
-`SwiftOfficeRender` provides a unified vector scene graph (`OfficePages` / `OfficePage`) shared across `SwiftDOCX`, `SwiftXLSX`, `SwiftPPTX`, and `SwiftOffice`. Rendering runs entirely in process with zero network access and no Microsoft Office or Keynote installation required.
+`SwiftOfficeRender` provides a unified vector scene graph (`OfficePages` / `OfficePage`) shared across `SwiftDOCX`, `SwiftXLSX`, `SwiftPPTX`, and `SwiftOffice`. Rendering runs entirely in process with zero network access and no Microsoft Office, LibreOffice, or Keynote installation required.
 
 ## Export Formats
 
-| Call | Output |
-| --- | --- |
-| `try document.pages()` | Paginated `OfficePages` collection for Word, Excel, or PowerPoint |
-| `try document.thumbnail(at: 0, maxPixelSize: 320)` | Fitted sRGB `CGImage` thumbnail (Apple platforms) |
-| `try document.export(.pdf)` | Multi-page vector PDF at native point dimensions (Apple platforms) |
-| `try pages.page(at: 0).export(.png(scale: 2))` | PNG raster data at 2x scale (Apple platforms) |
-| `try pages.page(at: 0).export(.jpeg(scale: 1, quality: 0.9))` | JPEG raster data with quality in `0...1` (Apple platforms) |
-| `try pages.page(at: 0).export(.svg)` | Standalone vector SVG with embedded media (Apple & Linux) |
-| `try pages.exportPages(.svg, to: directory)` | Numbered per-page files (`page-0001.svg`, ...) across all pages |
-| `try document.export(.html)` | Semantic HTML5 (`SwiftDOCX` / `SwiftXLSX`) or inline-SVG deck HTML (`SwiftPPTX`) |
-| `try document.export(.markdown())` | Structured GitHub-flavored Markdown |
-| `try document.export(.plainText())` | UTF-8 plain text |
-| `try document.export(.json)` | `Codable` JSON representation (excluding raw source ZIP bytes) |
+| Call | Output | Platforms |
+| --- | --- | --- |
+| `try document.pages()` | Paginated `OfficePages` collection for Word, Excel, or PowerPoint | Apple & Linux |
+| `try document.export(.pdf)` | Multi-page vector PDF at native point dimensions (CoreGraphics/CoreText on Apple platforms; pure-Swift PDF 1.4 engine on Linux) | Apple & Linux |
+| `try pages.page(at: 0).export(.svg)` | Standalone vector SVG with embedded media | Apple & Linux |
+| `try pages.exportPages(.svg, to: directory)` | Numbered per-page files (`page-0001.svg`, ...) across all pages | Apple & Linux |
+| `try document.export(.html)` | Semantic HTML5 (`SwiftDOCX` / `SwiftXLSX`) or inline-SVG deck HTML (`SwiftPPTX`) | Apple & Linux |
+| `try document.export(.markdown())` | Structured GitHub-flavored Markdown | Apple & Linux |
+| `try document.export(.plainText())` | UTF-8 plain text | Apple & Linux |
+| `try document.export(.json)` | `Codable` JSON representation (excluding raw source ZIP bytes) | Apple & Linux |
+| `try pages.page(at: 0).export(.png(scale: 2))` | PNG raster data at 2x scale | Apple platforms |
+| `try pages.page(at: 0).export(.jpeg(scale: 1, quality: 0.9))` | JPEG raster data with quality in `0...1` | Apple platforms |
+| `try document.thumbnail(at: 0, maxPixelSize: 320)` | Fitted sRGB `CGImage` thumbnail | Apple platforms |
 
 `Presentation` also provides slide-specific conveniences (`renderSlide(at:scale:)`, `export(_:slideAt:)`, and `exportSlides(_:to:)`).
 
@@ -24,7 +24,7 @@
 
 - **Vector Geometry**: Evaluates full ECMA-376 `a:custGeom` custom shape guide DAGs (19 formula operations, adjustment handles, elliptical `arcTo` cubic Bézier conversion, and custom `a:rect` text bounds) alongside 85+ parametric `DrawingMLPresetShape` definitions with multi-subpath 3D facet shading (`norm`, `lighten`, `lightenLess`, `darken`, `darkenLess`).
 - **Fills & Effects**: Supports solid colors (sRGB, scheme tokens, system colors, preset colors, and luminance/tint/shade transforms), linear gradients, radial/path gradients (`FillStyle.radialGradient`), picture fills (`FillStyle.picture` with cropping and custom shape clipping masks), strokes/dashes, and drop shadows.
-- **Charts**: Renders all 19 ChartML chart kinds (`columnClustered`, `columnStacked`, `columnPercentStacked`, `barClustered`, `barStacked`, `barPercentStacked`, `line`, `lineStacked`, `linePercentStacked`, `pie`, `doughnut`, `area`, `areaStacked`, `areaPercentStacked`, `scatter`, `scatterLines`, `bubble`, `radar`, `radarFilled`) identically in CoreGraphics and SVG.
+- **Charts**: Renders all 19 ChartML chart kinds (`columnClustered`, `columnStacked`, `columnPercentStacked`, `barClustered`, `barStacked`, `barPercentStacked`, `line`, `lineStacked`, `linePercentStacked`, `pie`, `doughnut`, `area`, `areaStacked`, `areaPercentStacked`, `scatter`, `scatterLines`, `bubble`, `radar`, `radarFilled`) across PDF, SVG, and CoreGraphics bitmaps.
 - **SmartArt & Markup Compatibility**: Resolves `mc:AlternateContent` branches and renders cached SmartArt `ppt/diagrams/drawingN.xml` (`dsp:drawing`) shape trees while preserving the editable SmartArt XML parts on save.
 - **Word & Excel Pagination**:
   - `SwiftDOCX` performs two-pass pagination across multi-section documents (mixed portrait/landscape sizes, multi-column layouts, default/first/even headers and footers, `PAGE`/`NUMPAGES`/`DATE`/`TOC` fields, footnotes, endnotes, East Asian `w:ruby` annotations, borders, shading, leader tab stops, and repeating table headers).

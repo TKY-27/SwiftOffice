@@ -7,22 +7,29 @@ let documentDependencies: [Target.Dependency] = ["SwiftOfficeCore", "SwiftOffice
 let package = Package(
     name: "SwiftOffice",
     platforms: [.macOS(.v14), .iOS(.v17), .tvOS(.v17), .watchOS(.v10), .visionOS(.v1)],
-    products: modules.map { .library(name: $0, targets: [$0]) },
+    products: modules.map { .library(name: $0, targets: [$0]) } + [
+        .executable(name: "swiftoffice", targets: ["SwiftOfficeCLI"])
+    ],
     targets: [
         .systemLibrary(name: "CZLib", pkgConfig: "zlib", providers: [.apt(["zlib1g-dev"])]),
         .target(name: "SwiftOfficeCore", dependencies: [
             .target(name: "CZLib", condition: .when(platforms: [.linux]))
         ]),
         .target(name: "SwiftOfficeRender", dependencies: ["SwiftOfficeCore"]),
-        .target(name: "SwiftPPTX", dependencies: documentDependencies + ["SwiftXLSX"]),
-        .target(name: "SwiftDOCX", dependencies: documentDependencies + ["SwiftXLSX"]),
+        .target(name: "SwiftPPTX", dependencies: documentDependencies),
+        .target(name: "SwiftDOCX", dependencies: documentDependencies),
         .target(name: "SwiftXLSX", dependencies: documentDependencies),
         .target(name: "SwiftOffice", dependencies: [
             "SwiftOfficeCore", "SwiftOfficeRender", "SwiftPPTX", "SwiftDOCX", "SwiftXLSX"
         ]),
+        .executableTarget(name: "SwiftOfficeCLI", dependencies: ["SwiftOffice"]),
         .testTarget(name: "SwiftPPTXTests", dependencies: ["SwiftPPTX"], resources: [.copy("Fixtures")]),
         .testTarget(name: "SwiftDOCXTests", dependencies: ["SwiftDOCX"]),
         .testTarget(name: "SwiftXLSXTests", dependencies: ["SwiftXLSX"]),
-        .testTarget(name: "SwiftOfficeTests", dependencies: ["SwiftOffice"])
+        .testTarget(
+            name: "SwiftOfficeTests",
+            dependencies: ["SwiftOffice", "SwiftOfficeCLI"],
+            resources: [.copy("Fixtures")]
+        )
     ]
 )

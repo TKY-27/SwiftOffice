@@ -6,6 +6,19 @@ import SwiftOfficeRender
 public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomStringConvertible {
     public static let maxRow = 1_048_576
     public static let maxColumn = 16_384
+
+    public struct ParsedA1: Equatable, Sendable {
+        public let address: CellAddress
+        public let columnAbsolute: Bool
+        public let rowAbsolute: Bool
+
+        public init(address: CellAddress, columnAbsolute: Bool, rowAbsolute: Bool) {
+            self.address = address
+            self.columnAbsolute = columnAbsolute
+            self.rowAbsolute = rowAbsolute
+        }
+    }
+
     public let row: Int
     public let column: Int
 
@@ -23,21 +36,11 @@ public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomString
     }
 
     public init(_ reference: String) throws {
-        var bytes = reference.utf8[...]
-        if bytes.first == 36 { bytes.removeFirst() }
-        var column = 0
-        while let c = bytes.first, (65...90).contains(c) || (97...122).contains(c) {
-            column = column * 26 + Int(c & 31)
-            guard column <= Self.maxColumn else { throw SpreadsheetError.invalidAddress(reference) }
-            bytes.removeFirst()
-        }
-        if bytes.first == 36 { bytes.removeFirst() }
-        guard column > 0, bytes.first != 48, bytes.allSatisfy({ (48...57).contains($0) }),
-              let row = Int(String(decoding: bytes, as: UTF8.self)), row <= Self.maxRow else {
+        guard let parsed = Self.parseA1UTF8(reference, trimWhitespace: false) else {
             throw SpreadsheetError.invalidAddress(reference)
         }
-        self.row = row
-        self.column = column
+        self.row = parsed.address.row
+        self.column = parsed.address.column
     }
 
     public static func < (lhs: Self, rhs: Self) -> Bool {
@@ -45,14 +48,175 @@ public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomString
     }
 
     public var description: String {
-        var letters = ""
-        var n = column
-        while n > 0 {
-            n -= 1
-            letters.insert(Character(UnicodeScalar(65 + n % 26)!), at: letters.startIndex)
-            n /= 26
+        formattedA1(columnAbsolute: false, rowAbsolute: false)
+    }
+
+    public static func columnIndex(from letters: Substring) -> Int? {
+        let utf8 = letters.utf8
+        var count = 0
+        var result = 0
+        for byte in utf8 {
+            count += 1
+            if count > 3 { return nil }
+            let upper: UInt8
+            if byte >= 65 && byte <= 90 {
+                upper = byte
+            } else if byte >= 97 && byte <= 122 {
+                upper = byte - 32
+            } else {
+                return nil
+            }
+            result = result * 26 + Int(upper - 64)
         }
-        return letters + String(row)
+        guard count >= 1 && result >= 1 && result <= Self.maxColumn else { return nil }
+        return result
+    }
+
+    public static func columnName(for index: Int) -> String {
+        guard index >= 1 else { return "" }
+        var buf: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
+        var n = index
+        var len = 0
+        withUnsafeMutableBytes(of: &buf) { ptr in
+            while n > 0 && len < 4 {
+                n -= 1
+                ptr[3 - len] = UInt8(65 + (n % 26))
+                n /= 26
+                len += 1
+            }
+        }
+        return withUnsafeBytes(of: &buf) { ptr in
+            let slice = UnsafeBufferPointer(
+                start: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self).advanced(by: 4 - len),
+                count: len
+            )
+            return String(decoding: slice, as: UTF8.self)
+        }
+    }
+
+    public static func parseA1Cell(_ text: String) -> ParsedA1? {
+        parseA1UTF8(text, trimWhitespace: true)
+    }
+
+    private static func parseA1UTF8(_ text: String, trimWhitespace: Bool) -> ParsedA1? {
+        var copy = text
+        return copy.withUTF8 { buf in
+            var i = 0
+            var end = buf.count
+            if trimWhitespace {
+                while i < end && (buf[i] == 32 || buf[i] == 9) { i += 1 }
+                while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9) { end -= 1 }
+            }
+            guard i < end else { return nil }
+
+            var colAbs = false
+            if buf[i] == 36 { // '$'
+                colAbs = true
+                i += 1
+            }
+
+            var col = 0
+            var colLen = 0
+            while i < end {
+                let b = buf[i]
+                let upper: UInt8
+                if b >= 65 && b <= 90 {
+                    upper = b
+                } else if b >= 97 && b <= 122 {
+                    upper = b - 32
+                } else {
+                    break
+                }
+                colLen += 1
+                if colLen > 3 { return nil }
+                col = col * 26 + Int(upper - 64)
+                i += 1
+            }
+            guard colLen >= 1 && col >= 1 && col <= Self.maxColumn else { return nil }
+
+            var rowAbs = false
+            if i < end && buf[i] == 36 { // '$'
+                rowAbs = true
+                i += 1
+            }
+
+            guard i < end && buf[i] >= 49 && buf[i] <= 57 else { return nil } // No leading '0'
+            var row = 0
+            while i < end {
+                let b = buf[i]
+                guard b >= 48 && b <= 57 else { return nil }
+                row = row * 10 + Int(b - 48)
+                if row > Self.maxRow { return nil }
+                i += 1
+            }
+            guard row >= 1 else { return nil }
+            return ParsedA1(
+                address: CellAddress(uncheckedRow: row, column: col),
+                columnAbsolute: colAbs,
+                rowAbsolute: rowAbs
+            )
+        }
+    }
+
+    public func formattedA1(columnAbsolute: Bool = false, rowAbsolute: Bool = false) -> String {
+        var buf: (
+            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var pos = 0
+        withUnsafeMutableBytes(of: &buf) { ptr in
+            if columnAbsolute {
+                ptr[pos] = 36
+                pos += 1
+            }
+            var colTmp: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
+            var c = column
+            var cLen = 0
+            withUnsafeMutableBytes(of: &colTmp) { cPtr in
+                while c > 0 && cLen < 4 {
+                    c -= 1
+                    cPtr[cLen] = UInt8(65 + (c % 26))
+                    c /= 26
+                    cLen += 1
+                }
+                while cLen > 0 {
+                    cLen -= 1
+                    ptr[pos] = cPtr[cLen]
+                    pos += 1
+                }
+            }
+            if rowAbsolute {
+                ptr[pos] = 36
+                pos += 1
+            }
+            var rowTmp: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0)
+            var r = row
+            var rLen = 0
+            withUnsafeMutableBytes(of: &rowTmp) { rPtr in
+                if r == 0 {
+                    rPtr[0] = 48
+                    rLen = 1
+                } else {
+                    while r > 0 && rLen < 8 {
+                        rPtr[rLen] = UInt8(48 + (r % 10))
+                        r /= 10
+                        rLen += 1
+                    }
+                }
+                while rLen > 0 {
+                    rLen -= 1
+                    ptr[pos] = rPtr[rLen]
+                    pos += 1
+                }
+            }
+        }
+        return withUnsafeBytes(of: &buf) { ptr in
+            let slice = UnsafeBufferPointer(
+                start: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                count: pos
+            )
+            return String(decoding: slice, as: UTF8.self)
+        }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -90,6 +254,57 @@ public struct CellRange: Sendable, Hashable, Codable, CustomStringConvertible {
 
     public var description: String { "\(start):\(end)" }
 
+    public var normalized: CellRange {
+        if start.row <= end.row && start.column <= end.column { return self }
+        return CellRange(uncheckedStart: start, end: end)
+    }
+
+    public var rowCount: Int {
+        abs(end.row - start.row) + 1
+    }
+
+    public var columnCount: Int {
+        abs(end.column - start.column) + 1
+    }
+
+    public func contains(_ address: CellAddress) -> Bool {
+        let minR = min(start.row, end.row)
+        let maxR = max(start.row, end.row)
+        let minC = min(start.column, end.column)
+        let maxC = max(start.column, end.column)
+        return address.row >= minR && address.row <= maxR &&
+               address.column >= minC && address.column <= maxC
+    }
+
+    public func intersection(with other: CellRange) -> CellRange? {
+        let a = self.normalized
+        let b = other.normalized
+        let minR = max(a.start.row, b.start.row)
+        let maxR = min(a.end.row, b.end.row)
+        let minC = max(a.start.column, b.start.column)
+        let maxC = min(a.end.column, b.end.column)
+        guard minR <= maxR && minC <= maxC else { return nil }
+        return CellRange(
+            uncheckedStart: CellAddress(uncheckedRow: minR, column: minC),
+            end: CellAddress(uncheckedRow: maxR, column: maxC)
+        )
+    }
+
+    public func boundingUnion(with other: CellRange) -> CellRange {
+        let a = self.normalized
+        let b = other.normalized
+        return CellRange(
+            uncheckedStart: CellAddress(
+                uncheckedRow: min(a.start.row, b.start.row),
+                column: min(a.start.column, b.start.column)
+            ),
+            end: CellAddress(
+                uncheckedRow: max(a.end.row, b.end.row),
+                column: max(a.end.column, b.end.column)
+            )
+        )
+    }
+
     public init(from decoder: any Decoder) throws {
         try self.init(decoder.singleValueContainer().decode(String.self))
     }
@@ -100,7 +315,7 @@ public struct CellRange: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 }
 
-public enum SpreadsheetError: Error, Equatable, Sendable {
+public enum SpreadsheetError: Error, Equatable, Sendable, CustomStringConvertible, LocalizedError {
     case invalidAddress(String)
     case invalidSheetName(String)
     case sheetOutOfRange(Int)
@@ -108,6 +323,27 @@ public enum SpreadsheetError: Error, Equatable, Sendable {
     case invalidCell(String)
     case invalidCSV
     case outputTooLarge
+
+    public var description: String {
+        switch self {
+        case .invalidAddress(let ref):
+            return "Invalid cell address or range: '\(ref)'."
+        case .invalidSheetName(let name):
+            return "Invalid worksheet name: '\(name)'."
+        case .sheetOutOfRange(let index):
+            return "Worksheet index \(index) is out of range."
+        case .invalidWorkbook(let detail):
+            return "Invalid SpreadsheetML workbook: \(detail)"
+        case .invalidCell(let detail):
+            return "Invalid cell: \(detail)"
+        case .invalidCSV:
+            return "Malformed RFC 4180 CSV data."
+        case .outputTooLarge:
+            return "Spreadsheet output exceeds maximum grid limits."
+        }
+    }
+
+    public var errorDescription: String? { description }
 }
 
 public enum CellValue: Hashable, Sendable, Codable {
@@ -117,6 +353,34 @@ public enum CellValue: Hashable, Sendable, Codable {
     case boolean(Bool)
     case date(Date)
     case error(String)
+
+    public var stringValue: String? {
+        if case .text(let s) = self { return s }
+        return nil
+    }
+
+    public var doubleValue: Double? {
+        if case .number(let n) = self { return n }
+        return nil
+    }
+
+    public var intValue: Int? {
+        guard case .number(let n) = self, n.isFinite,
+              n >= Double(Int.min), n < Double(Int.max) else {
+            return nil
+        }
+        return Int(n)
+    }
+
+    public var boolValue: Bool? {
+        if case .boolean(let b) = self { return b }
+        return nil
+    }
+
+    public var errorCode: String? {
+        if case .error(let e) = self { return e }
+        return nil
+    }
 }
 
 public enum CellBorderLineStyle: String, Sendable, Hashable, Codable, CaseIterable {
@@ -252,6 +516,198 @@ public struct WorksheetFreezePane: Sendable, Hashable, Codable {
     }
 }
 
+/// ECMA-376 worksheet page margins in inches (`<pageMargins>`).
+public struct WorksheetPageMargins: Sendable, Hashable, Codable {
+    public var left: Double
+    public var right: Double
+    public var top: Double
+    public var bottom: Double
+    public var header: Double
+    public var footer: Double
+
+    public init(
+        left: Double = 0.7,
+        right: Double = 0.7,
+        top: Double = 0.75,
+        bottom: Double = 0.75,
+        header: Double = 0.3,
+        footer: Double = 0.3
+    ) {
+        self.left = left
+        self.right = right
+        self.top = top
+        self.bottom = bottom
+        self.header = header
+        self.footer = footer
+    }
+}
+
+/// ECMA-376 worksheet page setup and print scaling (`<pageSetup>` & `<pageMargins>`).
+public struct WorksheetPageSetup: Sendable, Hashable, Codable {
+    public enum Orientation: String, Sendable, Hashable, Codable {
+        case `default`
+        case portrait
+        case landscape
+    }
+
+    public var orientation: Orientation
+    public var paperSize: Int?
+    public var scale: Int?
+    public var fitToWidth: Int?
+    public var fitToHeight: Int?
+    public var margins: WorksheetPageMargins?
+
+    public init(
+        orientation: Orientation = .default,
+        paperSize: Int? = nil,
+        scale: Int? = nil,
+        fitToWidth: Int? = nil,
+        fitToHeight: Int? = nil,
+        margins: WorksheetPageMargins? = nil
+    ) {
+        self.orientation = orientation
+        self.paperSize = paperSize
+        self.scale = scale
+        self.fitToWidth = fitToWidth
+        self.fitToHeight = fitToHeight
+        self.margins = margins
+    }
+}
+
+/// ECMA-376 worksheet cell data validation rule (`<dataValidation>`).
+public struct DataValidation: Sendable, Hashable, Codable {
+    public enum ValidationType: String, Sendable, Hashable, Codable {
+        case none
+        case whole
+        case decimal
+        case list
+        case date
+        case time
+        case textLength
+        case custom
+    }
+
+    public enum Operator: String, Sendable, Hashable, Codable {
+        case between
+        case notBetween
+        case equal
+        case notEqual
+        case lessThan
+        case lessThanOrEqual
+        case greaterThan
+        case greaterThanOrEqual
+    }
+
+    public enum ErrorStyle: String, Sendable, Hashable, Codable {
+        case stop
+        case warning
+        case information
+    }
+
+    public var ranges: [CellRange]
+    public var type: ValidationType
+    public var `operator`: Operator?
+    public var allowBlank: Bool
+    public var showInputMessage: Bool
+    public var showErrorMessage: Bool
+    public var errorStyle: ErrorStyle
+    public var formula1: String?
+    public var formula2: String?
+    public var promptTitle: String?
+    public var prompt: String?
+    public var errorTitle: String?
+    public var error: String?
+
+    public init(
+        ranges: [CellRange],
+        type: ValidationType = .list,
+        operator: Operator? = nil,
+        allowBlank: Bool = true,
+        showInputMessage: Bool = true,
+        showErrorMessage: Bool = true,
+        errorStyle: ErrorStyle = .stop,
+        formula1: String? = nil,
+        formula2: String? = nil,
+        promptTitle: String? = nil,
+        prompt: String? = nil,
+        errorTitle: String? = nil,
+        error: String? = nil
+    ) {
+        self.ranges = ranges
+        self.type = type
+        self.operator = `operator`
+        self.allowBlank = allowBlank
+        self.showInputMessage = showInputMessage
+        self.showErrorMessage = showErrorMessage
+        self.errorStyle = errorStyle
+        self.formula1 = formula1
+        self.formula2 = formula2
+        self.promptTitle = promptTitle
+        self.prompt = prompt
+        self.errorTitle = errorTitle
+        self.error = error
+    }
+}
+
+/// ECMA-376 worksheet conditional formatting rule (`<conditionalFormatting><cfRule>`).
+public struct ConditionalFormatRule: Sendable, Hashable, Codable {
+    public enum RuleType: String, Sendable, Hashable, Codable {
+        case cellIs
+        case expression
+        case containsText
+        case notContainsText
+        case beginsWith
+        case endsWith
+        case duplicateValues
+        case uniqueValues
+        case blanks
+        case notBlanks
+        case containsErrors
+        case notContainsErrors
+        case top10
+        case aboveAverage
+        case colorScale
+    }
+
+    public var ranges: [CellRange]
+    public var type: RuleType
+    public var priority: Int
+    public var `operator`: DataValidation.Operator?
+    public var formulas: [String]
+    public var text: String?
+    public var rank: Int?
+    public var percent: Bool
+    public var bottom: Bool
+    public var style: CellStyle?
+    public var colorScaleColors: [String]
+
+    public init(
+        ranges: [CellRange],
+        type: RuleType,
+        priority: Int = 1,
+        operator: DataValidation.Operator? = nil,
+        formulas: [String] = [],
+        text: String? = nil,
+        rank: Int? = nil,
+        percent: Bool = false,
+        bottom: Bool = false,
+        style: CellStyle? = nil,
+        colorScaleColors: [String] = []
+    ) {
+        self.ranges = ranges
+        self.type = type
+        self.priority = max(1, priority)
+        self.operator = `operator`
+        self.formulas = formulas
+        self.text = text
+        self.rank = rank
+        self.percent = percent
+        self.bottom = bottom
+        self.style = style
+        self.colorScaleColors = colorScaleColors
+    }
+}
+
 public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, ExpressibleByIntegerLiteral,
                     ExpressibleByFloatLiteral, ExpressibleByBooleanLiteral {
     /// For a formula, the last cached or evaluated result, or `.blank` when not yet evaluated.
@@ -261,6 +717,14 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
     public var formula: String?
     /// Optional hyperlink target (external URL or internal `'Sheet1'!A1` location).
     public var hyperlink: String?
+    /// True when this cell's value was populated by an upstream dynamic-array spill rather than authored directly.
+    public internal(set) var isSpilledValue: Bool = false
+    /// Multi-cell target range when this cell is the anchor of an evaluated dynamic-array spill.
+    package var spillTargetRange: CellRange?
+
+    enum CodingKeys: String, CodingKey {
+        case value, style, formula, hyperlink
+    }
 
     public init(
         _ value: CellValue = .blank,
@@ -278,10 +742,25 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
     public init(integerLiteral value: Int) { self.init(.number(Double(value))) }
     public init(floatLiteral value: Double) { self.init(.number(value)) }
     public init(booleanLiteral value: Bool) { self.init(.boolean(value)) }
+
     public var displayText: String { SpreadsheetFormat.display(self, epoch1904: false) }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.value == rhs.value &&
+        lhs.style == rhs.style &&
+        lhs.formula == rhs.formula &&
+        lhs.hyperlink == rhs.hyperlink
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(value)
+        hasher.combine(style)
+        hasher.combine(formula)
+        hasher.combine(hyperlink)
+    }
 }
 
-public struct Worksheet: Sendable, Codable {
+public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     public var name: String
     public var cells: [CellAddress: Cell]
     public var mergedRanges: [CellRange]
@@ -306,11 +785,18 @@ public struct Worksheet: Sendable, Codable {
     public var tabColor: String?
     /// Embedded pictures and charts in worksheet drawing order.
     public var drawings: [WorksheetDrawing] = []
+    /// Page setup and print margins (`<pageSetup>` & `<pageMargins>`), if configured.
+    public var pageSetup: WorksheetPageSetup?
+    /// Data validation rules (`<dataValidations>`) on this worksheet.
+    public var dataValidations: [DataValidation] = []
+    /// Conditional formatting rules (`<conditionalFormatting>`) on this worksheet.
+    public var conditionalFormats: [ConditionalFormatRule] = []
     var sourcePath: String?
 
     enum CodingKeys: String, CodingKey {
         case name, cells, mergedRanges, columnWidths, rowHeights, hiddenRows, hiddenColumns, isHidden
         case definedNames, tables, comments, autoFilterRange, freezePane, tabColor, drawings
+        case pageSetup, dataValidations, conditionalFormats
     }
 
     public init(
@@ -322,7 +808,10 @@ public struct Worksheet: Sendable, Codable {
         autoFilterRange: CellRange? = nil,
         freezePane: WorksheetFreezePane? = nil,
         tabColor: String? = nil,
-        drawings: [WorksheetDrawing] = []
+        drawings: [WorksheetDrawing] = [],
+        pageSetup: WorksheetPageSetup? = nil,
+        dataValidations: [DataValidation] = [],
+        conditionalFormats: [ConditionalFormatRule] = []
     ) {
         self.name = name
         self.cells = [:]
@@ -339,6 +828,9 @@ public struct Worksheet: Sendable, Codable {
         self.freezePane = freezePane
         self.tabColor = tabColor
         self.drawings = drawings
+        self.pageSetup = pageSetup
+        self.dataValidations = dataValidations
+        self.conditionalFormats = conditionalFormats
         for (r, row) in rows.enumerated() {
             for (c, cell) in row.enumerated() {
                 self[r + 1, c + 1] = cell
@@ -363,6 +855,9 @@ public struct Worksheet: Sendable, Codable {
         self.freezePane = try container.decodeIfPresent(WorksheetFreezePane.self, forKey: .freezePane)
         self.tabColor = try container.decodeIfPresent(String.self, forKey: .tabColor)
         self.drawings = try container.decodeIfPresent([WorksheetDrawing].self, forKey: .drawings) ?? []
+        self.pageSetup = try container.decodeIfPresent(WorksheetPageSetup.self, forKey: .pageSetup)
+        self.dataValidations = try container.decodeIfPresent([DataValidation].self, forKey: .dataValidations) ?? []
+        self.conditionalFormats = try container.decodeIfPresent([ConditionalFormatRule].self, forKey: .conditionalFormats) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -382,6 +877,55 @@ public struct Worksheet: Sendable, Codable {
         if let autoFilterRange { try container.encode(autoFilterRange, forKey: .autoFilterRange) }
         if let freezePane { try container.encode(freezePane, forKey: .freezePane) }
         if let tabColor { try container.encode(tabColor, forKey: .tabColor) }
+        if let pageSetup { try container.encode(pageSetup, forKey: .pageSetup) }
+        if !dataValidations.isEmpty { try container.encode(dataValidations, forKey: .dataValidations) }
+        if !conditionalFormats.isEmpty { try container.encode(conditionalFormats, forKey: .conditionalFormats) }
+    }
+
+    public var description: String {
+        "Worksheet(\"\(name)\", cells: \(cells.count))"
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name &&
+        lhs.cells == rhs.cells &&
+        lhs.mergedRanges == rhs.mergedRanges &&
+        lhs.columnWidths == rhs.columnWidths &&
+        lhs.rowHeights == rhs.rowHeights &&
+        lhs.hiddenRows == rhs.hiddenRows &&
+        lhs.hiddenColumns == rhs.hiddenColumns &&
+        lhs.isHidden == rhs.isHidden &&
+        lhs.definedNames == rhs.definedNames &&
+        lhs.tables == rhs.tables &&
+        lhs.comments == rhs.comments &&
+        lhs.autoFilterRange == rhs.autoFilterRange &&
+        lhs.freezePane == rhs.freezePane &&
+        lhs.tabColor == rhs.tabColor &&
+        lhs.drawings == rhs.drawings &&
+        lhs.pageSetup == rhs.pageSetup &&
+        lhs.dataValidations == rhs.dataValidations &&
+        lhs.conditionalFormats == rhs.conditionalFormats
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(cells)
+        hasher.combine(mergedRanges)
+        hasher.combine(columnWidths)
+        hasher.combine(rowHeights)
+        hasher.combine(hiddenRows)
+        hasher.combine(hiddenColumns)
+        hasher.combine(isHidden)
+        hasher.combine(definedNames)
+        hasher.combine(tables)
+        hasher.combine(comments)
+        hasher.combine(autoFilterRange)
+        hasher.combine(freezePane)
+        hasher.combine(tabColor)
+        hasher.combine(drawings)
+        hasher.combine(pageSetup)
+        hasher.combine(dataValidations)
+        hasher.combine(conditionalFormats)
     }
 
     public subscript(_ address: CellAddress) -> Cell? {
@@ -391,11 +935,27 @@ public struct Worksheet: Sendable, Codable {
 
     /// One-based coordinates. Use CellAddress for validation of user input.
     public subscript(_ row: Int, _ column: Int) -> Cell? {
-        get { (try? CellAddress(row: row, column: column)).flatMap { cells[$0] } }
+        get {
+            guard (1...CellAddress.maxRow).contains(row),
+                  (1...CellAddress.maxColumn).contains(column) else { return nil }
+            return cells[CellAddress(uncheckedRow: row, column: column)]
+        }
         set {
             precondition((1...CellAddress.maxRow).contains(row) && (1...CellAddress.maxColumn).contains(column),
                          "Cell indices must be within the Excel grid")
-            if let address = try? CellAddress(row: row, column: column) { cells[address] = newValue }
+            cells[CellAddress(uncheckedRow: row, column: column)] = newValue
+        }
+    }
+
+    /// Convenience A1 cell subscript (`sheet["B2"]`); invalid references return `nil` on get and no-op on set.
+    public subscript(_ reference: String) -> Cell? {
+        get {
+            guard let addr = try? CellAddress(reference) else { return nil }
+            return cells[addr]
+        }
+        set {
+            guard let addr = try? CellAddress(reference) else { return }
+            cells[addr] = newValue
         }
     }
 
@@ -405,6 +965,54 @@ public struct Worksheet: Sendable, Codable {
 
     public func cell(at reference: String) throws -> Cell? {
         cells[try CellAddress(reference)]
+    }
+
+    /// Bounding rectangle of all populated cells and merged ranges, or `nil` when empty.
+    public var usedRange: CellRange? {
+        var minR = Int.max, maxR = Int.min
+        var minC = Int.max, maxC = Int.min
+        for addr in cells.keys {
+            if addr.row < minR { minR = addr.row }
+            if addr.row > maxR { maxR = addr.row }
+            if addr.column < minC { minC = addr.column }
+            if addr.column > maxC { maxC = addr.column }
+        }
+        for range in mergedRanges {
+            let norm = range.normalized
+            if norm.start.row < minR { minR = norm.start.row }
+            if norm.end.row > maxR { maxR = norm.end.row }
+            if norm.start.column < minC { minC = norm.start.column }
+            if norm.end.column > maxC { maxC = norm.end.column }
+        }
+        guard minR <= maxR, minC <= maxC else { return nil }
+        return CellRange(
+            uncheckedStart: CellAddress(uncheckedRow: minR, column: minC),
+            end: CellAddress(uncheckedRow: maxR, column: maxC)
+        )
+    }
+
+    /// Appends a row of cells immediately after the last populated row (or at row 1 when empty).
+    @discardableResult
+    public mutating func appendRow(_ row: [Cell]) -> Int {
+        var maxRow = 0
+        for addr in cells.keys where addr.row > maxRow {
+            maxRow = addr.row
+        }
+        let targetRow = min(maxRow + 1, CellAddress.maxRow)
+        for (idx, cell) in row.enumerated() where idx < CellAddress.maxColumn {
+            cells[CellAddress(uncheckedRow: targetRow, column: idx + 1)] = cell
+        }
+        return targetRow
+    }
+
+    /// Formats the cell at `address` using this worksheet's date epoch (`epoch1904`).
+    public func displayText(at address: CellAddress, epoch1904: Bool = false) -> String {
+        guard let cell = cells[address] else { return "" }
+        return SpreadsheetFormat.display(cell, epoch1904: epoch1904)
+    }
+
+    public func displayText(at reference: String, epoch1904: Bool = false) throws -> String {
+        displayText(at: try CellAddress(reference), epoch1904: epoch1904)
     }
 
     public mutating func addPicture(
@@ -448,27 +1056,30 @@ public struct Worksheet: Sendable, Codable {
     }
 }
 
-public struct Workbook: Sendable, Codable {
+public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     public var sheets: [Worksheet]
     public var uses1904DateSystem: Bool
     public var definedNames: [String: String]
     public var properties: DocumentProperties
+    public var variant: OfficePackageVariant
     var source: SpreadsheetSource?
 
     enum CodingKeys: String, CodingKey {
-        case sheets, uses1904DateSystem, definedNames, properties
+        case sheets, uses1904DateSystem, definedNames, properties, variant
     }
 
     public init(
         sheets: [Worksheet] = [Worksheet(name: "Sheet1")],
         uses1904DateSystem: Bool = false,
         definedNames: [String: String] = [:],
-        properties: DocumentProperties = .init()
+        properties: DocumentProperties = .init(),
+        variant: OfficePackageVariant = .xlsx
     ) {
         self.sheets = sheets
         self.uses1904DateSystem = uses1904DateSystem
         self.definedNames = definedNames
         self.properties = properties
+        self.variant = variant.baseFormat == .xlsx ? variant : .xlsx
     }
 
     public init(from decoder: any Decoder) throws {
@@ -477,6 +1088,8 @@ public struct Workbook: Sendable, Codable {
         self.uses1904DateSystem = try container.decodeIfPresent(Bool.self, forKey: .uses1904DateSystem) ?? false
         self.definedNames = try container.decodeIfPresent([String: String].self, forKey: .definedNames) ?? [:]
         self.properties = try container.decodeIfPresent(DocumentProperties.self, forKey: .properties) ?? .init()
+        let decodedVariant = try container.decodeIfPresent(OfficePackageVariant.self, forKey: .variant) ?? .xlsx
+        self.variant = decodedVariant.baseFormat == .xlsx ? decodedVariant : .xlsx
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -485,10 +1098,19 @@ public struct Workbook: Sendable, Codable {
         try container.encode(uses1904DateSystem, forKey: .uses1904DateSystem)
         if !definedNames.isEmpty { try container.encode(definedNames, forKey: .definedNames) }
         if !properties.isEmpty { try container.encode(properties, forKey: .properties) }
+        if variant != .xlsx { try container.encode(variant, forKey: .variant) }
     }
 
-    public init(contentsOf url: URL, limits: SecurityLimits = .standard) throws {
-        try self.init(data: limits.readLocalFile(url), limits: limits)
+    public init(
+        contentsOf url: URL,
+        limits: SecurityLimits = .standard,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws {
+        try self.init(
+            data: limits.readLocalFile(url),
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
     }
 
     public func write(to url: URL) throws {
@@ -496,17 +1118,86 @@ public struct Workbook: Sendable, Codable {
         try data().write(to: url, options: .atomic)
     }
 
+    public var description: String {
+        "Workbook(variant: \(variant.rawValue), sheets: \(sheets.count))"
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sheets == rhs.sheets &&
+        lhs.uses1904DateSystem == rhs.uses1904DateSystem &&
+        lhs.definedNames == rhs.definedNames &&
+        lhs.properties == rhs.properties &&
+        lhs.variant == rhs.variant
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sheets)
+        hasher.combine(uses1904DateSystem)
+        hasher.combine(definedNames)
+        hasher.combine(properties)
+        hasher.combine(variant)
+    }
+
+    /// Case-insensitive worksheet lookup and replacement by sheet name.
+    public subscript(sheet name: String) -> Worksheet? {
+        get {
+            sheets.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        }
+        set {
+            if let idx = sheets.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                if let newValue {
+                    sheets[idx] = newValue
+                } else {
+                    sheets.remove(at: idx)
+                }
+            } else if let newValue {
+                sheets.append(newValue)
+            }
+        }
+    }
+
+    /// Formats a cell using this workbook's `uses1904DateSystem` setting.
+    public func displayText(sheet sheetIndex: Int = 0, at address: CellAddress) -> String {
+        guard sheets.indices.contains(sheetIndex) else { return "" }
+        return sheets[sheetIndex].displayText(at: address, epoch1904: uses1904DateSystem)
+    }
+
+    public func displayText(sheet sheetName: String, at reference: String) throws -> String {
+        guard let target = self[sheet: sheetName] else {
+            throw SpreadsheetError.invalidSheetName(sheetName)
+        }
+        return try target.displayText(at: reference, epoch1904: uses1904DateSystem)
+    }
+
     @discardableResult
     public mutating func replaceText(_ target: String, with replacement: String) -> Int {
         guard !target.isEmpty else { return 0 }
+        return replaceText([target: replacement])
+    }
+
+    /// Simultaneously replaces multiple placeholder tokens across all text cells and comments without cascading.
+    @discardableResult
+    public mutating func replaceText(_ replacements: [String: String]) -> Int {
+        let plan = TemplateReplacementPlan(replacements)
+        guard !plan.isEmpty else { return 0 }
         var count = 0
         for sIdx in sheets.indices {
             for (addr, var cell) in sheets[sIdx].cells {
-                if case .text(let current) = cell.value, current.contains(target) {
-                    let parts = current.components(separatedBy: target)
-                    count += parts.count - 1
-                    cell.value = .text(parts.joined(separator: replacement))
-                    sheets[sIdx].cells[addr] = cell
+                if case .text(let current) = cell.value {
+                    let applied = plan.apply(to: current)
+                    if applied.count > 0 {
+                        count += applied.count
+                        cell.value = .text(applied.result)
+                        sheets[sIdx].cells[addr] = cell
+                    }
+                }
+            }
+            for (addr, var comment) in sheets[sIdx].comments {
+                let applied = plan.apply(to: comment.text)
+                if applied.count > 0 {
+                    count += applied.count
+                    comment.text = applied.result
+                    sheets[sIdx].comments[addr] = comment
                 }
             }
         }

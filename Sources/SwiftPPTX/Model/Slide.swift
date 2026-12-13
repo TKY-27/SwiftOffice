@@ -1,6 +1,6 @@
-import SwiftOfficeRender
-import SwiftOfficeCore
 import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
 
 public struct SpeakerNotes: Sendable, Hashable, Codable, ExpressibleByStringLiteral {
     public var body: TextBody
@@ -22,7 +22,33 @@ public struct SpeakerNotes: Sendable, Hashable, Codable, ExpressibleByStringLite
     }
 }
 
-public struct Slide: Sendable, Hashable, Codable {
+public struct SlideComment: Sendable, Hashable, Codable, CustomStringConvertible {
+    public var authorName: String
+    public var authorInitials: String
+    public var text: String
+    public var position: SlidePoint
+    public var createdAt: String?
+
+    public init(
+        authorName: String,
+        authorInitials: String = "",
+        text: String,
+        position: SlidePoint = .zero,
+        createdAt: String? = nil
+    ) {
+        self.authorName = authorName
+        self.authorInitials = authorInitials
+        self.text = text
+        self.position = position
+        self.createdAt = createdAt
+    }
+
+    public var description: String {
+        "SlideComment(\(authorName): \(text))"
+    }
+}
+
+public struct Slide: Sendable, Hashable, Codable, CustomStringConvertible {
     public enum Background: Sendable, Hashable, Codable {
         case solid(SlideColor)
         case linearGradient(stops: [GradientStop], angleDegrees: Double = 90)
@@ -42,21 +68,103 @@ public struct Slide: Sendable, Hashable, Codable {
             case morph
         }
 
+        public enum Direction: String, Sendable, Hashable, Codable, CaseIterable {
+            case left = "l"
+            case right = "r"
+            case up = "u"
+            case down = "d"
+            case leftUp = "lu"
+            case rightUp = "ru"
+            case leftDown = "ld"
+            case rightDown = "rd"
+        }
+
+        public enum Orientation: String, Sendable, Hashable, Codable, CaseIterable {
+            case horizontal = "horz"
+            case vertical = "vert"
+        }
+
+        public enum SplitDirection: String, Sendable, Hashable, Codable, CaseIterable {
+            case inward = "in"
+            case outward = "out"
+        }
+
+        public enum MorphOption: String, Sendable, Hashable, Codable, CaseIterable {
+            case byObject
+            case byWord
+            case byChar
+        }
+
         public var effect: Effect
         public var durationMilliseconds: Int
         public var advanceOnClick: Bool
         public var advanceAfterMilliseconds: Int?
+        public var direction: Direction?
+        public var orientation: Orientation?
+        public var splitDirection: SplitDirection?
+        public var throughBlack: Bool
+        public var morphOption: MorphOption?
+
+        private enum CodingKeys: String, CodingKey {
+            case effect
+            case durationMilliseconds
+            case advanceOnClick
+            case advanceAfterMilliseconds
+            case direction
+            case orientation
+            case splitDirection
+            case throughBlack
+            case morphOption
+        }
 
         public init(
             _ effect: Effect,
             durationMilliseconds: Int = 500,
             advanceOnClick: Bool = true,
-            advanceAfterMilliseconds: Int? = nil
+            advanceAfterMilliseconds: Int? = nil,
+            direction: Direction? = nil,
+            orientation: Orientation? = nil,
+            splitDirection: SplitDirection? = nil,
+            throughBlack: Bool = false,
+            morphOption: MorphOption? = nil
         ) {
             self.effect = effect
             self.durationMilliseconds = max(0, durationMilliseconds)
             self.advanceOnClick = advanceOnClick
             self.advanceAfterMilliseconds = advanceAfterMilliseconds
+            self.direction = direction
+            self.orientation = orientation
+            self.splitDirection = splitDirection
+            self.throughBlack = throughBlack
+            self.morphOption = morphOption
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.effect = try container.decode(Effect.self, forKey: .effect)
+            self.durationMilliseconds = max(0, try container.decode(Int.self, forKey: .durationMilliseconds))
+            self.advanceOnClick = try container.decode(Bool.self, forKey: .advanceOnClick)
+            self.advanceAfterMilliseconds = try container.decodeIfPresent(Int.self, forKey: .advanceAfterMilliseconds)
+            self.direction = try container.decodeIfPresent(Direction.self, forKey: .direction)
+            self.orientation = try container.decodeIfPresent(Orientation.self, forKey: .orientation)
+            self.splitDirection = try container.decodeIfPresent(SplitDirection.self, forKey: .splitDirection)
+            self.throughBlack = try container.decodeIfPresent(Bool.self, forKey: .throughBlack) ?? false
+            self.morphOption = try container.decodeIfPresent(MorphOption.self, forKey: .morphOption)
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(effect, forKey: .effect)
+            try container.encode(durationMilliseconds, forKey: .durationMilliseconds)
+            try container.encode(advanceOnClick, forKey: .advanceOnClick)
+            try container.encodeIfPresent(advanceAfterMilliseconds, forKey: .advanceAfterMilliseconds)
+            try container.encodeIfPresent(direction, forKey: .direction)
+            try container.encodeIfPresent(orientation, forKey: .orientation)
+            try container.encodeIfPresent(splitDirection, forKey: .splitDirection)
+            if throughBlack {
+                try container.encode(true, forKey: .throughBlack)
+            }
+            try container.encodeIfPresent(morphOption, forKey: .morphOption)
         }
     }
 
@@ -64,7 +172,6 @@ public struct Slide: Sendable, Hashable, Codable {
     public var layout: SlideLayoutKind {
         didSet { deferredLayout = nil }
     }
-    /// Preserved layout part path when round-tripping a deck that uses non-standard custom layouts.
     var customLayoutPartPath: String?
     public var title: String?
     public var subtitle: String?
@@ -74,13 +181,11 @@ public struct Slide: Sendable, Hashable, Codable {
     public var background: Background?
     public var transition: Transition?
     public var notes: SpeakerNotes?
+    public var comments: [SlideComment]
     public var isHidden: Bool
     public var showsMasterShapes: Bool
-    /// Unmodeled slide-level child elements (e.g. `<p:timing>`, `<p:extLst>`) preserved on round-trip.
     var preservedSlideNodes: [SwiftOfficeCore.XMLElement] = []
-    /// Original slide part path when loaded from an existing archive, used to preserve custom comments/relationships.
     var sourcePartPath: String?
-    /// Deferred layout closure used when a declarative slide without an explicit `slideSize` is placed into a non-16:9 or custom-themed `Presentation`.
     var deferredLayout: (@Sendable (SlideSize, Theme) -> [SlideElement])?
 
     private enum CodingKeys: String, CodingKey {
@@ -92,6 +197,7 @@ public struct Slide: Sendable, Hashable, Codable {
         case background
         case transition
         case notes
+        case comments
         case isHidden
         case showsMasterShapes
     }
@@ -105,6 +211,7 @@ public struct Slide: Sendable, Hashable, Codable {
         background: Background? = nil,
         transition: Transition? = nil,
         notes: SpeakerNotes? = nil,
+        comments: [SlideComment] = [],
         isHidden: Bool = false,
         showsMasterShapes: Bool = true
     ) {
@@ -117,6 +224,7 @@ public struct Slide: Sendable, Hashable, Codable {
         self.background = background
         self.transition = transition
         self.notes = notes
+        self.comments = comments
         self.isHidden = isHidden
         self.showsMasterShapes = showsMasterShapes
         self.preservedSlideNodes = []
@@ -135,6 +243,7 @@ public struct Slide: Sendable, Hashable, Codable {
         self.background = try container.decodeIfPresent(Background.self, forKey: .background)
         self.transition = try container.decodeIfPresent(Transition.self, forKey: .transition)
         self.notes = try container.decodeIfPresent(SpeakerNotes.self, forKey: .notes)
+        self.comments = try container.decodeIfPresent([SlideComment].self, forKey: .comments) ?? []
         self.isHidden = try container.decode(Bool.self, forKey: .isHidden)
         self.showsMasterShapes = try container.decode(Bool.self, forKey: .showsMasterShapes)
         self.preservedSlideNodes = []
@@ -152,39 +261,43 @@ public struct Slide: Sendable, Hashable, Codable {
         try container.encodeIfPresent(background, forKey: .background)
         try container.encodeIfPresent(transition, forKey: .transition)
         try container.encodeIfPresent(notes, forKey: .notes)
+        if !comments.isEmpty {
+            try container.encode(comments, forKey: .comments)
+        }
         try container.encode(isHidden, forKey: .isHidden)
         try container.encode(showsMasterShapes, forKey: .showsMasterShapes)
+    }
+
+    public var description: String {
+        let label = title.map { "\"\($0)\"" } ?? String(describing: layout)
+        return "Slide(id: \(id.rawValue), title: \(label), elements: \(elements.count))"
     }
 
     public static func == (lhs: Slide, rhs: Slide) -> Bool {
         lhs.id == rhs.id
             && lhs.layout == rhs.layout
-            && lhs.customLayoutPartPath == rhs.customLayoutPartPath
             && lhs.title == rhs.title
             && lhs.subtitle == rhs.subtitle
             && lhs.elements == rhs.elements
             && lhs.background == rhs.background
             && lhs.transition == rhs.transition
             && lhs.notes == rhs.notes
+            && lhs.comments == rhs.comments
             && lhs.isHidden == rhs.isHidden
             && lhs.showsMasterShapes == rhs.showsMasterShapes
-            && lhs.preservedSlideNodes == rhs.preservedSlideNodes
-            && lhs.sourcePartPath == rhs.sourcePartPath
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
         hasher.combine(layout)
-        hasher.combine(customLayoutPartPath)
         hasher.combine(title)
         hasher.combine(subtitle)
         hasher.combine(elements)
         hasher.combine(background)
         hasher.combine(transition)
         hasher.combine(notes)
+        hasher.combine(comments)
         hasher.combine(isHidden)
         hasher.combine(showsMasterShapes)
-        hasher.combine(preservedSlideNodes)
-        hasher.combine(sourcePartPath)
     }
 }

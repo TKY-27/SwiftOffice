@@ -384,8 +384,15 @@ public struct Connector: Sendable, Hashable, Codable {
     public var frame: SlideFrame
     public var presetGeometry: String
     public var stroke: StrokeStyle
+    public var rotation: RotationAngle
+    public var adjustments: [String: Int]
     public var isFlippedHorizontally: Bool
     public var isFlippedVertically: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case name, frame, presetGeometry, stroke, rotation, adjustments
+        case isFlippedHorizontally, isFlippedVertically
+    }
 
     public init(
         from start: SlidePoint,
@@ -402,6 +409,8 @@ public struct Connector: Sendable, Hashable, Codable {
         self.frame = SlideFrame(x: minX, y: minY, width: width, height: height)
         self.presetGeometry = presetGeometry
         self.stroke = stroke
+        self.rotation = .zero
+        self.adjustments = [:]
         self.isFlippedHorizontally = end.x < start.x
         self.isFlippedVertically = end.y < start.y
     }
@@ -410,6 +419,8 @@ public struct Connector: Sendable, Hashable, Codable {
         frame: SlideFrame,
         presetGeometry: String = "line",
         stroke: StrokeStyle = StrokeStyle(),
+        rotation: RotationAngle = .zero,
+        adjustments: [String: Int] = [:],
         isFlippedHorizontally: Bool = false,
         isFlippedVertically: Bool = false,
         name: String? = nil
@@ -418,8 +429,38 @@ public struct Connector: Sendable, Hashable, Codable {
         self.frame = frame
         self.presetGeometry = presetGeometry
         self.stroke = stroke
+        self.rotation = rotation
+        self.adjustments = adjustments
         self.isFlippedHorizontally = isFlippedHorizontally
         self.isFlippedVertically = isFlippedVertically
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.frame = try container.decode(SlideFrame.self, forKey: .frame)
+        self.presetGeometry = try container.decode(String.self, forKey: .presetGeometry)
+        self.stroke = try container.decode(StrokeStyle.self, forKey: .stroke)
+        self.rotation = try container.decodeIfPresent(RotationAngle.self, forKey: .rotation) ?? .zero
+        self.adjustments = try container.decodeIfPresent([String: Int].self, forKey: .adjustments) ?? [:]
+        self.isFlippedHorizontally = try container.decode(Bool.self, forKey: .isFlippedHorizontally)
+        self.isFlippedVertically = try container.decode(Bool.self, forKey: .isFlippedVertically)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encode(frame, forKey: .frame)
+        try container.encode(presetGeometry, forKey: .presetGeometry)
+        try container.encode(stroke, forKey: .stroke)
+        if rotation != .zero {
+            try container.encode(rotation, forKey: .rotation)
+        }
+        if !adjustments.isEmpty {
+            try container.encode(adjustments, forKey: .adjustments)
+        }
+        try container.encode(isFlippedHorizontally, forKey: .isFlippedHorizontally)
+        try container.encode(isFlippedVertically, forKey: .isFlippedVertically)
     }
 }
 
@@ -429,13 +470,22 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
     public var childCoordinateFrame: SlideFrame?
     public var elements: [SlideElement]
     public var rotation: RotationAngle
+    public var isFlippedHorizontally: Bool
+    public var isFlippedVertically: Bool
     public var altText: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case name, frame, childCoordinateFrame, elements, rotation
+        case isFlippedHorizontally, isFlippedVertically, altText
+    }
 
     public init(
         frame: SlideFrame,
         childCoordinateFrame: SlideFrame? = nil,
         elements: [SlideElement],
         rotation: RotationAngle = .zero,
+        isFlippedHorizontally: Bool = false,
+        isFlippedVertically: Bool = false,
         name: String? = nil,
         altText: String? = nil
     ) {
@@ -444,7 +494,37 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
         self.childCoordinateFrame = childCoordinateFrame
         self.elements = elements
         self.rotation = rotation
+        self.isFlippedHorizontally = isFlippedHorizontally
+        self.isFlippedVertically = isFlippedVertically
         self.altText = altText
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.frame = try container.decode(SlideFrame.self, forKey: .frame)
+        self.childCoordinateFrame = try container.decodeIfPresent(SlideFrame.self, forKey: .childCoordinateFrame)
+        self.elements = try container.decode([SlideElement].self, forKey: .elements)
+        self.rotation = try container.decode(RotationAngle.self, forKey: .rotation)
+        self.isFlippedHorizontally = try container.decodeIfPresent(Bool.self, forKey: .isFlippedHorizontally) ?? false
+        self.isFlippedVertically = try container.decodeIfPresent(Bool.self, forKey: .isFlippedVertically) ?? false
+        self.altText = try container.decodeIfPresent(String.self, forKey: .altText)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encode(frame, forKey: .frame)
+        try container.encodeIfPresent(childCoordinateFrame, forKey: .childCoordinateFrame)
+        try container.encode(elements, forKey: .elements)
+        try container.encode(rotation, forKey: .rotation)
+        if isFlippedHorizontally {
+            try container.encode(true, forKey: .isFlippedHorizontally)
+        }
+        if isFlippedVertically {
+            try container.encode(true, forKey: .isFlippedVertically)
+        }
+        try container.encodeIfPresent(altText, forKey: .altText)
     }
 }
 
