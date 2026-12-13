@@ -1,4 +1,3 @@
-import struct SwiftOfficeCore.XMLElement
 import SwiftOfficeRender
 import SwiftOfficeCore
 import Foundation
@@ -27,6 +26,7 @@ public struct Slide: Sendable, Hashable, Codable {
     public enum Background: Sendable, Hashable, Codable {
         case solid(SlideColor)
         case linearGradient(stops: [GradientStop], angleDegrees: Double = 90)
+        case radialGradient(stops: [GradientStop], centerX: Double = 0.5, centerY: Double = 0.5)
         case picture(ImageAsset)
     }
 
@@ -77,7 +77,7 @@ public struct Slide: Sendable, Hashable, Codable {
     public var isHidden: Bool
     public var showsMasterShapes: Bool
     /// Unmodeled slide-level child elements (e.g. `<p:timing>`, `<p:extLst>`) preserved on round-trip.
-    var preservedSlideNodes: [XMLElement] = []
+    var preservedSlideNodes: [SwiftOfficeCore.XMLElement] = []
     /// Original slide part path when loaded from an existing archive, used to preserve custom comments/relationships.
     var sourcePartPath: String?
     /// Deferred layout closure used when a declarative slide without an explicit `slideSize` is placed into a non-16:9 or custom-themed `Presentation`.

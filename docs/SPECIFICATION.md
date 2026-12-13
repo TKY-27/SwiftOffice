@@ -1,41 +1,34 @@
-# SwiftPPTX technical specification
+# SwiftOffice Technical Specification
 
-SwiftPPTX reads and writes Office Open XML Transitional presentations (`.pptx`). It targets the PresentationML, DrawingML, and packaging conventions in ECMA-376. Rendering depends on the viewer and installed fonts.
+SwiftOffice implements ECMA-376 Office Open XML (Transitional and Strict namespace compatibility) across WordprocessingML (`.docx`), SpreadsheetML (`.xlsx`), PresentationML (`.pptx`), DrawingML, ChartML, and Open Packaging Conventions (OPC).
 
-## Package structure
+## Architecture
 
-| Source | Responsibility |
-|---|---|
-| [Core](../Sources/SwiftOfficeRender/Core) and [Model](../Sources/SwiftPPTX/Model) | Presentation, slide and element values, units, themes, styles, and media |
-| [Layout](../Sources/SwiftPPTX/Layout) | Result builders, container layout, and PowerPoint layout |
-| [Serialization](../Sources/SwiftPPTX/Serialization) | PresentationML, charts, embedded workbooks, template replacement, and validation |
-| [Rendering](../Sources/SwiftOfficeRender) | [Static slide rendering and conversion](Rendering.md), SVG, Core Graphics, Core Text and ImageIO |
-| [XML](../Sources/SwiftOfficeCore/XML) | UTF-8 XML parsing and serialization |
-| [Archive](../Sources/SwiftOfficeCore/Archive) | OPC parts, content types, relationships, and ZIP compression using system zlib |
+| Target | Responsibility |
+| --- | --- |
+| [`SwiftOfficeCore`](../Sources/SwiftOfficeCore) | Pure-Swift ZIP & ZIP64 archive engine, OLE2/CFB header & directory scanner, streaming XML parser/writer, OPC package & relationship graph, `MarkupCompatibility`, `DocumentProperties`, `OfficePackageVariant`, and `SecurityLimits` |
+| [`SwiftOfficeRender`](../Sources/SwiftOfficeRender) | EMU/point unit types, theme & color transform math, `DrawingMLGeometry` (`a:custGeom` + 85+ presets), 19-kind `DrawingMLChartReader` / `DrawingMLChartWriter`, CoreGraphics/CoreText PDF & rasterizer, and cross-platform SVG renderer |
+| [`SwiftDOCX`](../Sources/SwiftDOCX) | Multi-section WordprocessingML model, surgical `<w:t>` template patcher (`WordTemplate`), full part reader/writer, validator, GFM/HTML5 converters, and two-pass paginator |
+| [`SwiftXLSX`](../Sources/SwiftXLSX) | SpreadsheetML model, Pratt formula parser, dependency-ordered & iterative evaluator (160+ functions + dynamic array spilling), 4-section ECMA-376/Wareki/`[DBNum]` formatter, drawing/chart serializer, and validator |
+| [`SwiftPPTX`](../Sources/SwiftPPTX) | PresentationML model, `@PresentationBuilder` / `@SlideBuilder` layout containers, master/layout inheritance resolver, lossless unmodeled part store, SmartArt `dsp:drawing` reader, and WCAG/structural validator |
+| [`SwiftOffice`](../Sources/SwiftOffice) | Format-agnostic `OfficeDocument` facade unifying detection, properties, placeholder substitution, formula recalculation, validation, and rendering |
 
-## Coordinates and layout
+## Packaging, ZIP64 & Container Detection
 
-`Length` stores a signed 64-bit count of English Metric Units (EMU). One inch is 914,400 EMU, one point is 12,700 EMU, and one centimeter is 360,000 EMU.
+- **ZIP & ZIP64**: `ZIPArchive` supports DEFLATE (via system `zlib`) and STORED entries, UTF-8 general purpose bit 11 filenames, data descriptors, and 64-bit ZIP64 Extended Information Extra Fields (`0x0001`), ZIP64 End of Central Directory records (`0x06064b50`), and locators (`0x07064b50`). Output archives sort entry paths deterministically and use fixed DOS timestamps (`1980-01-01 00:00:00`) by default.
+- **OLE2 / CFB Detection**: Inputs starting with `D0 CF 11 E0 A1 B1 1A E1` are scanned for UTF-16LE `EncryptedPackage` / `EncryptionInfo` markers to distinguish password-encrypted OOXML packages (`.encryptedDocument`) from legacy binary Office 97-2003 files (`.legacyBinaryFormat`).
+- **Security Limits**: `SecurityLimits` bounds archive byte size, per-entry and total uncompressed size, compression ratio (zip-bomb defense), entry count, XML element depth/count, DTD/XXE rejection (`<!DOCTYPE` / `<!ENTITY` blocked unconditionally), and image pixel dimensions.
 
-The result builders resolve layout containers into slide elements with explicit positions and sizes. A slide without an explicit size starts with 16:9 bounds. The presentation initializer, `addSlide`, and `insertSlide` resolve its layout for the destination size and theme. Editing the slide's elements directly discards the deferred layout. Changing the presentation size after construction does not reflow existing slides.
+## Units & Coordinate Systems
 
-`DefaultTextMeasurer` selects Core Text where available. `HeuristicTextMeasurer` estimates glyph widths, applies Japanese line-breaking rules, and accounts for vertical text. Both provide estimates for layout and overflow diagnostics.
+- **PresentationML & DrawingML**: Signed 64-bit English Metric Units (`Length`), where `1 inch = 914,400 EMU`, `1 pt = 12,700 EMU`, and `1 cm = 360,000 EMU`. Angles use `60,000` units per degree (`21,600,000` per full circle).
+- **WordprocessingML**: Typographic points (`1/72 inch`) in public Swift APIs, serialized as twentieths of a point (`twips`, `1 pt = 20 dxa`), half-points (`w:sz`, `1 pt = 2`), eighths of a point (`w:sz` on borders), `240ths` of a line (`w:lineRule="auto"`), and EMU on `wp:inline` / `wp:anchor` drawings.
+- **SpreadsheetML**: 1-based `(row, column)` grid coordinates up to `1,048,576 x 16,384` (`XFD1048576`), character-width column metrics, point row heights, and two-cell / one-cell `xdr:wsDr` anchors with embedded `xl/charts/chartN.xml` parts.
 
-## Editing existing files
+## Lossless Round-Trip Semantics
 
-`Presentation(data:)` and `Presentation(contentsOf:)` retain package parts and relationships for reuse during export. Examples include custom masters, layouts, embedded media, and SmartArt data. The reader also retains unrecognized shapes and selected slide-level XML such as `p:timing`.
+1. **Unedited Fast Path**: `WordDocument` and `Workbook` return the original package bytes untouched when no model changes occurred.
+2. **Surgical Text Patching**: Plain-text `replaceText` edits on imported `.docx` packages patch `<w:t>` runs in place while preserving proof markers, fields, bookmarks, and extensions; re-parsing verifies semantic equivalence before committing.
+3. **Part & Subtree Preservation**: Edited packages regenerate modified parts while retaining unmodeled parts (`customXml`, themes, VBA/macros when opted in, unknown relationships, and `PreservedElement` slide XML subtrees) and garbage-collecting orphaned media/headers.
 
-Saving rebuilds modeled content and can change identifiers, formatting, and extension data. A `Codable` snapshot omits the original package store and slide-level XML. Keep the source presentation for edits that depend on those parts.
-
-`replaceText(_:)` matches across runs within a paragraph. When several keys match at the same position, the longest key wins. The replacement inherits the style of the first matched run.
-
-## Serialization
-
-- **Slides.** The presentation lists slide masters, the optional notes master, and slides in that order. Slide IDs start at 256. Generated master and layout IDs start at 2,147,483,648 and 2,147,483,649 respectively. Slide dimensions use explicit `cx` and `cy` values without the legacy `type` attribute.
-- **Notes.** New decks with speaker notes include a notes master and a separate notes theme. The writer omits printer settings.
-- **Fonts.** Theme font collections emit `a:latin`, `a:ea`, and `a:cs` in order. Individual text runs omit unset font elements.
-- **Charts.** The writer stores category and value caches in the chart XML and embeds a SpreadsheetML workbook under `ppt/embeddings/`.
-- **Tables.** Merge origins use `gridSpan` and `rowSpan`. Continuation cells use `hMerge` and `vMerge` to maintain the table grid.
-- **Archives.** The writer sorts part names and uses fixed ZIP timestamps by default. Missing creation and modification dates default to `1980-01-01T00:00:00Z` when deterministic timestamps are enabled.
-
-See [SECURITY.md](../SECURITY.md) for resource limits and validation settings.
+See [SECURITY.md](../SECURITY.md) for threat model details and configured resource ceilings.

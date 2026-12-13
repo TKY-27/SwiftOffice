@@ -2,40 +2,35 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
-
-permissions:
-  contents: read
 
 jobs:
   macos:
-    name: macOS (Swift 6)
+    name: macOS (Swift 6 + SwiftLint)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Swift Version
-        run: swift --version
-      - name: Build
-        run: swift build
-      - name: Test (Debug)
+      - uses: actions/checkout@v4
+      - name: SwiftLint
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            swiftlint lint --strict
+          fi
+      - name: Build & Test (Debug)
         run: swift test
-      - name: Test (Release)
+      - name: Build & Test (Release)
         run: swift test -c release
+      - name: Build Examples
+        run: swift build --package-path Examples
 
   linux:
-    name: Ubuntu 24.04 (Swift 6.0)
-    runs-on: ubuntu-24.04
+    name: Linux (Swift 6)
+    runs-on: ubuntu-latest
     container:
-      image: swift:6.0-noble
+      image: swift:6.0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Swift Version
-        run: swift --version
-      - name: Test (Debug)
+      - uses: actions/checkout@v4
+      - name: Install zlib
+        run: apt-get update && apt-get install -y zlib1g-dev
+      - name: Build & Test
         run: swift test
-      - name: Test (Release)
-        run: swift test -c release

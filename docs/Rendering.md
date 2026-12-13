@@ -1,53 +1,53 @@
-# Rendering and exporting slides
+# Rendering and Exporting Pages and Slides
 
-Use `SwiftPPTX` or `SwiftOffice`. See [SwiftOffice](SwiftOffice.md) for Word and Excel. No Keynote, Office installation, network connection, external process or third-party runtime is required. Pass a local file URL or use `Presentation(data:)` with bytes already in memory. A document picker may require the host app to obtain security-scoped access before reading the file.
+`SwiftOfficeRender` provides a unified vector scene graph (`OfficePages` / `OfficePage`) shared across `SwiftDOCX`, `SwiftXLSX`, `SwiftPPTX`, and `SwiftOffice`. Rendering runs entirely in process with zero network access and no Microsoft Office or Keynote installation required.
 
-## Choosing an API
+## Export Formats
 
-| Call | Result |
+| Call | Output |
 | --- | --- |
-| `try deck.renderSlide(at: 0, scale: 2)` | sRGB `CGImage`, 2 pixels per point |
-| `try deck.thumbnail(at: 0, maxPixelSize: 320)` | `CGImage` fitted to a 320-pixel longest edge |
-| `try deck.export(.pdf)` | One PDF with a page per slide at the original point size |
-| `try deck.export(.pdf, slideAt: 2)` | A one-page PDF of the third slide |
-| `try deck.export(.png(), slideAt: 0)` | PNG data at the default scale of 2 |
-| `try deck.export(.jpeg(scale: 1, quality: 0.9), slideAt: 0)` | JPEG data, quality in 0...1 |
-| `try deck.export(.svg, slideAt: 0)` | Static SVG with a point-based viewBox and embedded raster images |
-| `try deck.export(.html)` | Self-contained HTML with one inline SVG per slide and print page breaks |
-| `try deck.export(.markdown())` | UTF-8 Markdown using the existing structured extractor |
-| `try deck.export(.plainText(includeNotes: true))` | UTF-8 text including speaker notes |
-| `try deck.export(.json)` | JSON decodable as `Presentation` with `JSONDecoder()` |
-| `try deck.exportSlides(.png(), to: directory)` | Ordered file URLs, one per slide |
+| `try document.pages()` | Paginated `OfficePages` collection for Word, Excel, or PowerPoint |
+| `try document.thumbnail(at: 0, maxPixelSize: 320)` | Fitted sRGB `CGImage` thumbnail (Apple platforms) |
+| `try document.export(.pdf)` | Multi-page vector PDF at native point dimensions (Apple platforms) |
+| `try pages.page(at: 0).export(.png(scale: 2))` | PNG raster data at 2x scale (Apple platforms) |
+| `try pages.page(at: 0).export(.jpeg(scale: 1, quality: 0.9))` | JPEG raster data with quality in `0...1` (Apple platforms) |
+| `try pages.page(at: 0).export(.svg)` | Standalone vector SVG with embedded media (Apple & Linux) |
+| `try pages.exportPages(.svg, to: directory)` | Numbered per-page files (`page-0001.svg`, ...) across all pages |
+| `try document.export(.html)` | Semantic HTML5 (`SwiftDOCX` / `SwiftXLSX`) or inline-SVG deck HTML (`SwiftPPTX`) |
+| `try document.export(.markdown())` | Structured GitHub-flavored Markdown |
+| `try document.export(.plainText())` | UTF-8 plain text |
+| `try document.export(.json)` | `Codable` JSON representation (excluding raw source ZIP bytes) |
 
-All formats accept a zero-based `slideAt:` argument. The default includes every slide in presentation order, including hidden slides. PNG, JPEG and SVG require a single slide when returning data. For multiple files, `exportSlides` accepts every format and creates the local directory if needed. It writes `slide-0001.png`, `slide-0002.png` and so on. An existing destination file stops the operation without replacing it. Earlier files remain on disk. For a single file, write the returned data with `Data.write(to:options:)`.
+`Presentation` also provides slide-specific conveniences (`renderSlide(at:scale:)`, `export(_:slideAt:)`, and `exportSlides(_:to:)`).
 
-## Display in an app
+## DrawingML, ChartML & Typography Capabilities
 
-Render off the main actor for large slides. Pass the result to [SlidePreview](../Examples/SlidePreview.swift) in SwiftUI, `UIImage(cgImage:)` in UIKit or `NSImage(cgImage:size:)` in AppKit. The example keeps layout and accessibility in the host app. Regenerate at a higher scale for zooming.
+- **Vector Geometry**: Evaluates full ECMA-376 `a:custGeom` custom shape guide DAGs (19 formula operations, adjustment handles, elliptical `arcTo` cubic Bézier conversion, and custom `a:rect` text bounds) alongside 85+ parametric `DrawingMLPresetShape` definitions with multi-subpath 3D facet shading (`norm`, `lighten`, `lightenLess`, `darken`, `darkenLess`).
+- **Fills & Effects**: Supports solid colors (sRGB, scheme tokens, system colors, preset colors, and luminance/tint/shade transforms), linear gradients, radial/path gradients (`FillStyle.radialGradient`), picture fills (`FillStyle.picture` with cropping and custom shape clipping masks), strokes/dashes, and drop shadows.
+- **Charts**: Renders all 19 ChartML chart kinds (`columnClustered`, `columnStacked`, `columnPercentStacked`, `barClustered`, `barStacked`, `barPercentStacked`, `line`, `lineStacked`, `linePercentStacked`, `pie`, `doughnut`, `area`, `areaStacked`, `areaPercentStacked`, `scatter`, `scatterLines`, `bubble`, `radar`, `radarFilled`) identically in CoreGraphics and SVG.
+- **SmartArt & Markup Compatibility**: Resolves `mc:AlternateContent` branches and renders cached SmartArt `ppt/diagrams/drawingN.xml` (`dsp:drawing`) shape trees while preserving the editable SmartArt XML parts on save.
+- **Word & Excel Pagination**:
+  - `SwiftDOCX` performs two-pass pagination across multi-section documents (mixed portrait/landscape sizes, multi-column layouts, default/first/even headers and footers, `PAGE`/`NUMPAGES`/`DATE`/`TOC` fields, footnotes, endnotes, East Asian `w:ruby` annotations, borders, shading, leader tab stops, and repeating table headers).
+  - `SwiftXLSX` tiles non-empty worksheet regions onto pages with merged cells, row/column dimensions, hidden row/column filtering, cell borders, vertical/horizontal alignment, `[Red]`/`[ColorN]` format colors, and anchored pictures/charts.
+
+## SwiftUI / AppKit / UIKit Integration
+
+Render large pages off the main actor and display the resulting `CGImage` with [`SlidePreview`](../Examples/SlidePreview.swift), `NSImage`, or `UIImage`:
 
 ```swift
-import SwiftPPTX
+import SwiftOffice
 import SwiftUI
 
 @MainActor
-func preview(_ deck: Presentation, index: Int) async throws -> SlidePreview {
-    let image = try await Task.detached(priority: .userInitiated) {
-        try deck.renderSlide(at: index)
+func makePreview(for document: OfficeDocument, pageIndex: Int) async throws -> CGImage {
+    try await Task.detached(priority: .userInitiated) {
+        try document.thumbnail(at: pageIndex, maxPixelSize: 640)
     }.value
-    return SlidePreview(image: image, label: deck.slides[index].extractPlainText())
 }
 ```
 
-For a complete command-line conversion example, add [Convert.swift](../Examples/Convert.swift) to a macOS executable target linked against SwiftOffice and pass an input file and output directory.
+## Resource Bounds
 
-## Behavior and limits
-
-- The Apple drawing APIs require Core Graphics, Core Text and ImageIO. SVG, HTML, Markdown, text and JSON use Foundation. Existing package deployment targets are unchanged.
-- Bitmap dimensions are rounded to whole pixels. A render must be at least one pixel on both axes, at most 16,384 pixels per edge and at most 32 million pixels total. Thumbnails draw at the requested resolution. For large decks, use per-slide output to bound memory. HTML, JSON and multipage PDF outputs are assembled in memory.
-- `OfficeExportError` distinguishes invalid slide indices, empty presentations, formats requiring one slide, invalid slide or image dimensions, invalid JPEG quality, excessive scene complexity, encoding failures and nonlocal output directories. XML, JSON and filesystem errors can also propagate.
-- A rendered slide supports up to 256 columns per table and 32,768 grid positions across tables and charts, counting empty cells and missing series values. Excessive grids and groups deeper than 64 levels throw `sceneTooComplex` before drawing.
-- Markdown and plain text omit notes unless requested. Markdown preserves links and is intended for trusted readers. JSON includes model data such as notes, document properties, links and embedded image bytes. A single-slide JSON export keeps the theme, size and matching section membership. JSON omits the backing package and cannot replace the original PPTX for lossless editing.
-- The static render uses model elements, common placeholder defaults, master and layout artwork, and theme colors. Rendering a slide does not modify its source. Missing fonts fall back to local fonts. Browser font metrics, line wrapping, chart layout, table styles and effects can differ from PowerPoint. Unknown shapes may use rectangles. Preserved XML such as SmartArt, animations, video and active content is not played or interpreted. Unreadable media can be omitted. Links and external images are never fetched by the renderer.
-- Quick Look provides system file previews and representative thumbnails. Its public interfaces do not expose a portable PowerPoint slide drawing context. SwiftPPTX shares a static scene between SVG and Quartz, uses Core Text for Apple text layout and ImageIO for image codecs. PDF pages draw directly into a PDF context.
-
-See [QLPreviewController](https://developer.apple.com/documentation/quicklook/qlpreviewcontroller), [QLThumbnailGenerator](https://developer.apple.com/documentation/quicklookthumbnailing/qlthumbnailgenerator), [CGContext](https://developer.apple.com/documentation/coregraphics/cgcontext) and [Core Text](https://developer.apple.com/documentation/coretext).
+- Apple bitmap rendering enforces at least `1x1` pixels, at most `16,384` pixels per edge, and at most `32,000,000` total pixels per image.
+- Tables and charts enforce grid bounds (`256` columns per table, `32,768` grid slots, `64` group nesting depth) and throw `OfficeExportError.sceneTooComplex` before allocation if exceeded.
+- External URLs and remote images are never fetched during rendering.

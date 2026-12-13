@@ -79,6 +79,8 @@ public struct ValidationReport: Sendable, Hashable, Codable, CustomStringConvert
 
 public enum OfficeError: Error, Sendable, Equatable, CustomStringConvertible, LocalizedError {
     case invalidArchive(String)
+    case encryptedDocument(String)
+    case legacyBinaryFormat(String)
     case malformedXML(part: String, reason: String)
     case missingRequiredPart(String)
     case securityLimitExceeded(String)
@@ -90,6 +92,10 @@ public enum OfficeError: Error, Sendable, Equatable, CustomStringConvertible, Lo
         switch self {
         case .invalidArchive(let detail):
             return "Invalid Office archive: \(detail)"
+        case .encryptedDocument(let detail):
+            return "Encrypted Office document: \(detail)"
+        case .legacyBinaryFormat(let detail):
+            return "Legacy binary Office format: \(detail)"
         case .malformedXML(let part, let reason):
             return "Malformed XML in \(part): \(reason)"
         case .missingRequiredPart(let part):

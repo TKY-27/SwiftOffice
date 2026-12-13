@@ -1,7 +1,6 @@
 import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
-import struct SwiftOfficeCore.XMLElement
 
 /// An imported DrawingML object. Its anchor is relative to the top-left corner
 /// of a one-based cell. A two-cell anchor has an end marker instead of a fixed size.
@@ -21,7 +20,34 @@ public struct WorksheetDrawing: Sendable, Codable {
     public let crop: ImageCrop
     /// Chart snapshot at load time. Rendering resolves referenced values again after edits.
     public let content: Content
-    var chartXML: XMLElement?
+    var chartXML: SwiftOfficeCore.XMLElement?
+    var isAuthored: Bool = false
+
+    public init(
+        from: CellAddress,
+        fromOffset: SlidePoint = .zero,
+        to: CellAddress? = nil,
+        toOffset: SlidePoint = .zero,
+        size: SlideSize? = nil,
+        name: String? = nil,
+        altText: String? = nil,
+        crop: ImageCrop = .none,
+        content: Content,
+        chartXML: SwiftOfficeCore.XMLElement? = nil,
+        isAuthored: Bool = false
+    ) {
+        self.from = from
+        self.fromOffset = fromOffset
+        self.to = to
+        self.toOffset = toOffset
+        self.size = size
+        self.name = name
+        self.altText = altText
+        self.crop = crop
+        self.content = content
+        self.chartXML = chartXML
+        self.isAuthored = isAuthored
+    }
 
     enum CodingKeys: CodingKey {
         case from, fromOffset, to, toOffset, size, name, altText, crop, content
@@ -42,7 +68,7 @@ final class WorksheetReferences {
         textBytes = limits.maxEntryUncompressedSize
     }
 
-    func chart(_ xml: XMLElement, on sheet: Worksheet) throws -> SlideChart? {
+    func chart(_ xml: SwiftOfficeCore.XMLElement, on sheet: Worksheet) throws -> SlideChart? {
         let chart = DrawingMLChartReader.read(xml) { self.values($0, on: sheet) }
         guard !exceeded else { throw OfficeError.securityLimitExceeded("Chart reference budget exceeded") }
         return chart
@@ -125,8 +151,8 @@ extension Worksheet {
                 size = SlideSize(width: .emu(width), height: .emu(height))
             } else { continue }
 
-            var metadata: XMLElement?
-            var chartXML: XMLElement?
+            var metadata: SwiftOfficeCore.XMLElement?
+            var chartXML: SwiftOfficeCore.XMLElement?
             var crop = ImageCrop.none
             let content: WorksheetDrawing.Content
             if let picture = anchor.firstChild(localName: "pic"),
@@ -168,7 +194,7 @@ extension Worksheet {
         }
     }
 
-    private static func marker(_ node: XMLElement?) throws -> (CellAddress, SlidePoint) {
+    private static func marker(_ node: SwiftOfficeCore.XMLElement?) throws -> (CellAddress, SlidePoint) {
         func value(_ key: String) -> Int? {
             node?.firstChild(localName: key).flatMap { Int($0.textContent.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }

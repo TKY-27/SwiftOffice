@@ -1,9 +1,8 @@
 import Foundation
 import SwiftOfficeCore
-import struct SwiftOfficeCore.XMLElement
 
 package enum DrawingMLColorReader {
-    package static func read(_ container: XMLElement) -> SlideColor? {
+    package static func read(_ container: SwiftOfficeCore.XMLElement) -> SlideColor? {
         for child in container.elementChildren {
             if let parsed = parseColorElement(child) {
                 return parsed
@@ -12,7 +11,7 @@ package enum DrawingMLColorReader {
         return nil
     }
 
-    private static func parseColorElement(_ el: XMLElement) -> SlideColor? {
+    private static func parseColorElement(_ el: SwiftOfficeCore.XMLElement) -> SlideColor? {
         let base: SlideColor
         switch el.localName {
         case "srgbClr":
@@ -50,7 +49,7 @@ package enum DrawingMLColorReader {
         return transforms.isEmpty ? base : .modified(base, transforms)
     }
 
-    private static func parseColorTransforms(in colorEl: XMLElement) -> [ColorTransform] {
+    private static func parseColorTransforms(in colorEl: SwiftOfficeCore.XMLElement) -> [ColorTransform] {
         var list: [ColorTransform] = []
         for child in colorEl.elementChildren {
             guard let valStr = child.attribute(localName: "val"),

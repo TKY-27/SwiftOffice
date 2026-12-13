@@ -1,4 +1,3 @@
-import struct SwiftOfficeCore.XMLElement
 import SwiftOfficeRender
 import SwiftOfficeCore
 import Foundation
@@ -173,7 +172,7 @@ extension PackageReader {
         actual == expected || actual.hasSuffix(suffix)
     }
 
-    static func relIdAttribute(_ localName: String = "id", on element: XMLElement) -> String? {
+    static func relIdAttribute(_ localName: String = "id", on element: SwiftOfficeCore.XMLElement) -> String? {
         if let exact = element[attribute: "r:\(localName)"] {
             return exact
         }
@@ -235,6 +234,20 @@ extension PackageReader {
         if let appDoc = try package.xmlPart(appPath, limits: limits) {
             consumed.insert(appPath)
             props.company = nonEmptyElementText(appDoc.root.firstChild(localName: "Company"))
+            props.manager = nonEmptyElementText(appDoc.root.firstChild(localName: "Manager"))
+            props.application = nonEmptyElementText(appDoc.root.firstChild(localName: "Application"))
+            props.appVersion = nonEmptyElementText(appDoc.root.firstChild(localName: "AppVersion"))
+            props.totalEditingMinutes = nonEmptyElementText(appDoc.root.firstChild(localName: "TotalTime")).flatMap(Int.init)
+        }
+
+        let unified = try package.readDocumentProperties(limits: limits)
+        if props.revision == nil { props.revision = unified.revision }
+        if props.contentStatus == nil { props.contentStatus = unified.contentStatus }
+        if props.lastPrinted == nil { props.lastPrinted = unified.lastPrinted }
+        props.customProperties = unified.customProperties
+        let customPath = OPCPackage.normalizePartPath("/docProps/custom.xml")
+        if package.partData(customPath) != nil {
+            consumed.insert(customPath)
         }
 
         return (props, consumed)
@@ -324,7 +337,7 @@ extension PackageReader {
         )
     }
 
-    private static func parseThemeFontGroup(_ groupEl: XMLElement) -> (FontSet, [String: String]) {
+    private static func parseThemeFontGroup(_ groupEl: SwiftOfficeCore.XMLElement) -> (FontSet, [String: String]) {
         let latin = nonEmpty(groupEl.firstChild(localName: "latin")?.attribute(localName: "typeface"))
         let ea = nonEmpty(groupEl.firstChild(localName: "ea")?.attribute(localName: "typeface"))
         let cs = nonEmpty(groupEl.firstChild(localName: "cs")?.attribute(localName: "typeface"))
@@ -339,7 +352,7 @@ extension PackageReader {
         return (FontSet(latin: latin, eastAsian: ea, complexScript: cs, symbol: sym), overrides)
     }
 
-    static func parseSlideSize(_ sldSz: XMLElement?) -> SlideSize {
+    static func parseSlideSize(_ sldSz: SwiftOfficeCore.XMLElement?) -> SlideSize {
         guard let sldSz,
               let cxStr = sldSz.attribute(localName: "cx"),
               let cyStr = sldSz.attribute(localName: "cy"),
@@ -350,7 +363,7 @@ extension PackageReader {
         return SlideSize(width: .emu(cx), height: .emu(cy))
     }
 
-    static func parseDefaultLanguage(_ defaultTextStyle: XMLElement?) -> String? {
+    static func parseDefaultLanguage(_ defaultTextStyle: SwiftOfficeCore.XMLElement?) -> String? {
         guard let defaultTextStyle else { return nil }
         for child in defaultTextStyle.elementChildren {
             if let defRPr = child.firstChild(localName: "defRPr"),
@@ -362,12 +375,12 @@ extension PackageReader {
     }
 
     static func parseSections(
-        in presRoot: XMLElement,
+        in presRoot: SwiftOfficeCore.XMLElement,
         slideIDByNumericID: [String: SlideID]
     ) -> [Presentation.Section] {
         var sections: [Presentation.Section] = []
 
-        func scanSectionList(_ sectionLst: XMLElement) {
+        func scanSectionList(_ sectionLst: SwiftOfficeCore.XMLElement) {
             for secEl in sectionLst.children(localName: "section") {
                 let name = secEl.attribute(localName: "name") ?? ""
                 let sldIdEls = secEl.firstChild(localName: "sldIdLst")?.children(localName: "sldId") ?? []
@@ -545,7 +558,7 @@ extension PackageReader {
         )
     }
 
-    private static func inferLayoutKind(from layoutRoot: XMLElement) -> SlideLayoutKind {
+    private static func inferLayoutKind(from layoutRoot: SwiftOfficeCore.XMLElement) -> SlideLayoutKind {
         if let typeStr = layoutRoot.attribute(localName: "type"),
            let kind = SlideLayoutKind.from(ooxmlType: typeStr) {
             return kind
@@ -576,7 +589,7 @@ extension PackageReader {
     }
 
     static func parseBackground(
-        _ bgEl: XMLElement,
+        _ bgEl: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) throws(OfficeError) -> Slide.Background? {
         if let bgPr = bgEl.firstChild(localName: "bgPr") {
@@ -584,9 +597,15 @@ extension PackageReader {
                let color = DrawingMLColorReader.read(solid) {
                 return .solid(color)
             }
-            if let grad = bgPr.firstChild(localName: "gradFill"),
-               case .linearGradient(let stops, let angle) = parseGradientFill(grad) {
-                return .linearGradient(stops: stops, angleDegrees: angle)
+            if let grad = bgPr.firstChild(localName: "gradFill") {
+                switch parseGradientFill(grad) {
+                case .linearGradient(let stops, let angle):
+                    return .linearGradient(stops: stops, angleDegrees: angle)
+                case .radialGradient(let stops, let cx, let cy):
+                    return .radialGradient(stops: stops, centerX: cx, centerY: cy)
+                default:
+                    break
+                }
             }
             if let blipFill = bgPr.firstChild(localName: "blipFill"),
                let blip = blipFill.firstChild(localName: "blip"),
@@ -603,7 +622,7 @@ extension PackageReader {
         return nil
     }
 
-    private static func parseTransition(_ transEl: XMLElement) -> Slide.Transition? {
+    private static func parseTransition(_ transEl: SwiftOfficeCore.XMLElement) -> Slide.Transition? {
         let advanceOnClick = parseOptionalBool(transEl.attribute(localName: "advClick")) != false
         let advanceAfter = transEl.attribute(localName: "advTm").flatMap(Int.init)
         let duration: Int
@@ -708,7 +727,7 @@ extension PackageReader {
     }
 
     static func parseShapeTree(
-        _ container: XMLElement,
+        _ container: SwiftOfficeCore.XMLElement,
         slide: inout Slide,
         context: inout SlideReadContext,
         isTopLevel: Bool
@@ -721,7 +740,7 @@ extension PackageReader {
                 continue
             case "sp":
                 try incrementElementCount(in: &context)
-                if let parsed = parseShape(child, slide: &slide, context: &context, isTopLevel: isTopLevel) {
+                if let parsed = try parseShape(child, slide: &slide, context: &context, isTopLevel: isTopLevel) {
                     elements.append(parsed)
                 }
             case "pic":
@@ -746,11 +765,11 @@ extension PackageReader {
     }
 
     private static func parseShape(
-        _ sp: XMLElement,
+        _ sp: SwiftOfficeCore.XMLElement,
         slide: inout Slide,
         context: inout SlideReadContext,
         isTopLevel: Bool
-    ) -> SlideElement? {
+    ) throws(OfficeError) -> SlideElement? {
         let nvSpPr = sp.firstChild(localName: "nvSpPr")
         let cNvPr = nvSpPr?.firstChild(localName: "cNvPr")
         let cNvSpPr = nvSpPr?.firstChild(localName: "cNvSpPr")
@@ -763,15 +782,42 @@ extension PackageReader {
         let isDecorative = parseIsDecorative(cNvPr)
         let (frame, hasExplicitXfrm, rotation, flipH, flipV) = parseTransform(spPr?.firstChild(localName: "xfrm"))
 
-        if spPr?.firstChild(localName: "custGeom") != nil || spPr?.firstChild(localName: "blipFill") != nil {
-            return .preserved(
-                makePreservedElement(
-                    sp,
-                    name: name,
-                    frame: hasExplicitXfrm ? frame : nil,
-                    context: &context
+        var parsedCustomGeom: CustomGeometry?
+        if let custEl = spPr?.firstChild(localName: "custGeom") {
+            guard let cg = try? CustomGeometry(xmlElement: custEl) else {
+                return .preserved(
+                    makePreservedElement(
+                        sp,
+                        name: name,
+                        frame: hasExplicitXfrm ? frame : nil,
+                        context: &context
+                    )
                 )
-            )
+            }
+            parsedCustomGeom = cg
+        }
+        var shapeBlipFill: FillStyle?
+        if let bf = spPr?.firstChild(localName: "blipFill") {
+            guard let blip = bf.firstChild(localName: "blip"),
+                  let asset = try resolveImageAsset(from: blip, context: &context) else {
+                return .preserved(
+                    makePreservedElement(
+                        sp,
+                        name: name,
+                        frame: hasExplicitXfrm ? frame : nil,
+                        context: &context
+                    )
+                )
+            }
+            var crop = ImageCrop.none
+            if let srcRect = bf.firstChild(localName: "srcRect") {
+                let l = (Double(srcRect.attribute(localName: "l") ?? "0") ?? 0) / 1_000.0
+                let t = (Double(srcRect.attribute(localName: "t") ?? "0") ?? 0) / 1_000.0
+                let r = (Double(srcRect.attribute(localName: "r") ?? "0") ?? 0) / 1_000.0
+                let b = (Double(srcRect.attribute(localName: "b") ?? "0") ?? 0) / 1_000.0
+                crop = ImageCrop(leadingPercent: l, topPercent: t, trailingPercent: r, bottomPercent: b)
+            }
+            shapeBlipFill = .picture(asset, crop: crop)
         }
 
         let hyperlink = parseHyperlink(cNvPr?.firstChild(localName: "hlinkClick"), context: &context)
@@ -787,7 +833,7 @@ extension PackageReader {
         let prstGeomEl = spPr?.firstChild(localName: "prstGeom")
         let geometryName = nonEmpty(prstGeomEl?.attribute(localName: "prst"))
         let adjustments = parseAdjustments(prstGeomEl?.firstChild(localName: "avLst"))
-        let fill = parseFill(in: spPr, styleEl: styleEl)
+        let fill = shapeBlipFill ?? parseFill(in: spPr, styleEl: styleEl)
         let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl)
         let shadow = parseShadow(spPr?.firstChild(localName: "effectLst"))
         let textBody = sp.firstChild(localName: "txBody").map { parseTextBody($0, context: &context) }
@@ -797,6 +843,7 @@ extension PackageReader {
             let isUnstyledConvenienceCandidate = fill == .none
                 && stroke == nil
                 && shadow == nil
+                && parsedCustomGeom == nil
                 && (prstGeomEl == nil || geometryName == "rect")
                 && adjustments.isEmpty
                 && rotation == .zero
@@ -843,8 +890,10 @@ extension PackageReader {
         }
 
         let isTxBox = parseOptionalBool(cNvSpPr?.attribute(localName: "txBox")) == true
-        let isTextBoxCandidate = (placeholder != nil && prstGeomEl == nil)
+        let isTextBoxCandidate = parsedCustomGeom == nil && (
+            (placeholder != nil && prstGeomEl == nil)
             || (isTxBox && (geometryName == nil || geometryName == "rect"))
+        )
 
         if isTextBoxCandidate && shadow == nil && adjustments.isEmpty && !flipH && !flipV && !isDecorative {
             return .textBox(
@@ -865,6 +914,7 @@ extension PackageReader {
         return .shape(
             AutoShape(
                 PresetGeometry(geometryName ?? "rect"),
+                customGeometry: parsedCustomGeom,
                 frame: hasExplicitXfrm ? frame : .zero,
                 fill: fill,
                 stroke: stroke,
@@ -916,7 +966,7 @@ extension PackageReader {
     }
 
     private static func parsePicture(
-        _ pic: XMLElement,
+        _ pic: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) throws(OfficeError) -> SlideElement {
         let nvPicPr = pic.firstChild(localName: "nvPicPr")
@@ -931,7 +981,6 @@ extension PackageReader {
         let (frame, hasExplicitXfrm, rotation, _, _) = parseTransform(spPr?.firstChild(localName: "xfrm"))
 
         guard let blip = blipFill?.firstChild(localName: "blip"),
-              blip.firstChild(localName: "extLst") == nil || relIdAttribute("embed", on: blip) != nil,
               let asset = try resolveImageAsset(from: blip, context: &context) else {
             return .preserved(
                 makePreservedElement(
@@ -997,7 +1046,7 @@ extension PackageReader {
     }
 
     private static func resolveImageAsset(
-        from blip: XMLElement,
+        from blip: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) throws(OfficeError) -> ImageAsset? {
         guard let embedId = relIdAttribute("embed", on: blip),
@@ -1043,7 +1092,7 @@ extension PackageReader {
     }
 
     private static func parseGraphicFrame(
-        _ gf: XMLElement,
+        _ gf: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) throws(OfficeError) -> SlideElement {
         let cNvPr = gf.firstChild(localName: "nvGraphicFramePr")?.firstChild(localName: "cNvPr")
@@ -1075,18 +1124,116 @@ extension PackageReader {
             }
         }
 
+        var smartArtFallbacks: [SlideElement] = []
+        if graphicData?.attribute(localName: "uri")?.contains("/diagram") == true {
+            var candidateDrawingPath: String?
+            // 1. Check graphicFrame nvPr/extLst for <dsp:dataModelExt relId="..."/>
+            if let nvExtLst = gf.firstChild(localName: "nvGraphicFramePr")?
+                .firstChild(localName: "nvPr")?.firstChild(localName: "extLst") {
+                for ext in nvExtLst.children(localName: "ext") {
+                    if let dmExt = ext.firstChild(localName: "dataModelExt"),
+                       let dspRelId = dmExt.attribute(localName: "relId"),
+                       let dspRel = context.relsById[dspRelId], !dspRel.isExternal {
+                        candidateDrawingPath = OPCPackage.resolveTarget(dspRel.target, relativeTo: context.slidePath)
+                    }
+                }
+            }
+            // 2. Check diagram data part extLst or /data -> /drawing path convention
+            if candidateDrawingPath == nil,
+               let relIdsEl = graphicData?.firstChild(localName: "relIds"),
+               let dmId = relIdAttribute("dm", on: relIdsEl),
+               let dmRel = context.relsById[dmId], !dmRel.isExternal {
+                let dataPath = OPCPackage.resolveTarget(dmRel.target, relativeTo: context.slidePath)
+                if let dataDoc = try? context.package.xmlPart(dataPath, limits: context.limits),
+                   let extLst = dataDoc.root.firstChild(localName: "extLst") {
+                    for ext in extLst.children(localName: "ext") {
+                        if let dmExt = ext.firstChild(localName: "dataModelExt"),
+                           let dspRelId = dmExt.attribute(localName: "relId"),
+                           let dspRel = context.relsById[dspRelId], !dspRel.isExternal {
+                            candidateDrawingPath = OPCPackage.resolveTarget(dspRel.target, relativeTo: context.slidePath)
+                        }
+                    }
+                }
+                if candidateDrawingPath == nil {
+                    let swapped = dataPath.replacingOccurrences(of: "/data", with: "/drawing")
+                    if swapped != dataPath, context.package.partData(swapped) != nil {
+                        candidateDrawingPath = swapped
+                    }
+                }
+            }
+            // 3. Fallback to explicit slide diagramDrawing relationship if present
+            if candidateDrawingPath == nil,
+               let diagRel = context.relsById.values.first(where: { !$0.isExternal && $0.type.hasSuffix("/diagramDrawing") }) {
+                candidateDrawingPath = OPCPackage.resolveTarget(diagRel.target, relativeTo: context.slidePath)
+            }
+            if let drawingPath = candidateDrawingPath,
+               let dspDoc = try? context.package.xmlPart(drawingPath, limits: context.limits),
+               let dspTree = dspDoc.root.firstChild(localName: "spTree") {
+                let dspRels = context.package.relationships(for: drawingPath)
+                let dspRelsById = Dictionary(dspRels.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                var dspCtx = context
+                dspCtx.slidePath = drawingPath
+                dspCtx.relsById = dspRelsById
+                dspCtx.consumedRelIds = []
+                var dummySlide = Slide(layout: .blank)
+                if let parsed = try? parseShapeTree(dspTree, slide: &dummySlide, context: &dspCtx, isTopLevel: false),
+                   !parsed.isEmpty {
+                    let grpPr = dspTree.firstChild(localName: "grpSpPr")
+                    let xfrm = grpPr?.firstChild(localName: "xfrm")
+                    let chOff = xfrm?.firstChild(localName: "chOff")
+                    let chExt = xfrm?.firstChild(localName: "chExt")
+                    let childFrame: SlideFrame?
+                    if let chExt,
+                       let cx = chExt.attribute(localName: "cx").flatMap(Int64.init),
+                       let cy = chExt.attribute(localName: "cy").flatMap(Int64.init), cx > 0, cy > 0 {
+                        let ox = chOff?.attribute(localName: "x").flatMap(Int64.init) ?? 0
+                        let oy = chOff?.attribute(localName: "y").flatMap(Int64.init) ?? 0
+                        childFrame = SlideFrame(x: .emu(ox), y: .emu(oy), width: .emu(cx), height: .emu(cy))
+                    } else {
+                        var minX = Int64.max, minY = Int64.max, maxX = Int64.min, maxY = Int64.min
+                        for el in parsed {
+                            if let f = el.frame, f.width > .zero || f.height > .zero {
+                                minX = min(minX, f.x.emu)
+                                minY = min(minY, f.y.emu)
+                                maxX = max(maxX, f.maxX.emu)
+                                maxY = max(maxY, f.maxY.emu)
+                            }
+                        }
+                        if minX < maxX && minY < maxY {
+                            childFrame = SlideFrame(
+                                x: .emu(minX), y: .emu(minY),
+                                width: .emu(maxX - minX), height: .emu(maxY - minY)
+                            )
+                        } else {
+                            childFrame = nil
+                        }
+                    }
+                    smartArtFallbacks = [
+                        .group(ShapeGroup(
+                            frame: hasExplicitXfrm ? frame : (childFrame ?? .zero),
+                            childCoordinateFrame: childFrame,
+                            elements: parsed,
+                            name: name,
+                            altText: altText
+                        ))
+                    ]
+                }
+            }
+        }
+
         return .preserved(
             makePreservedElement(
                 gf,
                 name: name,
                 frame: hasExplicitXfrm ? frame : nil,
+                fallbackElements: smartArtFallbacks,
                 context: &context
             )
         )
     }
 
     private static func parseTable(
-        _ tblEl: XMLElement,
+        _ tblEl: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) -> SlideTable {
         let tblPr = tblEl.firstChild(localName: "tblPr")
@@ -1177,7 +1324,7 @@ extension PackageReader {
         )
     }
 
-    private static func parseConnector(_ cxn: XMLElement, context: inout SlideReadContext) -> Connector {
+    private static func parseConnector(_ cxn: SwiftOfficeCore.XMLElement, context: inout SlideReadContext) -> Connector {
         let cNvPr = cxn.firstChild(localName: "nvCxnSpPr")?.firstChild(localName: "cNvPr")
         let name = nonEmpty(cNvPr?.attribute(localName: "name"))
         let spPr = cxn.firstChild(localName: "spPr")
@@ -1196,7 +1343,7 @@ extension PackageReader {
     }
 
     private static func parseGroup(
-        _ grp: XMLElement,
+        _ grp: SwiftOfficeCore.XMLElement,
         slide: inout Slide,
         context: inout SlideReadContext
     ) throws(OfficeError) -> ShapeGroup {
@@ -1228,9 +1375,10 @@ extension PackageReader {
     }
 
     private static func makePreservedElement(
-        _ xml: XMLElement,
+        _ xml: SwiftOfficeCore.XMLElement,
         name: String?,
         frame: SlideFrame?,
+        fallbackElements: [SlideElement] = [],
         context: inout SlideReadContext
     ) -> PreservedElement {
         var resolvedName = name
@@ -1253,8 +1401,29 @@ extension PackageReader {
             }
         }
 
+        var resolvedFallbacks = fallbackElements
+        if resolvedFallbacks.isEmpty, xml.localName == "AlternateContent",
+           let fb = xml.firstChild(localName: "Fallback") {
+            var snapCtx = context
+            var dummySlide = Slide(layout: .blank)
+            if let parsed = try? parseShapeTree(fb, slide: &dummySlide, context: &snapCtx, isTopLevel: false) {
+                let nonPreserved = parsed.filter {
+                    if case .preserved = $0 { return false }
+                    return true
+                }
+                if !nonPreserved.isEmpty {
+                    resolvedFallbacks = nonPreserved
+                }
+            }
+        }
         let rels = collectRelationships(in: xml, relsById: context.relsById, consumedIds: &context.consumedRelIds)
-        return PreservedElement(name: resolvedName, frame: resolvedFrame, xml: xml, relationships: rels)
+        return PreservedElement(
+            name: resolvedName,
+            frame: resolvedFrame,
+            xml: xml,
+            relationships: rels,
+            fallbackElements: resolvedFallbacks
+        )
     }
 }
 
@@ -1262,7 +1431,7 @@ extension PackageReader {
 
 extension PackageReader {
     static func parseTextBody(
-        _ txBodyEl: XMLElement,
+        _ txBodyEl: SwiftOfficeCore.XMLElement,
         context: inout SlideReadContext
     ) -> TextBody {
         let bodyPr = txBodyEl.firstChild(localName: "bodyPr")
@@ -1384,7 +1553,7 @@ extension PackageReader {
         )
     }
 
-    private static func parseSpacingPoints(_ container: XMLElement?) -> Double? {
+    private static func parseSpacingPoints(_ container: SwiftOfficeCore.XMLElement?) -> Double? {
         guard let valStr = container?.firstChild(localName: "spcPts")?.attribute(localName: "val"),
               let val = Double(valStr) else {
             return nil
@@ -1393,7 +1562,7 @@ extension PackageReader {
     }
 
     static func parseRunProperties(
-        _ rPr: XMLElement?,
+        _ rPr: SwiftOfficeCore.XMLElement?,
         context: inout SlideReadContext
     ) -> (TextStyle, SlideHyperlink?) {
         guard let rPr else { return (TextStyle(), nil) }
@@ -1438,7 +1607,7 @@ extension PackageReader {
     }
 
     static func parseHyperlink(
-        _ hlinkEl: XMLElement?,
+        _ hlinkEl: SwiftOfficeCore.XMLElement?,
         context: inout SlideReadContext
     ) -> SlideHyperlink? {
         guard let hlinkEl else { return nil }
@@ -1487,7 +1656,7 @@ extension PackageReader {
         return nil
     }
 
-    static func parseTransform(_ xfrm: XMLElement?) -> (
+    static func parseTransform(_ xfrm: SwiftOfficeCore.XMLElement?) -> (
         frame: SlideFrame,
         hasExplicit: Bool,
         rotation: RotationAngle,
@@ -1518,7 +1687,7 @@ extension PackageReader {
         )
     }
 
-    static func parseAdjustments(_ avLst: XMLElement?) -> [String: Int] {
+    static func parseAdjustments(_ avLst: SwiftOfficeCore.XMLElement?) -> [String: Int] {
         guard let avLst else { return [:] }
         var result: [String: Int] = [:]
         for gd in avLst.children(localName: "gd") {
@@ -1537,7 +1706,7 @@ extension PackageReader {
         return result
     }
 
-    static func parseIsDecorative(_ cNvPr: XMLElement?) -> Bool {
+    static func parseIsDecorative(_ cNvPr: SwiftOfficeCore.XMLElement?) -> Bool {
         guard let extLst = cNvPr?.firstChild(localName: "extLst") else { return false }
         for ext in extLst.children(localName: "ext") {
             if let dec = ext.firstChild(localName: "decorative"),
@@ -1548,7 +1717,7 @@ extension PackageReader {
         return false
     }
 
-    static func parseFill(in spPr: XMLElement?, styleEl: XMLElement?) -> FillStyle {
+    static func parseFill(in spPr: SwiftOfficeCore.XMLElement?, styleEl: SwiftOfficeCore.XMLElement?) -> FillStyle {
         if let spPr {
             if spPr.firstChild(localName: "noFill") != nil {
                 return .none
@@ -1570,7 +1739,7 @@ extension PackageReader {
         return .none
     }
 
-    static func parseGradientFill(_ gradEl: XMLElement) -> FillStyle {
+    static func parseGradientFill(_ gradEl: SwiftOfficeCore.XMLElement) -> FillStyle {
         var stops: [GradientStop] = []
         if let gsLst = gradEl.firstChild(localName: "gsLst") {
             for gs in gsLst.children(localName: "gs") {
@@ -1580,13 +1749,24 @@ extension PackageReader {
                 }
             }
         }
+        guard !stops.isEmpty else { return .none }
+        if let pathEl = gradEl.firstChild(localName: "path") {
+            let fillRect = pathEl.firstChild(localName: "fillToRect")
+            let l = (fillRect?.attribute(localName: "l").flatMap(Double.init) ?? 50_000.0) / 100_000.0
+            let t = (fillRect?.attribute(localName: "t").flatMap(Double.init) ?? 50_000.0) / 100_000.0
+            let r = (fillRect?.attribute(localName: "r").flatMap(Double.init) ?? 50_000.0) / 100_000.0
+            let b = (fillRect?.attribute(localName: "b").flatMap(Double.init) ?? 50_000.0) / 100_000.0
+            let cx = min(max((l + (1.0 - r)) * 0.5, 0), 1)
+            let cy = min(max((t + (1.0 - b)) * 0.5, 0), 1)
+            return .radialGradient(stops: stops, centerX: cx, centerY: cy)
+        }
         let angRaw = gradEl.firstChild(localName: "lin")?
             .attribute(localName: "ang")
             .flatMap(Double.init) ?? 5_400_000.0
-        return stops.isEmpty ? .none : .linearGradient(stops: stops, angleDegrees: angRaw / 60_000.0)
+        return .linearGradient(stops: stops, angleDegrees: angRaw / 60_000.0)
     }
 
-    static func parseStroke(_ lnEl: XMLElement?, styleEl: XMLElement?) -> StrokeStyle? {
+    static func parseStroke(_ lnEl: SwiftOfficeCore.XMLElement?, styleEl: SwiftOfficeCore.XMLElement?) -> StrokeStyle? {
         if let lnEl {
             if lnEl.firstChild(localName: "noFill") != nil {
                 return nil
@@ -1615,7 +1795,7 @@ extension PackageReader {
         return nil
     }
 
-    static func parseShadow(_ effectLst: XMLElement?) -> ShadowStyle? {
+    static func parseShadow(_ effectLst: SwiftOfficeCore.XMLElement?) -> ShadowStyle? {
         guard let outer = effectLst?.firstChild(localName: "outerShdw") else { return nil }
         let blur = outer.attribute(localName: "blurRad").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(4)
         let dist = outer.attribute(localName: "dist").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(2)
@@ -1646,14 +1826,14 @@ extension PackageReader {
     }
 
     static func collectRelationships(
-        in element: XMLElement,
+        in element: SwiftOfficeCore.XMLElement,
         relsById: [String: OPCRelationship],
         consumedIds: inout Set<String>
     ) -> [PreservedRelationship] {
         var collected: [PreservedRelationship] = []
         var seen: Set<String> = []
 
-        func visit(_ el: XMLElement) {
+        func visit(_ el: SwiftOfficeCore.XMLElement) {
             for attr in el.attributes where attr.prefix != nil {
                 if let rel = relsById[attr.value] {
                     consumedIds.insert(rel.id)
@@ -1756,7 +1936,7 @@ extension PackageReader {
         return value
     }
 
-    static func nonEmptyElementText(_ el: XMLElement?) -> String? {
+    static func nonEmptyElementText(_ el: SwiftOfficeCore.XMLElement?) -> String? {
         guard let el, !el.children.isEmpty else { return nil }
         return nonEmpty(el.textContent)
     }

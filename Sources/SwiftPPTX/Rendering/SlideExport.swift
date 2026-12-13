@@ -69,6 +69,8 @@ extension Presentation: OfficeDocumentModel {
         case .solid(let color): result.append(background(.solid(color)))
         case .linearGradient(let stops, let angle):
             result.append(background(.linearGradient(stops: stops, angleDegrees: angle)))
+        case .radialGradient(let stops, let cx, let cy):
+            result.append(background(.radialGradient(stops: stops, centerX: cx, centerY: cy)))
         case .picture(let image): result.append(.picture(Picture(image, frame: frame, placement: .stretch)))
         case nil: break
         }

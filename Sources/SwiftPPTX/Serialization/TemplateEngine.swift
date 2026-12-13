@@ -793,3 +793,19 @@ private enum TemplateExtractor {
         return String(format: "%.4g", value)
     }
 }
+
+extension Presentation {
+    @discardableResult
+    public mutating func replaceText(_ target: String, with replacement: String) -> Int {
+        guard !target.isEmpty else { return 0 }
+        return replaceText([target: replacement])
+    }
+}
+
+extension Slide {
+    @discardableResult
+    public mutating func replaceText(_ target: String, with replacement: String) -> Int {
+        guard !target.isEmpty else { return 0 }
+        return replaceText([target: replacement])
+    }
+}

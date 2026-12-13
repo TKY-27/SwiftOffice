@@ -150,6 +150,8 @@ public enum FillStyle: Sendable, Hashable, Codable {
     case none
     case solid(SlideColor)
     case linearGradient(stops: [GradientStop], angleDegrees: Double = 90)
+    case radialGradient(stops: [GradientStop], centerX: Double = 0.5, centerY: Double = 0.5)
+    case picture(ImageAsset, crop: ImageCrop = .none)
 
     public static func hex(_ value: String) -> FillStyle {
         .solid(.hex(value))

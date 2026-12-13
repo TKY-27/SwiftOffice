@@ -59,7 +59,8 @@ internal struct AppleDrawing {
     private func drawShape(_ shape: AutoShape, _ mapping: FrameMapping) {
         let rect = mapping.rect(shape.frame)
         let rotation = shape.rotation.degrees
-        if shape.geometry == .line {
+        let adjOverrides = Dictionary(uniqueKeysWithValues: shape.adjustments.map { ($0.key, Double($0.value)) })
+        if shape.customGeometry == nil && shape.geometry == .line {
             if let stroke = shape.stroke {
                 withTransform(around: rect, rotation: rotation) {
                     strokeConnector(
@@ -68,6 +69,23 @@ internal struct AppleDrawing {
                         stroke: stroke
                     )
                 }
+            }
+        } else if let customGeom = shape.customGeometry {
+            let subpaths = customGeom.resolve(width: rect.width, height: rect.height, adjustOverrides: adjOverrides)
+            withTransform(
+                around: rect, rotation: rotation,
+                flipH: shape.isFlippedHorizontally, flipV: shape.isFlippedVertically
+            ) {
+                paintSubpaths(subpaths, in: rect, fill: shape.fill, stroke: shape.stroke, shadow: shape.shadow)
+            }
+        } else if shape.geometry.ooxmlName != "pie" && shape.geometry.ooxmlName != "blockArc",
+                  let preset = DrawingMLPresetShape(rawValue: shape.geometry.ooxmlName) {
+            let subpaths = preset.resolveSubpaths(width: rect.width, height: rect.height, adjustValues: adjOverrides)
+            withTransform(
+                around: rect, rotation: rotation,
+                flipH: shape.isFlippedHorizontally, flipV: shape.isFlippedVertically
+            ) {
+                paintSubpaths(subpaths, in: rect, fill: shape.fill, stroke: shape.stroke, shadow: shape.shadow)
             }
         } else {
             withTransform(
@@ -79,10 +97,65 @@ internal struct AppleDrawing {
             }
         }
         guard let body = shape.text else { return }
+        let textBoxRect: CGRect
+        if let customGeom = shape.customGeometry {
+            let tr = customGeom.resolveTextRect(width: rect.width, height: rect.height, adjustOverrides: adjOverrides)
+            textBoxRect = CGRect(x: rect.minX + tr.x, y: rect.minY + tr.y, width: tr.width, height: tr.height)
+        } else if let preset = DrawingMLPresetShape(rawValue: shape.geometry.ooxmlName) {
+            let tr = preset.resolveTextRect(width: rect.width, height: rect.height, adjustValues: adjOverrides)
+            textBoxRect = CGRect(x: rect.minX + tr.x, y: rect.minY + tr.y, width: tr.width, height: tr.height)
+        } else {
+            textBoxRect = PresetPath.textRect(shape.geometry, in: rect)
+        }
         // PowerPoint never mirrors text; a vertical flip turns it upside down instead.
         withTransform(around: rect, rotation: rotation + (shape.isFlippedVertically ? 180 : 0)) {
-            text.draw(body, in: PresetPath.textRect(shape.geometry, in: rect), usesMajorFont: Self.isTitle(shape.placeholder))
+            text.draw(body, in: textBoxRect, usesMajorFont: Self.isTitle(shape.placeholder))
         }
+    }
+
+    private static func adjustedFill(_ fill: FillStyle, mode: PathFillMode) -> FillStyle {
+        switch mode {
+        case .none: return .none
+        case .norm: return fill
+        case .lighten, .lightenLess, .darken, .darkenLess:
+            guard case .solid(let base) = fill else { return fill }
+            switch mode {
+            case .lighten: return .solid(base.tinted(60))
+            case .lightenLess: return .solid(base.tinted(80))
+            case .darken: return .solid(base.shaded(60))
+            case .darkenLess: return .solid(base.shaded(80))
+            default: return fill
+            }
+        }
+    }
+
+    private func paintSubpaths(
+        _ subpaths: [ResolvedSubpath],
+        in rect: CGRect,
+        fill: FillStyle,
+        stroke: StrokeStyle?,
+        shadow: ShadowStyle?
+    ) {
+        guard !subpaths.isEmpty, fill != .none || stroke != nil else { return }
+        let offset = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+        context.saveGState()
+        defer { context.restoreGState() }
+        if let shadow {
+            applyShadow(shadow)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
+        for sp in subpaths where sp.fillMode != .none {
+            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            if spFill != .none {
+                fillPath(sp.cgPath(transform: offset), spFill, boundsOverride: rect)
+            }
+        }
+        if let stroke {
+            for sp in subpaths where sp.stroke {
+                strokePath(sp.cgPath(transform: offset), stroke)
+            }
+        }
+        if shadow != nil { context.endTransparencyLayer() }
     }
 
     private func drawConnector(_ connector: Connector, _ mapping: FrameMapping) {
@@ -132,7 +205,13 @@ internal struct AppleDrawing {
         }
 
         withTransform(around: rect, rotation: picture.rotation.degrees) {
-            let mask = PresetPath.make(picture.maskGeometry, in: rect, adjustments: [:])
+            let mask: CGPath = {
+                if let preset = DrawingMLPresetShape(rawValue: picture.maskGeometry.ooxmlName) {
+                    let offset = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+                    return preset.cgPath(width: rect.width, height: rect.height, transform: offset)
+                }
+                return PresetPath.make(picture.maskGeometry, in: rect, adjustments: [:])
+            }()
             context.saveGState()
             defer { context.restoreGState() }
             context.setAlpha(picture.opacityPercent / 100)
@@ -255,7 +334,7 @@ internal struct AppleDrawing {
         if shadow != nil { context.endTransparencyLayer() }
     }
 
-    private func fillPath(_ path: CGPath, _ fill: FillStyle) {
+    private func fillPath(_ path: CGPath, _ fill: FillStyle, boundsOverride: CGRect? = nil) {
         switch fill {
         case .none:
             return
@@ -265,7 +344,7 @@ internal struct AppleDrawing {
             context.fillPath(using: .evenOdd)
         case .linearGradient(let stops, let angle):
             guard let gradient = makeGradient(stops) else { return }
-            let box = path.boundingBoxOfPath
+            let box = boundsOverride ?? path.boundingBoxOfPath
             // OOXML `lin ang` runs clockwise from +x, which is the natural direction in a y-down space.
             let radians = angle * .pi / 180
             let dx = cos(radians)
@@ -276,7 +355,47 @@ internal struct AppleDrawing {
             context.saveGState()
             context.addPath(path)
             context.clip(using: .evenOdd)
-            context.drawLinearGradient(gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            context.drawLinearGradient(
+                gradient, start: start, end: end,
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+            context.restoreGState()
+        case .radialGradient(let stops, let centerX, let centerY):
+            guard let gradient = makeGradient(stops) else { return }
+            let box = boundsOverride ?? path.boundingBoxOfPath
+            let cx = box.minX + box.width * min(max(centerX, 0), 1)
+            let cy = box.minY + box.height * min(max(centerY, 0), 1)
+            let center = CGPoint(x: cx, y: cy)
+            let maxDX = max(abs(cx - box.minX), abs(box.maxX - cx))
+            let maxDY = max(abs(cy - box.minY), abs(box.maxY - cy))
+            let radius = max(1, hypot(maxDX, maxDY))
+            context.saveGState()
+            context.addPath(path)
+            context.clip(using: .evenOdd)
+            context.drawRadialGradient(
+                gradient,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: radius,
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+            context.restoreGState()
+        case .picture(let asset, let crop):
+            let box = boundsOverride ?? path.boundingBoxOfPath
+            guard box.width > 0, box.height > 0,
+                  let meta = try? asset.inspectMetadata() else { return }
+            let rotated = (5...8).contains(meta.exifOrientation)
+            let native = rotated
+                ? (width: meta.pixelHeight, height: meta.pixelWidth)
+                : (width: meta.pixelWidth, height: meta.pixelHeight)
+            guard let cgImg = decodeImage(asset.data, crop: crop, displaySize: box.size, nativeSize: native) else {
+                return
+            }
+            context.saveGState()
+            context.addPath(path)
+            context.clip(using: .evenOdd)
+            drawUpright(cgImg, in: box)
             context.restoreGState()
         }
     }

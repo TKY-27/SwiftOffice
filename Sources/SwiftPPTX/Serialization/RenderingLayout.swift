@@ -1,4 +1,3 @@
-import struct SwiftOfficeCore.XMLElement
 import SwiftOfficeRender
 import SwiftOfficeCore
 import Foundation
@@ -149,18 +148,18 @@ private struct RenderingLayer {
     let relationships: [String: OPCRelationship]
     let masterPath: String?
     let showsMaster: Bool
-    let background: XMLElement?
-    let styles: XMLElement?
-    var artwork = XMLElement("p:spTree")
-    var byIndex: [Int: XMLElement] = [:]
-    var byType: [String: XMLElement] = [:]
+    let background: SwiftOfficeCore.XMLElement?
+    let styles: SwiftOfficeCore.XMLElement?
+    var artwork = SwiftOfficeCore.XMLElement("p:spTree")
+    var byIndex: [Int: SwiftOfficeCore.XMLElement] = [:]
+    var byType: [String: SwiftOfficeCore.XMLElement] = [:]
 
     init?(path: String, package: OPCPackage) {
         guard let root = try? package.xmlPart(path)?.root else { return nil }
         self.init(root: root, path: path, rels: package.relationships(for: path))
     }
 
-    init?(root: XMLElement, path: String = "", rels: [OPCRelationship] = []) {
+    init?(root: SwiftOfficeCore.XMLElement, path: String = "", rels: [OPCRelationship] = []) {
         guard let content = root.firstChild(localName: "cSld") else { return nil }
         self.path = path
         relationships = Dictionary(rels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -180,8 +179,8 @@ private struct RenderingLayer {
     }
 }
 
-private extension XMLElement {
-    var placeholder: XMLElement? {
+private extension SwiftOfficeCore.XMLElement {
+    var placeholder: SwiftOfficeCore.XMLElement? {
         elementChildren.first { $0.localName.hasPrefix("nv") }?
             .firstChild(localName: "nvPr")?.firstChild(localName: "ph")
     }

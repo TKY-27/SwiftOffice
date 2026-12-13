@@ -1,5 +1,3 @@
-import struct SwiftOfficeCore.XMLDocument
-import struct SwiftOfficeCore.XMLElement
 import SwiftOfficeRender
 import SwiftOfficeCore
 import Foundation
@@ -321,11 +319,32 @@ private struct PackageSerializer {
             preferredId: "rId3"
         )
 
+        if !presentation.properties.customProperties.isEmpty {
+            var customHolder = OPCPackage()
+            var customOnly = DocumentProperties()
+            customOnly.customProperties = presentation.properties.customProperties
+            try customHolder.writeDocumentProperties(customOnly)
+            if let customData = customHolder.partData("/docProps/custom.xml") {
+                package.setBinaryPart(
+                    "docProps/custom.xml",
+                    contentType: OPCPackage.customPropertiesContentType,
+                    data: customData
+                )
+                package.addRelationship(
+                    from: "",
+                    type: OPCPackage.customPropertiesRelType,
+                    target: "docProps/custom.xml",
+                    preferredId: "rId4"
+                )
+            }
+        }
+
         if let store = presentation.preservedStore {
             for rel in store.rootRelationships {
                 if rel.type == OPCRelationshipTypes.officeDocument
                     || rel.type == OPCRelationshipTypes.coreProperties
-                    || rel.type == OPCRelationshipTypes.extendedProperties {
+                    || rel.type == OPCRelationshipTypes.extendedProperties
+                    || rel.type == OPCPackage.customPropertiesRelType {
                     continue
                 }
                 if !rel.isExternal {
@@ -506,7 +525,7 @@ private struct PackageSerializer {
             if rel.caseInsensitiveCompare("[Content_Types].xml") == .orderedSame { continue }
             if rel == "_rels/.rels" { continue }
             if rel == "ppt/presentation.xml" || rel == "ppt/_rels/presentation.xml.rels" { continue }
-            if rel == "docProps/core.xml" || rel == "docProps/app.xml" { continue }
+            if rel == "docProps/core.xml" || rel == "docProps/app.xml" || rel == "docProps/custom.xml" { continue }
             if rel.hasPrefix("ppt/printerSettings/") { continue }
             if Self.isIndexedPartOrRels(rel, directory: "ppt/slides", prefix: "slide", ext: ".xml") { continue }
             if Self.isIndexedPartOrRels(rel, directory: "ppt/notesSlides", prefix: "notesSlide", ext: ".xml") { continue }
@@ -681,64 +700,64 @@ private struct PackageSerializer {
         slideMasterRelIds: [String],
         notesMasterRelId: String?,
         slideRelIds: [String]
-    ) -> XMLDocument {
-        var children: [XMLElement] = []
+    ) -> SwiftOfficeCore.XMLDocument {
+        var children: [SwiftOfficeCore.XMLElement] = []
 
         let sldMasterEntries = slideMasterRelIds.enumerated().map { idx, relId in
-            XMLElement("p:sldMasterId", [("id", String(UInt64(2_147_483_648) + UInt64(idx))), ("r:id", relId)])
+            SwiftOfficeCore.XMLElement("p:sldMasterId", [("id", String(UInt64(2_147_483_648) + UInt64(idx))), ("r:id", relId)])
         }
-        children.append(XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
+        children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
         // Critical Keynote requirement: <p:notesMasterIdLst> immediately after <p:sldMasterIdLst>
         if let notesMasterRelId {
             children.append(
-                XMLElement("p:notesMasterIdLst", [], elements: [
-                    XMLElement("p:notesMasterId", [("r:id", notesMasterRelId)])
+                SwiftOfficeCore.XMLElement("p:notesMasterIdLst", [], elements: [
+                    SwiftOfficeCore.XMLElement("p:notesMasterId", [("r:id", notesMasterRelId)])
                 ])
             )
         }
 
         if !slideRelIds.isEmpty {
             let sldEntries = slideRelIds.enumerated().map { idx, relId in
-                XMLElement("p:sldId", [("id", String(256 + idx)), ("r:id", relId)])
+                SwiftOfficeCore.XMLElement("p:sldId", [("id", String(256 + idx)), ("r:id", relId)])
             }
-            children.append(XMLElement("p:sldIdLst", [], elements: sldEntries))
+            children.append(SwiftOfficeCore.XMLElement("p:sldIdLst", [], elements: sldEntries))
         }
 
         // Critical Keynote requirement: NO `type` attribute on <p:sldSz>
         children.append(
-            XMLElement("p:sldSz", [
+            SwiftOfficeCore.XMLElement("p:sldSz", [
                 ("cx", String(max(0, presentation.slideSize.width.emu))),
                 ("cy", String(max(0, presentation.slideSize.height.emu)))
             ])
         )
-        children.append(XMLElement("p:notesSz", [("cx", "6858000"), ("cy", "9144000")]))
+        children.append(SwiftOfficeCore.XMLElement("p:notesSz", [("cx", "6858000"), ("cy", "9144000")]))
         children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
 
         if !presentation.sections.isEmpty {
-            let sectionElements = presentation.sections.enumerated().map { secIdx, section -> XMLElement in
+            let sectionElements = presentation.sections.enumerated().map { secIdx, section -> SwiftOfficeCore.XMLElement in
                 let sectionGUID = options.deterministicTimestamps
                     ? String(format: "{10000000-0000-4000-8000-%012X}", secIdx + 1)
                     : "{\(UUID().uuidString.uppercased())}"
-                let sldIdElements = section.slideIDs.compactMap { id -> XMLElement? in
+                let sldIdElements = section.slideIDs.compactMap { id -> SwiftOfficeCore.XMLElement? in
                     guard let sldIdx = slideIndexByID[id] else { return nil }
-                    return XMLElement("p14:sldId", [("id", String(256 + sldIdx))])
+                    return SwiftOfficeCore.XMLElement("p14:sldId", [("id", String(256 + sldIdx))])
                 }
-                return XMLElement(
+                return SwiftOfficeCore.XMLElement(
                     "p14:section",
                     [("name", section.name), ("id", sectionGUID)],
-                    elements: [XMLElement("p14:sldIdLst", [], elements: sldIdElements)]
+                    elements: [SwiftOfficeCore.XMLElement("p14:sldIdLst", [], elements: sldIdElements)]
                 )
             }
 
-            let sectionLst = XMLElement(
+            let sectionLst = SwiftOfficeCore.XMLElement(
                 "p14:sectionLst",
                 [("xmlns:p14", OPCNamespaces.p14)],
                 elements: sectionElements
             )
             children.append(
-                XMLElement("p:extLst", [], elements: [
-                    XMLElement(
+                SwiftOfficeCore.XMLElement("p:extLst", [], elements: [
+                    SwiftOfficeCore.XMLElement(
                         "p:ext",
                         [("uri", "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}")],
                         elements: [sectionLst]
@@ -747,7 +766,7 @@ private struct PackageSerializer {
             )
         }
 
-        let root = XMLElement(
+        let root = SwiftOfficeCore.XMLElement(
             "p:presentation",
             [
                 ("xmlns:a", OPCNamespaces.drawingML),
@@ -758,7 +777,7 @@ private struct PackageSerializer {
             ],
             elements: children
         )
-        return XMLDocument(root: root)
+        return SwiftOfficeCore.XMLDocument(root: root)
     }
 
     // MARK: - Slide & Notes Serialization
@@ -778,7 +797,7 @@ private struct PackageSerializer {
             preferredId: "rId1"
         )
 
-        var shapeElements: [XMLElement] = [
+        var shapeElements: [SwiftOfficeCore.XMLElement] = [
             ThemeAndMasterSerializer.rootGroupNonVisualProps(),
             ThemeAndMasterSerializer.rootGroupShapeProps()
         ]
@@ -832,15 +851,15 @@ private struct PackageSerializer {
             shapeElements.append(xml)
         }
 
-        var cSldChildren: [XMLElement] = []
+        var cSldChildren: [SwiftOfficeCore.XMLElement] = []
         if let background = slide.background {
             cSldChildren.append(try serializeSlideBackground(background, slidePartPath: slidePartPath))
         }
-        cSldChildren.append(XMLElement("p:spTree", [], elements: shapeElements))
+        cSldChildren.append(SwiftOfficeCore.XMLElement("p:spTree", [], elements: shapeElements))
 
-        var slideChildren: [XMLElement] = [
-            XMLElement("p:cSld", [], elements: cSldChildren),
-            XMLElement("p:clrMapOvr", [], elements: [XMLElement("a:masterClrMapping")])
+        var slideChildren: [SwiftOfficeCore.XMLElement] = [
+            SwiftOfficeCore.XMLElement("p:cSld", [], elements: cSldChildren),
+            SwiftOfficeCore.XMLElement("p:clrMapOvr", [], elements: [SwiftOfficeCore.XMLElement("a:masterClrMapping")])
         ]
 
         var usesP14TransitionAttr = false
@@ -924,7 +943,7 @@ private struct PackageSerializer {
             slideAttrs.append(("showMasterSp", "0"))
         }
 
-        let slideDoc = XMLDocument(root: XMLElement("p:sld", slideAttrs, elements: slideChildren))
+        let slideDoc = SwiftOfficeCore.XMLDocument(root: SwiftOfficeCore.XMLElement("p:sld", slideAttrs, elements: slideChildren))
         try package.setXMLPart(slidePartPath, contentType: OPCContentTypes.slide, document: slideDoc)
 
         if let notes = slide.notes, let notesPartPath {
@@ -963,17 +982,17 @@ private struct PackageSerializer {
             preferredId: "rId2"
         )
 
-        let sldImgPlaceholder = XMLElement("p:sp", [], elements: [
-            XMLElement("p:nvSpPr", [], elements: [
-                XMLElement("p:cNvPr", [("id", "2"), ("name", "Slide Image Placeholder 1")]),
-                XMLElement("p:cNvSpPr", [], elements: [
-                    XMLElement("a:spLocks", [("noGrp", "1"), ("noRot", "1"), ("noChangeAspect", "1")])
+        let sldImgPlaceholder = SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [
+                SwiftOfficeCore.XMLElement("p:cNvPr", [("id", "2"), ("name", "Slide Image Placeholder 1")]),
+                SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1"), ("noRot", "1"), ("noChangeAspect", "1")])
                 ]),
-                XMLElement("p:nvPr", [], elements: [
-                    XMLElement("p:ph", [("type", "sldImg"), ("idx", "2")])
+                SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("p:ph", [("type", "sldImg"), ("idx", "2")])
                 ])
             ]),
-            XMLElement("p:spPr")
+            SwiftOfficeCore.XMLElement("p:spPr")
         ])
 
         let notesBodyElement = serializeTextBody(
@@ -981,49 +1000,49 @@ private struct PackageSerializer {
             tagName: "p:txBody",
             partPath: notesPartPath
         )
-        let notesTextPlaceholder = XMLElement("p:sp", [], elements: [
-            XMLElement("p:nvSpPr", [], elements: [
-                XMLElement("p:cNvPr", [("id", "3"), ("name", "Notes Placeholder 2")]),
-                XMLElement("p:cNvSpPr", [], elements: [
-                    XMLElement("a:spLocks", [("noGrp", "1")])
+        let notesTextPlaceholder = SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [
+                SwiftOfficeCore.XMLElement("p:cNvPr", [("id", "3"), ("name", "Notes Placeholder 2")]),
+                SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1")])
                 ]),
-                XMLElement("p:nvPr", [], elements: [
-                    XMLElement("p:ph", [("type", "body"), ("idx", "3"), ("sz", "quarter")])
+                SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("p:ph", [("type", "body"), ("idx", "3"), ("sz", "quarter")])
                 ])
             ]),
-            XMLElement("p:spPr"),
+            SwiftOfficeCore.XMLElement("p:spPr"),
             notesBodyElement
         ])
 
-        let slideNumPlaceholder = XMLElement("p:sp", [], elements: [
-            XMLElement("p:nvSpPr", [], elements: [
-                XMLElement("p:cNvPr", [("id", "4"), ("name", "Slide Number Placeholder 3")]),
-                XMLElement("p:cNvSpPr", [], elements: [
-                    XMLElement("a:spLocks", [("noGrp", "1")])
+        let slideNumPlaceholder = SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [
+                SwiftOfficeCore.XMLElement("p:cNvPr", [("id", "4"), ("name", "Slide Number Placeholder 3")]),
+                SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1")])
                 ]),
-                XMLElement("p:nvPr", [], elements: [
-                    XMLElement("p:ph", [("type", "sldNum"), ("idx", "5"), ("sz", "quarter")])
+                SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [
+                    SwiftOfficeCore.XMLElement("p:ph", [("type", "sldNum"), ("idx", "5"), ("sz", "quarter")])
                 ])
             ]),
-            XMLElement("p:spPr"),
-            XMLElement("p:txBody", [], elements: [
-                XMLElement("a:bodyPr"),
-                XMLElement("a:lstStyle"),
-                XMLElement("a:p", [], elements: [
-                    XMLElement(
+            SwiftOfficeCore.XMLElement("p:spPr"),
+            SwiftOfficeCore.XMLElement("p:txBody", [], elements: [
+                SwiftOfficeCore.XMLElement("a:bodyPr"),
+                SwiftOfficeCore.XMLElement("a:lstStyle"),
+                SwiftOfficeCore.XMLElement("a:p", [], elements: [
+                    SwiftOfficeCore.XMLElement(
                         "a:fld",
                         [("id", "{CF27C6D7-9666-7C43-ADF2-B63D97DB3ABE}"), ("type", "slidenum")],
                         elements: [
-                            XMLElement("a:rPr", [("lang", defaultLanguage), ("smtClean", "0")]),
-                            XMLElement("a:t", text: String(slideNumber))
+                            SwiftOfficeCore.XMLElement("a:rPr", [("lang", defaultLanguage), ("smtClean", "0")]),
+                            SwiftOfficeCore.XMLElement("a:t", text: String(slideNumber))
                         ]
                     ),
-                    XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+                    SwiftOfficeCore.XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
                 ])
             ])
         ])
 
-        let spTree = XMLElement("p:spTree", [], elements: [
+        let spTree = SwiftOfficeCore.XMLElement("p:spTree", [], elements: [
             ThemeAndMasterSerializer.rootGroupNonVisualProps(),
             ThemeAndMasterSerializer.rootGroupShapeProps(),
             sldImgPlaceholder,
@@ -1031,7 +1050,7 @@ private struct PackageSerializer {
             slideNumPlaceholder
         ])
 
-        let root = XMLElement(
+        let root = SwiftOfficeCore.XMLElement(
             "p:notes",
             [
                 ("xmlns:a", OPCNamespaces.drawingML),
@@ -1039,11 +1058,11 @@ private struct PackageSerializer {
                 ("xmlns:p", OPCNamespaces.presentationML)
             ],
             elements: [
-                XMLElement("p:cSld", [], elements: [spTree]),
-                XMLElement("p:clrMapOvr", [], elements: [XMLElement("a:masterClrMapping")])
+                SwiftOfficeCore.XMLElement("p:cSld", [], elements: [spTree]),
+                SwiftOfficeCore.XMLElement("p:clrMapOvr", [], elements: [SwiftOfficeCore.XMLElement("a:masterClrMapping")])
             ]
         )
-        try package.setXMLPart(notesPartPath, contentType: OPCContentTypes.notesSlide, document: XMLDocument(root: root))
+        try package.setXMLPart(notesPartPath, contentType: OPCContentTypes.notesSlide, document: SwiftOfficeCore.XMLDocument(root: root))
     }
 
     private mutating func resolveLayoutPartPath(for slide: Slide) throws(OfficeError) -> String {
@@ -1102,13 +1121,15 @@ private struct PackageSerializer {
     private mutating func serializeSlideBackground(
         _ background: Slide.Background,
         slidePartPath: String
-    ) throws(OfficeError) -> XMLElement {
-        let fillElement: XMLElement
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
+        let fillElement: SwiftOfficeCore.XMLElement
         switch background {
         case .solid(let color):
-            fillElement = XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)])
+            fillElement = SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)])
         case .linearGradient(let stops, let angleDegrees):
             fillElement = DrawingMLXML.gradientFill(stops: stops, angleDegrees: angleDegrees)
+        case .radialGradient(let stops, let centerX, let centerY):
+            fillElement = DrawingMLXML.radialGradientFill(stops: stops, centerX: centerX, centerY: centerY)
         case .picture(let asset):
             let cached = try embedImage(asset)
             let relId = package.addRelationship(
@@ -1116,16 +1137,16 @@ private struct PackageSerializer {
                 type: OPCRelationshipTypes.image,
                 target: OPCPackage.relativeTarget(to: cached.partPath, from: slidePartPath)
             )
-            fillElement = XMLElement("a:blipFill", [("dpi", "0"), ("rotWithShape", "1")], elements: [
-                XMLElement("a:blip", [("r:embed", relId)]),
-                XMLElement("a:stretch", [], elements: [XMLElement("a:fillRect")])
+            fillElement = SwiftOfficeCore.XMLElement("a:blipFill", [("dpi", "0"), ("rotWithShape", "1")], elements: [
+                SwiftOfficeCore.XMLElement("a:blip", [("r:embed", relId)]),
+                SwiftOfficeCore.XMLElement("a:stretch", [], elements: [SwiftOfficeCore.XMLElement("a:fillRect")])
             ])
         }
 
-        return XMLElement("p:bg", [], elements: [
-            XMLElement("p:bgPr", [], elements: [
+        return SwiftOfficeCore.XMLElement("p:bg", [], elements: [
+            SwiftOfficeCore.XMLElement("p:bgPr", [], elements: [
                 fillElement,
-                XMLElement("a:effectLst")
+                SwiftOfficeCore.XMLElement("a:effectLst")
             ])
         ])
     }
@@ -1133,7 +1154,7 @@ private struct PackageSerializer {
     private func serializeTransition(
         _ transition: Slide.Transition,
         usesP14Dur: inout Bool
-    ) -> XMLElement? {
+    ) -> SwiftOfficeCore.XMLElement? {
         if transition.effect == .none && transition.advanceOnClick && transition.advanceAfterMilliseconds == nil {
             return nil
         }
@@ -1162,50 +1183,50 @@ private struct PackageSerializer {
 
         if transition.effect == .morph {
             usesP14Dur = true
-            let choiceTransition = XMLElement(
+            let choiceTransition = SwiftOfficeCore.XMLElement(
                 "p:transition",
                 baseAttrs(includeP14Dur: true),
-                elements: [XMLElement("p159:morph", [("option", "byObject")])]
+                elements: [SwiftOfficeCore.XMLElement("p159:morph", [("option", "byObject")])]
             )
-            let fallbackTransition = XMLElement(
+            let fallbackTransition = SwiftOfficeCore.XMLElement(
                 "p:transition",
                 baseAttrs(includeP14Dur: false),
-                elements: [XMLElement("p:fade")]
+                elements: [SwiftOfficeCore.XMLElement("p:fade")]
             )
-            return XMLElement(
+            return SwiftOfficeCore.XMLElement(
                 "mc:AlternateContent",
                 [
                     ("xmlns:mc", OPCNamespaces.markupCompatibility),
                     ("xmlns:p159", OPCNamespaces.p159)
                 ],
                 elements: [
-                    XMLElement("mc:Choice", [("Requires", "p159")], elements: [choiceTransition]),
-                    XMLElement("mc:Fallback", [], elements: [fallbackTransition])
+                    SwiftOfficeCore.XMLElement("mc:Choice", [("Requires", "p159")], elements: [choiceTransition]),
+                    SwiftOfficeCore.XMLElement("mc:Fallback", [], elements: [fallbackTransition])
                 ]
             )
         }
 
         usesP14Dur = true
-        var effectChildren: [XMLElement] = []
+        var effectChildren: [SwiftOfficeCore.XMLElement] = []
         switch transition.effect {
         case .none:
             break
         case .fade:
-            effectChildren.append(XMLElement("p:fade"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:fade"))
         case .cut:
-            effectChildren.append(XMLElement("p:cut"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:cut"))
         case .push:
-            effectChildren.append(XMLElement("p:push"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:push"))
         case .wipe:
-            effectChildren.append(XMLElement("p:wipe"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:wipe"))
         case .split:
-            effectChildren.append(XMLElement("p:split"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:split"))
         case .dissolve:
-            effectChildren.append(XMLElement("p:dissolve"))
+            effectChildren.append(SwiftOfficeCore.XMLElement("p:dissolve"))
         case .morph:
             break
         }
-        return XMLElement("p:transition", baseAttrs(includeP14Dur: true), elements: effectChildren)
+        return SwiftOfficeCore.XMLElement("p:transition", baseAttrs(includeP14Dur: true), elements: effectChildren)
     }
 
     // MARK: - Slide Elements Serialization
@@ -1219,7 +1240,7 @@ private struct PackageSerializer {
         inheritsLayoutGeometry: Bool,
         suppressBullets: Bool,
         slidePartPath: String
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         let paragraph = TextParagraph(
             runs: plainText.isEmpty ? [] : [TextRun(plainText)],
             style: ParagraphStyle(bullet: suppressBullets ? .none : .inherited)
@@ -1233,19 +1254,19 @@ private struct PackageSerializer {
                 hyperlink: nil,
                 partPath: slidePartPath
             )
-            let cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [
-                XMLElement("a:spLocks", [("noGrp", "1")])
+            let cNvSpPr = SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [
+                SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1")])
             ])
-            let nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(placeholder)])
+            let nvPr = SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [serializePlaceholder(placeholder)])
             let paragraphEl = serializeParagraph(paragraph, partPath: slidePartPath)
-            let txBody = XMLElement("p:txBody", [], elements: [
-                XMLElement("a:bodyPr"),
-                XMLElement("a:lstStyle"),
+            let txBody = SwiftOfficeCore.XMLElement("p:txBody", [], elements: [
+                SwiftOfficeCore.XMLElement("a:bodyPr"),
+                SwiftOfficeCore.XMLElement("a:lstStyle"),
                 paragraphEl
             ])
-            return XMLElement("p:sp", [], elements: [
-                XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
-                XMLElement("p:spPr"),
+            return SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+                SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+                SwiftOfficeCore.XMLElement("p:spPr"),
                 txBody
             ])
         }
@@ -1258,7 +1279,7 @@ private struct PackageSerializer {
             name: name,
             placeholder: placeholder
         )
-        return serializeTextBox(box, id: id, slidePartPath: slidePartPath)
+        return (try? serializeTextBox(box, id: id, slidePartPath: slidePartPath)) ?? SwiftOfficeCore.XMLElement("p:sp")
     }
 
     private mutating func serializeElement(
@@ -1267,17 +1288,17 @@ private struct PackageSerializer {
         slidePartPath: String,
         sourceSlidePartPath: String?,
         groupDepth: Int = 0
-    ) throws(OfficeError) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         switch element {
         case .textBox(let tb):
             let id = nextShapeId
             nextShapeId += 1
-            return serializeTextBox(tb, id: id, slidePartPath: slidePartPath)
+            return try serializeTextBox(tb, id: id, slidePartPath: slidePartPath)
 
         case .shape(let shape):
             let id = nextShapeId
             nextShapeId += 1
-            return serializeAutoShape(shape, id: id, slidePartPath: slidePartPath)
+            return try serializeAutoShape(shape, id: id, slidePartPath: slidePartPath)
 
         case .picture(let pic):
             let id = nextShapeId
@@ -1327,11 +1348,37 @@ private struct PackageSerializer {
         }
     }
 
+    private mutating func serializeFill(
+        _ fill: FillStyle,
+        partPath: String
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
+        if case .picture(let asset, let crop) = fill {
+            let cached = try embedImage(asset)
+            let relId = package.addRelationship(
+                from: partPath,
+                type: OPCRelationshipTypes.image,
+                target: OPCPackage.relativeTarget(to: cached.partPath, from: partPath)
+            )
+            var children: [SwiftOfficeCore.XMLElement] = [SwiftOfficeCore.XMLElement("a:blip", [("r:embed", relId)])]
+            if !crop.isZero {
+                children.append(SwiftOfficeCore.XMLElement("a:srcRect", [
+                    ("l", String(Int((crop.leadingPercent * 1_000.0).rounded()))),
+                    ("t", String(Int((crop.topPercent * 1_000.0).rounded()))),
+                    ("r", String(Int((crop.trailingPercent * 1_000.0).rounded()))),
+                    ("b", String(Int((crop.bottomPercent * 1_000.0).rounded())))
+                ]))
+            }
+            children.append(SwiftOfficeCore.XMLElement("a:stretch", [], elements: [SwiftOfficeCore.XMLElement("a:fillRect")]))
+            return SwiftOfficeCore.XMLElement("a:blipFill", [("dpi", "0"), ("rotWithShape", "1")], elements: children)
+        }
+        return DrawingMLXML.fill(fill)
+    }
+
     private mutating func serializeTextBox(
         _ tb: TextBox,
         id: Int,
         slidePartPath: String
-    ) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let cNvPr = buildNonVisualDrawingProps(
             id: id,
             name: tb.name ?? "TextBox \(id)",
@@ -1341,28 +1388,28 @@ private struct PackageSerializer {
             partPath: slidePartPath
         )
 
-        let cNvSpPr: XMLElement
-        let nvPr: XMLElement
+        let cNvSpPr: SwiftOfficeCore.XMLElement
+        let nvPr: SwiftOfficeCore.XMLElement
         if let ph = tb.placeholder {
-            cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [XMLElement("a:spLocks", [("noGrp", "1")])])
-            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+            cNvSpPr = SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1")])])
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
         } else {
-            cNvSpPr = XMLElement("p:cNvSpPr", [("txBox", "1")])
-            nvPr = XMLElement("p:nvPr")
+            cNvSpPr = SwiftOfficeCore.XMLElement("p:cNvSpPr", [("txBox", "1")])
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr")
         }
 
-        var spPrChildren: [XMLElement] = [
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
             buildTransform2D(frame: tb.frame, rotation: tb.rotation),
-            XMLElement("a:prstGeom", [("prst", "rect")], elements: [XMLElement("a:avLst")]),
-            DrawingMLXML.fill(tb.fill)
+            SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", "rect")], elements: [SwiftOfficeCore.XMLElement("a:avLst")]),
+            try serializeFill(tb.fill, partPath: slidePartPath)
         ]
         if let stroke = tb.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
 
-        return XMLElement("p:sp", [], elements: [
-            XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
-            XMLElement("p:spPr", [], elements: spPrChildren),
+        return SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+            SwiftOfficeCore.XMLElement("p:spPr", [], elements: spPrChildren),
             serializeTextBody(tb.text, tagName: "p:txBody", partPath: slidePartPath)
         ])
     }
@@ -1371,7 +1418,7 @@ private struct PackageSerializer {
         _ shape: AutoShape,
         id: Int,
         slidePartPath: String
-    ) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let cNvPr = buildNonVisualDrawingProps(
             id: id,
             name: shape.name ?? "Shape \(id)",
@@ -1381,57 +1428,77 @@ private struct PackageSerializer {
             partPath: slidePartPath
         )
 
-        let cNvSpPr: XMLElement
-        let nvPr: XMLElement
+        let cNvSpPr: SwiftOfficeCore.XMLElement
+        let nvPr: SwiftOfficeCore.XMLElement
         if let ph = shape.placeholder {
-            cNvSpPr = XMLElement("p:cNvSpPr", [], elements: [XMLElement("a:spLocks", [("noGrp", "1")])])
-            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+            cNvSpPr = SwiftOfficeCore.XMLElement("p:cNvSpPr", [], elements: [SwiftOfficeCore.XMLElement("a:spLocks", [("noGrp", "1")])])
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
         } else {
-            cNvSpPr = XMLElement("p:cNvSpPr")
-            nvPr = XMLElement("p:nvPr")
+            cNvSpPr = SwiftOfficeCore.XMLElement("p:cNvSpPr")
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr")
         }
 
-        let avElements = shape.adjustments.keys.sorted().compactMap { key -> XMLElement? in
+        let avElements = shape.adjustments.keys.sorted().compactMap { key -> SwiftOfficeCore.XMLElement? in
             guard let val = shape.adjustments[key] else { return nil }
-            return XMLElement("a:gd", [("name", key), ("fmla", "val \(val)")])
+            return SwiftOfficeCore.XMLElement("a:gd", [("name", key), ("fmla", "val \(val)")])
         }
         let geomName = shape.geometry.ooxmlName.isEmpty ? "rect" : shape.geometry.ooxmlName
 
-        var spPrChildren: [XMLElement] = [
+        let geomElement: SwiftOfficeCore.XMLElement
+        if var customGeom = shape.customGeometry {
+            if !shape.adjustments.isEmpty {
+                var merged = customGeom.adjustValues
+                for key in shape.adjustments.keys.sorted() {
+                    if let val = shape.adjustments[key] {
+                        if let idx = merged.firstIndex(where: { $0.name == key }) {
+                            merged[idx] = GeometryGuide(name: key, formula: "val \(val)")
+                        } else {
+                            merged.append(GeometryGuide(name: key, formula: "val \(val)"))
+                        }
+                    }
+                }
+                customGeom.adjustValues = merged
+            }
+            geomElement = customGeom.toXMLElement(namespacePrefix: "a")
+        } else {
+            geomElement = SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", geomName)], elements: [
+                SwiftOfficeCore.XMLElement("a:avLst", [], elements: avElements)
+            ])
+        }
+
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
             buildTransform2D(
                 frame: shape.frame,
                 rotation: shape.rotation,
                 flipH: shape.isFlippedHorizontally,
                 flipV: shape.isFlippedVertically
             ),
-            XMLElement("a:prstGeom", [("prst", geomName)], elements: [
-                XMLElement("a:avLst", [], elements: avElements)
-            ]),
-            DrawingMLXML.fill(shape.fill)
+            geomElement,
+            try serializeFill(shape.fill, partPath: slidePartPath)
         ]
         if let stroke = shape.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
         if let shadow = shape.shadow {
-            spPrChildren.append(XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
+            spPrChildren.append(SwiftOfficeCore.XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
         }
 
-        let txBodyElement: XMLElement
+        let txBodyElement: SwiftOfficeCore.XMLElement
         if let body = shape.text {
             txBodyElement = serializeTextBody(body, tagName: "p:txBody", partPath: slidePartPath)
         } else {
-            txBodyElement = XMLElement("p:txBody", [], elements: [
-                XMLElement("a:bodyPr", [("rtlCol", "0"), ("anchor", "ctr")]),
-                XMLElement("a:lstStyle"),
-                XMLElement("a:p", [], elements: [
-                    XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+            txBodyElement = SwiftOfficeCore.XMLElement("p:txBody", [], elements: [
+                SwiftOfficeCore.XMLElement("a:bodyPr", [("rtlCol", "0"), ("anchor", "ctr")]),
+                SwiftOfficeCore.XMLElement("a:lstStyle"),
+                SwiftOfficeCore.XMLElement("a:p", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
                 ])
             ])
         }
 
-        return XMLElement("p:sp", [], elements: [
-            XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
-            XMLElement("p:spPr", [], elements: spPrChildren),
+        return SwiftOfficeCore.XMLElement("p:sp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvSpPr", [], elements: [cNvPr, cNvSpPr, nvPr]),
+            SwiftOfficeCore.XMLElement("p:spPr", [], elements: spPrChildren),
             txBodyElement
         ])
     }
@@ -1440,7 +1507,7 @@ private struct PackageSerializer {
         _ picture: Picture,
         id: Int,
         slidePartPath: String
-    ) throws(OfficeError) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let cached = try embedImage(picture.image)
         let metadata = cached.metadata
         let orientedSize = (5...8).contains(metadata.exifOrientation)
@@ -1471,21 +1538,21 @@ private struct PackageSerializer {
             partPath: slidePartPath
         )
 
-        let nvPr: XMLElement
+        let nvPr: SwiftOfficeCore.XMLElement
         if let ph = picture.placeholder {
-            nvPr = XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr", [], elements: [serializePlaceholder(ph)])
         } else {
-            nvPr = XMLElement("p:nvPr")
+            nvPr = SwiftOfficeCore.XMLElement("p:nvPr")
         }
 
-        var blipChildren: [XMLElement] = []
+        var blipChildren: [SwiftOfficeCore.XMLElement] = []
         if picture.opacityPercent < 100 {
             let amt = min(max(Int((picture.opacityPercent * 1_000.0).rounded()), 0), 100_000)
-            blipChildren.append(XMLElement("a:alphaModFix", [("amt", String(amt))]))
+            blipChildren.append(SwiftOfficeCore.XMLElement("a:alphaModFix", [("amt", String(amt))]))
         }
 
-        var blipFillChildren: [XMLElement] = [
-            XMLElement("a:blip", [("r:embed", embedRelId)], elements: blipChildren)
+        var blipFillChildren: [SwiftOfficeCore.XMLElement] = [
+            SwiftOfficeCore.XMLElement("a:blip", [("r:embed", embedRelId)], elements: blipChildren)
         ]
 
         if !computedCrop.isZero {
@@ -1499,50 +1566,50 @@ private struct PackageSerializer {
             if r != 0 { cropAttrs.append(("r", String(r))) }
             if b != 0 { cropAttrs.append(("b", String(b))) }
             if !cropAttrs.isEmpty {
-                blipFillChildren.append(XMLElement("a:srcRect", cropAttrs))
+                blipFillChildren.append(SwiftOfficeCore.XMLElement("a:srcRect", cropAttrs))
             }
         }
-        blipFillChildren.append(XMLElement("a:stretch", [], elements: [XMLElement("a:fillRect")]))
+        blipFillChildren.append(SwiftOfficeCore.XMLElement("a:stretch", [], elements: [SwiftOfficeCore.XMLElement("a:fillRect")]))
 
         let maskGeom = picture.maskGeometry.ooxmlName.isEmpty ? "rect" : picture.maskGeometry.ooxmlName
-        var spPrChildren: [XMLElement] = [
+        var spPrChildren: [SwiftOfficeCore.XMLElement] = [
             buildTransform2D(frame: placedFrame, rotation: picture.rotation),
-            XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [XMLElement("a:avLst")])
+            SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", maskGeom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")])
         ]
         if let stroke = picture.stroke {
             spPrChildren.append(DrawingMLXML.line(stroke))
         }
         if let shadow = picture.shadow {
-            spPrChildren.append(XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
+            spPrChildren.append(SwiftOfficeCore.XMLElement("a:effectLst", [], elements: [DrawingMLXML.outerShadow(shadow)]))
         }
 
-        return XMLElement("p:pic", [], elements: [
-            XMLElement("p:nvPicPr", [], elements: [
+        return SwiftOfficeCore.XMLElement("p:pic", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvPicPr", [], elements: [
                 cNvPr,
-                XMLElement("p:cNvPicPr", [], elements: [XMLElement("a:picLocks", [("noChangeAspect", "1")])]),
+                SwiftOfficeCore.XMLElement("p:cNvPicPr", [], elements: [SwiftOfficeCore.XMLElement("a:picLocks", [("noChangeAspect", "1")])]),
                 nvPr
             ]),
-            XMLElement("p:blipFill", [], elements: blipFillChildren),
-            XMLElement("p:spPr", [], elements: spPrChildren)
+            SwiftOfficeCore.XMLElement("p:blipFill", [], elements: blipFillChildren),
+            SwiftOfficeCore.XMLElement("p:spPr", [], elements: spPrChildren)
         ])
     }
 
-    private func serializeConnector(_ cxn: Connector, id: Int) -> XMLElement {
+    private func serializeConnector(_ cxn: Connector, id: Int) -> SwiftOfficeCore.XMLElement {
         let geom = cxn.presetGeometry.isEmpty ? "line" : cxn.presetGeometry
-        return XMLElement("p:cxnSp", [], elements: [
-            XMLElement("p:nvCxnSpPr", [], elements: [
-                XMLElement("p:cNvPr", [("id", String(id)), ("name", cxn.name ?? "Connector \(id)")]),
-                XMLElement("p:cNvCxnSpPr"),
-                XMLElement("p:nvPr")
+        return SwiftOfficeCore.XMLElement("p:cxnSp", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvCxnSpPr", [], elements: [
+                SwiftOfficeCore.XMLElement("p:cNvPr", [("id", String(id)), ("name", cxn.name ?? "Connector \(id)")]),
+                SwiftOfficeCore.XMLElement("p:cNvCxnSpPr"),
+                SwiftOfficeCore.XMLElement("p:nvPr")
             ]),
-            XMLElement("p:spPr", [], elements: [
+            SwiftOfficeCore.XMLElement("p:spPr", [], elements: [
                 buildTransform2D(
                     frame: cxn.frame,
                     rotation: .zero,
                     flipH: cxn.isFlippedHorizontally,
                     flipV: cxn.isFlippedVertically
                 ),
-                XMLElement("a:prstGeom", [("prst", geom)], elements: [XMLElement("a:avLst")]),
+                SwiftOfficeCore.XMLElement("a:prstGeom", [("prst", geom)], elements: [SwiftOfficeCore.XMLElement("a:avLst")]),
                 DrawingMLXML.line(cxn.stroke)
             ])
         ])
@@ -1555,7 +1622,7 @@ private struct PackageSerializer {
         slidePartPath: String,
         sourceSlidePartPath: String?,
         groupDepth: Int
-    ) throws(OfficeError) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let cNvPr = buildNonVisualDrawingProps(
             id: id,
             name: group.name ?? "Group \(id)",
@@ -1570,20 +1637,20 @@ private struct PackageSerializer {
         if group.rotation.sixtiethsOfDegree != 0 {
             xfrmAttrs.append(("rot", String(group.rotation.sixtiethsOfDegree)))
         }
-        let xfrm = XMLElement("a:xfrm", xfrmAttrs, elements: [
-            XMLElement("a:off", [("x", String(group.frame.x.emu)), ("y", String(group.frame.y.emu))]),
-            XMLElement("a:ext", [("cx", String(max(0, group.frame.width.emu))), ("cy", String(max(0, group.frame.height.emu)))]),
-            XMLElement("a:chOff", [("x", String(childSpace.x.emu)), ("y", String(childSpace.y.emu))]),
-            XMLElement("a:chExt", [("cx", String(max(0, childSpace.width.emu))), ("cy", String(max(0, childSpace.height.emu)))])
+        let xfrm = SwiftOfficeCore.XMLElement("a:xfrm", xfrmAttrs, elements: [
+            SwiftOfficeCore.XMLElement("a:off", [("x", String(group.frame.x.emu)), ("y", String(group.frame.y.emu))]),
+            SwiftOfficeCore.XMLElement("a:ext", [("cx", String(max(0, group.frame.width.emu))), ("cy", String(max(0, group.frame.height.emu)))]),
+            SwiftOfficeCore.XMLElement("a:chOff", [("x", String(childSpace.x.emu)), ("y", String(childSpace.y.emu))]),
+            SwiftOfficeCore.XMLElement("a:chExt", [("cx", String(max(0, childSpace.width.emu))), ("cy", String(max(0, childSpace.height.emu)))])
         ])
 
-        var children: [XMLElement] = [
-            XMLElement("p:nvGrpSpPr", [], elements: [
+        var children: [SwiftOfficeCore.XMLElement] = [
+            SwiftOfficeCore.XMLElement("p:nvGrpSpPr", [], elements: [
                 cNvPr,
-                XMLElement("p:cNvGrpSpPr"),
-                XMLElement("p:nvPr")
+                SwiftOfficeCore.XMLElement("p:cNvGrpSpPr"),
+                SwiftOfficeCore.XMLElement("p:nvPr")
             ]),
-            XMLElement("p:grpSpPr", [], elements: [xfrm])
+            SwiftOfficeCore.XMLElement("p:grpSpPr", [], elements: [xfrm])
         ]
 
         for child in group.elements {
@@ -1598,7 +1665,7 @@ private struct PackageSerializer {
             )
         }
 
-        return XMLElement("p:grpSp", [], elements: children)
+        return SwiftOfficeCore.XMLElement("p:grpSp", [], elements: children)
     }
 
     // MARK: - Table Serialization
@@ -1607,7 +1674,7 @@ private struct PackageSerializer {
         _ tableElement: TableElement,
         id: Int,
         slidePartPath: String
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         let table = tableElement.table
         let cNvPr = buildNonVisualDrawingProps(
             id: id,
@@ -1720,22 +1787,22 @@ private struct PackageSerializer {
         if table.hasBandedRows { tblPrAttrs.append(("bandRow", "1")) }
         if table.hasBandedColumns { tblPrAttrs.append(("bandCol", "1")) }
 
-        var tblPrChildren: [XMLElement] = []
+        var tblPrChildren: [SwiftOfficeCore.XMLElement] = []
         if let styleGUID = table.styleGUID, !styleGUID.isEmpty {
-            tblPrChildren.append(XMLElement("a:tableStyleId", text: styleGUID))
+            tblPrChildren.append(SwiftOfficeCore.XMLElement("a:tableStyleId", text: styleGUID))
         }
-        let tblPr = XMLElement("a:tblPr", tblPrAttrs, elements: tblPrChildren)
+        let tblPr = SwiftOfficeCore.XMLElement("a:tblPr", tblPrAttrs, elements: tblPrChildren)
 
-        let tblGrid = XMLElement(
+        let tblGrid = SwiftOfficeCore.XMLElement(
             "a:tblGrid",
             [],
-            elements: resolvedWidths.map { XMLElement("a:gridCol", [("w", String(max(0, $0.emu)))]) }
+            elements: resolvedWidths.map { SwiftOfficeCore.XMLElement("a:gridCol", [("w", String(max(0, $0.emu)))]) }
         )
 
-        var trElements: [XMLElement] = []
+        var trElements: [SwiftOfficeCore.XMLElement] = []
         for r in 0..<rowCount {
             let rowHeight = max(0, table.rows[r].height.emu)
-            var tcElements: [XMLElement] = []
+            var tcElements: [SwiftOfficeCore.XMLElement] = []
             let isHeaderRow = table.hasHeaderRow && r == 0
 
             for c in 0..<colCount {
@@ -1757,31 +1824,31 @@ private struct PackageSerializer {
 
                     let txBody = serializeTextBody(adjustedBody, tagName: "a:txBody", partPath: slidePartPath)
                     let tcPr = buildTableCellProperties(cell: cell, rowIndex: r, table: table)
-                    tcElements.append(XMLElement("a:tc", tcAttrs, elements: [txBody, tcPr]))
+                    tcElements.append(SwiftOfficeCore.XMLElement("a:tc", tcAttrs, elements: [txBody, tcPr]))
 
                 case .continuation(let hMerge, let vMerge, let originCell):
                     var tcAttrs: [(String, String)] = []
                     if hMerge { tcAttrs.append(("hMerge", "1")) }
                     if vMerge { tcAttrs.append(("vMerge", "1")) }
-                    let emptyTxBody = XMLElement("a:txBody", [], elements: [
-                        XMLElement("a:bodyPr"),
-                        XMLElement("a:lstStyle"),
-                        XMLElement("a:p", [], elements: [
-                            XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
+                    let emptyTxBody = SwiftOfficeCore.XMLElement("a:txBody", [], elements: [
+                        SwiftOfficeCore.XMLElement("a:bodyPr"),
+                        SwiftOfficeCore.XMLElement("a:lstStyle"),
+                        SwiftOfficeCore.XMLElement("a:p", [], elements: [
+                            SwiftOfficeCore.XMLElement("a:endParaRPr", [("lang", defaultLanguage)])
                         ])
                     ])
                     let tcPr = buildTableCellProperties(cell: originCell, rowIndex: r, table: table)
-                    tcElements.append(XMLElement("a:tc", tcAttrs, elements: [emptyTxBody, tcPr]))
+                    tcElements.append(SwiftOfficeCore.XMLElement("a:tc", tcAttrs, elements: [emptyTxBody, tcPr]))
 
                 case .empty:
                     let emptyCell = TableCell("")
                     let txBody = serializeTextBody(emptyCell.text, tagName: "a:txBody", partPath: slidePartPath)
                     let tcPr = buildTableCellProperties(cell: emptyCell, rowIndex: r, table: table)
-                    tcElements.append(XMLElement("a:tc", [], elements: [txBody, tcPr]))
+                    tcElements.append(SwiftOfficeCore.XMLElement("a:tc", [], elements: [txBody, tcPr]))
                 }
             }
 
-            trElements.append(XMLElement("a:tr", [("h", String(rowHeight))], elements: tcElements))
+            trElements.append(SwiftOfficeCore.XMLElement("a:tr", [("h", String(rowHeight))], elements: tcElements))
         }
 
         let totalWidthEmu = tableElement.frame.width.emu > 0
@@ -1791,24 +1858,24 @@ private struct PackageSerializer {
             ? tableElement.frame.height.emu
             : table.totalHeight.emu
 
-        let xfrm = XMLElement("p:xfrm", [], elements: [
-            XMLElement("a:off", [("x", String(tableElement.frame.x.emu)), ("y", String(tableElement.frame.y.emu))]),
-            XMLElement("a:ext", [("cx", String(max(0, totalWidthEmu))), ("cy", String(max(0, totalHeightEmu)))])
+        let xfrm = SwiftOfficeCore.XMLElement("p:xfrm", [], elements: [
+            SwiftOfficeCore.XMLElement("a:off", [("x", String(tableElement.frame.x.emu)), ("y", String(tableElement.frame.y.emu))]),
+            SwiftOfficeCore.XMLElement("a:ext", [("cx", String(max(0, totalWidthEmu))), ("cy", String(max(0, totalHeightEmu)))])
         ])
 
-        let tbl = XMLElement("a:tbl", [], elements: [tblPr, tblGrid] + trElements)
+        let tbl = SwiftOfficeCore.XMLElement("a:tbl", [], elements: [tblPr, tblGrid] + trElements)
 
-        return XMLElement("p:graphicFrame", [], elements: [
-            XMLElement("p:nvGraphicFramePr", [], elements: [
+        return SwiftOfficeCore.XMLElement("p:graphicFrame", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvGraphicFramePr", [], elements: [
                 cNvPr,
-                XMLElement("p:cNvGraphicFramePr", [], elements: [
-                    XMLElement("a:graphicFrameLocks", [("noGrp", "1")])
+                SwiftOfficeCore.XMLElement("p:cNvGraphicFramePr", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:graphicFrameLocks", [("noGrp", "1")])
                 ]),
-                XMLElement("p:nvPr")
+                SwiftOfficeCore.XMLElement("p:nvPr")
             ]),
             xfrm,
-            XMLElement("a:graphic", [], elements: [
-                XMLElement("a:graphicData", [("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")], elements: [tbl])
+            SwiftOfficeCore.XMLElement("a:graphic", [], elements: [
+                SwiftOfficeCore.XMLElement("a:graphicData", [("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")], elements: [tbl])
             ])
         ])
     }
@@ -1817,7 +1884,7 @@ private struct PackageSerializer {
         cell: TableCell,
         rowIndex: Int,
         table: SlideTable
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         let attrs: [(String, String)] = [
             ("marL", String(cell.insets.leading.emu)),
             ("marR", String(cell.insets.trailing.emu)),
@@ -1827,7 +1894,7 @@ private struct PackageSerializer {
         ]
 
         // Strict ECMA-376 CT_TableCellProperties child sequence: lnL -> lnR -> lnT -> lnB -> Fill
-        var children: [XMLElement] = []
+        var children: [SwiftOfficeCore.XMLElement] = []
         if let left = cell.borders.leading ?? table.gridBorder {
             children.append(DrawingMLXML.line(left, tagName: "a:lnL"))
         }
@@ -1844,15 +1911,15 @@ private struct PackageSerializer {
         if let explicitFill = cell.fill {
             children.append(DrawingMLXML.fill(explicitFill))
         } else if table.hasHeaderRow && rowIndex == 0, let headerFill = table.headerFill {
-            children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(headerFill)]))
+            children.append(SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(headerFill)]))
         } else if table.hasBandedRows, let bandedFill = table.bandedRowFill {
             let isBandedRow = (table.hasHeaderRow ? rowIndex : rowIndex + 1) % 2 == 1
             if isBandedRow {
-                children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(bandedFill)]))
+                children.append(SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(bandedFill)]))
             }
         }
 
-        return XMLElement("a:tcPr", attrs, elements: children)
+        return SwiftOfficeCore.XMLElement("a:tcPr", attrs, elements: children)
     }
 
     // MARK: - Chart Element Serialization
@@ -1861,7 +1928,7 @@ private struct PackageSerializer {
         _ chartElement: ChartElement,
         id: Int,
         slidePartPath: String
-    ) throws(OfficeError) -> XMLElement {
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         let chartPartPath = allocateAvailablePartPath(
             directory: "ppt/charts",
             prefix: "chart",
@@ -1918,19 +1985,19 @@ private struct PackageSerializer {
         let widthEmu = chartElement.frame.width.emu > 0 ? chartElement.frame.width.emu : Length.inches(6).emu
         let heightEmu = chartElement.frame.height.emu > 0 ? chartElement.frame.height.emu : Length.inches(4).emu
 
-        return XMLElement("p:graphicFrame", [], elements: [
-            XMLElement("p:nvGraphicFramePr", [], elements: [
+        return SwiftOfficeCore.XMLElement("p:graphicFrame", [], elements: [
+            SwiftOfficeCore.XMLElement("p:nvGraphicFramePr", [], elements: [
                 cNvPr,
-                XMLElement("p:cNvGraphicFramePr"),
-                XMLElement("p:nvPr")
+                SwiftOfficeCore.XMLElement("p:cNvGraphicFramePr"),
+                SwiftOfficeCore.XMLElement("p:nvPr")
             ]),
-            XMLElement("p:xfrm", [], elements: [
-                XMLElement("a:off", [("x", String(chartElement.frame.x.emu)), ("y", String(chartElement.frame.y.emu))]),
-                XMLElement("a:ext", [("cx", String(max(0, widthEmu))), ("cy", String(max(0, heightEmu)))])
+            SwiftOfficeCore.XMLElement("p:xfrm", [], elements: [
+                SwiftOfficeCore.XMLElement("a:off", [("x", String(chartElement.frame.x.emu)), ("y", String(chartElement.frame.y.emu))]),
+                SwiftOfficeCore.XMLElement("a:ext", [("cx", String(max(0, widthEmu))), ("cy", String(max(0, heightEmu)))])
             ]),
-            XMLElement("a:graphic", [], elements: [
-                XMLElement("a:graphicData", [("uri", OPCNamespaces.chartML)], elements: [
-                    XMLElement(
+            SwiftOfficeCore.XMLElement("a:graphic", [], elements: [
+                SwiftOfficeCore.XMLElement("a:graphicData", [("uri", OPCNamespaces.chartML)], elements: [
+                    SwiftOfficeCore.XMLElement(
                         "c:chart",
                         [
                             ("xmlns:c", OPCNamespaces.chartML),
@@ -1950,7 +2017,7 @@ private struct PackageSerializer {
         nextShapeId: inout Int,
         slidePartPath: String,
         sourceSlidePartPath: String?
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         var relMap: [String: String] = [:]
         let baseSlide = OPCPackage.normalizePartPath(sourceSlidePartPath ?? slidePartPath)
 
@@ -1990,7 +2057,7 @@ private struct PackageSerializer {
         _ body: TextBody,
         tagName: String,
         partPath: String
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         var bodyPrAttrs: [(String, String)] = [
             ("vert", body.direction.rawValue),
             ("lIns", String(body.insets.leading.emu)),
@@ -2008,10 +2075,10 @@ private struct PackageSerializer {
         bodyPrAttrs.append(("rtlCol", "0"))
         bodyPrAttrs.append(("anchor", body.verticalAnchor.rawValue))
 
-        let autofitElement: XMLElement
+        let autofitElement: SwiftOfficeCore.XMLElement
         switch body.autofit {
         case .none:
-            autofitElement = XMLElement("a:noAutofit")
+            autofitElement = SwiftOfficeCore.XMLElement("a:noAutofit")
         case .shrinkText(let scalePct, let reductionPct):
             var autofitAttrs: [(String, String)] = []
             let clampedScale = min(max(scalePct, 1), 100)
@@ -2022,9 +2089,9 @@ private struct PackageSerializer {
             if clampedReduction != 0 {
                 autofitAttrs.append(("lnSpcReduction", String(clampedReduction * 1_000)))
             }
-            autofitElement = XMLElement("a:normAutofit", autofitAttrs)
+            autofitElement = SwiftOfficeCore.XMLElement("a:normAutofit", autofitAttrs)
         case .resizeShapeToFitText:
-            autofitElement = XMLElement("a:spAutoFit")
+            autofitElement = SwiftOfficeCore.XMLElement("a:spAutoFit")
         }
 
         let sourceParagraphs = body.paragraphs.isEmpty ? [TextParagraph(runs: [])] : body.paragraphs
@@ -2032,19 +2099,19 @@ private struct PackageSerializer {
             serializeParagraph(p, partPath: partPath)
         }
 
-        let children: [XMLElement] = [
-            XMLElement("a:bodyPr", bodyPrAttrs, elements: [autofitElement]),
-            XMLElement("a:lstStyle")
+        let children: [SwiftOfficeCore.XMLElement] = [
+            SwiftOfficeCore.XMLElement("a:bodyPr", bodyPrAttrs, elements: [autofitElement]),
+            SwiftOfficeCore.XMLElement("a:lstStyle")
         ] + paragraphElements
 
-        return XMLElement(tagName, [], elements: children)
+        return SwiftOfficeCore.XMLElement(tagName, [], elements: children)
     }
 
     private mutating func serializeParagraph(
         _ paragraph: TextParagraph,
         partPath: String
-    ) -> XMLElement {
-        var children: [XMLElement] = []
+    ) -> SwiftOfficeCore.XMLElement {
+        var children: [SwiftOfficeCore.XMLElement] = []
 
         if let pPr = buildParagraphProperties(paragraph.style) {
             children.append(pPr)
@@ -2066,7 +2133,7 @@ private struct PackageSerializer {
                                 hyperlink: nil,
                                 partPath: partPath
                             )
-                            children.append(XMLElement("a:br", [], elements: [brPr]))
+                            children.append(SwiftOfficeCore.XMLElement("a:br", [], elements: [brPr]))
                         }
                         if !seg.isEmpty {
                             let rPr = serializeRunProperties(
@@ -2075,7 +2142,7 @@ private struct PackageSerializer {
                                 hyperlink: run.hyperlink,
                                 partPath: partPath
                             )
-                            children.append(XMLElement("a:r", [], elements: [
+                            children.append(SwiftOfficeCore.XMLElement("a:r", [], elements: [
                                 rPr,
                                 DrawingMLXML.textElement("a:t", text: seg)
                             ]))
@@ -2088,7 +2155,7 @@ private struct PackageSerializer {
                         hyperlink: run.hyperlink,
                         partPath: partPath
                     )
-                    children.append(XMLElement("a:r", [], elements: [
+                    children.append(SwiftOfficeCore.XMLElement("a:r", [], elements: [
                         rPr,
                         DrawingMLXML.textElement("a:t", text: normalized)
                     ]))
@@ -2101,7 +2168,7 @@ private struct PackageSerializer {
                     hyperlink: nil,
                     partPath: partPath
                 )
-                children.append(XMLElement("a:br", [], elements: [brPr]))
+                children.append(SwiftOfficeCore.XMLElement("a:br", [], elements: [brPr]))
 
             case .field(let kind, let fieldId, let displayText):
                 let rPr = serializeRunProperties(
@@ -2111,7 +2178,7 @@ private struct PackageSerializer {
                     partPath: partPath
                 )
                 let guid = fieldId.isEmpty ? "{CF27C6D7-9666-7C43-ADF2-B63D97DB3ABE}" : fieldId
-                children.append(XMLElement(
+                children.append(SwiftOfficeCore.XMLElement(
                     "a:fld",
                     [("id", guid), ("type", kind.ooxmlType)],
                     elements: [
@@ -2132,10 +2199,10 @@ private struct PackageSerializer {
             )
         )
 
-        return XMLElement("a:p", [], elements: children)
+        return SwiftOfficeCore.XMLElement("a:p", [], elements: children)
     }
 
-    private func buildParagraphProperties(_ style: ParagraphStyle) -> XMLElement? {
+    private func buildParagraphProperties(_ style: ParagraphStyle) -> SwiftOfficeCore.XMLElement? {
         var attrs: [(String, String)] = []
         let clampedLevel = min(max(style.indentLevel, 0), 8)
 
@@ -2167,23 +2234,23 @@ private struct PackageSerializer {
         }
 
         // Strict ECMA-376 CT_TextParagraphProperties sequence: lnSpc -> spcBef -> spcAft -> buFont -> buNone/buChar/buAutoNum
-        var children: [XMLElement] = []
+        var children: [SwiftOfficeCore.XMLElement] = []
         if let lineMult = style.lineSpacingMultiple, lineMult.isFinite, lineMult > 0 {
             let pct = clampedInt(lineMult * 100_000.0, min: 1, max: 13_200_000, fallback: 100_000)
-            children.append(XMLElement("a:lnSpc", [], elements: [
-                XMLElement("a:spcPct", [("val", String(pct))])
+            children.append(SwiftOfficeCore.XMLElement("a:lnSpc", [], elements: [
+                SwiftOfficeCore.XMLElement("a:spcPct", [("val", String(pct))])
             ]))
         }
         if let bef = style.spaceBeforePoints, bef.isFinite, bef >= 0 {
             let pts = clampedInt(bef * 100.0, min: 0, max: 158_400)
-            children.append(XMLElement("a:spcBef", [], elements: [
-                XMLElement("a:spcPts", [("val", String(pts))])
+            children.append(SwiftOfficeCore.XMLElement("a:spcBef", [], elements: [
+                SwiftOfficeCore.XMLElement("a:spcPts", [("val", String(pts))])
             ]))
         }
         if let aft = style.spaceAfterPoints, aft.isFinite, aft >= 0 {
             let pts = clampedInt(aft * 100.0, min: 0, max: 158_400)
-            children.append(XMLElement("a:spcAft", [], elements: [
-                XMLElement("a:spcPts", [("val", String(pts))])
+            children.append(SwiftOfficeCore.XMLElement("a:spcAft", [], elements: [
+                SwiftOfficeCore.XMLElement("a:spcPts", [("val", String(pts))])
             ]))
         }
 
@@ -2191,26 +2258,26 @@ private struct PackageSerializer {
         case .inherited:
             break
         case .none:
-            children.append(XMLElement("a:buNone"))
+            children.append(SwiftOfficeCore.XMLElement("a:buNone"))
         case .character(let ch, let font):
             if let font, !font.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                children.append(XMLElement("a:buFont", [("typeface", font)]))
+                children.append(SwiftOfficeCore.XMLElement("a:buFont", [("typeface", font)]))
             }
             let scalarChar = ch.isEmpty ? "•" : String(ch.prefix(1))
-            children.append(XMLElement("a:buChar", [("char", scalarChar)]))
+            children.append(SwiftOfficeCore.XMLElement("a:buChar", [("char", scalarChar)]))
         case .numbered(let scheme, let startAt):
             let cleanScheme = scheme.isEmpty ? "arabicPeriod" : scheme
             var numAttrs: [(String, String)] = [("type", cleanScheme)]
             if startAt > 1 {
                 numAttrs.append(("startAt", String(startAt)))
             }
-            children.append(XMLElement("a:buAutoNum", numAttrs))
+            children.append(SwiftOfficeCore.XMLElement("a:buAutoNum", numAttrs))
         }
 
         guard !attrs.isEmpty || !children.isEmpty else {
             return nil
         }
-        return XMLElement("a:pPr", attrs, elements: children)
+        return SwiftOfficeCore.XMLElement("a:pPr", attrs, elements: children)
     }
 
     private mutating func serializeRunProperties(
@@ -2218,7 +2285,7 @@ private struct PackageSerializer {
         style: TextStyle,
         hyperlink: SlideHyperlink?,
         partPath: String
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         var attrs: [(String, String)] = []
         if style.isKumimoji {
             attrs.append(("kumimoji", "1"))
@@ -2255,33 +2322,33 @@ private struct PackageSerializer {
 
         // Strict ECMA-376 CT_TextCharacterProperties sequence:
         // ln -> fill -> effects -> highlight -> underline -> latin -> ea -> cs -> sym -> hlinkClick
-        var children: [XMLElement] = []
+        var children: [SwiftOfficeCore.XMLElement] = []
         if let color = style.color {
-            children.append(XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)]))
+            children.append(SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [DrawingMLXML.color(color)]))
         }
         if let highlight = style.highlight {
-            children.append(XMLElement("a:highlight", [], elements: [DrawingMLXML.color(highlight)]))
+            children.append(SwiftOfficeCore.XMLElement("a:highlight", [], elements: [DrawingMLXML.color(highlight)]))
         }
 
         // CRITICAL: Emit a:latin / a:ea / a:cs / a:sym ONLY when non-empty typeface is present!
         if let latin = style.fonts.latin?.trimmingCharacters(in: .whitespacesAndNewlines), !latin.isEmpty {
-            children.append(XMLElement("a:latin", [("typeface", latin)]))
+            children.append(SwiftOfficeCore.XMLElement("a:latin", [("typeface", latin)]))
         }
         if let ea = style.fonts.eastAsian?.trimmingCharacters(in: .whitespacesAndNewlines), !ea.isEmpty {
-            children.append(XMLElement("a:ea", [("typeface", ea)]))
+            children.append(SwiftOfficeCore.XMLElement("a:ea", [("typeface", ea)]))
         }
         if let cs = style.fonts.complexScript?.trimmingCharacters(in: .whitespacesAndNewlines), !cs.isEmpty {
-            children.append(XMLElement("a:cs", [("typeface", cs)]))
+            children.append(SwiftOfficeCore.XMLElement("a:cs", [("typeface", cs)]))
         }
         if let sym = style.fonts.symbol?.trimmingCharacters(in: .whitespacesAndNewlines), !sym.isEmpty {
-            children.append(XMLElement("a:sym", [("typeface", sym)]))
+            children.append(SwiftOfficeCore.XMLElement("a:sym", [("typeface", sym)]))
         }
 
         if let hyperlink, let hlinkElement = serializeHyperlink(hyperlink, from: partPath) {
             children.append(hlinkElement)
         }
 
-        return XMLElement(tagName, attrs, elements: children)
+        return SwiftOfficeCore.XMLElement(tagName, attrs, elements: children)
     }
 
     // MARK: - Media Deduplication & Common Shape Helpers
@@ -2359,7 +2426,7 @@ private struct PackageSerializer {
         isDecorative: Bool,
         hyperlink: SlideHyperlink?,
         partPath: String
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         var attrs: [(String, String)] = [
             ("id", String(id)),
             ("name", name)
@@ -2368,15 +2435,15 @@ private struct PackageSerializer {
             attrs.append(("descr", altText))
         }
 
-        var children: [XMLElement] = []
+        var children: [SwiftOfficeCore.XMLElement] = []
         if let hyperlink, let hlinkElement = serializeHyperlink(hyperlink, from: partPath) {
             children.append(hlinkElement)
         }
         if isDecorative {
             children.append(
-                XMLElement("a:extLst", [], elements: [
-                    XMLElement("a:ext", [("uri", "{C183D7F6-B498-43B3-948B-1728B52AA6E4}")], elements: [
-                        XMLElement(
+                SwiftOfficeCore.XMLElement("a:extLst", [], elements: [
+                    SwiftOfficeCore.XMLElement("a:ext", [("uri", "{C183D7F6-B498-43B3-948B-1728B52AA6E4}")], elements: [
+                        SwiftOfficeCore.XMLElement(
                             "adec:decorative",
                             [("xmlns:adec", OPCNamespaces.adec), ("val", "1")]
                         )
@@ -2385,14 +2452,14 @@ private struct PackageSerializer {
             )
         }
 
-        return XMLElement("p:cNvPr", attrs, elements: children)
+        return SwiftOfficeCore.XMLElement("p:cNvPr", attrs, elements: children)
     }
 
     private mutating func serializeHyperlink(
         _ hyperlink: SlideHyperlink,
         from partPath: String
-    ) -> XMLElement? {
-        func makeClick(rId: String?, action: String?, tooltip: String?) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement? {
+        func makeClick(rId: String?, action: String?, tooltip: String?) -> SwiftOfficeCore.XMLElement {
             var attrs: [(String, String)] = []
             if let rId {
                 attrs.append(("r:id", rId))
@@ -2403,7 +2470,7 @@ private struct PackageSerializer {
             if let tooltip, !tooltip.isEmpty {
                 attrs.append(("tooltip", tooltip))
             }
-            return XMLElement("a:hlinkClick", attrs)
+            return SwiftOfficeCore.XMLElement("a:hlinkClick", attrs)
         }
 
         switch hyperlink {
@@ -2444,7 +2511,7 @@ private struct PackageSerializer {
         rotation: RotationAngle,
         flipH: Bool = false,
         flipV: Bool = false
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         var attrs: [(String, String)] = []
         if rotation.sixtiethsOfDegree != 0 {
             attrs.append(("rot", String(rotation.sixtiethsOfDegree)))
@@ -2455,13 +2522,13 @@ private struct PackageSerializer {
         if flipV {
             attrs.append(("flipV", "1"))
         }
-        return XMLElement("a:xfrm", attrs, elements: [
-            XMLElement("a:off", [("x", String(frame.x.emu)), ("y", String(frame.y.emu))]),
-            XMLElement("a:ext", [("cx", String(max(0, frame.width.emu))), ("cy", String(max(0, frame.height.emu)))])
+        return SwiftOfficeCore.XMLElement("a:xfrm", attrs, elements: [
+            SwiftOfficeCore.XMLElement("a:off", [("x", String(frame.x.emu)), ("y", String(frame.y.emu))]),
+            SwiftOfficeCore.XMLElement("a:ext", [("cx", String(max(0, frame.width.emu))), ("cy", String(max(0, frame.height.emu)))])
         ])
     }
 
-    private func serializePlaceholder(_ ph: PlaceholderDescriptor) -> XMLElement {
+    private func serializePlaceholder(_ ph: PlaceholderDescriptor) -> SwiftOfficeCore.XMLElement {
         var attrs: [(String, String)] = []
         if let type = ph.type, !type.isEmpty {
             attrs.append(("type", type))
@@ -2475,12 +2542,12 @@ private struct PackageSerializer {
         if let idx = ph.index {
             attrs.append(("idx", String(idx)))
         }
-        return XMLElement("p:ph", attrs)
+        return SwiftOfficeCore.XMLElement("p:ph", attrs)
     }
 
     // MARK: - Preserved XML Helpers
 
-    private static func isTransitionPreservedNode(_ node: XMLElement) -> Bool {
+    private static func isTransitionPreservedNode(_ node: SwiftOfficeCore.XMLElement) -> Bool {
         if node.localName == "transition" {
             return true
         }
@@ -2525,9 +2592,9 @@ private struct PackageSerializer {
     }
 
     private static func remapRelationshipAttributes(
-        in element: XMLElement,
+        in element: SwiftOfficeCore.XMLElement,
         using map: [String: String]
-    ) -> XMLElement {
+    ) -> SwiftOfficeCore.XMLElement {
         guard !map.isEmpty else { return element }
         var updated = element
         for idx in updated.attributes.indices {
@@ -2548,12 +2615,12 @@ private struct PackageSerializer {
     }
 
     private static func reassignShapeIDs(
-        in element: inout XMLElement,
+        in element: inout SwiftOfficeCore.XMLElement,
         nextShapeId: inout Int,
         overrideTopName: String?
     ) {
         var didAssignTop = false
-        func visit(_ el: inout XMLElement) {
+        func visit(_ el: inout SwiftOfficeCore.XMLElement) {
             if el.localName == "cNvPr" {
                 let assignedId = nextShapeId
                 nextShapeId += 1
@@ -2575,8 +2642,8 @@ private struct PackageSerializer {
         visit(&element)
     }
 
-    private static func applyTopLevelFrame(_ frame: SlideFrame, to element: inout XMLElement) {
-        func updateXfrm(_ xfrm: inout XMLElement) {
+    private static func applyTopLevelFrame(_ frame: SlideFrame, to element: inout SwiftOfficeCore.XMLElement) {
+        func updateXfrm(_ xfrm: inout SwiftOfficeCore.XMLElement) {
             for idx in xfrm.children.indices {
                 if case .element(var child) = xfrm.children[idx] {
                     if child.localName == "off" {

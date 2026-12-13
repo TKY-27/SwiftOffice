@@ -21,9 +21,12 @@ extension Workbook: PaginatedDocument {
         var remaining = SecurityLimits.standard.maxXMLNodeCount
         let references = WorksheetReferences(sheets: sheets, limits: source?.limits ?? .standard)
         for sheet in selected {
-            guard sheet.cells.count + sheet.drawings.count <= remaining else { throw SpreadsheetError.outputTooLarge }
+            guard sheet.cells.count + sheet.drawings.count <= remaining else {
+                throw SpreadsheetError.outputTooLarge
+            }
             remaining -= sheet.cells.count + sheet.drawings.count
-            try SheetLayout(sheet: sheet).appendPages(to: &pages, references: references)
+            try SheetLayout(sheet: sheet, epoch1904: uses1904DateSystem)
+                .appendPages(to: &pages, references: references)
         }
         return pages
     }
@@ -31,6 +34,7 @@ extension Workbook: PaginatedDocument {
 
 private struct SheetLayout {
     let sheet: Worksheet
+    let epoch1904: Bool
 
     private struct Tile: Hashable, Comparable {
         let row: Int
@@ -93,7 +97,6 @@ private struct SheetLayout {
         var rowEnds: [Int: Int] = [:]
         var columnEnds: [Int: Int] = [:]
         let widths = sheet.columnWidths.mapValues { value in
-            // Excel stores the advance in digits, plus five pixels of padding at 96 dpi.
             value.isFinite ? min(790, max(4, (value * 7 + 5).rounded() * 0.75)) : 48
         }
         var heights = sheet.rowHeights.mapValues { value in
@@ -112,13 +115,13 @@ private struct SheetLayout {
             rowBoundaries.insert(start.row)
             columnBoundaries.insert(start.column)
             if let end = drawing.to {
-                // An end marker is measured from the leading edge of its cell.
                 columnBoundaries.insert(end.column - 1)
                 rowBoundaries.insert(end.row - 1)
             }
         }
-        let columns = Axis(spans: columnEnds, ends: columnBoundaries,
-                           sizes: widths, hidden: sheet.hiddenColumns, standard: 48)
+        let columns = Axis(
+            spans: columnEnds, ends: columnBoundaries, sizes: widths, hidden: sheet.hiddenColumns, standard: 48
+        )
         var right = columnEnds.values.max().flatMap { columns.positions[$0 + 1] } ?? 0
         var drawingWidths: [Int: Double] = [:]
         for drawing in sheet.drawings {
@@ -136,20 +139,21 @@ private struct SheetLayout {
         for (address, end) in visible {
             guard let cell = sheet.cells[address] else { continue }
             let span = min(width, columns.length(from: address.column, to: end.column))
-            let body = cell.renderedBody(width: span)
+            let body = cell.renderedBody(width: span, epoch1904: epoch1904)
             contents[address] = body
             if sheet.rowHeights[address.row] == nil, address.row == end.row {
                 let base = cell.style.fontSize ?? 11
                 var needed = base * 1.2 + 2
                 if body.wrapsText || body.paragraphs.count > 1 {
-                    let metrics = DefaultTextMeasurer.shared.measure(body, availableWidth: .pt(span), defaultFontSize: 11)
+                    let metrics = DefaultTextMeasurer.shared.measure(
+                        body, availableWidth: .pt(span), defaultFontSize: 11
+                    )
                     needed = max(needed, metrics.requiredHeight.points + 1)
                 }
                 heights[address.row] = min(height, max(heights[address.row] ?? 15, needed))
             }
         }
-        let rows = Axis(spans: rowEnds, ends: rowBoundaries,
-                        sizes: heights, hidden: sheet.hiddenRows, standard: 15)
+        let rows = Axis(spans: rowEnds, ends: rowBoundaries, sizes: heights, hidden: sheet.hiddenRows, standard: 15)
         var drawingHeights: [Int: Double] = [:]
         for drawing in sheet.drawings {
             let start = drawing.from.row
@@ -158,21 +162,43 @@ private struct SheetLayout {
         }
         let vertical = rows.bands(limit: height, drawingSpans: drawingHeights)
         let title = TextBody(sheet.name, style: TextStyle(fontSize: 13, isBold: true), insets: .zero)
-        let label = SlideElement.textBox(TextBox(title, frame: .pt(x: margin, y: margin, width: width, height: heading)))
+        let label = SlideElement.textBox(
+            TextBox(title, frame: .pt(x: margin, y: margin, width: width, height: heading))
+        )
         var tiles: [Tile: [SlideElement]] = [:]
+        var borderOverlays: [Tile: [SlideElement]] = [:]
         let grid = StrokeStyle(width: .pt(0.5), color: .hex("D4D4D4"))
         for (address, end) in visible {
             guard let x = horizontal[address.column], let y = vertical[address.row],
                   let body = contents[address], let cell = sheet.cells[address] else { continue }
             let tile = Tile(row: y.page, column: x.page)
-            let frame = SlideFrame.pt(
-                x: margin + x.offset, y: margin + heading + y.offset,
-                width: min(width - x.offset, columns.length(from: address.column, to: end.column)),
-                height: min(height - y.offset, rows.length(from: address.row, to: end.row))
-            )
+            let cellX = margin + x.offset
+            let cellY = margin + heading + y.offset
+            let cellW = min(width - x.offset, columns.length(from: address.column, to: end.column))
+            let cellH = min(height - y.offset, rows.length(from: address.row, to: end.row))
+            let frame = SlideFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
             let fill = cell.style.backgroundColor.map { FillStyle.solid(.hex($0)) } ?? .none
             let box = TextBox(body, frame: frame, fill: fill, stroke: grid, name: address.description)
             tiles[tile, default: []].append(.textBox(box))
+
+            if let borders = cell.style.borders, !borders.isEmpty {
+                func addEdge(_ edge: CellBorderEdge?, x1: Double, y1: Double, x2: Double, y2: Double) {
+                    guard let edge, let stroke = edge.strokeStyle else { return }
+                    let conn = Connector(
+                        from: SlidePoint(x: .pt(x1), y: .pt(y1)),
+                        to: SlidePoint(x: .pt(x2), y: .pt(y2)),
+                        stroke: stroke
+                    )
+                    borderOverlays[tile, default: []].append(.connector(conn))
+                }
+                addEdge(borders.top, x1: cellX, y1: cellY, x2: cellX + cellW, y2: cellY)
+                addEdge(borders.bottom, x1: cellX, y1: cellY + cellH, x2: cellX + cellW, y2: cellY + cellH)
+                addEdge(borders.left, x1: cellX, y1: cellY, x2: cellX, y2: cellY + cellH)
+                addEdge(borders.right, x1: cellX + cellW, y1: cellY, x2: cellX + cellW, y2: cellY + cellH)
+            }
+        }
+        for (tile, overlays) in borderOverlays {
+            tiles[tile, default: []].append(contentsOf: overlays)
         }
         for drawing in sheet.drawings {
             guard let x = horizontal[drawing.from.column], let y = vertical[drawing.from.row] else { continue }
@@ -181,14 +207,17 @@ private struct SheetLayout {
             let w = drawing.width(columns.positions)
             let h = drawing.height(rows.positions)
             guard w > 0, h > 0, left < width, top < height else { continue }
-            // Keep oversized embedded objects together and fit them on a single page.
             let scale = min(1, (width - left) / w, (height - top) / h)
-            let frame = SlideFrame.pt(x: margin + left, y: margin + heading + top, width: w * scale, height: h * scale)
+            let frame = SlideFrame.pt(
+                x: margin + left, y: margin + heading + top, width: w * scale, height: h * scale
+            )
             let element: SlideElement
             switch drawing.content {
             case .picture(let asset):
-                element = .picture(Picture(asset, frame: frame, placement: .stretch, crop: drawing.crop,
-                                           name: drawing.name, altText: drawing.altText))
+                element = .picture(Picture(
+                    asset, frame: frame, placement: .stretch, crop: drawing.crop,
+                    name: drawing.name, altText: drawing.altText
+                ))
             case .chart(let snapshot):
                 let chart = try drawing.chartXML.flatMap { try references.chart($0, on: sheet) } ?? snapshot
                 element = .chart(ChartElement(chart, frame: frame, name: drawing.name, altText: drawing.altText))
@@ -204,8 +233,6 @@ private struct SheetLayout {
         }
     }
 
-    /// Merged values live at the top-left address. Sweep by row to discard any
-    /// cached or styled cells underneath, without materializing the merged area.
     private func visibleCells() throws -> [(CellAddress, CellAddress)] {
         let ranges = sheet.mergedRanges.sorted { $0.start < $1.start }
         var pending = ranges[...]
@@ -233,13 +260,35 @@ private struct SheetLayout {
     }
 }
 
+private extension CellBorderEdge {
+    var strokeStyle: StrokeStyle? {
+        guard style != .none else { return nil }
+        let lineWidth: Double
+        let dash: LineDash
+        switch style {
+        case .none: return nil
+        case .hair: (lineWidth, dash) = (0.35, .solid)
+        case .dotted: (lineWidth, dash) = (0.75, .dot)
+        case .dashed: (lineWidth, dash) = (0.75, .dash)
+        case .thin: (lineWidth, dash) = (0.75, .solid)
+        case .medium: (lineWidth, dash) = (1.5, .solid)
+        case .double: (lineWidth, dash) = (1.75, .solid)
+        case .thick: (lineWidth, dash) = (2.25, .solid)
+        }
+        let col = color.map(SlideColor.hex) ?? .black
+        return StrokeStyle(width: .pt(lineWidth), color: col, dash: dash)
+    }
+}
+
 private extension Cell {
-    func renderedBody(width: Double) -> TextBody {
+    func renderedBody(width: Double, epoch1904: Bool) -> TextBody {
         let alignment: TextAlignment
         switch style.alignment {
-        case .center: alignment = .center
-        case .left: alignment = .leading
+        case .center, .centerContinuous: alignment = .center
+        case .left, .fill: alignment = .leading
         case .right: alignment = .trailing
+        case .justify: alignment = .justified
+        case .distributed: alignment = .distributed
         case nil:
             switch value {
             case .date, .number: alignment = .trailing
@@ -247,23 +296,58 @@ private extension Cell {
             default: alignment = .leading
             }
         }
+        let verticalAnchor: VerticalTextAnchor
+        switch style.verticalAlignment {
+        case .top: verticalAnchor = .top
+        case .center, .justify, .distributed: verticalAnchor = .middle
+        case .bottom, nil: verticalAnchor = .bottom
+        }
+        let formatted = SpreadsheetFormat.format(self, epoch1904: epoch1904)
+        let resolvedColor: SlideColor
+        if let formatColor = formatted.colorHex {
+            resolvedColor = .hex(formatColor)
+        } else if let explicitColor = style.fontColor {
+            resolvedColor = .hex(explicitColor)
+        } else if hyperlink != nil {
+            resolvedColor = .hex("0563C1")
+        } else {
+            resolvedColor = .black
+        }
         let font = TextStyle(
-            fontSize: min(409, max(1, style.fontSize ?? 11)), isBold: style.isBold, isItalic: style.isItalic,
-            isUnderlined: style.isUnderlined, color: style.fontColor.map(SlideColor.hex) ?? .black,
+            fontSize: min(409, max(1, style.fontSize ?? 11)),
+            isBold: style.isBold,
+            isItalic: style.isItalic,
+            isUnderlined: style.isUnderlined || hyperlink != nil,
+            isStrikethrough: style.isStrikethrough,
+            color: resolvedColor,
             fonts: FontSet(latin: style.fontName)
         )
-        let text = displayText
-        var body = TextBody(text, style: font, alignment: alignment, verticalAnchor: .bottom,
-                            insets: .symmetric(horizontal: .pt(2), vertical: .pt(1)), autofit: .shrinkText())
+        let text = formatted.text
+        let indentPts = Double(max(0, style.indent ?? 0)) * 7.0
+        let leftInset = alignment == .leading ? 2.0 + indentPts : 2.0
+        let rightInset = alignment == .trailing ? 2.0 + indentPts : 2.0
+        let insets = SlideInsets(
+            top: .pt(1), leading: .pt(leftInset), bottom: .pt(1), trailing: .pt(rightInset)
+        )
+        var body = TextBody(
+            text,
+            style: font,
+            alignment: alignment,
+            verticalAnchor: verticalAnchor,
+            insets: insets,
+            autofit: .shrinkText()
+        )
         body.wrapsText = style.wrapsText
-        // A long cached value must not overprint the adjacent cell. Fit moderate
-        // overflow on one line and wrap larger values instead of making them illegible.
-        let available = max(1, width - 4)
+        let available = max(1, width - leftInset - rightInset)
         if !style.wrapsText, Double(text.utf16.count) * (font.fontSize ?? 11) >= available {
-            let measured = DefaultTextMeasurer.shared.measure(body, availableWidth: .pt(width), defaultFontSize: 11)
+            let measured = DefaultTextMeasurer.shared.measure(
+                body, availableWidth: .pt(width), defaultFontSize: 11
+            )
             if measured.widestLine.points > available {
                 let scale = Int(100 * available / measured.widestLine.points)
-                if scale >= 70 {
+                if style.shrinkToFit {
+                    body.autofit = .shrinkText(fontScalePercent: max(25, scale))
+                } else if scale >= 70 {
                     body.autofit = .shrinkText(fontScalePercent: scale)
                 } else {
                     body.wrapsText = true

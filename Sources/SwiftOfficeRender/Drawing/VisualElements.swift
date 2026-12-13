@@ -26,7 +26,13 @@ internal enum VisualElements {
             case .group(var group):
                 group.elements = try expand(group.elements, theme: theme, remaining: &remaining, depth: depth + 1)
                 result.append(.group(group))
-            case .textBox, .shape, .picture, .connector, .preserved:
+            case .preserved(let preserved):
+                if !preserved.fallbackElements.isEmpty {
+                    result += try expand(preserved.fallbackElements, theme: theme, remaining: &remaining, depth: depth + 1)
+                } else {
+                    result.append(element)
+                }
+            case .textBox, .shape, .picture, .connector:
                 result.append(element)
             }
         }

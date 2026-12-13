@@ -49,10 +49,12 @@ enum WordFixtures {
       <w:p><w:pPr><w:pStyle w:val="berschrift1"/></w:pPr><w:r><w:t>Summary</w:t></w:r></w:p>
       <w:p><w:pPr><w:jc w:val="both"/><w:spacing w:before="120" w:after="240" w:line="360" w:lineRule="auto"/><w:ind w:left="720" w:hanging="360"/></w:pPr>
         <w:r><w:t xml:space="preserve">Revenue </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>grew</w:t></w:r><w:proofErr w:type="spellEnd"/>
-        <w:r><w:rPr><w:b/><w:i w:val="0"/><w:color w:val="FF0000"/><w:sz w:val="28"/><w:rFonts w:ascii="Georgia"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> strongly</w:t></w:r>
+        <w:r><w:rPr><w:b/><w:i w:val="0"/><w:color w:val="FF0000"/><w:sz w:val="28"/>
+      <w:rFonts w:ascii="Georgia"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> strongly</w:t></w:r>
         <w:del><w:r><w:delText>deleted</w:delText></w:r></w:del>
         <w:ins><w:r><w:t>.</w:t></w:r></w:ins>
-        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>
+    <w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
         <w:r><w:tab/><w:t>H</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>O</w:t><w:br/><w:t>next</w:t></w:r>
       </w:p>
       <w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Example</w:t></w:r></w:hyperlink>

@@ -2,21 +2,86 @@ import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
 
+// MARK: - Text Extraction Options
+
+public struct WordTextOptions: Sendable, Hashable {
+    public var includeHeadersAndFooters: Bool
+    public var includeFootnotesAndEndnotes: Bool
+    public var includeComments: Bool
+    public var includeDeletedRevisions: Bool
+    public var formatRubyWithParentheses: Bool
+    public var evaluationDate: Date
+
+    public init(
+        includeHeadersAndFooters: Bool = false,
+        includeFootnotesAndEndnotes: Bool = false,
+        includeComments: Bool = false,
+        includeDeletedRevisions: Bool = false,
+        formatRubyWithParentheses: Bool = false,
+        evaluationDate: Date = Date()
+    ) {
+        self.includeHeadersAndFooters = includeHeadersAndFooters
+        self.includeFootnotesAndEndnotes = includeFootnotesAndEndnotes
+        self.includeComments = includeComments
+        self.includeDeletedRevisions = includeDeletedRevisions
+        self.formatRubyWithParentheses = formatRubyWithParentheses
+        self.evaluationDate = evaluationDate
+    }
+}
+
 // MARK: - Editing
 
 extension WordDocument {
-    /// Replaces every occurrence of `target` in body, table, header and footer text, including
-    /// matches that span differently formatted runs (the replacement takes the format of the run
-    /// where the match starts). Returns the number of replacements.
+    /// Replaces every occurrence of `target` in body, table, header, footer, note, and comment text,
+    /// including matches that span differently formatted runs. Returns the number of replacements.
     @discardableResult
     public mutating func replaceText(_ target: String, with replacement: String) -> Int {
         guard !target.isEmpty else { return 0 }
         let pattern = Array(target)
         let replacementCharacters = Array(replacement)
         var count = 0
-        blocks = blocks.map { $0.replacingText(pattern, with: replacementCharacters, count: &count) }
-        header = header?.map { $0.replacingText(pattern, with: replacementCharacters, count: &count) }
-        footer = footer?.map { $0.replacingText(pattern, with: replacementCharacters, count: &count) }
+        var updatedSections = sections
+        for idx in updatedSections.indices {
+            updatedSections[idx].blocks = updatedSections[idx].blocks.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].header = updatedSections[idx].header?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].footer = updatedSections[idx].footer?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].firstPageHeader = updatedSections[idx].firstPageHeader?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].firstPageFooter = updatedSections[idx].firstPageFooter?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].evenPageHeader = updatedSections[idx].evenPageHeader?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+            updatedSections[idx].evenPageFooter = updatedSections[idx].evenPageFooter?.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+        }
+        sections = updatedSections
+
+        for idx in footnotes.indices {
+            footnotes[idx].blocks = footnotes[idx].blocks.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+        }
+        for idx in endnotes.indices {
+            endnotes[idx].blocks = endnotes[idx].blocks.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+        }
+        for idx in comments.indices {
+            comments[idx].blocks = comments[idx].blocks.map {
+                $0.replacingText(pattern, with: replacementCharacters, count: &count)
+            }
+        }
+
         if sourcePackage != nil, count > 0 {
             substitutions.append(WordSubstitution(target: target, replacement: replacement, count: count))
         }
@@ -44,9 +109,12 @@ extension WordBlock {
         }
     }
 
-    /// Matches across each stretch of consecutive text runs; tabs, breaks and images end a stretch.
+    /// Matches across each stretch of consecutive text runs; non-text items end a stretch.
     private static func replacing(
-        in content: [WordInline], _ pattern: [Character], with replacement: [Character], count: inout Int
+        in content: [WordInline],
+        _ pattern: [Character],
+        with replacement: [Character],
+        count: inout Int
     ) -> [WordInline] {
         var result: [WordInline] = []
         var stretch: [WordRun] = []
@@ -62,9 +130,20 @@ extension WordBlock {
             stretch.removeAll()
         }
         for inline in content {
-            if case .text(let run) = inline {
+            switch inline {
+            case .text(let run):
                 stretch.append(run)
-            } else {
+            case .revision(var rev) where rev.type == .insertion:
+                flush()
+                rev.content = replacing(in: rev.content, pattern, with: replacement, count: &count)
+                result.append(.revision(rev))
+            case .shape(var shape):
+                flush()
+                shape.textBlocks = shape.textBlocks.map {
+                    $0.replacingText(pattern, with: replacement, count: &count)
+                }
+                result.append(.shape(shape))
+            default:
                 flush()
                 result.append(inline)
             }
@@ -74,39 +153,127 @@ extension WordBlock {
     }
 }
 
-// MARK: - Plain text
+// MARK: - Plain Text
 
 extension WordDocument {
     /// Body text: one line per paragraph, table cells separated by tabs.
     public func extractPlainText() -> String {
-        WordPlainText.blocks(blocks)
+        WordPlainText.blocks(allBlocks)
+    }
+
+    public func extractPlainText(options: WordTextOptions) -> String {
+        var parts: [String] = []
+        if options.includeHeadersAndFooters {
+            for sec in sections {
+                for hf in [sec.firstPageHeader, sec.header, sec.evenPageHeader].compactMap({ $0 }) {
+                    let text = WordPlainText.blocks(hf, options: options)
+                    if !text.isEmpty { parts.append(text) }
+                }
+            }
+        }
+        parts.append(WordPlainText.blocks(allBlocks, options: options))
+        if options.includeHeadersAndFooters {
+            for sec in sections {
+                for hf in [sec.firstPageFooter, sec.footer, sec.evenPageFooter].compactMap({ $0 }) {
+                    let text = WordPlainText.blocks(hf, options: options)
+                    if !text.isEmpty { parts.append(text) }
+                }
+            }
+        }
+        if options.includeFootnotesAndEndnotes {
+            for note in footnotes {
+                let text = WordPlainText.blocks(note.blocks, options: options)
+                if !text.isEmpty { parts.append("[\(note.id)] \(text)") }
+            }
+            for note in endnotes {
+                let text = WordPlainText.blocks(note.blocks, options: options)
+                if !text.isEmpty { parts.append("[\(note.id)] \(text)") }
+            }
+        }
+        if options.includeComments {
+            for comment in comments {
+                let text = WordPlainText.blocks(comment.blocks, options: options)
+                if !text.isEmpty { parts.append("[\(comment.author)] \(text)") }
+            }
+        }
+        return parts.joined(separator: "\n")
     }
 }
 
 enum WordPlainText {
-    static func blocks(_ blocks: [WordBlock]) -> String {
+    static func blocks(_ blocks: [WordBlock], options: WordTextOptions = WordTextOptions()) -> String {
         blocks.map { block in
             switch block {
-            case .paragraph(let paragraph): paragraph.plainText
-            case .pageBreak: ""
+            case .paragraph(let paragraph):
+                inlines(paragraph.content, options: options)
+            case .pageBreak:
+                ""
             case .table(let table):
                 table.rows.map { row in
                     row.cells.map { cell in
-                        Self.blocks(cell.blocks).replacingOccurrences(of: "\n", with: " ")
+                        Self.blocks(cell.blocks, options: options).replacingOccurrences(of: "\n", with: " ")
                     }.joined(separator: "\t")
                 }.joined(separator: "\n")
             }
         }.joined(separator: "\n")
+    }
+
+    static func inlines(_ content: [WordInline], options: WordTextOptions) -> String {
+        content.reduce(into: "") { result, inline in
+            switch inline {
+            case .text(let run):
+                result += run.text
+            case .tab:
+                result += "\t"
+            case .lineBreak, .pageBreak:
+                result += "\n"
+            case .field(let field):
+                result += field.cachedResult ?? field.evaluatedText(evaluationDate: options.evaluationDate)
+            case .ruby(let ruby):
+                if options.formatRubyWithParentheses && !ruby.phonetic.isEmpty {
+                    result += "\(ruby.base)(\(ruby.phonetic))"
+                } else {
+                    result += ruby.base
+                }
+            case .revision(let rev):
+                if rev.type == .insertion || options.includeDeletedRevisions {
+                    result += inlines(rev.content, options: options)
+                }
+            case .shape(let shape):
+                let text = blocks(shape.textBlocks, options: options)
+                if !text.isEmpty { result += text }
+            case .image, .footnoteReference, .endnoteReference, .commentReference, .chart:
+                break
+            }
+        }
     }
 }
 
 // MARK: - Markdown
 
 extension WordDocument {
-    /// GitHub-flavored Markdown for the body. Images become `![alt](file name)` references
-    /// without embedded data.
+    /// GitHub-flavored Markdown for the document body and any attached footnotes/endnotes.
     public func extractMarkdown() -> String {
-        WordMarkdown.blocks(blocks)
+        var md = WordMarkdown.blocks(allBlocks)
+        if !footnotes.isEmpty {
+            let notesMD = footnotes.map { note in
+                let body = WordPlainText.blocks(note.blocks).replacingOccurrences(of: "\n", with: " ")
+                return "[^\(note.id)]: \(body)"
+            }.joined(separator: "\n")
+            if !notesMD.isEmpty {
+                md += (md.isEmpty ? "" : "\n\n") + notesMD
+            }
+        }
+        if !endnotes.isEmpty {
+            let notesMD = endnotes.map { note in
+                let body = WordPlainText.blocks(note.blocks).replacingOccurrences(of: "\n", with: " ")
+                return "[^en\(note.id)]: \(body)"
+            }.joined(separator: "\n")
+            if !notesMD.isEmpty {
+                md += (md.isEmpty ? "" : "\n\n") + notesMD
+            }
+        }
+        return md
     }
 }
 
@@ -147,11 +314,38 @@ enum WordMarkdown {
         var output = ""
         for inline in content {
             switch inline {
-            case .text(let run): output += self.run(run)
-            case .tab: output += " "
-            case .lineBreak, .pageBreak: output += "\\\n"
+            case .text(let run):
+                output += self.run(run)
+            case .tab:
+                output += " "
+            case .lineBreak, .pageBreak:
+                output += "\\\n"
             case .image(let image):
                 output += "![\(escape(image.altText ?? ""))](\(image.asset.suggestedFileName ?? "image"))"
+            case .field(let field):
+                output += escape(field.cachedResult ?? field.evaluatedText())
+            case .ruby(let ruby):
+                if ruby.phonetic.isEmpty {
+                    output += escape(ruby.base)
+                } else {
+                    output += "<ruby>\(escape(ruby.base))<rt>\(escape(ruby.phonetic))</rt></ruby>"
+                }
+            case .footnoteReference(let id):
+                output += "[^\(id)]"
+            case .endnoteReference(let id):
+                output += "[^en\(id)]"
+            case .commentReference:
+                break
+            case .revision(let rev):
+                if rev.type == .insertion {
+                    output += inlines(rev.content)
+                }
+            case .shape(let shape):
+                let shapeText = blocks(shape.textBlocks).replacingOccurrences(of: "\n", with: " ")
+                if !shapeText.isEmpty { output += shapeText }
+            case .chart(let wordChart):
+                let label = wordChart.chart.title ?? wordChart.altText ?? "Chart"
+                output += "*[\(escape(label))]*"
             }
         }
         return output
@@ -164,8 +358,10 @@ enum WordMarkdown {
         if run.format.strikethrough { text = "~~\(text)~~" }
         if run.format.italic { text = "*\(text)*" }
         if run.format.bold { text = "**\(text)**" }
-        if let link = run.link { text = "[\(text)](\(link.replacingOccurrences(of: " ", with: "%20").replacingOccurrences(of: ")", with: "%29")))" }
-        // Emphasis markers must hug the text, so surrounding spaces stay outside them.
+        if let link = run.link {
+            let safeTarget = link.replacingOccurrences(of: " ", with: "%20").replacingOccurrences(of: ")", with: "%29")
+            text = "[\(text)](\(safeTarget))"
+        }
         let leading = run.text.prefix { $0 == " " || $0 == "\t" }
         let trailing = run.text.reversed().prefix { $0 == " " || $0 == "\t" }
         return String(leading) + text + String(trailing)
@@ -188,9 +384,13 @@ enum WordMarkdown {
             for cell in row.cells {
                 let text = cell.verticalMerge == .continue ? "" : cell.blocks.compactMap { block -> String? in
                     if case .paragraph(let paragraph) = block { return inlines(paragraph.content) }
-                    if case .table(let nested) = block { return WordPlainText.blocks([.table(nested)]).replacingOccurrences(of: "\n", with: " ") }
+                    if case .table(let nested) = block {
+                        return WordPlainText.blocks([.table(nested)]).replacingOccurrences(of: "\n", with: " ")
+                    }
                     return nil
-                }.joined(separator: "<br>").replacingOccurrences(of: "\\\n", with: "<br>").replacingOccurrences(of: "\n", with: " ")
+                }.joined(separator: "<br>")
+                    .replacingOccurrences(of: "\\\n", with: "<br>")
+                    .replacingOccurrences(of: "\n", with: " ")
                 cells.append(text)
                 cells += Array(repeating: "", count: max(cell.columnSpan, 1) - 1)
             }
@@ -211,7 +411,21 @@ extension WordDocument {
         var html = WordHTML()
         if let header { html.output += "<header>\n"; html.blocks(header); html.output += "</header>\n" }
         html.output += "<main>\n"
-        html.blocks(blocks)
+        html.blocks(allBlocks)
+        if !footnotes.isEmpty || !endnotes.isEmpty {
+            html.output += "<section class=\"footnotes\">\n<ol>\n"
+            for note in footnotes {
+                var inner = WordHTML()
+                inner.blocks(note.blocks)
+                html.output += "<li id=\"fn-\(note.id)\">\(inner.output)</li>\n"
+            }
+            for note in endnotes {
+                var inner = WordHTML()
+                inner.blocks(note.blocks)
+                html.output += "<li id=\"en-\(note.id)\">\(inner.output)</li>\n"
+            }
+            html.output += "</ol>\n</section>\n"
+        }
         html.output += "</main>\n"
         if let footer { html.output += "<footer>\n"; html.blocks(footer); html.output += "</footer>\n" }
         let page = pageSetup
@@ -220,9 +434,10 @@ extension WordDocument {
         <html>
         <head>
         <meta charset="utf-8">
-        <title></title>
+        <title>\(WordHTML.escape(properties.title ?? ""))</title>
         <style>
-        body { font-family: Calibri, Arial, sans-serif; font-size: 11pt; max-width: \(WordHTML.number(page.textWidth))pt; margin: \(WordHTML.number(page.margins.top))pt auto; }
+        body { font-family: Calibri, Arial, sans-serif; font-size: 11pt;
+          max-width: \(WordHTML.number(page.textWidth))pt; margin: \(WordHTML.number(page.margins.top))pt auto; }
         table { border-collapse: collapse; margin: 6pt 0; }
         td, th { padding: 2pt 5.4pt; vertical-align: top; text-align: left; }
         table.bordered td, table.bordered th { border: 1px solid #000; }
@@ -281,8 +496,9 @@ struct WordHTML {
             case .heading(let level): "h\(min(max(level, 1), 6))"
             case .normal, .custom: "p"
             }
+            let idAttr = paragraph.bookmarkName.map { " id=\"\(Self.escape($0))\"" } ?? ""
             let content = inlines(paragraph.content)
-            output += "<\(tag)\(paragraphStyle(paragraph))>\(content.isEmpty ? "<br>" : content)</\(tag)>\n"
+            output += "<\(tag)\(idAttr)\(paragraphStyle(paragraph))>\(content.isEmpty ? "<br>" : content)</\(tag)>\n"
         }
     }
 
@@ -291,9 +507,16 @@ struct WordHTML {
         if let alignment = paragraph.alignment { css.append("text-align: \(alignment.rawValue)") }
         if let before = paragraph.spacingBefore { css.append("margin-top: \(Self.number(before))pt") }
         if let after = paragraph.spacingAfter { css.append("margin-bottom: \(Self.number(after))pt") }
-        if let line = paragraph.lineSpacing { css.append("line-height: \(Self.number(line * 1.15))") }
+        if let line = paragraph.lineSpacing {
+            switch paragraph.lineSpacingRule ?? .multiple {
+            case .multiple: css.append("line-height: \(Self.number(line * 1.15))")
+            case .exact, .atLeast: css.append("line-height: \(Self.number(line))pt")
+            }
+        }
         if let left = paragraph.indentLeft, paragraph.list == nil { css.append("margin-left: \(Self.number(left))pt") }
+        if let right = paragraph.indentRight { css.append("margin-right: \(Self.number(right))pt") }
         if let first = paragraph.firstLineIndent, paragraph.list == nil { css.append("text-indent: \(Self.number(first))pt") }
+        if let shd = paragraph.shadingColor.flatMap(WordXML.hexColor) { css.append("background-color: #\(shd)") }
         return css.isEmpty ? "" : " style=\"\(css.joined(separator: "; "))\""
     }
 
@@ -301,11 +524,44 @@ struct WordHTML {
         var output = ""
         for inline in content {
             switch inline {
-            case .text(let run): output += self.run(run)
-            case .tab: output += "&emsp;"
-            case .lineBreak: output += "<br>"
-            case .pageBreak: output += "<br class=\"page-break\">"
-            case .image(let image): output += self.image(image)
+            case .text(let run):
+                output += self.run(run)
+            case .tab:
+                output += "&emsp;"
+            case .lineBreak:
+                output += "<br>"
+            case .pageBreak:
+                output += "<br class=\"page-break\">"
+            case .image(let image):
+                output += self.image(image)
+            case .field(let field):
+                let fakeRun = WordRun(field.cachedResult ?? field.evaluatedText(), format: field.format)
+                output += self.run(fakeRun)
+            case .ruby(let ruby):
+                output += "<ruby>\(Self.escape(ruby.base))<rt>\(Self.escape(ruby.phonetic))</rt></ruby>"
+            case .footnoteReference(let id):
+                output += "<sup><a href=\"#fn-\(id)\">[\(id)]</a></sup>"
+            case .endnoteReference(let id):
+                output += "<sup><a href=\"#en-\(id)\">[\(id)]</a></sup>"
+            case .commentReference:
+                break
+            case .revision(let rev):
+                if rev.type == .insertion {
+                    output += inlines(rev.content)
+                }
+            case .shape(let shape):
+                var inner = WordHTML()
+                inner.blocks(shape.textBlocks)
+                output += "<span class=\"shape\">\(inner.output)</span>"
+            case .chart(let wordChart):
+                let frame = SlideFrame.pt(x: 0, y: 0, width: max(1, wordChart.width), height: max(1, wordChart.height))
+                let page = OfficePage(
+                    size: .pt(width: max(1, wordChart.width), height: max(1, wordChart.height)),
+                    elements: [.chart(ChartElement(wordChart.chart, frame: frame))]
+                )
+                if let svgData = try? OfficePages([page]).export(.svg) {
+                    output += String(decoding: svgData, as: UTF8.self)
+                }
             }
         }
         return output
@@ -322,6 +578,9 @@ struct WordHTML {
         if let size = format.fontSize, size > 0 { css.append("font-size: \(Self.number(size))pt") }
         if let color = format.color.flatMap(WordXML.hexColor) { css.append("color: #\(color)") }
         if let highlight = format.highlightColor.flatMap(WordXML.hexColor) { css.append("background-color: #\(highlight)") }
+        if format.smallCaps { css.append("font-variant: small-caps") }
+        if format.allCaps { css.append("text-transform: uppercase") }
+        if let spacing = format.characterSpacing, spacing != 0 { css.append("letter-spacing: \(Self.number(spacing))pt") }
         if !css.isEmpty { text = "<span style=\"\(css.joined(separator: "; "))\">\(text)</span>" }
         if format.verticalPosition == .superscript { text = "<sup>\(text)</sup>" }
         if format.verticalPosition == .subscript { text = "<sub>\(text)</sub>" }
@@ -343,7 +602,6 @@ struct WordHTML {
     }
 
     private mutating func table(_ table: WordTable) {
-        // Grid column of every cell, so vertical merges can become rowspans.
         let starts: [[Int]] = table.rows.map { row in
             var column = 0
             return row.cells.map { cell in defer { column += max(cell.columnSpan, 1) }; return column }
@@ -365,7 +623,17 @@ struct WordHTML {
                     }
                     if span > 1 { attributes += " rowspan=\"\(span)\"" }
                 }
-                if let fill = cell.backgroundColor.flatMap(WordXML.hexColor) { attributes += " style=\"background-color: #\(fill)\"" }
+                var cellCSS: [String] = []
+                if let fill = cell.backgroundColor.flatMap(WordXML.hexColor) {
+                    cellCSS.append("background-color: #\(fill)")
+                }
+                if let vAlign = cell.verticalAlignment {
+                    let cssVal = vAlign == .center ? "middle" : vAlign.rawValue
+                    cellCSS.append("vertical-align: \(cssVal)")
+                }
+                if !cellCSS.isEmpty {
+                    attributes += " style=\"\(cellCSS.joined(separator: "; "))\""
+                }
                 var inner = WordHTML()
                 inner.blocks(cell.blocks)
                 output += "<\(tag)\(attributes)>\(inner.output)</\(tag)>"

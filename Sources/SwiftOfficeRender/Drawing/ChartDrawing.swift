@@ -109,29 +109,34 @@ extension VisualElements {
                 dataLabelFontSize: dataLabelFontSize,
                 theme: theme
             ))
-        case .columnClustered, .columnStacked:
+        case .columnClustered, .columnStacked, .columnPercentStacked:
+            let plotted = chart.kind == .columnPercentStacked ? normalizedPercentChart(chart) : chart
             elements.append(contentsOf: expandVerticalColumnChart(
-                chart: chart,
-                isStacked: chart.kind == .columnStacked,
+                chart: plotted,
+                isStacked: chart.kind != .columnClustered,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
                 dataLabelFontSize: dataLabelFontSize,
                 theme: theme
             ))
-        case .barClustered, .barStacked:
+        case .barClustered, .barStacked, .barPercentStacked:
+            let plotted = chart.kind == .barPercentStacked ? normalizedPercentChart(chart) : chart
             elements.append(contentsOf: expandHorizontalBarChart(
-                chart: chart,
-                isStacked: chart.kind == .barStacked,
+                chart: plotted,
+                isStacked: chart.kind != .barClustered,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
                 dataLabelFontSize: dataLabelFontSize,
                 theme: theme
             ))
-        case .line:
+        case .line, .lineStacked, .linePercentStacked:
+            let base = chart.kind == .linePercentStacked ? normalizedPercentChart(chart) : chart
+            let plotted = (chart.kind == .lineStacked || chart.kind == .linePercentStacked)
+                ? cumulativeStackedChart(base) : base
             elements.append(contentsOf: expandLineOrAreaChart(
-                chart: chart,
+                chart: plotted,
                 isArea: false,
                 categoryCount: categoryCount,
                 in: remaining,
@@ -139,10 +144,33 @@ extension VisualElements {
                 dataLabelFontSize: dataLabelFontSize,
                 theme: theme
             ))
-        case .area:
+        case .area, .areaStacked, .areaPercentStacked:
+            let base = chart.kind == .areaPercentStacked ? normalizedPercentChart(chart) : chart
+            let plotted = (chart.kind == .areaStacked || chart.kind == .areaPercentStacked)
+                ? cumulativeStackedChart(base) : base
             elements.append(contentsOf: expandLineOrAreaChart(
-                chart: chart,
+                chart: plotted,
                 isArea: true,
+                categoryCount: categoryCount,
+                in: remaining,
+                axisFontSize: axisFontSize,
+                dataLabelFontSize: dataLabelFontSize,
+                theme: theme
+            ))
+        case .scatter, .scatterLines, .bubble:
+            elements.append(contentsOf: expandScatterOrBubbleChart(
+                chart: chart,
+                connectLines: chart.kind == .scatterLines,
+                isBubble: chart.kind == .bubble,
+                in: remaining,
+                axisFontSize: axisFontSize,
+                dataLabelFontSize: dataLabelFontSize,
+                theme: theme
+            ))
+        case .radar, .radarFilled:
+            elements.append(contentsOf: expandRadarChart(
+                chart: chart,
+                isFilled: chart.kind == .radarFilled,
                 categoryCount: categoryCount,
                 in: remaining,
                 axisFontSize: axisFontSize,
@@ -1601,6 +1629,297 @@ extension VisualElements {
         guard value.isFinite else { return lower }
         if lower > upper { return lower }
         return Swift.min(Swift.max(value, lower), upper)
+    }
+
+    // MARK: - Percent Stacked, Cumulative Stacked, Scatter/Bubble, and Radar Charts
+
+    private static func normalizedPercentChart(_ chart: SlideChart) -> SlideChart {
+        let maxLen = chart.series.map(\.values.count).max() ?? 0
+        guard maxLen > 0 else { return chart }
+        var normalizedSeries = chart.series
+        for cIdx in 0..<maxLen {
+            let sum = chart.series.reduce(0.0) { acc, ser in
+                acc + (cIdx < ser.values.count ? abs(sanitizeValue(ser.values[cIdx])) : 0.0)
+            }
+            for sIdx in normalizedSeries.indices where cIdx < normalizedSeries[sIdx].values.count {
+                let raw = sanitizeValue(normalizedSeries[sIdx].values[cIdx])
+                normalizedSeries[sIdx].values[cIdx] = sum > 1e-12 ? (raw / sum) : 0.0
+            }
+        }
+        var copy = chart
+        copy.series = normalizedSeries
+        if copy.numberFormat == "General" {
+            copy.numberFormat = "0%"
+        }
+        return copy
+    }
+
+    private static func cumulativeStackedChart(_ chart: SlideChart) -> SlideChart {
+        let maxLen = chart.series.map(\.values.count).max() ?? 0
+        guard maxLen > 0 else { return chart }
+        var stacked = chart.series
+        for cIdx in 0..<maxLen {
+            var posAcc = 0.0
+            var negAcc = 0.0
+            for sIdx in stacked.indices where cIdx < stacked[sIdx].values.count {
+                let raw = sanitizeValue(stacked[sIdx].values[cIdx])
+                if raw >= 0 {
+                    posAcc += raw
+                    stacked[sIdx].values[cIdx] = posAcc
+                } else {
+                    negAcc += raw
+                    stacked[sIdx].values[cIdx] = negAcc
+                }
+            }
+        }
+        var copy = chart
+        copy.series = stacked
+        return copy
+    }
+
+    private static func expandScatterOrBubbleChart(
+        chart: SlideChart,
+        connectLines: Bool,
+        isBubble: Bool,
+        in bounds: SlideFrame,
+        axisFontSize: Double,
+        dataLabelFontSize: Double,
+        theme: Theme
+    ) -> [SlideElement] {
+        var xMin = Double.greatestFiniteMagnitude
+        var xMax = -Double.greatestFiniteMagnitude
+        var yMin = Double.greatestFiniteMagnitude
+        var yMax = -Double.greatestFiniteMagnitude
+        var maxBubble = 0.0
+
+        for ser in chart.series {
+            for (idx, rawY) in ser.values.enumerated() {
+                let y = sanitizeValue(rawY)
+                let x = (ser.xValues != nil && idx < ser.xValues!.count) ? sanitizeValue(ser.xValues![idx]) : Double(idx + 1)
+                xMin = min(xMin, x)
+                xMax = max(xMax, x)
+                yMin = min(yMin, y)
+                yMax = max(yMax, y)
+                if isBubble {
+                    let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count) ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
+                    maxBubble = max(maxBubble, b)
+                }
+            }
+        }
+        if !xMin.isFinite || xMin > xMax { xMin = 0; xMax = 1 }
+        if !yMin.isFinite || yMin > yMax { yMin = 0; yMax = 1 }
+
+        let xScale = computeAxisScale(minData: xMin, maxData: xMax)
+        let yScale = computeAxisScale(minData: yMin, maxData: yMax)
+
+        let yFormatted = yScale.ticks.map { formatNumber($0, format: chart.numberFormat) }
+        let maxTickW = yFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
+        let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
+        let bottomMarginPt = min(bounds.height.points * 0.26, axisFontSize * 2.1)
+        let topMarginPt = 8.0
+        let rightMarginPt = 12.0
+
+        let plotRect = SlideFrame.pt(
+            x: bounds.x.points + leftMarginPt,
+            y: bounds.y.points + topMarginPt,
+            width: max(0.0, bounds.width.points - leftMarginPt - rightMarginPt),
+            height: max(0.0, bounds.height.points - topMarginPt - bottomMarginPt)
+        )
+        guard plotRect.width > .pt(4), plotRect.height > .pt(4) else { return [] }
+
+        func mapX(_ v: Double) -> Length {
+            let norm = clampDouble((v - xScale.min) / xScale.span, min: 0, max: 1)
+            return plotRect.x + .pt(norm * plotRect.width.points)
+        }
+        func mapY(_ v: Double) -> Length {
+            let norm = clampDouble((v - yScale.min) / yScale.span, min: 0, max: 1)
+            return plotRect.maxY - .pt(norm * plotRect.height.points)
+        }
+
+        var elements: [SlideElement] = []
+        let tickH = axisFontSize * 1.65
+
+        for (tIdx, tick) in yScale.ticks.enumerated() {
+            let ty = mapY(tick)
+            let isZero = abs(tick) < yScale.step * 1e-6
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: plotRect.x, y: ty),
+                to: SlidePoint(x: plotRect.maxX, y: ty),
+                presetGeometry: "line",
+                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                name: "ScatterHGrid_\(tIdx)"
+            )))
+            elements.append(makeLabel(
+                yFormatted[tIdx],
+                frame: .pt(x: bounds.x.points, y: ty.points - tickH / 2, width: max(8, leftMarginPt - 5), height: tickH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .trailing, wraps: false,
+                name: "ScatterYTick_\(tIdx)"
+            ))
+        }
+
+        for (tIdx, tick) in xScale.ticks.enumerated() {
+            let tx = mapX(tick)
+            let isZero = abs(tick) < xScale.step * 1e-6
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: tx, y: plotRect.y),
+                to: SlidePoint(x: tx, y: plotRect.maxY),
+                presetGeometry: "line",
+                stroke: isZero ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                name: "ScatterVGrid_\(tIdx)"
+            )))
+            let lbl = formatGeneralNumber(tick)
+            let lblW = max(24.0, estimateTextWidth(lbl, fontSize: axisFontSize) + 8.0)
+            elements.append(makeLabel(
+                lbl,
+                frame: .pt(x: tx.points - lblW / 2, y: plotRect.maxY.points + 2, width: lblW, height: tickH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .center, wraps: false,
+                name: "ScatterXTick_\(tIdx)"
+            ))
+        }
+
+        let maxRadiusPt = min(plotRect.width.points, plotRect.height.points) * 0.11
+        for (sIdx, ser) in chart.series.enumerated() {
+            let color = seriesColor(index: sIdx, explicit: ser.color)
+            let pts: [(x: Double, y: Double, b: Double, pt: SlidePoint)] = ser.values.enumerated().map { idx, rawY in
+                let y = sanitizeValue(rawY)
+                let x = (ser.xValues != nil && idx < ser.xValues!.count) ? sanitizeValue(ser.xValues![idx]) : Double(idx + 1)
+                let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count) ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
+                return (x, y, b, SlidePoint(x: mapX(x), y: mapY(y)))
+            }
+            if connectLines, pts.count >= 2 {
+                let stroke = StrokeStyle(width: .pt(2.0), color: color)
+                for i in 0..<(pts.count - 1) {
+                    elements.append(.connector(Connector(
+                        from: pts[i].pt, to: pts[i + 1].pt, presetGeometry: "line", stroke: stroke,
+                        name: "ScatterLine_\(sIdx)_\(i)"
+                    )))
+                }
+            }
+            for (pIdx, p) in pts.enumerated() {
+                let rPt: Double
+                if isBubble {
+                    let ratio = maxBubble > 1e-12 ? sqrt(p.b / maxBubble) : 0.5
+                    rPt = max(3.5, maxRadiusPt * ratio)
+                } else {
+                    rPt = 3.5
+                }
+                let r = Length.pt(rPt)
+                let fill: FillStyle = isBubble ? .solid(color.withOpacity(62)) : .solid(color)
+                let stroke = StrokeStyle(width: .pt(isBubble ? 1.2 : 0.9), color: isBubble ? color : .scheme(.bg1))
+                elements.append(.shape(AutoShape(
+                    .ellipse,
+                    frame: SlideFrame(x: p.pt.x - r, y: p.pt.y - r, width: r * 2, height: r * 2),
+                    fill: fill, stroke: stroke,
+                    name: isBubble ? "Bubble_\(sIdx)_\(pIdx)" : "ScatterPt_\(sIdx)_\(pIdx)"
+                )))
+                if chart.showsDataLabels {
+                    let text = formatNumber(isBubble ? p.b : p.y, format: chart.numberFormat)
+                    let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8
+                    let lblH = dataLabelFontSize * 1.5
+                    elements.append(makeLabel(
+                        text,
+                        frame: .pt(x: p.pt.x.points - lblW / 2, y: p.pt.y.points - rPt - lblH - 1, width: lblW, height: lblH),
+                        fontSize: dataLabelFontSize, bold: false, color: .scheme(.tx1), alignment: .center, wraps: false,
+                        name: "ScatterLbl_\(sIdx)_\(pIdx)"
+                    ))
+                }
+            }
+        }
+        return elements
+    }
+
+    private static func expandRadarChart(
+        chart: SlideChart,
+        isFilled: Bool,
+        categoryCount: Int,
+        in bounds: SlideFrame,
+        axisFontSize: Double,
+        dataLabelFontSize: Double,
+        theme: Theme
+    ) -> [SlideElement] {
+        let spokes = max(3, categoryCount)
+        let (_, maxVal) = computeVerticalExtents(series: chart.series, categoryCount: spokes, isStacked: false)
+        let scale = computeAxisScale(minData: 0, maxData: max(maxVal, 1e-6), targetTicks: 4)
+
+        let cx = bounds.midX.points
+        let cy = bounds.midY.points
+        let radius = max(8.0, min(bounds.width.points, bounds.height.points) * 0.36)
+
+        func spokePoint(index: Int, fraction: Double) -> SlidePoint {
+            let angle = -Double.pi / 2.0 + (2.0 * Double.pi * Double(index) / Double(spokes))
+            return SlidePoint(
+                x: .pt(cx + cos(angle) * radius * fraction),
+                y: .pt(cy + sin(angle) * radius * fraction)
+            )
+        }
+
+        var elements: [SlideElement] = []
+        let gridStroke = gridLineStroke(theme: theme)
+
+        // Concentric radar web polygons
+        for (rIdx, tick) in scale.ticks.dropFirst().enumerated() {
+            let f = clampDouble((tick - scale.min) / scale.span, min: 0, max: 1)
+            for i in 0..<spokes {
+                elements.append(.connector(Connector(
+                    from: spokePoint(index: i, fraction: f),
+                    to: spokePoint(index: (i + 1) % spokes, fraction: f),
+                    presetGeometry: "line",
+                    stroke: gridStroke,
+                    name: "RadarRing_\(rIdx)_\(i)"
+                )))
+            }
+        }
+
+        // Spokes and category labels
+        let lblH = axisFontSize * 1.6
+        for i in 0..<spokes {
+            let outer = spokePoint(index: i, fraction: 1.0)
+            elements.append(.connector(Connector(
+                from: SlidePoint(x: .pt(cx), y: .pt(cy)),
+                to: outer,
+                presetGeometry: "line",
+                stroke: gridStroke,
+                name: "RadarSpoke_\(i)"
+            )))
+            let label = categoryName(at: i, in: chart)
+            let lblPos = spokePoint(index: i, fraction: 1.18)
+            let lblW = max(24.0, estimateTextWidth(label, fontSize: axisFontSize) + 8.0)
+            elements.append(makeLabel(
+                label,
+                frame: .pt(x: lblPos.x.points - lblW / 2, y: lblPos.y.points - lblH / 2, width: lblW, height: lblH),
+                fontSize: axisFontSize, bold: false, color: .scheme(.tx2), alignment: .center, wraps: false,
+                name: "RadarCat_\(i)"
+            ))
+        }
+
+        // Series polygons
+        for (sIdx, ser) in chart.series.enumerated() {
+            let color = seriesColor(index: sIdx, explicit: ser.color)
+            let stroke = StrokeStyle(width: .pt(isFilled ? 1.8 : 2.2), color: color)
+            let pts: [SlidePoint] = (0..<spokes).map { i in
+                let raw = i < ser.values.count ? max(0, sanitizeValue(ser.values[i])) : 0
+                let f = clampDouble((raw - scale.min) / scale.span, min: 0, max: 1)
+                return spokePoint(index: i, fraction: f)
+            }
+            for i in 0..<spokes {
+                elements.append(.connector(Connector(
+                    from: pts[i],
+                    to: pts[(i + 1) % spokes],
+                    presetGeometry: "line",
+                    stroke: stroke,
+                    name: "RadarEdge_\(sIdx)_\(i)"
+                )))
+                let r = Length.pt(2.8)
+                elements.append(.shape(AutoShape(
+                    .ellipse,
+                    frame: SlideFrame(x: pts[i].x - r, y: pts[i].y - r, width: r * 2, height: r * 2),
+                    fill: .solid(color),
+                    stroke: StrokeStyle(width: .pt(0.8), color: .scheme(.bg1)),
+                    name: "RadarPt_\(sIdx)_\(i)"
+                )))
+            }
+        }
+        return elements
     }
 
 }

@@ -15,7 +15,7 @@ let package = Package(
         ]),
         .target(name: "SwiftOfficeRender", dependencies: ["SwiftOfficeCore"]),
         .target(name: "SwiftPPTX", dependencies: documentDependencies + ["SwiftXLSX"]),
-        .target(name: "SwiftDOCX", dependencies: documentDependencies),
+        .target(name: "SwiftDOCX", dependencies: documentDependencies + ["SwiftXLSX"]),
         .target(name: "SwiftXLSX", dependencies: documentDependencies),
         .target(name: "SwiftOffice", dependencies: [
             "SwiftOfficeCore", "SwiftOfficeRender", "SwiftPPTX", "SwiftDOCX", "SwiftXLSX"

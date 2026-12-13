@@ -25,14 +25,17 @@ struct WordImportTests {
         #expect(paragraph.content == [
             .text(WordRun("Revenue grew")),
             .text(WordRun(" strongly", format: strong)),
-            .text(WordRun(".1")),
+            .revision(WordInlineRevision(type: .deletion, content: [.text(WordRun("deleted"))])),
+            .revision(WordInlineRevision(type: .insertion, content: [.text(WordRun("."))])),
+            .field(.page(cachedResult: "1")),
             .tab,
             .text(WordRun("H")),
             .text(WordRun("2", format: WordRunFormat(verticalPosition: .subscript))),
             .text(WordRun("O")),
             .lineBreak,
-            .text(WordRun("next")),
+            .text(WordRun("next"))
         ])
+        #expect(paragraph.plainText == "Revenue grew strongly.1\tH2O\nnext")
         #expect(paragraph.alignment == .justify)
         #expect(paragraph.spacingBefore == 6)
         #expect(paragraph.spacingAfter == 12)
@@ -46,7 +49,7 @@ struct WordImportTests {
         #expect(paragraph.content == [
             .text(WordRun("Example", link: "https://example.com/a?b=1")),
             .text(WordRun(" and ")),
-            .text(WordRun("back", link: "#Summary")),
+            .text(WordRun("back", link: "#Summary"))
         ])
     }
 
@@ -55,7 +58,7 @@ struct WordImportTests {
         #expect(lists == [
             WordListItem(kind: .bullet, level: 0, numberingID: 7),
             WordListItem(kind: .numbered, level: 1, numberingID: 7),
-            WordListItem(kind: .numbered, level: 0, numberingID: 9),
+            WordListItem(kind: .numbered, level: 0, numberingID: 9)
         ])
     }
 
@@ -121,7 +124,7 @@ struct WordExportTests {
             .text(WordRun("link", link: "https://swift.org")),
             .text(WordRun(" ", link: nil)),
             .text(WordRun("marked", format: WordRunFormat(highlightColor: "123456"))),
-            .image(image),
+            .image(image)
         ], alignment: .center)
         intro.spacingAfter = 10
         intro.lineSpacing = 1.15
@@ -136,7 +139,7 @@ struct WordExportTests {
                 .paragraph("break"),
                 .listItem("restart", kind: .numbered),
                 .pageBreak,
-                .table(WordTable([["A", "B"], ["1", "2"]])),
+                .table(WordTable([["A", "B"], ["1", "2"]]))
             ],
             pageSetup: .a4,
             header: [.paragraph("Head")],
@@ -165,7 +168,7 @@ struct WordExportTests {
             .text(WordRun(" and ")),
             .text(WordRun("link", link: "https://swift.org")),
             .text(WordRun(" ")),
-            .text(WordRun("marked", format: WordRunFormat(highlightColor: "123456"))),
+            .text(WordRun("marked", format: WordRunFormat(highlightColor: "123456")))
         ])
         guard case .image(let image)? = intro.content.last else { Issue.record("missing image"); return }
         #expect(image.asset.data == WordFixtures.png && image.width == 20 && image.altText == "Dot")
@@ -229,8 +232,12 @@ struct WordExportTests {
     @Test func editingRegeneratesBodyButPreservesUnrelatedParts() throws {
         let source = try WordFixtures.package()
         var document = try WordDocument(data: source)
+        #expect(document.firstPageHeader == [.paragraph("First header")])
+        #expect(document.differentFirstPage)
         #expect(document.replaceText("Quarterly", with: "Annual") == 1)
         document.header = [.paragraph("New header")]
+        document.firstPageHeader = nil
+        document.differentFirstPage = false
         let output = try document.data()
         let before = try OPCPackage(data: source)
         let after = try OPCPackage(data: output)
@@ -285,9 +292,9 @@ struct WordTextTests {
         var document = WordDocument(
             blocks: [
                 .paragraph(WordParagraph(content: [
-                    .text(WordRun("Hel", format: bold)), .text(WordRun("lo world, hello")), .tab, .text(WordRun("Hello")),
+                    .text(WordRun("Hel", format: bold)), .text(WordRun("lo world, hello")), .tab, .text(WordRun("Hello"))
                 ])),
-                .table(WordTable([["Hello"]], header: false)),
+                .table(WordTable([["Hello"]], header: false))
             ],
             footer: [.paragraph("Hello footer")]
         )
@@ -295,7 +302,7 @@ struct WordTextTests {
         #expect(document.replaceText("", with: "x") == 0)
         guard case .paragraph(let paragraph) = document.blocks[0] else { Issue.record("expected paragraph"); return }
         #expect(paragraph.content == [
-            .text(WordRun("Bye", format: bold)), .text(WordRun(" world, hello")), .tab, .text(WordRun("Bye")),
+            .text(WordRun("Bye", format: bold)), .text(WordRun(" world, hello")), .tab, .text(WordRun("Bye"))
         ])
         #expect(document.extractPlainText() == "Bye world, hello\tBye\nBye")
         #expect(document.footer == [.paragraph("Bye footer")])
@@ -306,11 +313,11 @@ struct WordTextTests {
             .heading("Intro", level: 2),
             .paragraph(WordParagraph(content: [
                 .text(WordRun("Use ")), .text(WordRun("bold ", format: WordRunFormat(bold: true))),
-                .text(WordRun("docs", link: "https://swift.org")), .text(WordRun(" a*b")),
+                .text(WordRun("docs", link: "https://swift.org")), .text(WordRun(" a*b"))
             ])),
             .listItem("one", kind: .numbered),
             .listItem("sub", kind: .bullet, level: 1),
-            .table(WordTable([["H|1", "H2"], ["a", "b"]])),
+            .table(WordTable([["H|1", "H2"], ["a", "b"]]))
         ])
         #expect(document.extractMarkdown() == """
         ## Intro
@@ -332,16 +339,16 @@ struct WordTextTests {
                 .heading("A & B", level: 1),
                 .paragraph(WordParagraph(content: [
                     .text(WordRun("<script>", link: "javascript:alert(1)")),
-                    .text(WordRun("ok", format: WordRunFormat(italic: true, color: "FF0000"), link: "https://e.com/?a=1&b=2")),
+                    .text(WordRun("ok", format: WordRunFormat(italic: true, color: "FF0000"), link: "https://e.com/?a=1&b=2"))
                 ])),
                 .listItem("one", kind: .numbered),
                 .listItem("nested", kind: .bullet, level: 1),
                 .listItem("two", kind: .numbered),
                 .table(WordTable(rows: [
                     WordTableRow(cells: [WordTableCell(blocks: [.paragraph("M")], verticalMerge: .restart), WordTableCell("x")]),
-                    WordTableRow(cells: [WordTableCell(verticalMerge: .continue), WordTableCell("y")]),
+                    WordTableRow(cells: [WordTableCell(verticalMerge: .continue), WordTableCell("y")])
                 ])),
-                .paragraph(WordParagraph(content: [.image(WordImage(asset: ImageAsset(data: WordFixtures.png), width: 10, height: 10, altText: "a\"b"))])),
+                .paragraph(WordParagraph(content: [.image(WordImage(asset: ImageAsset(data: WordFixtures.png), width: 10, height: 10, altText: "a\"b"))]))
             ],
             header: [.paragraph("Top")]
         )

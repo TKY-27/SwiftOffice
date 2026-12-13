@@ -1,4 +1,3 @@
-import struct SwiftOfficeCore.XMLElement
 import SwiftOfficeCore
 import Foundation
 
@@ -41,6 +40,74 @@ public struct PresetGeometry: Sendable, Hashable, Codable, ExpressibleByStringLi
     public static let donut = PresetGeometry("donut")
     public static let plus = PresetGeometry("mathPlus")
     public static let line = PresetGeometry("line")
+    public static let snip2SameRectangle = PresetGeometry("snip2SameRect")
+    public static let snip2DiagRectangle = PresetGeometry("snip2DiagRect")
+    public static let snipRoundRectangle = PresetGeometry("snipRoundRect")
+    public static let round1Rectangle = PresetGeometry("round1Rect")
+    public static let round2SameRectangle = PresetGeometry("round2SameRect")
+    public static let round2DiagRectangle = PresetGeometry("round2DiagRect")
+    public static let heptagon = PresetGeometry("heptagon")
+    public static let decagon = PresetGeometry("decagon")
+    public static let dodecagon = PresetGeometry("dodecagon")
+    public static let star4 = PresetGeometry("star4")
+    public static let star6 = PresetGeometry("star6")
+    public static let star7 = PresetGeometry("star7")
+    public static let star8 = PresetGeometry("star8")
+    public static let star10 = PresetGeometry("star10")
+    public static let star12 = PresetGeometry("star12")
+    public static let star16 = PresetGeometry("star16")
+    public static let star24 = PresetGeometry("star24")
+    public static let star32 = PresetGeometry("star32")
+    public static let leftRightArrow = PresetGeometry("leftRightArrow")
+    public static let upDownArrow = PresetGeometry("upDownArrow")
+    public static let quadArrow = PresetGeometry("quadArrow")
+    public static let bentArrow = PresetGeometry("bentArrow")
+    public static let uturnArrow = PresetGeometry("uturnArrow")
+    public static let notchedRightArrow = PresetGeometry("notchedRightArrow")
+    public static let stripedRightArrow = PresetGeometry("stripedRightArrow")
+    public static let curvedRightArrow = PresetGeometry("curvedRightArrow")
+    public static let curvedLeftArrow = PresetGeometry("curvedLeftArrow")
+    public static let curvedUpArrow = PresetGeometry("curvedUpArrow")
+    public static let curvedDownArrow = PresetGeometry("curvedDownArrow")
+    public static let pie = PresetGeometry("pie")
+    public static let chord = PresetGeometry("chord")
+    public static let arc = PresetGeometry("arc")
+    public static let blockArc = PresetGeometry("blockArc")
+    public static let frame = PresetGeometry("frame")
+    public static let halfFrame = PresetGeometry("halfFrame")
+    public static let corner = PresetGeometry("corner")
+    public static let foldedCorner = PresetGeometry("foldedCorner")
+    public static let bevel = PresetGeometry("bevel")
+    public static let cube = PresetGeometry("cube")
+    public static let can = PresetGeometry("can")
+    public static let moon = PresetGeometry("moon")
+    public static let sun = PresetGeometry("sun")
+    public static let teardrop = PresetGeometry("teardrop")
+    public static let plaque = PresetGeometry("plaque")
+    public static let funnel = PresetGeometry("funnel")
+    public static let gear6 = PresetGeometry("gear6")
+    public static let gear9 = PresetGeometry("gear9")
+    public static let leftBracket = PresetGeometry("leftBracket")
+    public static let rightBracket = PresetGeometry("rightBracket")
+    public static let leftBrace = PresetGeometry("leftBrace")
+    public static let rightBrace = PresetGeometry("rightBrace")
+    public static let bracketPair = PresetGeometry("bracketPair")
+    public static let bracePair = PresetGeometry("bracePair")
+    public static let mathMinus = PresetGeometry("mathMinus")
+    public static let mathMultiply = PresetGeometry("mathMultiply")
+    public static let mathDivide = PresetGeometry("mathDivide")
+    public static let mathEqual = PresetGeometry("mathEqual")
+    public static let mathNotEqual = PresetGeometry("mathNotEqual")
+    public static let flowChartProcess = PresetGeometry("flowChartProcess")
+    public static let flowChartDecision = PresetGeometry("flowChartDecision")
+    public static let flowChartInputOutput = PresetGeometry("flowChartInputOutput")
+    public static let flowChartPredefinedProcess = PresetGeometry("flowChartPredefinedProcess")
+    public static let flowChartDocument = PresetGeometry("flowChartDocument")
+    public static let flowChartTerminator = PresetGeometry("flowChartTerminator")
+    public static let flowChartPreparation = PresetGeometry("flowChartPreparation")
+    public static let flowChartManualInput = PresetGeometry("flowChartManualInput")
+    public static let flowChartConnector = PresetGeometry("flowChartConnector")
+    public static let flowChartMagneticDisk = PresetGeometry("flowChartMagneticDisk")
 }
 
 public struct PlaceholderDescriptor: Sendable, Hashable, Codable {
@@ -79,19 +146,46 @@ public struct PreservedRelationship: Sendable, Hashable, Codable {
 public struct PreservedElement: Sendable, Hashable, Codable {
     public var name: String?
     public var frame: SlideFrame?
-    public var xml: XMLElement
+    public var xml: SwiftOfficeCore.XMLElement
     public var relationships: [PreservedRelationship]
+    public var fallbackElements: [SlideElement]
+
+    enum CodingKeys: String, CodingKey {
+        case name, frame, xml, relationships, fallbackElements
+    }
 
     public init(
         name: String? = nil,
         frame: SlideFrame? = nil,
-        xml: XMLElement,
-        relationships: [PreservedRelationship] = []
+        xml: SwiftOfficeCore.XMLElement,
+        relationships: [PreservedRelationship] = [],
+        fallbackElements: [SlideElement] = []
     ) {
         self.name = name
         self.frame = frame
         self.xml = xml
         self.relationships = relationships
+        self.fallbackElements = fallbackElements
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.frame = try container.decodeIfPresent(SlideFrame.self, forKey: .frame)
+        self.xml = try container.decode(SwiftOfficeCore.XMLElement.self, forKey: .xml)
+        self.relationships = try container.decodeIfPresent([PreservedRelationship].self, forKey: .relationships) ?? []
+        self.fallbackElements = try container.decodeIfPresent([SlideElement].self, forKey: .fallbackElements) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encodeIfPresent(frame, forKey: .frame)
+        try container.encode(xml, forKey: .xml)
+        try container.encode(relationships, forKey: .relationships)
+        if !fallbackElements.isEmpty {
+            try container.encode(fallbackElements, forKey: .fallbackElements)
+        }
     }
 }
 
@@ -148,6 +242,7 @@ public struct AutoShape: Sendable, Hashable, Codable {
     public var name: String?
     public var frame: SlideFrame
     public var geometry: PresetGeometry
+    public var customGeometry: CustomGeometry?
     public var adjustments: [String: Int]
     public var fill: FillStyle
     public var stroke: StrokeStyle?
@@ -162,7 +257,8 @@ public struct AutoShape: Sendable, Hashable, Codable {
     public var placeholder: PlaceholderDescriptor?
 
     public init(
-        _ geometry: PresetGeometry,
+        _ geometry: PresetGeometry = .rectangle,
+        customGeometry: CustomGeometry? = nil,
         frame: SlideFrame = .zero,
         fill: FillStyle = .scheme(.accent1),
         stroke: StrokeStyle? = nil,
@@ -181,6 +277,7 @@ public struct AutoShape: Sendable, Hashable, Codable {
         self.name = name
         self.frame = frame
         self.geometry = geometry
+        self.customGeometry = customGeometry
         self.adjustments = adjustments
         self.fill = fill
         self.stroke = stroke
@@ -193,6 +290,43 @@ public struct AutoShape: Sendable, Hashable, Codable {
         self.isDecorative = isDecorative
         self.hyperlink = hyperlink
         self.placeholder = placeholder
+    }
+
+    public init(
+        customGeometry: CustomGeometry,
+        frame: SlideFrame = .zero,
+        fill: FillStyle = .scheme(.accent1),
+        stroke: StrokeStyle? = nil,
+        shadow: ShadowStyle? = nil,
+        text: TextBody? = nil,
+        adjustments: [String: Int] = [:],
+        rotation: RotationAngle = .zero,
+        isFlippedHorizontally: Bool = false,
+        isFlippedVertically: Bool = false,
+        name: String? = nil,
+        altText: String? = nil,
+        isDecorative: Bool = false,
+        hyperlink: SlideHyperlink? = nil,
+        placeholder: PlaceholderDescriptor? = nil
+    ) {
+        self.init(
+            .rectangle,
+            customGeometry: customGeometry,
+            frame: frame,
+            fill: fill,
+            stroke: stroke,
+            shadow: shadow,
+            text: text,
+            adjustments: adjustments,
+            rotation: rotation,
+            isFlippedHorizontally: isFlippedHorizontally,
+            isFlippedVertically: isFlippedVertically,
+            name: name,
+            altText: altText,
+            isDecorative: isDecorative,
+            hyperlink: hyperlink,
+            placeholder: placeholder
+        )
     }
 }
 

@@ -781,7 +781,7 @@ private struct PresentationValidator {
                 return c.composited(over: master)
             }
             return c
-        case .linearGradient, .picture:
+        case .linearGradient, .radialGradient, .picture:
             return nil
         }
     }
@@ -797,7 +797,7 @@ private struct PresentationValidator {
                 return c.composited(over: slideBG)
             }
             return c
-        case .linearGradient:
+        case .linearGradient, .radialGradient, .picture:
             return nil
         }
     }

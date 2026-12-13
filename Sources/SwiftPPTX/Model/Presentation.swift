@@ -2,43 +2,6 @@ import SwiftOfficeRender
 import SwiftOfficeCore
 import Foundation
 
-public struct DocumentProperties: Sendable, Hashable, Codable {
-    public var title: String?
-    public var subject: String?
-    public var author: String?
-    public var lastModifiedBy: String?
-    public var keywords: [String]
-    public var description: String?
-    public var category: String?
-    public var company: String?
-    public var created: Date?
-    public var modified: Date?
-
-    public init(
-        title: String? = nil,
-        subject: String? = nil,
-        author: String? = nil,
-        lastModifiedBy: String? = nil,
-        keywords: [String] = [],
-        description: String? = nil,
-        category: String? = nil,
-        company: String? = nil,
-        created: Date? = nil,
-        modified: Date? = nil
-    ) {
-        self.title = title
-        self.subject = subject
-        self.author = author
-        self.lastModifiedBy = lastModifiedBy
-        self.keywords = keywords
-        self.description = description
-        self.category = category
-        self.company = company
-        self.created = created
-        self.modified = modified
-    }
-}
-
 /// Internal backing bag storing raw parts, content types, and presentation-level relationships
 /// from an opened `.pptx` archive so round-trip saves preserve custom masters, layouts, SmartArt, and media.
 struct PreservedPackageStore: Sendable, Hashable, Codable {
