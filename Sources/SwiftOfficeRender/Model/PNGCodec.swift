@@ -35,10 +35,12 @@ package enum PNGCodec {
                 throw .unsupportedMediaFormat("Invalid PNG signature")
             }
             let parsed = try parseChunks(raw, limits: limits)
+            let rowStride = ((parsed.header.width * parsed.header.bitsPerPixel + 7) / 8) + 8
+            let maxScanlineBytes = min(limits.maxEntryUncompressedSize, max(1_024, parsed.header.height * rowStride + 64))
             let rawStream = try Compression.zlibDecompress(
                 parsed.compressedIDAT,
-                maxUncompressedSize: limits.maxEntryUncompressedSize,
-                maxCompressionRatio: limits.maxCompressionRatio
+                maxUncompressedSize: maxScanlineBytes,
+                maxCompressionRatio: max(limits.maxCompressionRatio, 16_384)
             )
             return try unpackPixels(header: parsed.header, palette: parsed.palette, trns: parsed.trns, rawStream: rawStream)
         }

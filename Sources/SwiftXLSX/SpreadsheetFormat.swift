@@ -315,24 +315,24 @@ extension SpreadsheetFormat {
 
 extension SpreadsheetFormat {
     public static let excel56ColorPalette: [String] = [
-        "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF",
-        "#800000", "#008000", "#000080", "#808000", "#800080", "#008080", "#C0C0C0", "#808080",
-        "#9999FF", "#993366", "#FFFFCC", "#CCFFFF", "#660066", "#FF8080", "#0066CC", "#CCCCFF",
-        "#000080", "#FF00FF", "#FFFF00", "#00FFFF", "#800080", "#800000", "#008080", "#0000FF",
-        "#00CCFF", "#CCFFFF", "#CCFFCC", "#FFFF99", "#99CCFF", "#FF99CC", "#CC99FF", "#FFCC99",
-        "#3366FF", "#33CCCC", "#99CC00", "#FFCC00", "#FF9900", "#FF6600", "#666699", "#969696",
-        "#003366", "#339966", "#003300", "#333300", "#993300", "#993366", "#333399", "#333333"
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+        "800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
+        "9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
+        "000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
+        "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
+        "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
+        "003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333"
     ]
 
     private static let namedColorMap: [String: String] = [
-        "black": "#000000", "黒": "#000000",
-        "white": "#FFFFFF", "白": "#FFFFFF",
-        "red": "#FF0000", "赤": "#FF0000",
-        "green": "#00FF00", "緑": "#00FF00",
-        "blue": "#0000FF", "青": "#0000FF",
-        "yellow": "#FFFF00", "黄": "#FFFF00",
-        "magenta": "#FF00FF", "紫": "#FF00FF",
-        "cyan": "#00FFFF", "水": "#00FFFF"
+        "black": "000000", "黒": "000000",
+        "white": "FFFFFF", "白": "FFFFFF",
+        "red": "FF0000", "赤": "FF0000",
+        "green": "00FF00", "緑": "00FF00",
+        "blue": "0000FF", "青": "0000FF",
+        "yellow": "FFFF00", "黄": "FFFF00",
+        "magenta": "FF00FF", "紫": "FF00FF",
+        "cyan": "00FFFF", "水": "00FFFF"
     ]
 
     public static func colorHex(forToken rawToken: String) -> String? {
@@ -458,7 +458,7 @@ private enum NumeralTransliteration: Sendable, Equatable {
         let digits = isDaiji
             ? ["", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"]
             : ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
-        let smallUnits = isDaiji ? ["", "拾", "百", "千"] : ["", "十", "百", "千"]
+        let smallUnits = isDaiji ? ["", "拾", "百", "阡"] : ["", "十", "百", "千"]
         let largeUnits = isDaiji ? ["", "萬", "億", "兆"] : ["", "万", "億", "兆"]
 
         var remaining = n
@@ -720,6 +720,9 @@ private struct ParsedFormat: Sendable, Equatable {
         }
         flushUnquoted()
 
+        if rawTokens.isEmpty && transliteration != nil {
+            rawTokens.append(.general)
+        }
         let hasTextPlaceholder = rawTokens.contains(.textPlaceholder)
         let hasGeneral = rawTokens.contains(.general)
         let kind = classifySectionKind(rawTokens)
@@ -745,14 +748,19 @@ private struct ParsedFormat: Sendable, Equatable {
     private static func appendUnquotedWithGeneralSplit(_ text: String, into tokens: inout [RawToken]) {
         let chars = Array(text)
         let lower = Array(text.lowercased())
-        let target: [Character] = ["g", "e", "n", "e", "r", "a", "l"]
+        let targets: [[Character]] = [
+            ["g", "e", "n", "e", "r", "a", "l"],
+            ["g", "/", "標", "準"],
+            ["g", "/", "通", "用", "格", "式"],
+            ["g", "/", "표", "준"]
+        ]
         var i = 0
         var runStart = 0
-        while i <= chars.count - target.count {
-            if Array(lower[i..<(i + target.count)]) == target {
+        while i < chars.count {
+            if let matched = targets.first(where: { i + $0.count <= chars.count && Array(lower[i..<(i + $0.count)]) == $0 }) {
                 if runStart < i { tokens.append(.unquoted(String(chars[runStart..<i]))) }
                 tokens.append(.general)
-                i += target.count
+                i += matched.count
                 runStart = i
             } else {
                 i += 1
@@ -2469,6 +2477,10 @@ extension SpreadsheetFormat {
         let ticksPerSecond = Int64(dt.fractionalScale)
         var out = FillCollector()
 
+        let hasFullEraName = tokens.contains {
+            if case .eraName(let c) = $0 { return c >= 3 }
+            return false
+        }
         for token in tokens {
             switch token {
             case .literal(let s): out.append(s)
@@ -2504,7 +2516,7 @@ extension SpreadsheetFormat {
                 }
             case .eraYear(let count):
                 if let (_, eraYear) = eraInfo {
-                    if useGannen && eraYear == 1 {
+                    if (useGannen || (hasFullEraName && count == 1)) && eraYear == 1 {
                         out.append("元")
                     } else {
                         out.append(count == 1 ? String(eraYear) : zeroPad(eraYear, minDigits: 2))

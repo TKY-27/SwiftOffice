@@ -32,8 +32,11 @@ struct SpreadsheetEdgeCasesAndFormatMatrixTests {
     }
 
     @Test func dbNum1KanjiDBNum2DaijiAndDBNum3FullWidthTransliteration() {
-        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum1]0")).displayText == "千二百三十四")
-        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum2]0")).displayText == "壱阡弐百参拾肆")
+        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum1]General")).displayText == "千二百三十四")
+        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum1]G/標準")).displayText == "千二百三十四")
+        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum1]0")).displayText == "一二三四")
+        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum2]General")).displayText == "壱阡弐百参拾四")
+        #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum2]0")).displayText == "壱弐参四")
         #expect(Cell(.number(1234), style: CellStyle(numberFormat: "[DBNum3]0")).displayText == "１２３４")
     }
 
@@ -63,7 +66,7 @@ struct SpreadsheetEdgeCasesAndFormatMatrixTests {
     }
 
     @Test func csvExportEscapesFormulaInjectionAndQuotesDelimiters() throws {
-        var sheet = Worksheet(name: "CSV", rows: [
+        let sheet = Worksheet(name: "CSV", rows: [
             ["=CMD|' /C calc'!A0", "+10", "-20", "@SUM(A1)"],
             ["a,b", "c\"d", "line1\nline2", "plain"]
         ])

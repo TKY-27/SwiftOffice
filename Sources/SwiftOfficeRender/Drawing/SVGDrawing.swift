@@ -237,6 +237,9 @@ struct SVGDrawing {
         id: String,
         mapping: SVGFrameMapping
     ) -> SwiftOfficeCore.XMLElement? {
+        if MetafileDecoder.isEMF(picture.image.data) || MetafileDecoder.isWMF(picture.image.data) {
+            return drawMetafilePicture(picture, mapping: mapping)
+        }
         guard let metadata = try? picture.image.inspectMetadata(),
               metadata.format != .svg, metadata.format != .unknown else { return nil }
         let rotated = (5...8).contains(metadata.exifOrientation)
@@ -286,6 +289,51 @@ struct SVGDrawing {
         if picture.rotation != .zero {
             transform += " rotate(\(number(picture.rotation.degrees)) \(number(w / 2)) \(number(h / 2)))"
         }
+        return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: nodes)
+    }
+
+    private func drawMetafilePicture(
+        _ picture: Picture,
+        mapping: SVGFrameMapping
+    ) -> SwiftOfficeCore.XMLElement? {
+        let rect = mapping.rect(picture.frame)
+        guard rect.width > 0, rect.height > 0,
+              let commands = try? MetafileDecoder.decode(
+                  picture.image.data,
+                  targetWidthPt: rect.width,
+                  targetHeightPt: rect.height
+              ) else { return nil }
+        var nodes: [SwiftOfficeCore.XMLElement] = []
+        for cmd in commands {
+            if case let .path(subpaths, evenOdd, fill, stroke, strokeWidth, _) = cmd {
+                var pathStr = ""
+                for sub in subpaths {
+                    for seg in sub {
+                        switch seg {
+                        case let .moveTo(px, py): pathStr += "M \(number(px)) \(number(py)) "
+                        case let .lineTo(px, py): pathStr += "L \(number(px)) \(number(py)) "
+                        case let .cubicTo(x1, y1, x2, y2, px, py):
+                            pathStr += "C \(number(x1)) \(number(y1)) \(number(x2)) \(number(y2)) "
+                                + "\(number(px)) \(number(py)) "
+                        case .close: pathStr += "Z "
+                        }
+                    }
+                }
+                var attrs: [(String, String)] = [("d", pathStr.trimmingCharacters(in: .whitespaces))]
+                if evenOdd { attrs.append(("fill-rule", "evenodd")) }
+                if let fl = fill {
+                    attrs.append(("fill", String(format: "#%02X%02X%02X", fl.0, fl.1, fl.2)))
+                } else {
+                    attrs.append(("fill", "none"))
+                }
+                if let st = stroke, strokeWidth > 0 {
+                    attrs.append(("stroke", String(format: "#%02X%02X%02X", st.0, st.1, st.2)))
+                    attrs.append(("stroke-width", number(strokeWidth)))
+                }
+                nodes.append(SwiftOfficeCore.XMLElement("path", attrs))
+            }
+        }
+        let transform = "translate(\(number(rect.x)) \(number(rect.y)))"
         return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: nodes)
     }
 

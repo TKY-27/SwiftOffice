@@ -4,8 +4,18 @@ extension Worksheet {
     /// Read RFC 4180-style CSV as literal text. Quoted newlines, blank fields and a UTF-8 BOM are accepted.
     /// No field is implicitly interpreted as an Excel expression or converted to a number.
     public init(csv: String, name: String = "Sheet1") throws {
+        try self.init(delimited: csv, delimiter: 44, name: name)
+    }
+
+    /// Read tab-separated values (TSV) as literal text, supporting RFC 4180 quoting and UTF-8 BOM.
+    public init(tsv: String, name: String = "Sheet1") throws {
+        try self.init(delimited: tsv, delimiter: 9, name: name)
+    }
+
+    /// Read delimited text (`delimiter`: ASCII byte such as `44` for `,` or `9` for `\t`).
+    public init(delimited text: String, delimiter: UInt8, name: String = "Sheet1") throws {
         self.init(name: name)
-        var input = csv.utf8[...]
+        var input = text.utf8[...]
         if input.starts(with: [0xef, 0xbb, 0xbf]) { input = input.dropFirst(3) }
         var row = 1
         var column = 1
@@ -36,19 +46,18 @@ extension Worksheet {
                 }
                 continue
             }
-            switch byte {
-            case 34:
+            if byte == 34 {
                 guard field.isEmpty, !closed else { throw SpreadsheetError.invalidCSV }
                 quoted = true
-            case 44:
+            } else if byte == delimiter {
                 try appendField(&self)
-            case 10, 13:
+            } else if byte == 10 || byte == 13 {
                 if byte == 13, input.first == 10 { input.removeFirst() }
                 try appendField(&self)
                 pending = false
                 row += 1
                 column = 1
-            default:
+            } else {
                 guard !closed else { throw SpreadsheetError.invalidCSV }
                 field.append(byte)
             }
@@ -60,6 +69,20 @@ extension Worksheet {
     /// Export values with CRLF row separators. Potential spreadsheet expressions in text fields
     /// are prefixed with an apostrophe by default. Disable only for trusted, literal-text round trips.
     public func csv(escapeFormulas: Bool = true, epoch1904: Bool = false) throws -> String {
+        try delimitedString(delimiter: ",", delimiterByte: 44, escapeFormulas: escapeFormulas, epoch1904: epoch1904)
+    }
+
+    /// Export tab-separated values (TSV) with CRLF row separators and formula-injection escaping.
+    public func tsv(escapeFormulas: Bool = true, epoch1904: Bool = false) throws -> String {
+        try delimitedString(delimiter: "\t", delimiterByte: 9, escapeFormulas: escapeFormulas, epoch1904: epoch1904)
+    }
+
+    private func delimitedString(
+        delimiter: String,
+        delimiterByte: UInt8,
+        escapeFormulas: Bool,
+        epoch1904: Bool
+    ) throws -> String {
         guard let bounds = rectangularBounds else { throw SpreadsheetError.outputTooLarge }
         guard bounds.rows > 0 else { return "" }
         var lines = [String]()
@@ -79,12 +102,12 @@ extension Worksheet {
                     text = SpreadsheetFormat.display(cell, epoch1904: epoch1904)
                     if escapeFormulas, Self.needsEscape(text) { text = "'" + text }
                 }
-                if text.isEmpty || text.utf8.contains(where: { [34, 44, 10, 13].contains($0) }) {
+                if text.isEmpty || text.utf8.contains(where: { [34, delimiterByte, 10, 13].contains($0) }) {
                     text = "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
                 }
                 fields.append(text)
             }
-            lines.append(fields.joined(separator: ","))
+            lines.append(fields.joined(separator: delimiter))
         }
         return lines.joined(separator: "\r\n")
     }

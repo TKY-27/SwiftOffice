@@ -566,7 +566,7 @@ public struct ChartElement: Sendable, Hashable, Codable {
     }
 }
 
-public enum SlideElement: Sendable, Hashable, Codable {
+public indirect enum SlideElement: Sendable, Hashable, Codable {
     case textBox(TextBox)
     case shape(AutoShape)
     case picture(Picture)

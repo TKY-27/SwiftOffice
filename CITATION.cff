@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use SwiftOffice in research or production software, please cite it using this metadata."
+title: "SwiftOffice: Zero-Dependency Swift 6 Office Document Processing SDK and CLI"
+type: software
+authors:
+  - alias: TKY-27
+    name: "SwiftOffice Contributors"
+version: 1.0.0
+date-released: "2026-12-13"
+license: MIT
+repository-code: "https://github.com/TKY-27/SwiftOffice"
+url: "https://github.com/TKY-27/SwiftOffice"
+keywords:
+  - swift
+  - ooxml
+  - ecma-376
+  - opendocument
+  - docx
+  - xlsx
+  - pptx

@@ -51,6 +51,20 @@ enum SwiftOfficeCLI {
             return try runReplace(rest)
         case "text":
             return try runText(rest)
+        case "convert":
+            return try runConvert(rest)
+        case "encrypt":
+            return try runEncrypt(rest)
+        case "decrypt":
+            return try runDecrypt(rest)
+        case "diff":
+            return try runDiff(rest)
+        case "sanitize":
+            return try runSanitize(rest)
+        case "inspect":
+            return try runInspect(rest)
+        case "completions":
+            return try runCompletions(rest)
         case "bench":
             return try runBench(rest)
         default:
@@ -65,18 +79,32 @@ enum SwiftOfficeCLI {
       swiftoffice <subcommand> [options] [arguments]
 
     SUBCOMMANDS:
-      info [--json] [--allow-macros] <file>
+      info [--json] [--password <pw>] [--allow-macros] <file|->
           Inspect format, variant, metadata, structure, and page count.
-      validate [--strict] [--json] [--allow-macros] <file...>
+      validate [--strict] [--json] [--password <pw>] [--allow-macros] <file...>
           Run structural, security, formula, and accessibility checks.
-      export <file> --format <pdf|svg|png|jpeg|html|md|txt|json|csv> [-o <path>] [--page <n>] [--scale <n>]
+      export <file|-> --format <pdf|svg|png|jpeg|html|md|txt|json|csv> [-o <path|->] [--page <n>] [--scale <n>]
           Render or convert a document to vector, raster, or structured output.
+      convert <input|-> -o <output|-> [--to <docx|xlsx|pptx|odt|ods|odp|csv|tsv|pdf|html|md|txt>]
+          Convert between OOXML, legacy binary (.doc/.xls/.ppt/.xlsb), OpenDocument (.odt/.ods/.odp), and CSV/TSV.
+      encrypt <input|-> -o <output|-> (--password <pw> | --password-env <VAR>)
+          Encrypt an Office document with [MS-OFFCRYPTO] Agile AES-256-CBC/SHA-512.
+      decrypt <input|-> -o <output|-> (--password <pw> | --password-env <VAR>)
+          Decrypt an [MS-OFFCRYPTO] Agile or Standard password-protected Office document.
+      diff [--json] [--exit-code] [--password <pw>] <left> <right>
+          Compute a semantic structural diff between two Office documents.
+      sanitize [--profile <standard|strict|government>] [--json] <input|-> -o <output|->
+          Perform Content Disarm & Reconstruction (strip metadata, comments, notes, external links, hidden items).
+      inspect [--json] <input|->
+          Forensic package inspection (encryption scheme, macros, external targets, XML-DSig signatures).
       recalc [--allow-macros] <input.xlsx> [-o <output.xlsx>]
           Evaluate all formulas and dynamic arrays in a workbook.
       replace [--allow-macros] <input> -o <output> --set KEY=VALUE [--set KEY2=VALUE2 ...]
           Simultaneously substitute placeholder tokens while preserving document formatting.
-      text [--markdown] [--notes] [--allow-macros] <file>
+      text [--markdown] [--notes] [--password <pw>] [--allow-macros] <file|->
           Extract UTF-8 plain text or GitHub-flavored Markdown to stdout.
+      completions <zsh|bash|fish>
+          Generate shell completion scripts.
       bench [--iterations <n>] [--json]
           Run built-in reproducible throughput benchmarks.
     """
@@ -509,6 +537,214 @@ enum SwiftOfficeCLI {
             for m in metrics {
                 print("\(m.name): \(String(format: "%.2f", m.medianMilliseconds)) ms")
             }
+        }
+        return 0
+    }
+
+    // MARK: - Enterprise Operations, Crypto, Conversion & Completions
+
+    private static func readInputBytes(_ path: String) throws -> Data {
+        if path == "-" {
+            return FileHandle.standardInput.readDataToEndOfFile()
+        }
+        return try SecurityLimits.standard.readLocalFile(URL(fileURLWithPath: path))
+    }
+
+    private static func openInputDocument(
+        _ path: String,
+        password: String?,
+        allowMacros: Bool = true
+    ) throws -> OfficeDocument {
+        if path == "-" {
+            let raw = FileHandle.standardInput.readDataToEndOfFile()
+            return try OfficeDocument(data: raw, password: password, allowMacroAndTemplateVariants: allowMacros)
+        }
+        return try OfficeDocument(
+            contentsOf: URL(fileURLWithPath: path),
+            password: password,
+            allowMacroAndTemplateVariants: allowMacros
+        )
+    }
+
+    private static func resolvePassword(_ parsed: ParsedArgs) throws -> String? {
+        if let direct = parsed.value("password") { return direct }
+        if let envVar = parsed.value("password-env") {
+            guard let secret = ProcessInfo.processInfo.environment[envVar], !secret.isEmpty else {
+                throw CLIUsageError(message: "Environment variable '\(envVar)' is not set or empty")
+            }
+            return secret
+        }
+        return nil
+    }
+
+    private static func runConvert(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [
+            OptionSpec("output", short: "o", arity: .single),
+            OptionSpec("to", short: "t", arity: .single),
+            OptionSpec("password", arity: .single),
+            OptionSpec("password-env", arity: .single),
+            OptionSpec("allow-macros")
+        ])
+        if parsed.has("help") {
+            print("Usage: swiftoffice convert <input|-> -o <output|-> [--to <format>] [--password <pw>]")
+            return 0
+        }
+        guard parsed.positionals.count == 1 else {
+            throw CLIUsageError(message: "convert expects 1 input path (or '-')")
+        }
+        let outPath = parsed.value("output")
+        let targetExt = parsed.value("to") ?? outPath.map { URL(fileURLWithPath: $0).pathExtension } ?? ""
+        guard !targetExt.isEmpty else {
+            throw CLIUsageError(message: "convert requires -o <file.ext> or --to <format>")
+        }
+        let doc = try openInputDocument(parsed.positionals[0], password: try resolvePassword(parsed))
+        let converted = try doc.convertData(to: targetExt)
+        try writeOutput(converted, to: outPath, binary: true)
+        return 0
+    }
+
+    private static func runEncrypt(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [
+            OptionSpec("output", short: "o", arity: .single),
+            OptionSpec("password", arity: .single),
+            OptionSpec("password-env", arity: .single)
+        ])
+        if parsed.has("help") {
+            print("Usage: swiftoffice encrypt <input|-> -o <output|-> (--password <pw> | --password-env <VAR>)")
+            return 0
+        }
+        guard parsed.positionals.count == 1, let outPath = parsed.value("output") else {
+            throw CLIUsageError(message: "encrypt requires <input> and -o <output>")
+        }
+        guard let pwd = try resolvePassword(parsed), !pwd.isEmpty else {
+            throw CLIUsageError(message: "encrypt requires --password or --password-env")
+        }
+        let doc = try openInputDocument(parsed.positionals[0], password: nil)
+        let encrypted = try doc.data(password: pwd)
+        try writeOutput(encrypted, to: outPath, binary: true)
+        return 0
+    }
+
+    private static func runDecrypt(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [
+            OptionSpec("output", short: "o", arity: .single),
+            OptionSpec("password", arity: .single),
+            OptionSpec("password-env", arity: .single)
+        ])
+        if parsed.has("help") {
+            print("Usage: swiftoffice decrypt <input|-> -o <output|-> (--password <pw> | --password-env <VAR>)")
+            return 0
+        }
+        guard parsed.positionals.count == 1, let outPath = parsed.value("output") else {
+            throw CLIUsageError(message: "decrypt requires <input> and -o <output>")
+        }
+        guard let pwd = try resolvePassword(parsed) else {
+            throw CLIUsageError(message: "decrypt requires --password or --password-env")
+        }
+        let raw = try readInputBytes(parsed.positionals[0])
+        let decrypted = try OOXMLCrypto.decrypt(raw, password: pwd)
+        try writeOutput(decrypted, to: outPath, binary: true)
+        return 0
+    }
+
+    private static func runDiff(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [
+            OptionSpec("json", short: "j"),
+            OptionSpec("exit-code"),
+            OptionSpec("password", arity: .single),
+            OptionSpec("password-env", arity: .single)
+        ])
+        if parsed.has("help") {
+            print("Usage: swiftoffice diff [--json] [--exit-code] [--password <pw>] <left> <right>")
+            return 0
+        }
+        guard parsed.positionals.count == 2 else {
+            throw CLIUsageError(message: "diff requires <left> and <right> files")
+        }
+        let pwd = try resolvePassword(parsed)
+        let lhs = try openInputDocument(parsed.positionals[0], password: pwd)
+        let rhs = try openInputDocument(parsed.positionals[1], password: pwd)
+        let diff = lhs.diff(against: rhs)
+        if parsed.has("json") {
+            try printJSON(diff)
+        } else if diff.isIdentical {
+            print("Identical")
+        } else {
+            for entry in diff.entries {
+                print("[\(entry.kind.rawValue.uppercased())] \(entry.location): "
+                    + "\(entry.before ?? "<none>") -> \(entry.after ?? "<none>")")
+            }
+        }
+        return (parsed.has("exit-code") && !diff.isIdentical) ? 1 : 0
+    }
+
+    private static func runSanitize(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [
+            OptionSpec("output", short: "o", arity: .single),
+            OptionSpec("profile", arity: .single),
+            OptionSpec("json", short: "j"),
+            OptionSpec("password", arity: .single),
+            OptionSpec("password-env", arity: .single)
+        ])
+        if parsed.has("help") {
+            print("Usage: swiftoffice sanitize [--profile <standard|strict|government>] [--json] <input|-> -o <output>")
+            return 0
+        }
+        guard parsed.positionals.count == 1, let outPath = parsed.value("output") else {
+            throw CLIUsageError(message: "sanitize requires <input> and -o <output>")
+        }
+        let options: SanitizeOptions = switch (parsed.value("profile") ?? "government").lowercased() {
+        case "standard": .standard
+        case "strict": .strict
+        case "government": .government
+        default: throw CLIUsageError(message: "Unknown --profile (expected standard, strict, or government)")
+        }
+        var doc = try openInputDocument(parsed.positionals[0], password: try resolvePassword(parsed))
+        let report = doc.sanitize(options: options)
+        try writeOutput(try doc.data(), to: outPath, binary: true)
+        if parsed.has("json") {
+            try printJSON(report)
+        } else if outPath != "-" {
+            print("Sanitized: \(report.clearedMetadataFields) metadata, \(report.removedComments) comments, "
+                + "\(report.removedSpeakerNotes) notes, \(report.removedExternalLinks) links, "
+                + "\(report.removedHiddenItems) hidden items")
+        }
+        return 0
+    }
+
+    private static func runInspect(_ args: ArraySlice<String>) throws -> Int32 {
+        let parsed = try CLIParser.parse(args, specs: [OptionSpec("json", short: "j")])
+        if parsed.has("help") {
+            print("Usage: swiftoffice inspect [--json] <input|->")
+            return 0
+        }
+        guard parsed.positionals.count == 1 else {
+            throw CLIUsageError(message: "inspect expects 1 input file (or '-')")
+        }
+        let raw = try readInputBytes(parsed.positionals[0])
+        let report = try OfficeDocument.inspect(data: raw)
+        try printJSON(report)
+        return 0
+    }
+
+    private static func runCompletions(_ args: ArraySlice<String>) throws -> Int32 {
+        guard args.count == 1, let shell = args.first?.lowercased() else {
+            throw CLIUsageError(message: "Usage: swiftoffice completions <zsh|bash|fish>")
+        }
+        let cmds = "info validate export convert encrypt decrypt diff sanitize inspect recalc replace text completions bench"
+        switch shell {
+        case "zsh":
+            let quoted = cmds.replacingOccurrences(of: " ", with: "' '")
+            print("#compdef swiftoffice\n_swiftoffice() {\n  local -a subcmds=('\(quoted)')\n"
+                + "  _arguments '1:subcommand:compadd -a subcmds' '*:file:_files'\n}\n_swiftoffice \"$@\"")
+        case "bash":
+            print("_swiftoffice() {\n  COMPREPLY=( $(compgen -W \"\(cmds)\" -- \"${COMP_WORDS[COMP_CWORD]}\") )\n}\ncomplete -F _swiftoffice swiftoffice")
+        case "fish":
+            for cmd in cmds.split(separator: " ") {
+                print("complete -c swiftoffice -n '__fish_use_subcommand' -a '\(cmd)'")
+            }
+        default:
+            throw CLIUsageError(message: "Unsupported shell '\(shell)' (expected zsh, bash, or fish)")
         }
         return 0
     }

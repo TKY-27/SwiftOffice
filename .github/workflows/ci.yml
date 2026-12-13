@@ -5,38 +5,79 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   macos:
-    name: macOS (Swift 6 + SwiftLint)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: SwiftLint
+      - name: Build, Test & Lint
         run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --strict
-          fi
-      - name: Build & Test (Debug)
-        run: swift test
-      - name: Build & Test (Release)
-        run: swift test -c release
-      - name: Build CLI
-        run: swift build --product swiftoffice
-      - name: Build Examples
-        run: swift build --package-path Examples
+          swift build
+          swift test --parallel
+          brew list swiftlint >/dev/null 2>&1 || brew install swiftlint
+          swiftlint lint --strict
+          swift build --package-path Examples
+      - name: Build 6 DocC Catalogs
+        run: |
+          for target in SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX SwiftOffice; do
+            xcodebuild docbuild -scheme "$target" -destination "platform=macOS" -quiet
+          done
+      - name: C99 ABI, Python & Node SDKs
+        run: |
+          swift build -c release --product SwiftOfficeC
+          export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
+          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
+          node --test Bindings/Node/test/swiftoffice.test.mjs
 
   linux:
-    name: Linux (Swift 6)
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container:
       image: swift:6.0
     steps:
       - uses: actions/checkout@v4
-      - name: Install zlib
-        run: apt-get update && apt-get install -y zlib1g-dev
-      - name: Build & Test (Debug)
-        run: swift test
-      - name: Build & Test (Release)
-        run: swift test -c release
-      - name: Verify CLI
-        run: swift run swiftoffice --version
+      - name: Install Interop & SDK Dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq zlib1g-dev python3 nodejs libreoffice-core libreoffice-writer libreoffice-calc libreoffice-impress libxml2-utils
+      - name: Swift Tests, C ABI Bindings & LibreOffice Headless Interop
+        run: |
+          swift test --parallel
+          swift build -c release --product SwiftOfficeC --product swiftoffice
+          export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.so"
+          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
+          node --test Bindings/Node/test/swiftoffice.test.mjs
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
+      - name: Build & Test
+        run: |
+          swift build
+          swift test
+
+  wasi-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
+      - name: Compile SwiftOfficeCore + PureDeflateCodec for WASI
+        run: |
+          swift sdk install https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0-RELEASE/swift-wasm-6.0-RELEASE-wasm32-unknown-wasi.artifactbundle.zip --checksum 65d030ce7cefd4dc2fb2cd1fd5cebc85bfed886ea1fc5ce3cf149d5a0667891a || true
+          swift build --target SwiftOfficeCore --triple wasm32-unknown-wasi

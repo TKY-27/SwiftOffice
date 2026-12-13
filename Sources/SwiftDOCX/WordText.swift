@@ -158,6 +158,16 @@ extension WordBlock {
                     $0.replacingText(using: substitution, count: &count)
                 }
                 result.append(.shape(shape))
+            case .ruby(var ruby):
+                flush()
+                let (updatedBase, baseCount) = substitution.plan.apply(to: ruby.base)
+                let (updatedPhonetic, phoneticCount) = substitution.plan.apply(to: ruby.phonetic)
+                if baseCount > 0 || phoneticCount > 0 {
+                    ruby.base = updatedBase
+                    ruby.phonetic = updatedPhonetic
+                    count += baseCount + phoneticCount
+                }
+                result.append(.ruby(ruby))
             case .math(var math):
                 flush()
                 if var preserved = math.preservedElement {

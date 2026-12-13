@@ -8,6 +8,7 @@ let package = Package(
     name: "SwiftOffice",
     platforms: [.macOS(.v14), .iOS(.v17), .tvOS(.v17), .watchOS(.v10), .visionOS(.v1)],
     products: modules.map { .library(name: $0, targets: [$0]) } + [
+        .library(name: "SwiftOfficeC", type: .dynamic, targets: ["SwiftOfficeC"]),
         .executable(name: "swiftoffice", targets: ["SwiftOfficeCLI"])
     ],
     targets: [
@@ -21,6 +22,9 @@ let package = Package(
         .target(name: "SwiftXLSX", dependencies: documentDependencies),
         .target(name: "SwiftOffice", dependencies: [
             "SwiftOfficeCore", "SwiftOfficeRender", "SwiftPPTX", "SwiftDOCX", "SwiftXLSX"
+        ]),
+        .target(name: "SwiftOfficeC", dependencies: [
+            "SwiftOffice", "SwiftOfficeCore", "SwiftOfficeRender", "SwiftPPTX", "SwiftDOCX", "SwiftXLSX"
         ]),
         .executableTarget(name: "SwiftOfficeCLI", dependencies: ["SwiftOffice"]),
         .testTarget(name: "SwiftPPTXTests", dependencies: ["SwiftPPTX"], resources: [.copy("Fixtures")]),

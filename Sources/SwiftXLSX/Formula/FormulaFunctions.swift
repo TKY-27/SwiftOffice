@@ -13,6 +13,7 @@ extension FormulaEvaluationEngine {
             return res
         }
         do throws(ExcelError) {
+            if let res = try evaluateExtendedExcel365Function(name: normalized, arguments: arguments, context: context) { return res }
             if let res = try evaluateLogicalFunction(name: normalized, arguments: arguments, context: context) { return res }
             if let res = try evaluateInformationFunction(name: normalized, arguments: arguments, context: context) { return res }
             if let res = try evaluateMathTrigMatrixEngineeringFunction(name: normalized, arguments: arguments, context: context) { return res }

@@ -2,8 +2,8 @@ import Foundation
 
 @inline(__always)
 package func clampedInt(_ value: Double, min lower: Int, max upper: Int, fallback: Int = 0) -> Int {
-    if lower >= upper { return upper }
     guard value.isFinite else { return fallback }
+    if lower >= upper { return upper }
     let r = value.rounded()
     if r <= Double(lower) { return lower }
     if r >= Double(upper) { return upper }

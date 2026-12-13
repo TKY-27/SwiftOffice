@@ -365,6 +365,141 @@ enum WordMathCodec {
         if oMaths.count == 1 { return oMaths[0] }
         return SwiftOfficeCore.XMLElement("m:oMathPara", elements: oMaths)
     }
+
+    static func toLaTeX(from element: SwiftOfficeCore.XMLElement) -> String {
+        switch element.localName {
+        case "oMathPara":
+            return element.children(localName: "oMath").map(toLaTeX).joined(separator: " \\\\ ")
+        case "oMath", "e", "num", "den", "fName", "deg", "sub", "sup", "lim":
+            return element.elementChildren
+                .filter { !ignoredMathProperties.contains($0.localName) }
+                .map(toLaTeX).joined()
+        case "r":
+            let t = element.children(localName: "t").map(\.textContent).joined()
+            return t.isEmpty ? element.elementChildren.map(toLaTeX).joined() : t
+        case "t":
+            return element.textContent
+        case "f":
+            let num = element.firstChild(localName: "num").map(toLaTeX) ?? ""
+            let den = element.firstChild(localName: "den").map(toLaTeX) ?? ""
+            return "\\frac{\(num)}{\(den)}"
+        case "sSup":
+            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
+            return "{\(base)}^{\(sup)}"
+        case "sSub":
+            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
+            return "{\(base)}_{\(sub)}"
+        case "sSubSup":
+            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
+            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
+            return "{\(base)}_{\(sub)}^{\(sup)}"
+        case "rad":
+            let deg = element.firstChild(localName: "deg").map(toLaTeX) ?? ""
+            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            return deg.isEmpty ? "\\sqrt{\(base)}" : "\\sqrt[\(deg)]{\(base)}"
+        case "nary":
+            let sym = element.firstChild(localName: "naryPr")?.firstChild(localName: "chr")?.attribute(localName: "val") ?? "∫"
+            let cmd = sym == "∑" ? "\\sum" : (sym == "∏" ? "\\prod" : "\\int")
+            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
+            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
+            let body = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            var out = cmd
+            if !sub.isEmpty { out += "_{\(sub)}" }
+            if !sup.isEmpty { out += "^{\(sup)}" }
+            return body.isEmpty ? out : "\(out) \(body)"
+        case "d":
+            let dPr = element.firstChild(localName: "dPr")
+            let beg = dPr?.firstChild(localName: "begChr")?.attribute(localName: "val") ?? "("
+            let end = dPr?.firstChild(localName: "endChr")?.attribute(localName: "val") ?? ")"
+            let sep = dPr?.firstChild(localName: "sepChr")?.attribute(localName: "val") ?? ", "
+            let items = element.children(localName: "e").map(toLaTeX)
+            return "\\left\(beg)\(items.joined(separator: sep))\\right\(end)"
+        case "m":
+            let rows = element.children(localName: "mr").map { row in
+                row.children(localName: "e").map(toLaTeX).joined(separator: " & ")
+            }
+            return "\\begin{matrix} \(rows.joined(separator: " \\\\ ")) \\end{matrix}"
+        case "func":
+            let fn = element.firstChild(localName: "fName").map(toLaTeX) ?? ""
+            let arg = element.firstChild(localName: "e").map(toLaTeX) ?? ""
+            return "\\operatorname{\(fn)}(\(arg))"
+        default:
+            if ignoredMathProperties.contains(element.localName) { return "" }
+            return element.elementChildren.map(toLaTeX).joined()
+        }
+    }
+
+    static func toMathML(from element: SwiftOfficeCore.XMLElement, display: Bool) -> String {
+        let mode = display ? "block" : "inline"
+        return "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"\(mode)\">\(toMathMLBody(element))</math>"
+    }
+
+    private static func toMathMLBody(_ element: SwiftOfficeCore.XMLElement) -> String {
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        switch element.localName {
+        case "oMathPara", "oMath", "e", "num", "den", "fName", "deg", "sub", "sup", "lim":
+            let inner = element.elementChildren
+                .filter { !ignoredMathProperties.contains($0.localName) }
+                .map(toMathMLBody).joined()
+            return "<mrow>\(inner)</mrow>"
+        case "r", "t":
+            let raw = element.localName == "t"
+                ? element.textContent
+                : element.children(localName: "t").map(\.textContent).joined()
+            if raw.allSatisfy(\.isNumber) && !raw.isEmpty { return "<mn>\(esc(raw))</mn>" }
+            return "<mi>\(esc(raw))</mi>"
+        case "f":
+            let num = element.firstChild(localName: "num").map(toMathMLBody) ?? "<mrow/>"
+            let den = element.firstChild(localName: "den").map(toMathMLBody) ?? "<mrow/>"
+            return "<mfrac>\(num)\(den)</mfrac>"
+        case "sSup":
+            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
+            let p = element.firstChild(localName: "sup").map(toMathMLBody) ?? "<mrow/>"
+            return "<msup>\(b)\(p)</msup>"
+        case "sSub":
+            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
+            let s = element.firstChild(localName: "sub").map(toMathMLBody) ?? "<mrow/>"
+            return "<msub>\(b)\(s)</msub>"
+        case "sSubSup":
+            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
+            let s = element.firstChild(localName: "sub").map(toMathMLBody) ?? "<mrow/>"
+            let p = element.firstChild(localName: "sup").map(toMathMLBody) ?? "<mrow/>"
+            return "<msubsup>\(b)\(s)\(p)</msubsup>"
+        case "rad":
+            let deg = element.firstChild(localName: "deg")
+            let base = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
+            if let deg, !extractText(from: deg).isEmpty {
+                return "<mroot>\(base)\(toMathMLBody(deg))</mroot>"
+            }
+            return "<msqrt>\(base)</msqrt>"
+        default:
+            if ignoredMathProperties.contains(element.localName) { return "" }
+            return element.elementChildren.map(toMathMLBody).joined()
+        }
+    }
+}
+
+extension WordMath {
+    /// Converts this OMML math expression into LaTeX notation.
+    public func toLaTeX() -> String {
+        if let preserved = preservedElement {
+            return WordMathCodec.toLaTeX(from: preserved.xml)
+        }
+        return text
+    }
+
+    /// Converts this OMML math expression into W3C Presentation MathML.
+    public func toMathML() -> String {
+        let xml = preservedElement?.xml ?? WordMathCodec.buildOMMLElement(for: self)
+        return WordMathCodec.toMathML(from: xml, display: isDisplay)
+    }
 }
 
 // MARK: - Rich Multi-Level Numbering Map & Formatter
@@ -603,7 +738,7 @@ enum WordNumberingFormatter {
         switch format {
         case "decimalZero":
             return n < 10 ? "0\(n)" : String(n)
-        case "lowerLetter", "aiueo":
+        case "lowerLetter":
             return formatAlphabetic(n, uppercase: false)
         case "upperLetter":
             return formatAlphabetic(n, uppercase: true)
@@ -613,7 +748,7 @@ enum WordNumberingFormatter {
             return formatRoman(n)
         case "ordinal":
             return formatOrdinal(n)
-        case "aiueoFullWidth":
+        case "aiueo", "aiueoFullWidth":
             return String(aiueoChars[(n - 1) % aiueoChars.count])
         case "iroha", "irohaFullWidth":
             return String(irohaChars[(n - 1) % irohaChars.count])
@@ -622,11 +757,38 @@ enum WordNumberingFormatter {
                 guard let ascii = ch.asciiValue, (48...57).contains(ascii) else { return ch }
                 return Character(UnicodeScalar(0xFF10 + UInt32(ascii - 48))!)
             }.reduce(into: "") { $0.append($1) }
+        case "decimalEnclosedCircle", "ideographEnclosedCircle":
+            if (1...20).contains(n), let scalar = UnicodeScalar(0x2460 + UInt32(n - 1)) {
+                return String(scalar)
+            }
+            return "(\(n))"
+        case "japaneseLegal":
+            return formatDaiji(n)
         case "japaneseCounting", "japaneseDigitalTenThousand", "ideographDigital", "taiwaneseCounting":
             return formatKanji(n)
         default:
             return String(n)
         }
+    }
+
+    private static let daijiDigits: [Character] = Array("〇壱弐参四五六七八九")
+
+    private static func formatDaiji(_ value: Int) -> String {
+        guard value > 0 else { return "〇" }
+        var rem = value
+        var out = ""
+        if rem >= 10_000 {
+            out += formatDaiji(rem / 10_000) + "萬"
+            rem %= 10_000
+        }
+        for (unitVal, unitChar) in [(1_000, "阡"), (100, "百"), (10, "拾")] where rem >= unitVal {
+            out += String(daijiDigits[rem / unitVal]) + unitChar
+            rem %= unitVal
+        }
+        if rem > 0 {
+            out += String(daijiDigits[rem])
+        }
+        return out
     }
 
     private static func formatAlphabetic(_ value: Int, uppercase: Bool) -> String {

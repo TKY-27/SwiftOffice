@@ -187,6 +187,165 @@ extension Workbook {
             }
         }
 
+        issues.append(contentsOf: validateDataValidations())
         return ValidationReport(issues: issues)
+    }
+
+    /// Evaluates populated worksheet cells against configured `<dataValidation>` rules.
+    public func validateDataValidations() -> [ValidationIssue] {
+        var issues: [ValidationIssue] = []
+        for (sheetIdx, sheet) in sheets.enumerated() where !sheet.dataValidations.isEmpty {
+            for dv in sheet.dataValidations where dv.type != .none && dv.type != .custom {
+                let severity: ValidationIssue.Severity = switch dv.errorStyle {
+                case .stop: .error
+                case .warning: .warning
+                case .information: .info
+                }
+                let allowedListItems = resolveValidationList(dv.formula1, on: sheet)
+                for (addr, cell) in sheet.cells.sorted(by: { $0.key < $1.key })
+                where dv.ranges.contains(where: { $0.contains(addr) }) {
+                    let cellLoc = ValidationLocation.sheet(sheetIdx, name: sheet.name, cell: addr.description)
+                    if cell.value == .blank {
+                        if !dv.allowBlank {
+                            issues.append(ValidationIssue(
+                                severity: severity,
+                                code: "XLSX_DATA_VALIDATION_VIOLATION",
+                                location: cellLoc,
+                                elementName: "\(sheet.name)!\(addr)",
+                                message: dv.error ?? "Blank cell violates data validation rule (allowBlank=false)."
+                            ))
+                        }
+                        continue
+                    }
+                    if !cellSatisfiesValidation(
+                        cell: cell,
+                        rule: dv,
+                        on: sheet,
+                        allowedListItems: allowedListItems
+                    ) {
+                        let valText = sheet.displayText(at: addr, epoch1904: uses1904DateSystem)
+                        issues.append(ValidationIssue(
+                            severity: severity,
+                            code: "XLSX_DATA_VALIDATION_VIOLATION",
+                            location: cellLoc,
+                            elementName: "\(sheet.name)!\(addr)",
+                            message: dv.error ?? "Cell value '\(valText)' violates \(dv.type.rawValue) data validation."
+                        ))
+                    }
+                }
+            }
+        }
+        return issues
+    }
+
+    private func resolveValidationList(_ formula1: String?, on sheet: Worksheet) -> [String]? {
+        guard var raw = formula1?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+            let inner = String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+            return inner.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let targetSheet: Worksheet
+        let refPart: String
+        if let bang = raw.lastIndex(of: "!") {
+            var sName = String(raw[..<bang])
+            if sName.hasPrefix("'") && sName.hasSuffix("'") && sName.count >= 2 {
+                sName = String(sName.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            guard let found = self[sheet: sName] else { return nil }
+            targetSheet = found
+            refPart = String(raw[raw.index(after: bang)...])
+        } else {
+            targetSheet = sheet
+            refPart = raw
+        }
+        let cleanRef = refPart.replacingOccurrences(of: "$", with: "")
+        if let range = try? CellRange(cleanRef), range.rowCount * range.columnCount <= 4_096 {
+            var items: [String] = []
+            for r in range.normalized.start.row...range.normalized.end.row {
+                for c in range.normalized.start.column...range.normalized.end.column {
+                    let addr = CellAddress(uncheckedRow: r, column: c)
+                    items.append(targetSheet.displayText(at: addr, epoch1904: uses1904DateSystem))
+                }
+            }
+            return items
+        }
+        return nil
+    }
+
+    private func resolveValidationBound(_ expr: String?, on sheet: Worksheet) -> Double? {
+        guard var raw = expr?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        if let d = Double(raw), d.isFinite { return d }
+        let clean = raw.replacingOccurrences(of: "$", with: "")
+        if let addr = try? CellAddress(clean), let cell = sheet.cells[addr] {
+            switch cell.value {
+            case .number(let n): return n
+            case .date(let d): return SpreadsheetFormat.serial(d, epoch1904: uses1904DateSystem)
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private func cellSatisfiesValidation(
+        cell: Cell,
+        rule: DataValidation,
+        on sheet: Worksheet,
+        allowedListItems: [String]?
+    ) -> Bool {
+        let op = rule.operator ?? .between
+        switch rule.type {
+        case .none, .custom:
+            return true
+        case .list:
+            guard let allowedListItems else { return true }
+            let rendered = SpreadsheetFormat.display(cell, epoch1904: uses1904DateSystem)
+            return allowedListItems.contains { $0.caseInsensitiveCompare(rendered) == .orderedSame }
+        case .textLength:
+            let rendered = SpreadsheetFormat.display(cell, epoch1904: uses1904DateSystem)
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(Double(rendered.count), op: op, b1: b1, b2: b2)
+        case .whole:
+            guard case .number(let n) = cell.value, n.isFinite, floor(n) == n else { return false }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(n, op: op, b1: b1, b2: b2)
+        case .decimal:
+            guard case .number(let n) = cell.value, n.isFinite else { return false }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(n, op: op, b1: b1, b2: b2)
+        case .date, .time:
+            let serial: Double
+            switch cell.value {
+            case .number(let n) where n.isFinite: serial = n
+            case .date(let d): serial = SpreadsheetFormat.serial(d, epoch1904: uses1904DateSystem)
+            default: return false
+            }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(serial, op: op, b1: b1, b2: b2)
+        }
+    }
+
+    private static func matchesOperator(_ val: Double, op: DataValidation.Operator, b1: Double, b2: Double?) -> Bool {
+        switch op {
+        case .between:
+            guard let b2 else { return true }
+            return val >= min(b1, b2) - 1e-12 && val <= max(b1, b2) + 1e-12
+        case .notBetween:
+            guard let b2 else { return true }
+            return val < min(b1, b2) - 1e-12 || val > max(b1, b2) + 1e-12
+        case .equal: return abs(val - b1) <= 1e-12
+        case .notEqual: return abs(val - b1) > 1e-12
+        case .greaterThan: return val > b1
+        case .greaterThanOrEqual: return val >= b1 - 1e-12
+        case .lessThan: return val < b1
+        case .lessThanOrEqual: return val <= b1 + 1e-12
+        }
     }
 }

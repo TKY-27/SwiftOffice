@@ -160,7 +160,11 @@ extension SecurityLimits {
     package func readLocalFile(_ url: URL) throws(OfficeError) -> Data {
         guard url.isFileURL else { throw .ioError("A local file URL is required") }
         do {
-            if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxArchiveSize {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else {
+                throw OfficeError.ioError("URL is not a regular local file")
+            }
+            if let size = values.fileSize, size > maxArchiveSize {
                 throw OfficeError.securityLimitExceeded("File exceeds the archive byte limit")
             }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)

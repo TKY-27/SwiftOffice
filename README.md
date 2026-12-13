@@ -1,173 +1,103 @@
 # SwiftOffice
 
-[日本語](README.ja.md)
+Swift 6 SDK, C99 shared library, Python & Node.js bindings, and CLI for reading, authoring, encrypting, recalculating, sanitizing, diffing, validating, and rendering Office documents without external dependencies.
 
-Swift 6 SDK and CLI for reading, authoring, editing, recalculating, validating, and rendering Word (`.docx`), Excel (`.xlsx`), and PowerPoint (`.pptx`) files. All processing runs locally in process with zero external Swift package dependencies, zero network access, and no Office installation.
+## Supported Formats
 
-## Modules
+| Family | Read | Write / Convert |
+|---|---|---|
+| WordprocessingML | `.docx`, `.docm`, `.dotx`, `.dotm` | `.docx`, `.docm`, `.dotx`, `.dotm` |
+| SpreadsheetML | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` |
+| PresentationML | `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm` | `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm` |
+| OpenDocument 1.2 / 1.3 | `.odt`, `.ods`, `.odp` | `.odt`, `.ods`, `.odp` |
+| Legacy Binary Office | `.doc` (`[MS-DOC]`), `.xls` (`[MS-XLS]` BIFF8), `.ppt` (`[MS-PPT]`), `.xlsb` (`[MS-XLSB]`) | Convert to OOXML / ODF / PDF / CSV / TSV |
+| Delimited Text | `.csv` (RFC-4180), `.tsv` | `.csv`, `.tsv` |
+| Encrypted OOXML | `[MS-OFFCRYPTO]` Agile v4.4 (AES-256-CBC / SHA-512) & Standard v2.2–4.2 (AES-ECB / SHA-1) | Agile v4.4 (AES-256-CBC / SHA-512) |
+| Render & Text Outputs | — | Vector PDF 1.4, SVG, PNG, JPEG, HTML5, Markdown, Plain Text, OMML → LaTeX / MathML |
 
-| Product | Description |
-| --- | --- |
-| `SwiftOffice` | Unified `OfficeDocument` API for format detection, metadata, placeholder replacement, formula recalculation, validation, and export |
-| `SwiftDOCX` | Independent WordprocessingML reader, writer, template patcher, validator, and two-pass paginator |
-| `SwiftXLSX` | Independent SpreadsheetML reader, writer, 230+ function formula & dynamic array engine, ECMA-376 formatter, and validator |
-| `SwiftPPTX` | Independent PresentationML reader, writer, `@PresentationBuilder` / `@SlideBuilder` DSL, layout inheritance, and validator |
-| `SwiftOfficeRender` | DrawingML geometry (`a:custGeom` + 85+ presets), 19-kind ChartML renderer, cross-platform vector PDF 1.4 & SVG engines, and Apple CoreGraphics rasterizer |
-| `SwiftOfficeCore` | Lazy-decompression ZIP / ZIP64 archive engine, OLE2/CFB detector, UTF-8 XML parser/serializer, OPC relationships, `MarkupCompatibility`, `DocumentProperties`, and `SecurityLimits` |
-| `swiftoffice` | Command-line executable (`info`, `validate`, `export`, `recalc`, `replace`, `text`, `bench`) |
+## Requirements
 
-## Installation
+- Swift 6.0 or later (`Sendable` strict concurrency across all public types)
+- Platforms: macOS 14+, iOS 17+, tvOS 17+, watchOS 10+, visionOS 1+, Linux (`x86_64` / `aarch64`), Windows, and `wasm32-unknown-wasi`
+- Zero external Swift package dependencies (`FoundationXML` and `FoundationNetworking` are never imported)
 
-Requires Swift 6.0+ on macOS 14+, iOS / iPadOS 17+, tvOS 17+, watchOS 10+, visionOS 1+, or Linux (`zlib1g-dev` on Debian/Ubuntu).
+## Quick Start (Swift)
+
+Add `SwiftOffice` to `Package.swift`:
 
 ```swift
 dependencies: [
     .package(url: "https://github.com/TKY-27/SwiftOffice.git", from: "1.0.0")
-],
-targets: [
-    .target(name: "YourApp", dependencies: [
-        .product(name: "SwiftOffice", package: "SwiftOffice")
-    ])
 ]
 ```
 
-Link `SwiftDOCX`, `SwiftXLSX`, or `SwiftPPTX` individually when your target only processes one format; the three format modules do not depend on one another.
-
-### Command-Line Interface
-
-```sh
-swift run -c release swiftoffice info report.xlsx
-swift run -c release swiftoffice validate --strict *.docx *.xlsx *.pptx
-swift run -c release swiftoffice recalc model.xlsx -o evaluated.xlsx
-swift run -c release swiftoffice replace template.docx -o contract.docx --set "{{CLIENT}}=Example Corp"
-swift run -c release swiftoffice text --markdown report.docx
-swift run -c release swiftoffice export deck.pptx --format pdf -o deck.pdf
-swift run -c release swiftoffice bench --json
-```
-
-## Unified Document Workflow
-
-`OfficeDocument` inspects the Open Packaging Conventions (OPC) root relationship rather than trusting filename extensions. Unedited packages round-trip byte-for-byte; edited packages preserve unrelated parts (`customXml`, themes, styles, drawings, and SmartArt).
+Open, edit, recalculate, sanitize, encrypt, and render any supported document:
 
 ```swift
-import Foundation
 import SwiftOffice
 
-var document = try OfficeDocument(contentsOf: inputURL)
-document.replaceText(["{{CLIENT}}": "Example Corp", "{{YEAR}}": "2026"])
-document.recalculate()
+var doc = try OfficeDocument(contentsOf: inputURL, password: "Secret!2026")
+doc.replaceText(["{{CLIENT}}": "Akashi Corp.", "{{QUARTER}}": "Q4"])
+doc.recalculate()
+_ = doc.sanitize(options: .government)
 
-let report = document.validate()
-precondition(!report.hasErrors, report.description)
-
-let pages = try document.pages()
-let pdf = try pages.export(.pdf)
-let svgFirstPage = try pages.page(at: 0).export(.svg)
-let markdown = try document.export(.markdown())
-let html = try document.export(.html)
-
-#if canImport(CoreGraphics)
-let png = try pages.page(at: 0).export(.png(scale: 2))
-let thumbnail = try document.thumbnail(at: 0, maxPixelSize: 320)
-#endif
-
-try document.write(to: outputURL)
+let pdf = try doc.export(.pdf)
+let png = try doc.pages().page(at: 0).softwarePNGData(scale: 2.0)
+let encrypted = try doc.data(password: "NextSecret!2026")
 ```
 
-Macro-free templates (`.dotx`, `.xltx`, `.potx`, `.ppsx`) open safely by default and preserve their package variant on save. Macro-enabled packages (`.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm`, `.ppsm`) are rejected by default and require `allowMacroAndTemplateVariants: true`. Password-encrypted MS-OFFCRYPTO containers and legacy binary `.doc` / `.xls` / `.ppt` OLE2 files throw distinct `.encryptedDocument` and `.legacyBinaryFormat` errors.
-
-## Word (`SwiftDOCX`)
-
-Supports multi-section page setups (portrait/landscape, multi-column layouts, default/first-page/even-page headers and footers), dynamic fields (`PAGE`, `NUMPAGES`, `DATE`, `TOC` with two-pass pagination), footnotes, endnotes, comments, tracked revisions (`acceptAllRevisions()` / `rejectAllRevisions()`), structured document tags (`w:sdt`), East Asian Ruby (`w:ruby`), borders, shading, tab stops with leaders, merged tables, floating and inline images, DrawingML shapes, and 19-kind charts.
-
-```swift
-import SwiftDOCX
-
-var doc = WordDocument(
-    blocks: [
-        .paragraph("Annual Review", style: .title),
-        .heading("Summary", level: 1),
-        .paragraph("Prepared for {{branch}}."),
-        .table(WordTable([["Quarter", "Revenue"], ["Q4", "$1.84M"]]))
-    ],
-    pageSetup: .a4,
-    header: [.paragraph("Confidential")],
-    footer: [.paragraph(WordParagraph(content: [
-        .text(WordRun("Page ")), .field(.page()), .text(WordRun(" of ")), .field(.numPages())
-    ], alignment: .center))]
-)
-doc.replaceText("{{branch}}", with: "Tokyo HQ")
-try doc.write(to: wordURL)
-```
-
-## Excel (`SwiftXLSX`)
-
-Includes a deterministic dependency-ordered recalculation engine supporting 230+ Excel functions (`XLOOKUP`, `XMATCH`, `FILTER`, `UNIQUE`, `SORT`, `SORTBY`, `SEQUENCE`, `LET`, `LAMBDA`, `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`, `SUMIFS`, `INDEX`/`MATCH`, `OFFSET`, `INDIRECT`, `SUBTOTAL`, `PMT`/`NPV`/`IRR`/`XIRR`, `NETWORKDAYS`/`WORKDAY`, `TEXT`/`TEXTSPLIT`) with `_xlfn.` Excel 365 compatibility, dynamic array spilling (`#` and `#SPILL!`), 3D sheet ranges (`Jan:Mar!B2`), structured tables (`Deals[Amount]`), defined names, shared formulas, and optional Gauss-Seidel iterative convergence for circular models.
-
-`SpreadsheetFormat` implements 4-section ECMA-376 custom number/date format strings, conditional thresholds, color overrides (`[Red]`, `[Color1..56]`), continued-fraction formatting, elapsed time (`[h]:mm:ss`), 1900/1904 date epochs, Japanese era dates (`ggge"年"m"月"d"日"` including `元年`), and `[DBNum1..3]` numeral transliteration.
+For multi-hundred-megabyte workbooks, stream rows in O(1) row memory via `StreamingXLSXReader` and `StreamingXLSXWriter`:
 
 ```swift
 import SwiftXLSX
 
-var sheet = Worksheet(name: "Forecast", rows: [
-    ["Region", "Q1", "Q2"],
-    ["APAC", 1200, 1450],
-    ["EMEA", 980, 1120]
-])
-sheet.freezePane = WorksheetFreezePane(frozenRows: 1)
-try sheet.set(Cell(.blank, style: CellStyle(numberFormat: "$#,##0.00"), formula: "SUM(B2:C2)"), at: "D2")
-try sheet.set(Cell(.blank, formula: "SORT(UNIQUE(A2:A3))"), at: "F2")
-
-var workbook = Workbook(sheets: [sheet])
-workbook.recalculate()
-try workbook.write(to: workbookURL)
-```
-
-## PowerPoint (`SwiftPPTX`)
-
-Author decks declaratively with `@PresentationBuilder` and `@SlideBuilder` (`Row`, `Column`, `GridBox`, `OverlayStack`, `Card`), or inspect and edit existing `.pptx` templates while preserving slide masters, layouts, embedded media, and SmartArt diagrams (`dsp:drawing` fallback rendering). Supports all 19 ChartML chart types, custom vector geometry (`a:custGeom`), 85+ parametric preset shapes, linear/radial gradients, and picture-filled shapes.
-
-```swift
-import SwiftPPTX
-
-let chart = SlideChart(
-    .columnClustered,
-    title: "Quarterly Revenue",
-    categories: ["Q1", "Q2", "Q3", "Q4"],
-    series: [ChartSeries(name: "FY26", values: [120, 145, 168, 210])]
-)
-
-var deck = Presentation {
-    Slide(layout: .titleSlide, title: "FY26 Business Review", subtitle: "Platform Division")
-    Slide(title: "Revenue Trajectory") {
-        Row(spacing: .pt(20)) {
-            Card(title: "ARR", value: "$210M")
-            ChartElement(chart, altText: "Quarterly revenue growth from Q1 to Q4")
-        }
-    }
+let reader = try StreamingXLSXReader(url: largeWorkbookURL)
+try reader.forEachRow(inSheet: 0) { row in
+    print(row.rowIndex, row.value(atColumn: 1))
+    return true
 }
-
-precondition(!deck.validate().hasErrors)
-try deck.write(to: deckURL)
 ```
 
-## Documentation & Security
+## Multi-Language Bindings (C99, Python, Node.js)
 
-- [Compatibility Matrix](docs/COMPATIBILITY.md)
-- [API & Format Coverage](docs/SwiftOffice.md)
-- [Rendering & Layout Architecture](docs/Rendering.md)
-- [OPC & Serialization Specification](docs/SPECIFICATION.md)
-- [Changelog](CHANGELOG.md)
-- [Security Limits & Reporting](SECURITY.md)
+Build the C99 shared library (`libSwiftOfficeC.dylib` / `libSwiftOfficeC.so` / `SwiftOfficeC.dll`) with `swift build -c release --product SwiftOfficeC`:
 
-## Development
+- **C99 Header**: `Sources/SwiftOfficeC/include/swiftoffice.h`
+- **Python (`ctypes`, zero dependencies)**: `PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests`
+- **Node.js / TypeScript (ESM + `.d.ts`, zero dependencies)**: `node --test Bindings/Node/test/swiftoffice.test.mjs`
 
-```sh
-swift build
-swift test
-swift run swiftoffice --help
+## CLI (`swiftoffice`)
+
+```text
+swiftoffice info <file|-> [--password <pw>] [--json]
+swiftoffice inspect <file|-> [--json]
+swiftoffice validate <file|-> [--strict] [--password <pw>] [--json]
+swiftoffice recalc <file.xlsx|-> [-o <out.xlsx|->]
+swiftoffice replace <file|-> --find <k=v> [-o <out|->]
+swiftoffice convert <input|-> -o <output> [--to <fmt>] [--password <pw>]
+swiftoffice encrypt <input|-> -o <output|-> --password <pw>
+swiftoffice decrypt <input|-> -o <output|-> --password <pw>
+swiftoffice sanitize <input|-> -o <output|-> [--profile standard|strict|government] [--json]
+swiftoffice diff <lhs> <rhs> [--json]
+swiftoffice export <file|-> --format pdf|svg|png|jpeg|html|markdown|text [-o <out|->]
+swiftoffice text <file|-> [--include-notes] [--password <pw>]
+swiftoffice completions zsh|bash|fish
+swiftoffice bench [--json]
 ```
+
+## Architecture
+
+| Target | Responsibility |
+|---|---|
+| `SwiftOfficeCore` | ZIP/ZIP64, `PureDeflateCodec` (RFC 1951/1950), OLE2/CFB v3/v4, `[MS-OFFCRYPTO]` Agile & Standard crypto, OPC, streaming XML, `SecurityLimits` |
+| `SwiftOfficeRender` | Scene graph, DrawingML & ChartML, `[MS-EMF]`/`[MS-WMF]` `MetafileDecoder`, `SoftwareCanvas` anti-aliased rasterizer, `JPEGCodec`, SVG & PDF 1.4 |
+| `SwiftDOCX` | WordprocessingML model, surgical split-run templates, revisions, footnotes, ruby, OMML (`toLaTeX`/`toMathML`), multi-section pagination |
+| `SwiftXLSX` | SpreadsheetML model, 300+ Excel 365 functions (`GROUPBY`, `PIVOTBY`, `LINEST`, `REGEX*`, distributions, financials), `PivotTable`, `x14` sparklines, `StreamingXLSXReader`/`Writer`, CJK/Wareki formatter |
+| `SwiftPPTX` | PresentationML model, master/layout/theme inheritance, charts, tables, deck merging, vector rendering |
+| `SwiftOffice` | Unified format detection, legacy `.doc`/`.xls`/`.ppt`/`.xlsb` import, OpenDocument `.odt`/`.ods`/`.odp` codec, CDR `sanitize`, semantic `diff`, XML-DSig `inspect` |
+| `SwiftOfficeC` | Stable C99 ABI (`swiftoffice.h`) for FFI runtimes |
+| `SwiftOfficeCLI` | `swiftoffice` command-line executable |
 
 ## License
 
-[MIT](LICENSE) © 2026 TKY-27
+[MIT](LICENSE) — Copyright (c) 2026 TKY-27.

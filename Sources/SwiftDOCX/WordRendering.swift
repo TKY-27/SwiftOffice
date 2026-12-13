@@ -1899,6 +1899,8 @@ private extension WordFlow {
                         left: cell.borders?.left ?? inherited.left ?? defaultLeft,
                         right: cell.borders?.right ?? inherited.right ?? defaultRight
                     )
+                } else if let explicit = cell.borders, table.borders == nil {
+                    resolvedBorders = explicit
                 } else {
                     resolvedBorders = WordBorders(
                         top: cell.borders?.top ?? defaultTop,

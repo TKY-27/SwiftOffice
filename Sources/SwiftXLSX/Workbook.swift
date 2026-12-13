@@ -791,12 +791,14 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     public var dataValidations: [DataValidation] = []
     /// Conditional formatting rules (`<conditionalFormatting>`) on this worksheet.
     public var conditionalFormats: [ConditionalFormatRule] = []
+    /// In-cell sparkline groups (`<x14:sparklineGroups>`) on this worksheet.
+    public var sparklineGroups: [SparklineGroup] = []
     var sourcePath: String?
 
     enum CodingKeys: String, CodingKey {
         case name, cells, mergedRanges, columnWidths, rowHeights, hiddenRows, hiddenColumns, isHidden
         case definedNames, tables, comments, autoFilterRange, freezePane, tabColor, drawings
-        case pageSetup, dataValidations, conditionalFormats
+        case pageSetup, dataValidations, conditionalFormats, sparklineGroups
     }
 
     public init(
@@ -811,7 +813,8 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         drawings: [WorksheetDrawing] = [],
         pageSetup: WorksheetPageSetup? = nil,
         dataValidations: [DataValidation] = [],
-        conditionalFormats: [ConditionalFormatRule] = []
+        conditionalFormats: [ConditionalFormatRule] = [],
+        sparklineGroups: [SparklineGroup] = []
     ) {
         self.name = name
         self.cells = [:]
@@ -831,6 +834,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         self.pageSetup = pageSetup
         self.dataValidations = dataValidations
         self.conditionalFormats = conditionalFormats
+        self.sparklineGroups = sparklineGroups
         for (r, row) in rows.enumerated() {
             for (c, cell) in row.enumerated() {
                 self[r + 1, c + 1] = cell
@@ -858,6 +862,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         self.pageSetup = try container.decodeIfPresent(WorksheetPageSetup.self, forKey: .pageSetup)
         self.dataValidations = try container.decodeIfPresent([DataValidation].self, forKey: .dataValidations) ?? []
         self.conditionalFormats = try container.decodeIfPresent([ConditionalFormatRule].self, forKey: .conditionalFormats) ?? []
+        self.sparklineGroups = try container.decodeIfPresent([SparklineGroup].self, forKey: .sparklineGroups) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -880,6 +885,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         if let pageSetup { try container.encode(pageSetup, forKey: .pageSetup) }
         if !dataValidations.isEmpty { try container.encode(dataValidations, forKey: .dataValidations) }
         if !conditionalFormats.isEmpty { try container.encode(conditionalFormats, forKey: .conditionalFormats) }
+        if !sparklineGroups.isEmpty { try container.encode(sparklineGroups, forKey: .sparklineGroups) }
     }
 
     public var description: String {
@@ -904,7 +910,8 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         lhs.drawings == rhs.drawings &&
         lhs.pageSetup == rhs.pageSetup &&
         lhs.dataValidations == rhs.dataValidations &&
-        lhs.conditionalFormats == rhs.conditionalFormats
+        lhs.conditionalFormats == rhs.conditionalFormats &&
+        lhs.sparklineGroups == rhs.sparklineGroups
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -926,6 +933,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
         hasher.combine(pageSetup)
         hasher.combine(dataValidations)
         hasher.combine(conditionalFormats)
+        hasher.combine(sparklineGroups)
     }
 
     public subscript(_ address: CellAddress) -> Cell? {
@@ -1062,10 +1070,11 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     public var definedNames: [String: String]
     public var properties: DocumentProperties
     public var variant: OfficePackageVariant
+    public var pivotTables: [PivotTable]
     var source: SpreadsheetSource?
 
     enum CodingKeys: String, CodingKey {
-        case sheets, uses1904DateSystem, definedNames, properties, variant
+        case sheets, uses1904DateSystem, definedNames, properties, variant, pivotTables
     }
 
     public init(
@@ -1073,13 +1082,15 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         uses1904DateSystem: Bool = false,
         definedNames: [String: String] = [:],
         properties: DocumentProperties = .init(),
-        variant: OfficePackageVariant = .xlsx
+        variant: OfficePackageVariant = .xlsx,
+        pivotTables: [PivotTable] = []
     ) {
         self.sheets = sheets
         self.uses1904DateSystem = uses1904DateSystem
         self.definedNames = definedNames
         self.properties = properties
         self.variant = variant.baseFormat == .xlsx ? variant : .xlsx
+        self.pivotTables = pivotTables
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1090,6 +1101,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         self.properties = try container.decodeIfPresent(DocumentProperties.self, forKey: .properties) ?? .init()
         let decodedVariant = try container.decodeIfPresent(OfficePackageVariant.self, forKey: .variant) ?? .xlsx
         self.variant = decodedVariant.baseFormat == .xlsx ? decodedVariant : .xlsx
+        self.pivotTables = try container.decodeIfPresent([PivotTable].self, forKey: .pivotTables) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -1099,6 +1111,14 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         if !definedNames.isEmpty { try container.encode(definedNames, forKey: .definedNames) }
         if !properties.isEmpty { try container.encode(properties, forKey: .properties) }
         if variant != .xlsx { try container.encode(variant, forKey: .variant) }
+        if !pivotTables.isEmpty { try container.encode(pivotTables, forKey: .pivotTables) }
+    }
+
+    /// Evaluates and writes live aggregated summary grids for all configured `pivotTables`.
+    public mutating func refreshPivotTables() throws {
+        for pivot in pivotTables {
+            try PivotTableEngine.refresh(pivot, in: &self)
+        }
     }
 
     public init(
@@ -1127,7 +1147,8 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         lhs.uses1904DateSystem == rhs.uses1904DateSystem &&
         lhs.definedNames == rhs.definedNames &&
         lhs.properties == rhs.properties &&
-        lhs.variant == rhs.variant
+        lhs.variant == rhs.variant &&
+        lhs.pivotTables == rhs.pivotTables
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -1136,6 +1157,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         hasher.combine(definedNames)
         hasher.combine(properties)
         hasher.combine(variant)
+        hasher.combine(pivotTables)
     }
 
     /// Case-insensitive worksheet lookup and replacement by sheet name.

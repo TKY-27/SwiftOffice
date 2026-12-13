@@ -293,11 +293,32 @@ extension Workbook {
         let mainContentType = variant.baseFormat == .xlsx
             ? variant.mainContentType
             : (SpreadsheetXML.content + "sheet.main+xml")
+        let pivotsChanged = (source?.originalPivotTables ?? []) != pivotTables
+        if pivotsChanged && pivotTables.isEmpty {
+            root.replaceOrderedChild("pivotCaches", with: nil, order: wbOrder)
+        }
         try package.setXMLPart(
             path,
             contentType: mainContentType,
             document: SwiftOfficeCore.XMLDocument(root: root)
         )
+        if pivotsChanged {
+            for partPath in Array(package.partPaths) {
+                let lower = partPath.lowercased()
+                if lower.hasPrefix("/xl/pivottables/") || lower.hasPrefix("/xl/pivotcache/") {
+                    Self.purgePart(partPath, from: &package)
+                }
+            }
+            package.relationshipsByPart[normWorkbookPath]?.removeAll { $0.type.hasSuffix("/pivotCacheDefinition") }
+            for sheetPart in usedPaths {
+                let normSP = OPCPackage.normalizePartPath(sheetPart)
+                package.relationshipsByPart[normSP]?.removeAll { $0.type.hasSuffix("/pivotTable") }
+            }
+            if !pivotTables.isEmpty {
+                try PivotTableEngine.serializeParts(for: pivotTables, workbook: self, into: &package)
+                package.overrideContentTypes[normWorkbookPath] = mainContentType
+            }
+        }
         try package.setXMLPart(
             stylePath,
             contentType: SpreadsheetXML.content + "styles+xml",
@@ -1017,6 +1038,21 @@ extension Worksheet {
                     order: wsOrder
                 )
             }
+        }
+
+        // 14. sparklineGroups (x14:sparklineGroups inside extLst)
+        if original?.sparklineGroups != sparklineGroups {
+            var otherExts = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
+                $0[attribute: "uri"]?.uppercased() != SparklineXMLCodec.extensionURI.uppercased()
+            }
+            if !sparklineGroups.isEmpty {
+                otherExts.append(try SparklineXMLCodec.serializeExtension(sparklineGroups))
+            }
+            root.replaceOrderedChild(
+                "extLst",
+                with: otherExts.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: otherExts),
+                order: wsOrder
+            )
         }
 
         return root

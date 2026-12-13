@@ -174,15 +174,22 @@ public indirect enum FormulaAST: Equatable, Sendable {
 // MARK: - Prefix Normalization & OOXML `_xlfn.` / `_xlws.` / `_xlpm.` Qualification
 
 public enum ExcelNameNormalizer {
-    private static let prefixes: [String] = ["_XLFN.", "_XLWS.", "_XLPM.", "_XLUDF."]
+    private static let prefixes: [String] = ["_XLFN.", "_XLWS.", "_XLPM.", "_XLETA.", "_XLUDF."]
 
     private static let xlfnXlwsFunctions: Set<String> = ["FILTER", "SORT"]
 
+    private static let etaCapableFunctions: Set<String> = [
+        "ARRAYTOTEXT", "AVERAGE", "AVERAGEA", "CONCAT", "COUNT", "COUNTA", "MAX", "MAXA",
+        "MEDIAN", "MIN", "MINA", "MODE.SNGL", "PERCENTOF", "PRODUCT", "STDEV", "STDEV.P",
+        "STDEV.S", "STDEVP", "SUM", "TEXTJOIN", "VAR", "VAR.P", "VAR.S", "VARP"
+    ]
+
     private static let dynamicArrayProducerFunctions: Set<String> = [
-        "BYCOL", "BYROW", "CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "FILTER", "GROUPBY",
-        "HSTACK", "MAKEARRAY", "MAP", "MODE.MULT", "MUNIT", "PIVOTBY", "RANDARRAY", "SCAN",
-        "SEQUENCE", "SORT", "SORTBY", "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE",
-        "UNIQUE", "VSTACK", "WRAPCOLS", "WRAPROWS", "XLOOKUP"
+        "BYCOL", "BYROW", "CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "FILTER", "FREQUENCY",
+        "GROUPBY", "HSTACK", "LINEST", "MAKEARRAY", "MAP", "MINVERSE", "MMULT", "MODE.MULT",
+        "MUNIT", "PIVOTBY", "RANDARRAY", "REGEXEXTRACT", "SCAN", "SEQUENCE", "SORT", "SORTBY",
+        "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE", "TREND", "UNIQUE", "VSTACK",
+        "WRAPCOLS", "WRAPROWS", "XLOOKUP"
     ]
 
     public static func containsDynamicArrayFunction(_ raw: String) -> Bool {
@@ -202,6 +209,15 @@ public enum ExcelNameNormalizer {
                 }
                 continue
             }
+            if ch == "#" && i > 0 {
+                let prev = chars[i - 1]
+                if prev.isNumber || prev == ")" || prev == "]" {
+                    return true
+                }
+            }
+            if ch == "{" {
+                return true
+            }
             if ch.isLetter || ch == "_" || ch == "\\" {
                 let start = i
                 while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "." || chars[i] == "\\") {
@@ -219,22 +235,27 @@ public enum ExcelNameNormalizer {
     }
 
     private static let xlfnFunctions: Set<String> = [
-        "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BINOM.DIST", "BITAND",
-        "BITLSHIFT", "BITOR", "BITRSHIFT", "BITXOR", "BYCOL", "BYROW", "CEILING.MATH",
-        "CEILING.PRECISE", "CHOOSECOLS", "CHOOSEROWS", "COMBINA", "CONCAT", "CONFIDENCE.NORM",
-        "COT", "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL",
-        "EXPAND", "EXPON.DIST", "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.LINEAR", "FORMULATEXT",
-        "GROUPBY", "HSTACK", "IFNA", "IFS", "ISFORMULA", "ISOMITTED", "ISOWEEKNUM", "LAMBDA",
-        "LET", "MAKEARRAY", "MAP", "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL", "MUNIT",
-        "NETWORKDAYS.INTL", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE",
-        "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTOF", "PERCENTRANK.EXC",
-        "PERCENTRANK.INC", "PERMUTATIONA", "PIVOTBY", "POISSON.DIST", "QUARTILE.EXC",
-        "QUARTILE.INC", "RANDARRAY", "RANK.AVG", "RANK.EQ", "REDUCE", "REGEXEXTRACT",
-        "REGEXREPLACE", "REGEXTEST", "RRI", "SCAN", "SEC", "SECH", "SEQUENCE", "SHEET",
-        "SHEETS", "SINGLE", "SORTBY", "STDEV.P", "STDEV.S", "SWITCH", "T.INV.2T", "TAKE",
-        "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL", "TOROW", "UNICHAR",
-        "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK", "WORKDAY.INTL",
-        "WRAPCOLS", "WRAPROWS", "XIRR", "XLOOKUP", "XMATCH", "XNPV", "XOR"
+        "ACOT", "ACOTH", "AGGREGATE", "ARABIC", "ARRAYTOTEXT", "BASE", "BETA.DIST", "BETA.INV",
+        "BINOM.DIST", "BINOM.DIST.RANGE", "BINOM.INV", "BITAND", "BITLSHIFT", "BITOR",
+        "BITRSHIFT", "BITXOR", "BYCOL", "BYROW", "CEILING.MATH", "CEILING.PRECISE",
+        "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV", "CHISQ.INV.RT", "CHOOSECOLS", "CHOOSEROWS",
+        "COMBINA", "CONCAT", "CONFIDENCE.NORM", "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P",
+        "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "DROP", "ERF.PRECISE", "ERFC.PRECISE",
+        "EXPAND", "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT", "FLOOR.MATH",
+        "FLOOR.PRECISE", "FORECAST.LINEAR", "FORMULATEXT", "GAMMA", "GAMMA.DIST", "GAMMA.INV",
+        "GAMMALN.PRECISE", "GAUSS", "GROUPBY", "HSTACK", "HYPGEOM.DIST", "IFNA", "IFS",
+        "IMCOSH", "IMCOT", "IMCSC", "IMSEC", "IMSINH", "IMTAN", "ISFORMULA", "ISOMITTED",
+        "ISOWEEKNUM", "LAMBDA", "LET", "LOGNORM.DIST", "LOGNORM.INV", "MAKEARRAY", "MAP",
+        "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL", "MUNIT", "NEGBINOM.DIST", "NORM.DIST",
+        "NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE", "PDURATION", "PERCENTILE.EXC",
+        "PERCENTILE.INC", "PERCENTOF", "PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA",
+        "PHI", "PIVOTBY", "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANDARRAY",
+        "RANK.AVG", "RANK.EQ", "REDUCE", "REGEXEXTRACT", "REGEXREPLACE", "REGEXTEST", "RRI",
+        "SCAN", "SEC", "SECH", "SEQUENCE", "SHEET", "SHEETS", "SINGLE", "SKEW.P", "SORTBY",
+        "STDEV.P", "STDEV.S", "SWITCH", "T.DIST", "T.DIST.2T", "T.DIST.RT", "T.INV",
+        "T.INV.2T", "TAKE", "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL",
+        "TOROW", "UNICHAR", "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK",
+        "WEIBULL.DIST", "WRAPCOLS", "WRAPROWS", "XLOOKUP", "XMATCH", "XOR"
     ]
 
     /// Strips OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, and `_xludf.` namespace prefixes outside string literals
@@ -551,7 +572,22 @@ public enum ExcelNameNormalizer {
                 return "\(xmlName)(\(serializedArgs.joined(separator: ",")))"
             }
 
-            let argList = args.map { serializeASTForXML($0, boundParams: boundParams, parentBP: 0) }.joined(separator: ",")
+            let etaSlot: Int? = switch norm {
+            case "BYROW", "BYCOL": 1
+            case "REDUCE", "SCAN", "GROUPBY": 2
+            case "PIVOTBY": 3
+            case "MAP": args.isEmpty ? nil : args.count - 1
+            default: nil
+            }
+            let argList = args.enumerated().map { idx, argAST -> String in
+                if idx == etaSlot, case .named(nil, let ident) = argAST {
+                    let clean = normalizeFunctionName(ident)
+                    if !boundParams.contains(clean) && etaCapableFunctions.contains(clean) {
+                        return "_xleta." + clean
+                    }
+                }
+                return serializeASTForXML(argAST, boundParams: boundParams, parentBP: 0)
+            }.joined(separator: ",")
             return "\(xmlName)(\(argList))"
 
         case .invocation(let callee, let args):

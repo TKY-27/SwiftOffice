@@ -1,10 +1,11 @@
 import Foundation
 #if canImport(Darwin)
 import zlib
-#else
+#elseif canImport(CZLib)
 import CZLib
 #endif
 
+#if canImport(Darwin) || canImport(CZLib)
 @inline(__always)
 private func c_deflate(_ stream: z_streamp, _ flush: Int32) -> Int32 {
     deflate(stream, flush)
@@ -373,3 +374,80 @@ private extension Int {
         return overflow ? Int.max : sum
     }
 }
+#else
+package enum CRC32 {
+    package static func checksum(_ data: Data) -> UInt32 {
+        PureCRC32.checksum(data)
+    }
+
+    package static func checksum(_ rawBuffer: UnsafeRawBufferPointer, initial: UInt32 = 0) -> UInt32 {
+        PureCRC32.checksum(rawBuffer, initial: initial)
+    }
+}
+
+package enum Compression {
+    package static func deflate(_ data: Data, level: Int32 = -1) throws(OfficeError) -> Data {
+        _ = level
+        return PureDeflateCodec.deflate(data)
+    }
+
+    package static func zlibCompress(_ data: Data, level: Int32 = 6) throws(OfficeError) -> Data {
+        _ = level
+        return PureDeflateCodec.zlibCompress(data)
+    }
+
+    package static func inflate(
+        _ data: Data,
+        maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
+    ) throws(OfficeError) -> Data {
+        if data.isEmpty { return Data() }
+        return try PureDeflateCodec.inflate(
+            data,
+            maxUncompressedSize: maxUncompressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
+    }
+
+    package static func inflate(
+        _ rawBuffer: UnsafeRawBufferPointer,
+        expectedSize: Int? = nil,
+        expectedCRC32: UInt32? = nil,
+        maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
+    ) throws(OfficeError) -> Data {
+        if rawBuffer.isEmpty && (expectedSize ?? 0) == 0 && (expectedCRC32 ?? 0) == 0 {
+            return Data()
+        }
+        let output = try PureDeflateCodec.inflate(
+            rawBuffer,
+            maxUncompressedSize: maxUncompressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
+        if let expectedSize, output.count != expectedSize {
+            throw .invalidArchive("Decompressed size mismatch: expected \(expectedSize), got \(output.count)")
+        }
+        if let expectedCRC32 {
+            let actualCRC = PureCRC32.checksum(output)
+            if actualCRC != expectedCRC32 {
+                throw .invalidArchive(
+                    "CRC-32 mismatch: expected \(String(format: "0x%08X", expectedCRC32)), got \(String(format: "0x%08X", actualCRC))"
+                )
+            }
+        }
+        return output
+    }
+
+    package static func zlibDecompress(
+        _ data: Data,
+        maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
+    ) throws(OfficeError) -> Data {
+        try PureDeflateCodec.zlibDecompress(
+            data,
+            maxUncompressedSize: maxUncompressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
+    }
+}
+#endif

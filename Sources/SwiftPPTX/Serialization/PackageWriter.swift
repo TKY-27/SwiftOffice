@@ -1010,8 +1010,16 @@ private struct PackageSerializer {
         }
         cSldChildren.append(SwiftOfficeCore.XMLElement("p:spTree", [], elements: shapeElements))
 
+        var cSldAttrs: [(String, String)] = []
+        let rawSlideID = slide.id.rawValue
+        if !rawSlideID.isEmpty,
+           !rawSlideID.hasPrefix("slide-"),
+           UUID(uuidString: rawSlideID) == nil {
+            cSldAttrs.append(("name", rawSlideID))
+        }
+
         var slideChildren: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("p:cSld", [], elements: cSldChildren),
+            SwiftOfficeCore.XMLElement("p:cSld", cSldAttrs, elements: cSldChildren),
             SwiftOfficeCore.XMLElement("p:clrMapOvr", [], elements: [SwiftOfficeCore.XMLElement("a:masterClrMapping")])
         ]
 

@@ -44,6 +44,7 @@ public enum XMLTreeParser {
         var name: String
         var attributes: [XMLAttribute]
         var preserveSpace: Bool
+        var hasExplicitDefaultSpace: Bool
         var children: [XMLChild] = []
         var ignorableTextIndices: [Int] = []
         var pendingText: String = ""
@@ -55,14 +56,18 @@ public enum XMLTreeParser {
             self.name = name
             self.attributes = attributes
             var preserve = inheritedPreserveSpace
+            var explicitDefault = false
             for attr in attributes where attr.name == "xml:space" {
                 if attr.value == "preserve" {
                     preserve = true
+                    explicitDefault = false
                 } else if attr.value == "default" {
                     preserve = false
+                    explicitDefault = true
                 }
             }
             self.preserveSpace = preserve
+            self.hasExplicitDefaultSpace = explicitDefault
         }
 
         mutating func appendText(_ chunk: String, isProtected: Bool) {
@@ -88,7 +93,7 @@ public enum XMLTreeParser {
 
         mutating func build() -> XMLElement {
             flushText()
-            if hasElementChild && !hasNonWhitespaceTextChild && !preserveSpace && !ignorableTextIndices.isEmpty {
+            if (hasElementChild || hasExplicitDefaultSpace) && !hasNonWhitespaceTextChild && !preserveSpace && !ignorableTextIndices.isEmpty {
                 var filtered: [XMLChild] = []
                 filtered.reserveCapacity(children.count - ignorableTextIndices.count)
                 var dropPos = 0

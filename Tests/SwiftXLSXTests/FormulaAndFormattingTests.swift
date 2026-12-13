@@ -180,7 +180,7 @@ struct FormulaAndFormattingTests {
         #expect(SpreadsheetFormat.formatValue(.number(1234.5), formatCode: fourSec).text == "$1,234.50")
         let neg = SpreadsheetFormat.formatValue(.number(-42.1), formatCode: fourSec)
         #expect(neg.text == "($42.10)")
-        #expect(neg.colorHex == "#FF0000")
+        #expect(neg.colorHex == "FF0000")
         #expect(SpreadsheetFormat.formatValue(.number(0), formatCode: fourSec).text == "Nil")
         #expect(SpreadsheetFormat.formatValue(.text("OK"), formatCode: fourSec).text == "Note: OK")
 

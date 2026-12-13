@@ -233,4 +233,11 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         }
         return removed
     }
+
+    /// Appends all slides from `other`, resolving deferred layouts against this presentation's size and theme.
+    public mutating func append(contentsOf other: Presentation) {
+        for slide in other.slides {
+            addSlide(slide)
+        }
+    }
 }

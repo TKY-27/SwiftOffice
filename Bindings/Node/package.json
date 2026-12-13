@@ -1,0 +1,21 @@
+{
+  "name": "@swiftoffice/sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node.js & TypeScript SDK for SwiftOffice",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/swiftoffice.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

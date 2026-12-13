@@ -13,6 +13,9 @@ internal enum VisualElements {
     private static func expand(
         _ elements: [SlideElement], theme: Theme, remaining: inout Int, depth: Int
     ) throws -> [SlideElement] {
+        if depth == 0 {
+            try validateGroupDepth(elements, maxDepth: SecurityLimits.standard.maxXMLDepth)
+        }
         guard depth <= SecurityLimits.standard.maxXMLDepth else { throw OfficeExportError.sceneTooComplex }
         var result: [SlideElement] = []
         result.reserveCapacity(elements.count)
@@ -50,5 +53,24 @@ internal enum VisualElements {
         theme.usesDarkMasterBackground
             ? .scheme(.tx1).withOpacity(20)
             : .scheme(.tx1).withOpacity(15)
+    }
+
+    private static func validateGroupDepth(_ rootElements: [SlideElement], maxDepth: Int) throws {
+        var stack: [([SlideElement], Int)] = [(rootElements, 0)]
+        while let (current, depth) = stack.popLast() {
+            if depth > maxDepth {
+                throw OfficeExportError.sceneTooComplex
+            }
+            for element in current {
+                switch element {
+                case .group(let group):
+                    stack.append((group.elements, depth + 1))
+                case .preserved(let preserved) where !preserved.fallbackElements.isEmpty:
+                    stack.append((preserved.fallbackElements, depth + 1))
+                default:
+                    break
+                }
+            }
+        }
     }
 }

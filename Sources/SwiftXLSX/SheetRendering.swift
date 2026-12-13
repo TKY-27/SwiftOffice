@@ -27,7 +27,7 @@ extension Workbook: PaginatedDocument {
                 throw SpreadsheetError.outputTooLarge
             }
             remaining -= sheet.cells.count + sheet.drawings.count
-            try SheetLayout(sheet: sheet, epoch1904: uses1904DateSystem)
+            try SheetLayout(sheet: sheet, allSheets: sheets, epoch1904: uses1904DateSystem)
                 .appendPages(to: &pages, references: references)
         }
         return pages
@@ -36,6 +36,7 @@ extension Workbook: PaginatedDocument {
 
 private struct SheetLayout {
     let sheet: Worksheet
+    let allSheets: [Worksheet]
     let epoch1904: Bool
 
     private struct Tile: Hashable, Comparable {
@@ -146,6 +147,14 @@ private struct SheetLayout {
         }
         var columnBoundaries = Set(visible.map { $0.1.column })
         var rowBoundaries = Set(visible.map { $0.1.row })
+        for group in sheet.sparklineGroups {
+            for item in group.items where !sheet.hiddenRows.contains(item.location.row) && !sheet.hiddenColumns.contains(item.location.column) {
+                rowEnds[item.location.row] = max(rowEnds[item.location.row] ?? 0, item.location.row)
+                columnEnds[item.location.column] = max(columnEnds[item.location.column] ?? 0, item.location.column)
+                rowBoundaries.insert(item.location.row)
+                columnBoundaries.insert(item.location.column)
+            }
+        }
         for drawing in sheet.drawings {
             let start = drawing.from
             rowEnds[start.row] = rowEnds[start.row] ?? start.row
@@ -175,9 +184,13 @@ private struct SheetLayout {
         let width = max(72, size.width.points - leftMargin - metrics.rightMargin)
         let height = max(72, size.height.points - topMargin - metrics.bottomMargin - heading)
         let horizontal = columns.bands(limit: width, drawingSpans: drawingWidths)
+        let cfOverrides = evaluateConditionalStyleOverrides()
         var contents: [CellAddress: TextBody] = [:]
         for (address, end) in visible {
-            guard let cell = sheet.cells[address] else { continue }
+            guard var cell = sheet.cells[address] else { continue }
+            if let overrideStyle = cfOverrides[address] {
+                cell.style = Self.mergeConditionalStyle(base: cell.style, override: overrideStyle)
+            }
             let span = min(width, columns.length(from: address.column, to: end.column))
             let body = cell.renderedBody(width: span, epoch1904: epoch1904)
             contents[address] = body
@@ -210,7 +223,10 @@ private struct SheetLayout {
         let grid = StrokeStyle(width: .pt(0.5), color: .hex("D4D4D4"))
         for (address, end) in visible {
             guard let x = horizontal[address.column], let y = vertical[address.row],
-                  let body = contents[address], let cell = sheet.cells[address] else { continue }
+                  let body = contents[address], var cell = sheet.cells[address] else { continue }
+            if let overrideStyle = cfOverrides[address] {
+                cell.style = Self.mergeConditionalStyle(base: cell.style, override: overrideStyle)
+            }
             let tile = Tile(row: y.page, column: x.page)
             let cellX = leftMargin + x.offset
             let cellY = topMargin + heading + y.offset
@@ -239,6 +255,31 @@ private struct SheetLayout {
         }
         for (tile, overlays) in borderOverlays {
             tiles[tile, default: []].append(contentsOf: overlays)
+        }
+        for group in sheet.sparklineGroups {
+            for item in group.items {
+                guard !sheet.hiddenRows.contains(item.location.row),
+                      !sheet.hiddenColumns.contains(item.location.column),
+                      let x = horizontal[item.location.column],
+                      let y = vertical[item.location.row] else { continue }
+                let cellX = leftMargin + x.offset
+                let cellY = topMargin + heading + y.offset
+                let endCol = columnEnds[item.location.column] ?? item.location.column
+                let endRow = rowEnds[item.location.row] ?? item.location.row
+                let cellW = min(width - x.offset, columns.length(from: item.location.column, to: endCol))
+                let cellH = min(height - y.offset, rows.length(from: item.location.row, to: endRow))
+                let frame = SlideFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
+                let values = resolveSparklineValues(formula: item.formula, includeHidden: group.displayHidden)
+                let sparkEls = renderSparklineElements(group: group, item: item, values: values, cellFrame: frame)
+                if !sparkEls.isEmpty {
+                    let tile = Tile(row: y.page, column: x.page)
+                    if sheet.cells[item.location] == nil {
+                        let bgBox = TextBox(TextBody(""), frame: frame, fill: .none, stroke: grid, name: item.location.description)
+                        tiles[tile, default: []].append(.textBox(bgBox))
+                    }
+                    tiles[tile, default: []].append(contentsOf: sparkEls)
+                }
+            }
         }
         for drawing in sheet.drawings {
             guard let x = horizontal[drawing.from.column], let y = vertical[drawing.from.row] else { continue }
@@ -297,6 +338,263 @@ private struct SheetLayout {
             cells.append((address, end))
         }
         return cells
+    }
+
+    private static func mergeConditionalStyle(base: CellStyle, override: CellStyle) -> CellStyle {
+        var merged = base
+        if let bg = override.backgroundColor { merged.backgroundColor = bg }
+        if let fg = override.fontColor { merged.fontColor = fg }
+        if override.isBold { merged.isBold = true }
+        if override.isItalic { merged.isItalic = true }
+        if override.isUnderlined { merged.isUnderlined = true }
+        if override.isStrikethrough { merged.isStrikethrough = true }
+        if let numFmt = override.numberFormat { merged.numberFormat = numFmt }
+        if let borders = override.borders, !borders.isEmpty { merged.borders = borders }
+        return merged
+    }
+
+    private func resolveSparklineValues(
+        formula: String,
+        includeHidden: Bool
+    ) -> [Double?] {
+        let trimmed = formula.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetSheet: Worksheet
+        let refPart: String
+        if let bangIdx = trimmed.lastIndex(of: "!") {
+            var rawSheet = String(trimmed[..<bangIdx])
+            if rawSheet.hasPrefix("'") && rawSheet.hasSuffix("'") && rawSheet.count >= 2 {
+                rawSheet = String(rawSheet.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            targetSheet = allSheets.first { $0.name.caseInsensitiveCompare(rawSheet) == .orderedSame } ?? sheet
+            refPart = String(trimmed[trimmed.index(after: bangIdx)...])
+        } else {
+            targetSheet = sheet
+            refPart = trimmed
+        }
+        let cleanRef = refPart.replacingOccurrences(of: "$", with: "")
+        let range: CellRange
+        if let r = try? CellRange(cleanRef) {
+            range = r.normalized
+        } else if let a = try? CellAddress(cleanRef) {
+            range = CellRange(uncheckedStart: a, end: a)
+        } else {
+            return []
+        }
+        guard range.rowCount * range.columnCount <= 4_096 else { return [] }
+        var out: [Double?] = []
+        for r in range.start.row...range.end.row {
+            if !includeHidden && targetSheet.hiddenRows.contains(r) { continue }
+            for c in range.start.column...range.end.column {
+                if !includeHidden && targetSheet.hiddenColumns.contains(c) { continue }
+                let addr = CellAddress(uncheckedRow: r, column: c)
+                out.append(Self.numericValue(of: targetSheet.cells[addr], epoch1904: epoch1904))
+            }
+        }
+        return out
+    }
+
+    private static func numericValue(of cell: Cell?, epoch1904: Bool) -> Double? {
+        guard let val = cell?.value else { return nil }
+        switch val {
+        case .number(let n): return n.isFinite ? n : nil
+        case .date(let d): return SpreadsheetFormat.serial(d, epoch1904: epoch1904)
+        default: return nil
+        }
+    }
+
+    private func evaluateConditionalStyleOverrides() -> [CellAddress: CellStyle] {
+        guard !sheet.conditionalFormats.isEmpty else { return [:] }
+        var overrides: [CellAddress: CellStyle] = [:]
+        // Apply lowest priority first (higher priority number -> lower precedence) so priority 1 wins
+        let sortedRules = sheet.conditionalFormats.sorted { $0.priority > $1.priority }
+        for rule in sortedRules {
+            var targetAddrs: [CellAddress] = []
+            for addr in sheet.cells.keys where rule.ranges.contains(where: { $0.contains(addr) }) {
+                targetAddrs.append(addr)
+            }
+            guard !targetAddrs.isEmpty else { continue }
+
+            if rule.type == .colorScale, rule.colorScaleColors.count >= 2 {
+                let nums: [(CellAddress, Double)] = targetAddrs.compactMap { addr in
+                    guard let n = Self.numericValue(of: sheet.cells[addr], epoch1904: epoch1904) else { return nil }
+                    return (addr, n)
+                }
+                guard let minV = nums.map(\.1).min(), let maxV = nums.map(\.1).max() else { continue }
+                for (addr, val) in nums {
+                    let t = maxV > minV ? (val - minV) / (maxV - minV) : 0.5
+                    let hex = Self.interpolateColorScale(colors: rule.colorScaleColors, t: t)
+                    var cur = overrides[addr] ?? CellStyle()
+                    cur.backgroundColor = hex
+                    overrides[addr] = cur
+                }
+                continue
+            }
+
+            guard let ruleStyle = rule.style else { continue }
+            let numericMap: [CellAddress: Double] = Dictionary(uniqueKeysWithValues: targetAddrs.compactMap { addr in
+                Self.numericValue(of: sheet.cells[addr], epoch1904: epoch1904).map { (addr, $0) }
+            })
+            let textMap: [CellAddress: String] = Dictionary(uniqueKeysWithValues: targetAddrs.map { addr in
+                (addr, sheet.displayText(at: addr, epoch1904: epoch1904))
+            })
+
+            var valueCounts: [String: Int] = [:]
+            if rule.type == .duplicateValues || rule.type == .uniqueValues {
+                for (_, txt) in textMap where !txt.isEmpty {
+                    valueCounts[txt.lowercased(), default: 0] += 1
+                }
+            }
+            let avgValue: Double? = numericMap.isEmpty ? nil : (numericMap.values.reduce(0, +) / Double(numericMap.count))
+            let sortedNums = rule.type == .top10 ? numericMap.values.sorted(by: rule.bottom ? (<) : (>)) : []
+
+            for addr in targetAddrs where evaluateRule(
+                rule, at: addr, numericMap: numericMap, textMap: textMap,
+                valueCounts: valueCounts, avgValue: avgValue, sortedNums: sortedNums
+            ) {
+                let existing = overrides[addr] ?? CellStyle()
+                overrides[addr] = Self.mergeConditionalStyle(base: existing, override: ruleStyle)
+            }
+        }
+        return overrides
+    }
+
+    private func evaluateRule(
+        _ rule: ConditionalFormatRule,
+        at addr: CellAddress,
+        numericMap: [CellAddress: Double],
+        textMap: [CellAddress: String],
+        valueCounts: [String: Int],
+        avgValue: Double?,
+        sortedNums: [Double]
+    ) -> Bool {
+        let cell = sheet.cells[addr]
+        let txt = textMap[addr] ?? ""
+        switch rule.type {
+        case .blanks:
+            return cell == nil || cell?.value == .blank || txt.trimmingCharacters(in: .whitespaces).isEmpty
+        case .notBlanks:
+            return cell != nil && cell?.value != .blank && !txt.trimmingCharacters(in: .whitespaces).isEmpty
+        case .containsErrors:
+            if case .error? = cell?.value { return true }
+            return false
+        case .notContainsErrors:
+            if case .error? = cell?.value { return false }
+            return true
+        case .containsText:
+            let needle = rule.text ?? Self.unquoteLiteral(rule.formulas.first)
+            return !needle.isEmpty && txt.localizedCaseInsensitiveContains(needle)
+        case .notContainsText:
+            let needle = rule.text ?? Self.unquoteLiteral(rule.formulas.first)
+            return !needle.isEmpty && !txt.localizedCaseInsensitiveContains(needle)
+        case .beginsWith:
+            let needle = rule.text ?? Self.unquoteLiteral(rule.formulas.first)
+            return !needle.isEmpty && txt.lowercased().hasPrefix(needle.lowercased())
+        case .endsWith:
+            let needle = rule.text ?? Self.unquoteLiteral(rule.formulas.first)
+            return !needle.isEmpty && txt.lowercased().hasSuffix(needle.lowercased())
+        case .duplicateValues:
+            return !txt.isEmpty && (valueCounts[txt.lowercased()] ?? 0) > 1
+        case .uniqueValues:
+            return !txt.isEmpty && (valueCounts[txt.lowercased()] ?? 0) == 1
+        case .aboveAverage:
+            guard let v = numericMap[addr], let avg = avgValue else { return false }
+            return rule.bottom ? (v < avg) : (v > avg)
+        case .top10:
+            guard let v = numericMap[addr], !sortedNums.isEmpty else { return false }
+            let rawRank = max(1, rule.rank ?? 10)
+            let take = rule.percent
+                ? max(1, min(sortedNums.count, Int((Double(sortedNums.count) * Double(rawRank) / 100.0).rounded(.up))))
+                : min(sortedNums.count, rawRank)
+            let cutoff = sortedNums[take - 1]
+            return rule.bottom ? (v <= cutoff) : (v >= cutoff)
+        case .cellIs:
+            let op = rule.operator ?? .equal
+            let f1 = rule.formulas.first
+            let f2 = rule.formulas.count > 1 ? rule.formulas[1] : nil
+            if let v = numericMap[addr], let n1 = resolveLiteralNumber(f1) {
+                let n2 = resolveLiteralNumber(f2)
+                return Self.compareNumbers(v, op: op, n1: n1, n2: n2)
+            }
+            let s1 = Self.unquoteLiteral(f1)
+            if op == .equal { return txt.caseInsensitiveCompare(s1) == .orderedSame }
+            if op == .notEqual { return txt.caseInsensitiveCompare(s1) != .orderedSame }
+            return false
+        case .expression, .colorScale:
+            return false
+        }
+    }
+
+    private func resolveLiteralNumber(_ expr: String?) -> Double? {
+        guard var raw = expr?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        if let d = Double(raw), d.isFinite { return d }
+        let cleanRef = raw.replacingOccurrences(of: "$", with: "")
+        if let addr = try? CellAddress(cleanRef) {
+            return Self.numericValue(of: sheet.cells[addr], epoch1904: epoch1904)
+        }
+        return nil
+    }
+
+    private static func unquoteLiteral(_ expr: String?) -> String {
+        guard var raw = expr?.trimmingCharacters(in: .whitespacesAndNewlines) else { return "" }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+            return String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+        }
+        return raw
+    }
+
+    private static func compareNumbers(_ v: Double, op: DataValidation.Operator, n1: Double, n2: Double?) -> Bool {
+        switch op {
+        case .between:
+            guard let n2 else { return false }
+            return v >= min(n1, n2) && v <= max(n1, n2)
+        case .notBetween:
+            guard let n2 else { return false }
+            return v < min(n1, n2) || v > max(n1, n2)
+        case .equal: return abs(v - n1) <= 1e-12
+        case .notEqual: return abs(v - n1) > 1e-12
+        case .greaterThan: return v > n1
+        case .greaterThanOrEqual: return v >= n1 - 1e-12
+        case .lessThan: return v < n1
+        case .lessThanOrEqual: return v <= n1 + 1e-12
+        }
+    }
+
+    private static func interpolateColorScale(colors: [String], t: Double) -> String {
+        let clamped = min(1.0, max(0.0, t))
+        func parseRGB(_ hex: String) -> (Double, Double, Double) {
+            let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# ")).uppercased()
+            let rgb = clean.count == 8 ? String(clean.dropFirst(2)) : clean
+            guard rgb.count == 6, let val = UInt32(rgb, radix: 16) else { return (255, 255, 255) }
+            return (Double((val >> 16) & 0xFF), Double((val >> 8) & 0xFF), Double(val & 0xFF))
+        }
+        if colors.count == 2 {
+            let c0 = parseRGB(colors[0]), c1 = parseRGB(colors[1])
+            return String(
+                format: "%02X%02X%02X",
+                Int((c0.0 + (c1.0 - c0.0) * clamped).rounded()),
+                Int((c0.1 + (c1.1 - c0.1) * clamped).rounded()),
+                Int((c0.2 + (c1.2 - c0.2) * clamped).rounded())
+            )
+        }
+        let c0 = parseRGB(colors[0]), c1 = parseRGB(colors[1]), c2 = parseRGB(colors[2])
+        if clamped <= 0.5 {
+            let u = clamped * 2.0
+            return String(
+                format: "%02X%02X%02X",
+                Int((c0.0 + (c1.0 - c0.0) * u).rounded()),
+                Int((c0.1 + (c1.1 - c0.1) * u).rounded()),
+                Int((c0.2 + (c1.2 - c0.2) * u).rounded())
+            )
+        }
+        let u = (clamped - 0.5) * 2.0
+        return String(
+            format: "%02X%02X%02X",
+            Int((c1.0 + (c2.0 - c1.0) * u).rounded()),
+            Int((c1.1 + (c2.1 - c1.1) * u).rounded()),
+            Int((c1.2 + (c2.2 - c1.2) * u).rounded())
+        )
     }
 }
 

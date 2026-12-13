@@ -160,7 +160,16 @@ enum PackageReader {
             }
             let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: presPath)
             let numericID = sldIdEl[attribute: "id"]
-            var candidateID = SlideID(numericID.map { "slide-\($0)" } ?? "slide-\(index + 1)")
+            var customNameID: SlideID?
+            if let slideDoc = try package.xmlPart(partPath, limits: limits),
+               let cSldName = slideDoc.root.firstChild(localName: "cSld")?.attribute(localName: "name"),
+               !cSldName.isEmpty {
+                let candidate = SlideID(cSldName)
+                if !usedSlideIDs.contains(candidate) {
+                    customNameID = candidate
+                }
+            }
+            var candidateID = customNameID ?? SlideID(numericID.map { "slide-\($0)" } ?? "slide-\(index + 1)")
             if usedSlideIDs.contains(candidateID) {
                 candidateID = SlideID("slide-\(index + 1)-\(rId)")
             }

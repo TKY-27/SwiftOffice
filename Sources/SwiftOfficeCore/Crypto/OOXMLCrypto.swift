@@ -1,0 +1,965 @@
+import Foundation
+
+/// Inspection metadata extracted from an encrypted OOXML container's `EncryptionInfo` stream.
+public struct EncryptionMetadata: Sendable, Hashable, Codable {
+    /// Encryption scheme defined in `[MS-OFFCRYPTO]`.
+    public enum Scheme: String, Sendable, Hashable, Codable {
+        case agile
+        case standard
+    }
+
+    public var scheme: Scheme
+    public var cipherAlgorithm: String
+    public var keyBits: Int
+    public var hashAlgorithm: String
+    public var spinCount: Int
+
+    public init(scheme: Scheme, cipherAlgorithm: String, keyBits: Int, hashAlgorithm: String, spinCount: Int) {
+        self.scheme = scheme
+        self.cipherAlgorithm = cipherAlgorithm
+        self.keyBits = keyBits
+        self.hashAlgorithm = hashAlgorithm
+        self.spinCount = spinCount
+    }
+}
+
+/// `[MS-OFFCRYPTO]` Agile (v4.4) and Standard (v2.2 / v3.2 / v4.2) OOXML encryption and decryption.
+public enum OOXMLCrypto: Sendable {
+    /// Upper bound on KDF spin iterations accepted during decryption or inspection.
+    public static let maxAllowedSpinCount = 5_000_000
+
+    private static let encryptionInfoStreamName = "EncryptionInfo"
+    private static let encryptedPackageStreamName = "EncryptedPackage"
+    private static let agileSegmentSize = 4096
+    private static let standardSpinCount = 50_000
+    private static let passwordEncryptorURI = "http://schemas.microsoft.com/office/2006/keyEncryptor/password"
+
+    private enum AgileBlockKeys {
+        static let verifierInput: [UInt8] = [0xFE, 0xA7, 0xD2, 0x76, 0x3B, 0x4B, 0x9E, 0x79]
+        static let verifierHash: [UInt8] = [0xD7, 0xAA, 0x0F, 0x6D, 0x30, 0x61, 0x34, 0x4E]
+        static let keyValue: [UInt8] = [0x14, 0x6E, 0x0B, 0xE7, 0xAB, 0xAC, 0xD0, 0xD6]
+        static let hmacKey: [UInt8] = [0x5F, 0xB2, 0xAD, 0x01, 0x0C, 0xB9, 0xE1, 0xF6]
+        static let hmacValue: [UInt8] = [0xA0, 0x67, 0x7F, 0x02, 0xB2, 0x2C, 0x84, 0x33]
+    }
+
+    /// Returns `true` if and only if `data` is a valid CFB container whose root contains
+    /// both `"EncryptionInfo"` and `"EncryptedPackage"`.
+    public static func isEncryptedOOXML(_ data: Data, limits: SecurityLimits = .standard) -> Bool {
+        guard CFBContainer.hasCFBSignature(data),
+              let container = try? CFBContainer(data: data, limits: limits) else {
+            return false
+        }
+        let infoName = resolveRootEntry(named: encryptionInfoStreamName, in: container)
+        let pkgName = resolveRootEntry(named: encryptedPackageStreamName, in: container)
+        return infoName != nil && pkgName != nil
+    }
+
+    /// Parses `EncryptionInfo` from an encrypted OOXML container without requiring a password.
+    public static func inspect(_ data: Data, limits: SecurityLimits = .standard) throws(OfficeError) -> EncryptionMetadata {
+        let streams = try extractCryptoStreams(from: data, limits: limits)
+        let version = try readEncryptionVersion(from: streams.encryptionInfo)
+        if version.major == 4 && version.minor == 4 {
+            let agile = try parseAgileDescriptor(from: streams.encryptionInfo, limits: limits)
+            return EncryptionMetadata(
+                scheme: .agile,
+                cipherAlgorithm: agile.keyData.cipherAlgorithm,
+                keyBits: agile.keyData.keyBits,
+                hashAlgorithm: agile.keyData.hashAlgorithm.rawValue,
+                spinCount: agile.passwordKey.spinCount
+            )
+        }
+        if (2...4).contains(version.major) && version.minor == 2 {
+            let standard = try parseStandardDescriptor(from: streams.encryptionInfo)
+            return EncryptionMetadata(
+                scheme: .standard,
+                cipherAlgorithm: "AES",
+                keyBits: standard.keyBits,
+                hashAlgorithm: OfficeHashAlgorithm.sha1.rawValue,
+                spinCount: standardSpinCount
+            )
+        }
+        throw .encryptedDocument("Unsupported Office encryption version \(version.major).\(version.minor)")
+    }
+
+    /// Decrypts an `[MS-OFFCRYPTO]` Agile (v4.4) or Standard (v2.2–v4.2) encrypted OOXML package.
+    public static func decrypt(
+        _ data: Data,
+        password: String,
+        limits: SecurityLimits = .standard
+    ) throws(OfficeError) -> Data {
+        let streams = try extractCryptoStreams(from: data, limits: limits)
+        let version = try readEncryptionVersion(from: streams.encryptionInfo)
+        if version.major == 4 && version.minor == 4 {
+            let agile = try parseAgileDescriptor(from: streams.encryptionInfo, limits: limits)
+            return try decryptAgilePackage(
+                descriptor: agile,
+                encryptedPackage: streams.encryptedPackage,
+                password: password,
+                limits: limits
+            )
+        }
+        if (2...4).contains(version.major) && version.minor == 2 {
+            let standard = try parseStandardDescriptor(from: streams.encryptionInfo)
+            return try decryptStandardPackage(
+                descriptor: standard,
+                encryptedPackage: streams.encryptedPackage,
+                password: password,
+                limits: limits
+            )
+        }
+        throw .encryptedDocument("Unsupported Office encryption version \(version.major).\(version.minor)")
+    }
+
+    /// Encrypts an OOXML ZIP package into an `[MS-OFFCRYPTO]` Agile v4.4 (`AES-256-CBC` / `SHA512`) CFB container.
+    public static func encrypt(
+        _ packageData: Data,
+        password: String,
+        spinCount: Int = 100_000
+    ) throws(OfficeError) -> Data {
+        let effectiveSpinCount = min(max(spinCount, 1), maxAllowedSpinCount)
+        let keyDataSalt = try OfficeCryptoPrimitives.randomBytes(count: 16)
+        let secretKey = try OfficeCryptoPrimitives.randomBytes(count: 32)
+        let wrappedPassword = try buildAgilePasswordWrap(
+            password: password,
+            secretKey: secretKey,
+            spinCount: effectiveSpinCount
+        )
+        let encryptedPackageBytes = try encryptAgileSegments(
+            packageData: packageData,
+            secretKey: secretKey,
+            keyDataSalt: keyDataSalt
+        )
+        let integrity = try buildAgileDataIntegrity(
+            encryptedPackageBytes: encryptedPackageBytes,
+            secretKey: secretKey,
+            keyDataSalt: keyDataSalt
+        )
+        let xmlParams = AgileXMLBuildParameters(
+            spinCount: effectiveSpinCount,
+            keyDataSalt: keyDataSalt,
+            passwordWrap: wrappedPassword,
+            integrity: integrity
+        )
+        let encryptionInfoStream = buildAgileEncryptionInfoStream(xmlParams)
+        return try assembleEncryptedCFB(
+            encryptionInfo: encryptionInfoStream,
+            encryptedPackage: Data(encryptedPackageBytes)
+        )
+    }
+}
+
+// MARK: - Internal Models
+
+private struct CryptoStreamPair {
+    let encryptionInfo: [UInt8]
+    let encryptedPackage: [UInt8]
+}
+
+private struct EncryptionVersion {
+    let major: UInt16
+    let minor: UInt16
+    let flags: UInt32
+}
+
+private struct AgileCipherParameters {
+    let saltSize: Int
+    let blockSize: Int
+    let keyBits: Int
+    let hashSize: Int
+    let cipherAlgorithm: String
+    let hashAlgorithm: OfficeHashAlgorithm
+    let saltValue: [UInt8]
+}
+
+private struct AgilePasswordEncryptor {
+    let spinCount: Int
+    let cipher: AgileCipherParameters
+    let encryptedVerifierHashInput: [UInt8]
+    let encryptedVerifierHashValue: [UInt8]
+    let encryptedKeyValue: [UInt8]
+}
+
+private struct AgileDataIntegrity {
+    let encryptedHmacKey: [UInt8]
+    let encryptedHmacValue: [UInt8]
+}
+
+private struct AgileDescriptor {
+    let keyData: AgileCipherParameters
+    let dataIntegrity: AgileDataIntegrity
+    let passwordKey: AgilePasswordEncryptor
+}
+
+private struct StandardDescriptor {
+    let keyBits: Int
+    let salt: [UInt8]
+    let encryptedVerifier: [UInt8]
+    let verifierHashSize: Int
+    let encryptedVerifierHash: [UInt8]
+}
+
+private struct AgilePasswordWrapResult {
+    let passwordSalt: [UInt8]
+    let encVerifierInput: [UInt8]
+    let encVerifierHash: [UInt8]
+    let encKeyValue: [UInt8]
+}
+
+private struct AgileXMLBuildParameters {
+    let spinCount: Int
+    let keyDataSalt: [UInt8]
+    let passwordWrap: AgilePasswordWrapResult
+    let integrity: AgileDataIntegrity
+}
+
+// MARK: - CFB Stream Resolution & Version Parsing
+
+extension OOXMLCrypto {
+    private static func resolveRootEntry(named target: String, in container: CFBContainer) -> String? {
+        if container.rootEntryNames.contains(target) { return target }
+        return container.rootEntryNames.first { $0.caseInsensitiveCompare(target) == .orderedSame }
+    }
+
+    private static func extractCryptoStreams(from data: Data, limits: SecurityLimits) throws(OfficeError) -> CryptoStreamPair {
+        guard CFBContainer.hasCFBSignature(data) else {
+            throw .invalidArchive("Input data does not have an OLE2 Compound File Binary signature")
+        }
+        let container = try CFBContainer(data: data, limits: limits)
+        guard
+            let infoEntry = resolveRootEntry(named: encryptionInfoStreamName, in: container),
+            let pkgEntry = resolveRootEntry(named: encryptedPackageStreamName, in: container),
+            let infoData = container.streamData(atPath: infoEntry),
+            let pkgData = container.streamData(atPath: pkgEntry)
+        else {
+            throw .invalidArchive("CFB container is missing EncryptionInfo or EncryptedPackage stream")
+        }
+        return CryptoStreamPair(encryptionInfo: [UInt8](infoData), encryptedPackage: [UInt8](pkgData))
+    }
+
+    private static func readEncryptionVersion(from infoBytes: [UInt8]) throws(OfficeError) -> EncryptionVersion {
+        guard infoBytes.count >= 8 else {
+            throw .invalidArchive("EncryptionInfo stream too short (\(infoBytes.count) bytes)")
+        }
+        return EncryptionVersion(
+            major: readLE16(infoBytes, offset: 0),
+            minor: readLE16(infoBytes, offset: 2),
+            flags: readLE32(infoBytes, offset: 4)
+        )
+    }
+}
+
+// MARK: - Agile XML Descriptor Parsing ([MS-OFFCRYPTO] §2.3.4.10)
+
+extension OOXMLCrypto {
+    private static func parseAgileDescriptor(from infoBytes: [UInt8], limits: SecurityLimits) throws(OfficeError) -> AgileDescriptor {
+        let xmlData = try sliceAgileXMLPayload(from: infoBytes)
+        let document = try XMLTreeParser.parse(xmlData, partName: encryptionInfoStreamName, limits: limits)
+        let optionalRoot: XMLElement? = document.root
+        guard let root = optionalRoot, root.localName == "encryption" else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Expected <encryption> root element")
+        }
+        guard let keyDataElem = root.firstChild(localName: "keyData") else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing <keyData> element")
+        }
+        let keyData = try parseAgileCipherParams(from: keyDataElem, context: "keyData")
+        guard let integrityElem = root.firstChild(localName: "dataIntegrity") else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing <dataIntegrity> element")
+        }
+        let dataIntegrity = AgileDataIntegrity(
+            encryptedHmacKey: try decodeRequiredBase64Attribute("encryptedHmacKey", on: integrityElem, blockSize: keyData.blockSize),
+            encryptedHmacValue: try decodeRequiredBase64Attribute("encryptedHmacValue", on: integrityElem, blockSize: keyData.blockSize)
+        )
+        let encryptedKeyElem = try findPasswordEncryptedKeyElement(in: root)
+        let passwordKey = try parseAgilePasswordEncryptor(from: encryptedKeyElem, packageKeyByteCount: keyData.keyBits / 8)
+        return AgileDescriptor(keyData: keyData, dataIntegrity: dataIntegrity, passwordKey: passwordKey)
+    }
+
+    private static func sliceAgileXMLPayload(from infoBytes: [UInt8]) throws(OfficeError) -> Data {
+        guard infoBytes.count > 8 else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing Agile XML descriptor")
+        }
+        var endIndex = infoBytes.count
+        while endIndex > 8 && infoBytes[endIndex - 1] == 0 {
+            endIndex -= 1
+        }
+        guard endIndex > 8 else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Empty Agile XML descriptor")
+        }
+        return Data(infoBytes[8..<endIndex])
+    }
+
+    private static func findPasswordEncryptedKeyElement(in root: XMLElement) throws(OfficeError) -> XMLElement {
+        guard let encryptorsElem = root.firstChild(localName: "keyEncryptors") else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing <keyEncryptors> element")
+        }
+        for encryptor in encryptorsElem.children(localName: "keyEncryptor") {
+            let uri = encryptor.attribute(localName: "uri")
+            if uri == nil || uri == passwordEncryptorURI,
+               let encKey = encryptor.firstChild(localName: "encryptedKey") {
+                return encKey
+            }
+        }
+        throw .encryptedDocument("Agile EncryptionInfo does not contain a password keyEncryptor")
+    }
+
+    private static func parseAgileCipherParams(from element: XMLElement, context: String) throws(OfficeError) -> AgileCipherParameters {
+        let saltSize = try readRequiredIntAttribute("saltSize", on: element)
+        let blockSize = try readRequiredIntAttribute("blockSize", on: element)
+        let keyBits = try readRequiredIntAttribute("keyBits", on: element)
+        let hashSize = try readRequiredIntAttribute("hashSize", on: element)
+        let cipherAlg = try readRequiredStringAttribute("cipherAlgorithm", on: element)
+        let chaining = try readRequiredStringAttribute("cipherChaining", on: element)
+        let hashName = try readRequiredStringAttribute("hashAlgorithm", on: element)
+
+        let hashAlg = try validateAgileCipherAlgorithms(
+            cipherAlg: cipherAlg,
+            chaining: chaining,
+            blockSize: blockSize,
+            keyBits: keyBits,
+            hashName: hashName,
+            hashSize: hashSize,
+            context: context
+        )
+        guard (1...65_536).contains(saltSize) else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Invalid saltSize in \(context)")
+        }
+        let saltValue = try decodeBase64Attribute("saltValue", on: element)
+        guard saltValue.count == saltSize else {
+            throw .malformedXML(
+                part: encryptionInfoStreamName,
+                reason: "saltValue byte length (\(saltValue.count)) != saltSize (\(saltSize))"
+            )
+        }
+        return AgileCipherParameters(
+            saltSize: saltSize,
+            blockSize: blockSize,
+            keyBits: keyBits,
+            hashSize: hashSize,
+            cipherAlgorithm: cipherAlg,
+            hashAlgorithm: hashAlg,
+            saltValue: saltValue
+        )
+    }
+
+    private static func validateAgileCipherAlgorithms(
+        cipherAlg: String,
+        chaining: String,
+        blockSize: Int,
+        keyBits: Int,
+        hashName: String,
+        hashSize: Int,
+        context: String
+    ) throws(OfficeError) -> OfficeHashAlgorithm {
+        guard cipherAlg == "AES" else {
+            throw .encryptedDocument("Unsupported Agile cipherAlgorithm in \(context): \(cipherAlg)")
+        }
+        guard chaining == "ChainingModeCBC" else {
+            throw .encryptedDocument("Unsupported Agile cipherChaining in \(context): \(chaining)")
+        }
+        guard blockSize == 16 else {
+            throw .encryptedDocument("Unsupported AES blockSize in \(context): \(blockSize)")
+        }
+        guard keyBits == 128 || keyBits == 192 || keyBits == 256 else {
+            throw .encryptedDocument("Unsupported AES keyBits in \(context): \(keyBits)")
+        }
+        guard let hashAlg = OfficeHashAlgorithm(ooxmlName: hashName) else {
+            throw .encryptedDocument("Unsupported Agile hashAlgorithm in \(context): \(hashName)")
+        }
+        guard hashSize == hashAlg.digestSize else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Mismatched hashSize (\(hashSize)) in \(context)")
+        }
+        return hashAlg
+    }
+
+    private static func parseAgilePasswordEncryptor(
+        from element: XMLElement,
+        packageKeyByteCount: Int
+    ) throws(OfficeError) -> AgilePasswordEncryptor {
+        let spinCount = try readRequiredIntAttribute("spinCount", on: element)
+        guard spinCount >= 0 else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Negative spinCount (\(spinCount))")
+        }
+        guard spinCount <= maxAllowedSpinCount else {
+            throw .securityLimitExceeded("Agile spinCount (\(spinCount)) exceeds maximum allowed (\(maxAllowedSpinCount))")
+        }
+        let cipher = try parseAgileCipherParams(from: element, context: "encryptedKey")
+        let verIn = try decodeRequiredBase64Attribute("encryptedVerifierHashInput", on: element, blockSize: cipher.blockSize)
+        let verHash = try decodeRequiredBase64Attribute("encryptedVerifierHashValue", on: element, blockSize: cipher.blockSize)
+        let keyVal = try decodeRequiredBase64Attribute("encryptedKeyValue", on: element, blockSize: cipher.blockSize)
+        guard verHash.count >= cipher.hashSize else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "encryptedVerifierHashValue too short")
+        }
+        guard keyVal.count >= packageKeyByteCount else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "encryptedKeyValue too short")
+        }
+        return AgilePasswordEncryptor(
+            spinCount: spinCount,
+            cipher: cipher,
+            encryptedVerifierHashInput: verIn,
+            encryptedVerifierHashValue: verHash,
+            encryptedKeyValue: keyVal
+        )
+    }
+}
+
+// MARK: - Agile Decryption & HMAC Verification ([MS-OFFCRYPTO] §2.3.4.11–§2.3.4.15)
+
+extension OOXMLCrypto {
+    private static func decryptAgilePackage(
+        descriptor: AgileDescriptor,
+        encryptedPackage: [UInt8],
+        password: String,
+        limits: SecurityLimits
+    ) throws(OfficeError) -> Data {
+        let secretKey = try unlockAgileSecretKey(descriptor: descriptor, password: password)
+        try verifyAgileDataIntegrity(descriptor: descriptor, secretKey: secretKey, encryptedPackage: encryptedPackage)
+
+        guard encryptedPackage.count >= 8 else {
+            throw .invalidArchive("EncryptedPackage stream too short (\(encryptedPackage.count) bytes)")
+        }
+        let origSize = readLE64(encryptedPackage, offset: 0)
+        guard origSize <= UInt64(limits.maxEntryUncompressedSize) else {
+            throw .securityLimitExceeded(
+                "EncryptedPackage uncompressed size (\(origSize)) exceeds limit (\(limits.maxEntryUncompressedSize))"
+            )
+        }
+        let ciphertextCount = encryptedPackage.count - 8
+        guard ciphertextCount.isMultiple(of: descriptor.keyData.blockSize), UInt64(ciphertextCount) >= origSize else {
+            throw .invalidArchive("EncryptedPackage ciphertext length (\(ciphertextCount)) is invalid")
+        }
+        return try decryptAgileSegments(
+            keyData: descriptor.keyData,
+            secretKey: secretKey,
+            encryptedPackage: encryptedPackage,
+            origSize: Int(origSize)
+        )
+    }
+
+    private static func unlockAgileSecretKey(descriptor: AgileDescriptor, password: String) throws(OfficeError) -> [UInt8] {
+        let pwCipher = descriptor.passwordKey.cipher
+        let hSpin = deriveSpinDigest(
+            password: password,
+            salt: pwCipher.saltValue,
+            spinCount: descriptor.passwordKey.spinCount,
+            algorithm: pwCipher.hashAlgorithm
+        )
+        let pwKeyLen = pwCipher.keyBits / 8
+        let passwordIV = fitBytes(pwCipher.saltValue, length: pwCipher.blockSize, padByte: 0x36)
+
+        let kVerIn = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierInput, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
+        let kVerHash = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierHash, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
+        let decVerIn = try OfficeCryptoPrimitives.aesCBCDecrypt(
+            data: descriptor.passwordKey.encryptedVerifierHashInput,
+            key: kVerIn,
+            iv: passwordIV
+        )
+        let decVerHash = try OfficeCryptoPrimitives.aesCBCDecrypt(
+            data: descriptor.passwordKey.encryptedVerifierHashValue,
+            key: kVerHash,
+            iv: passwordIV
+        )
+        let expectedHash = Array(decVerHash.prefix(pwCipher.hashSize))
+        let actualHash = OfficeCryptoPrimitives.hash(pwCipher.hashAlgorithm, decVerIn)
+        guard OfficeCryptoPrimitives.constantTimeEqual(actualHash, expectedHash) else {
+            throw .encryptedDocument("Invalid password")
+        }
+
+        let kKeyVal = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.keyValue, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
+        let decKeyVal = try OfficeCryptoPrimitives.aesCBCDecrypt(
+            data: descriptor.passwordKey.encryptedKeyValue,
+            key: kKeyVal,
+            iv: passwordIV
+        )
+        return Array(decKeyVal.prefix(descriptor.keyData.keyBits / 8))
+    }
+
+    private static func verifyAgileDataIntegrity(
+        descriptor: AgileDescriptor,
+        secretKey: [UInt8],
+        encryptedPackage: [UInt8]
+    ) throws(OfficeError) {
+        let kdParams = descriptor.keyData
+        let ivKey = deriveKeyDataIV(
+            salt: kdParams.saltValue,
+            suffix: AgileBlockKeys.hmacKey,
+            algorithm: kdParams.hashAlgorithm,
+            blockSize: kdParams.blockSize
+        )
+        let ivVal = deriveKeyDataIV(
+            salt: kdParams.saltValue,
+            suffix: AgileBlockKeys.hmacValue,
+            algorithm: kdParams.hashAlgorithm,
+            blockSize: kdParams.blockSize
+        )
+        let hmacKeyRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(data: descriptor.dataIntegrity.encryptedHmacKey, key: secretKey, iv: ivKey)
+        let hmacValRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(data: descriptor.dataIntegrity.encryptedHmacValue, key: secretKey, iv: ivVal)
+        let hmacKey = Array(hmacKeyRaw.prefix(kdParams.hashSize))
+        let expectedHmac = Array(hmacValRaw.prefix(kdParams.hashSize))
+        let actualHmac = OfficeCryptoPrimitives.hmac(kdParams.hashAlgorithm, key: hmacKey, message: encryptedPackage)
+        guard OfficeCryptoPrimitives.constantTimeEqual(actualHmac, expectedHmac) else {
+            throw .invalidArchive("EncryptedPackage HMAC integrity check failed")
+        }
+    }
+
+    private static func decryptAgileSegments(
+        keyData: AgileCipherParameters,
+        secretKey: [UInt8],
+        encryptedPackage: [UInt8],
+        origSize: Int
+    ) throws(OfficeError) -> Data {
+        guard origSize > 0 else { return Data() }
+        var plaintext = [UInt8]()
+        plaintext.reserveCapacity(encryptedPackage.count - 8)
+
+        var segmentIndex: UInt32 = 0
+        for segStart in stride(from: 8, to: encryptedPackage.count, by: agileSegmentSize) {
+            let segEnd = min(segStart + agileSegmentSize, encryptedPackage.count)
+            let segmentBytes = Array(encryptedPackage[segStart..<segEnd])
+            let segIV = deriveKeyDataIV(
+                salt: keyData.saltValue,
+                suffix: encodeLE32(segmentIndex),
+                algorithm: keyData.hashAlgorithm,
+                blockSize: keyData.blockSize
+            )
+            let decryptedSeg = try OfficeCryptoPrimitives.aesCBCDecrypt(data: segmentBytes, key: secretKey, iv: segIV)
+            plaintext.append(contentsOf: decryptedSeg)
+            segmentIndex &+= 1
+        }
+        return Data(plaintext.prefix(origSize))
+    }
+}
+
+// MARK: - Standard Encryption Parsing & Decryption ([MS-OFFCRYPTO] §2.3.4.5–§2.3.4.9)
+
+extension OOXMLCrypto {
+    private static func parseStandardDescriptor(from infoBytes: [UInt8]) throws(OfficeError) -> StandardDescriptor {
+        guard infoBytes.count >= 12 else { throw .invalidArchive("Standard EncryptionInfo header too short") }
+        let topFlags = readLE32(infoBytes, offset: 4)
+        guard (topFlags & 0x0000_0010) == 0 else {
+            throw .encryptedDocument("External Standard Encryption is not supported")
+        }
+        guard (topFlags & 0x0000_0020) != 0 else {
+            throw .encryptedDocument("Non-AES Standard Encryption (RC4) is not supported")
+        }
+        let headerSize = Int(readLE32(infoBytes, offset: 8))
+        guard headerSize >= 32, 12 + headerSize <= infoBytes.count else {
+            throw .invalidArchive("Invalid Standard EncryptionHeader size (\(headerSize))")
+        }
+        let algID = readLE32(infoBytes, offset: 20)
+        let algIDHash = readLE32(infoBytes, offset: 24)
+        let rawKeyBits = Int(readLE32(infoBytes, offset: 28))
+        guard algIDHash == 0x0000_8004 || algIDHash == 0 else {
+            throw .encryptedDocument("Unsupported Standard AlgIDHash: 0x\(String(algIDHash, radix: 16))")
+        }
+        let keyBits = try resolveStandardAESKeyBits(algID: algID, rawKeyBits: rawKeyBits)
+
+        let verifierOffset = 12 + headerSize
+        guard verifierOffset + 72 <= infoBytes.count else {
+            throw .invalidArchive("Standard EncryptionVerifier truncated")
+        }
+        let saltSize = Int(readLE32(infoBytes, offset: verifierOffset))
+        guard saltSize == 16 else {
+            throw .invalidArchive("Invalid Standard AES EncryptionVerifier saltSize (\(saltSize))")
+        }
+        let verifierHashSize = Int(readLE32(infoBytes, offset: verifierOffset + 36))
+        guard verifierHashSize == 20 else {
+            throw .invalidArchive("Invalid Standard SHA-1 verifierHashSize (\(verifierHashSize))")
+        }
+        return StandardDescriptor(
+            keyBits: keyBits,
+            salt: Array(infoBytes[(verifierOffset + 4)..<(verifierOffset + 20)]),
+            encryptedVerifier: Array(infoBytes[(verifierOffset + 20)..<(verifierOffset + 36)]),
+            verifierHashSize: verifierHashSize,
+            encryptedVerifierHash: Array(infoBytes[(verifierOffset + 40)..<(verifierOffset + 72)])
+        )
+    }
+
+    private static func resolveStandardAESKeyBits(algID: UInt32, rawKeyBits: Int) throws(OfficeError) -> Int {
+        switch algID {
+        case 0x0000_660E:
+            guard rawKeyBits == 0 || rawKeyBits == 128 else { throw .invalidArchive("Mismatched AES-128 keySize") }
+            return 128
+        case 0x0000_660F:
+            guard rawKeyBits == 0 || rawKeyBits == 192 else { throw .invalidArchive("Mismatched AES-192 keySize") }
+            return 192
+        case 0x0000_6610:
+            guard rawKeyBits == 0 || rawKeyBits == 256 else { throw .invalidArchive("Mismatched AES-256 keySize") }
+            return 256
+        case 0:
+            guard rawKeyBits == 128 || rawKeyBits == 192 || rawKeyBits == 256 else {
+                throw .encryptedDocument("Unsupported Standard AES keySize (\(rawKeyBits))")
+            }
+            return rawKeyBits
+        default:
+            throw .encryptedDocument("Unsupported Standard AlgID: 0x\(String(algID, radix: 16))")
+        }
+    }
+
+    private static func decryptStandardPackage(
+        descriptor: StandardDescriptor,
+        encryptedPackage: [UInt8],
+        password: String,
+        limits: SecurityLimits
+    ) throws(OfficeError) -> Data {
+        guard encryptedPackage.count >= 8 else {
+            throw .invalidArchive("EncryptedPackage stream too short (\(encryptedPackage.count) bytes)")
+        }
+        let derivedKey = deriveStandardKey(password: password, salt: descriptor.salt, keyByteCount: descriptor.keyBits / 8)
+        let verifier = try OfficeCryptoPrimitives.aesECBDecrypt(data: descriptor.encryptedVerifier, key: derivedKey)
+        let verifierHashRaw = try OfficeCryptoPrimitives.aesECBDecrypt(data: descriptor.encryptedVerifierHash, key: derivedKey)
+        let expectedHash = Array(verifierHashRaw.prefix(descriptor.verifierHashSize))
+        let actualHash = OfficeCryptoPrimitives.hash(.sha1, verifier)
+        guard OfficeCryptoPrimitives.constantTimeEqual(actualHash, expectedHash) else {
+            throw .encryptedDocument("Invalid password")
+        }
+
+        let origSize = readLE64(encryptedPackage, offset: 0)
+        guard origSize <= UInt64(limits.maxEntryUncompressedSize) else {
+            throw .securityLimitExceeded(
+                "EncryptedPackage uncompressed size (\(origSize)) exceeds limit (\(limits.maxEntryUncompressedSize))"
+            )
+        }
+        let ciphertextLen = encryptedPackage.count - 8
+        guard ciphertextLen.isMultiple(of: 16), UInt64(ciphertextLen) >= origSize else {
+            throw .invalidArchive("Standard EncryptedPackage ciphertext length (\(ciphertextLen)) is invalid")
+        }
+        guard origSize > 0 else { return Data() }
+        let ciphertext = Array(encryptedPackage[8..<encryptedPackage.count])
+        let decrypted = try OfficeCryptoPrimitives.aesECBDecrypt(data: ciphertext, key: derivedKey)
+        return Data(decrypted.prefix(Int(origSize)))
+    }
+
+    private static func deriveStandardKey(password: String, salt: [UInt8], keyByteCount: Int) -> [UInt8] {
+        var blockInput = deriveSpinDigest(password: password, salt: salt, spinCount: standardSpinCount, algorithm: .sha1)
+        blockInput.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        let hFinal = OfficeCryptoPrimitives.hash(.sha1, blockInput)
+
+        var pad36 = [UInt8](repeating: 0x36, count: 64)
+        var pad5C = [UInt8](repeating: 0x5C, count: 64)
+        for idx in 0..<hFinal.count {
+            pad36[idx] ^= hFinal[idx]
+            pad5C[idx] ^= hFinal[idx]
+        }
+        var combined = OfficeCryptoPrimitives.hash(.sha1, pad36)
+        combined.append(contentsOf: OfficeCryptoPrimitives.hash(.sha1, pad5C))
+        return Array(combined.prefix(keyByteCount))
+    }
+}
+
+// MARK: - Key Derivation & Agile Encryption
+
+extension OOXMLCrypto {
+    private static func buildAgilePasswordWrap(
+        password: String,
+        secretKey: [UInt8],
+        spinCount: Int
+    ) throws(OfficeError) -> AgilePasswordWrapResult {
+        let passwordSalt = try OfficeCryptoPrimitives.randomBytes(count: 16)
+        let verifierInput = try OfficeCryptoPrimitives.randomBytes(count: 16)
+        let hSpin = deriveSpinDigest(password: password, salt: passwordSalt, spinCount: spinCount, algorithm: .sha512)
+        let kVerIn = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierInput, algorithm: .sha512, keyByteCount: 32)
+        let kVerHash = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierHash, algorithm: .sha512, keyByteCount: 32)
+        let kKeyVal = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.keyValue, algorithm: .sha512, keyByteCount: 32)
+
+        let encVerIn = try OfficeCryptoPrimitives.aesCBCEncrypt(data: verifierInput, key: kVerIn, iv: passwordSalt)
+        let verifierDigest = OfficeCryptoPrimitives.hash(.sha512, verifierInput)
+        let encVerHash = try OfficeCryptoPrimitives.aesCBCEncrypt(data: verifierDigest, key: kVerHash, iv: passwordSalt)
+        let encKeyVal = try OfficeCryptoPrimitives.aesCBCEncrypt(data: secretKey, key: kKeyVal, iv: passwordSalt)
+        return AgilePasswordWrapResult(
+            passwordSalt: passwordSalt,
+            encVerifierInput: encVerIn,
+            encVerifierHash: encVerHash,
+            encKeyValue: encKeyVal
+        )
+    }
+
+    private static func buildAgileDataIntegrity(
+        encryptedPackageBytes: [UInt8],
+        secretKey: [UInt8],
+        keyDataSalt: [UInt8]
+    ) throws(OfficeError) -> AgileDataIntegrity {
+        let hmacKey = try OfficeCryptoPrimitives.randomBytes(count: 64)
+        let hmacDigest = OfficeCryptoPrimitives.hmac(.sha512, key: hmacKey, message: encryptedPackageBytes)
+        let ivKey = deriveKeyDataIV(salt: keyDataSalt, suffix: AgileBlockKeys.hmacKey, algorithm: .sha512, blockSize: 16)
+        let ivVal = deriveKeyDataIV(salt: keyDataSalt, suffix: AgileBlockKeys.hmacValue, algorithm: .sha512, blockSize: 16)
+        return AgileDataIntegrity(
+            encryptedHmacKey: try OfficeCryptoPrimitives.aesCBCEncrypt(data: hmacKey, key: secretKey, iv: ivKey),
+            encryptedHmacValue: try OfficeCryptoPrimitives.aesCBCEncrypt(data: hmacDigest, key: secretKey, iv: ivVal)
+        )
+    }
+
+    private static func deriveSpinDigest(
+        password: String,
+        salt: [UInt8],
+        spinCount: Int,
+        algorithm: OfficeHashAlgorithm
+    ) -> [UInt8] {
+        let utf16Units = Array(password.utf16)
+        var initialInput = [UInt8]()
+        initialInput.reserveCapacity(salt.count + utf16Units.count * 2)
+        initialInput.append(contentsOf: salt)
+        for unit in utf16Units {
+            initialInput.append(UInt8(truncatingIfNeeded: unit))
+            initialInput.append(UInt8(truncatingIfNeeded: unit >> 8))
+        }
+        let initialDigest = OfficeCryptoPrimitives.hash(algorithm, initialInput)
+        return OfficeCryptoPrimitives.iterativeSpinHash(initialDigest: initialDigest, spinCount: spinCount, algorithm: algorithm)
+    }
+
+    private static func deriveAgileKey(
+        hSpin: [UInt8],
+        blockKey: [UInt8],
+        algorithm: OfficeHashAlgorithm,
+        keyByteCount: Int
+    ) -> [UInt8] {
+        var input = [UInt8]()
+        input.reserveCapacity(hSpin.count + blockKey.count)
+        input.append(contentsOf: hSpin)
+        input.append(contentsOf: blockKey)
+        return fitBytes(OfficeCryptoPrimitives.hash(algorithm, input), length: keyByteCount, padByte: 0x36)
+    }
+
+    private static func deriveKeyDataIV(
+        salt: [UInt8],
+        suffix: [UInt8],
+        algorithm: OfficeHashAlgorithm,
+        blockSize: Int
+    ) -> [UInt8] {
+        var input = [UInt8]()
+        input.reserveCapacity(salt.count + suffix.count)
+        input.append(contentsOf: salt)
+        input.append(contentsOf: suffix)
+        return fitBytes(OfficeCryptoPrimitives.hash(algorithm, input), length: blockSize, padByte: 0x36)
+    }
+
+    private static func fitBytes(_ bytes: [UInt8], length: Int, padByte: UInt8) -> [UInt8] {
+        if bytes.count == length { return bytes }
+        if bytes.count > length { return Array(bytes.prefix(length)) }
+        var padded = bytes
+        padded.append(contentsOf: repeatElement(padByte, count: length - bytes.count))
+        return padded
+    }
+
+    private static func encryptAgileSegments(
+        packageData: Data,
+        secretKey: [UInt8],
+        keyDataSalt: [UInt8]
+    ) throws(OfficeError) -> [UInt8] {
+        let plainBytes = [UInt8](packageData)
+        var output = [UInt8]()
+        output.reserveCapacity(8 + ((plainBytes.count + 15) / 16) * 16)
+        output.append(contentsOf: encodeLE64(UInt64(plainBytes.count)))
+
+        var segmentIndex: UInt32 = 0
+        for segStart in stride(from: 0, to: plainBytes.count, by: agileSegmentSize) {
+            let segEnd = min(segStart + agileSegmentSize, plainBytes.count)
+            var chunk = Array(plainBytes[segStart..<segEnd])
+            let remainder = chunk.count % 16
+            if remainder != 0 {
+                chunk.append(contentsOf: repeatElement(UInt8(0), count: 16 - remainder))
+            }
+            let segIV = deriveKeyDataIV(salt: keyDataSalt, suffix: encodeLE32(segmentIndex), algorithm: .sha512, blockSize: 16)
+            output.append(contentsOf: try OfficeCryptoPrimitives.aesCBCEncrypt(data: chunk, key: secretKey, iv: segIV))
+            segmentIndex &+= 1
+        }
+        return output
+    }
+}
+
+// MARK: - Agile XML & DataSpaces Container Serialization ([MS-OFFCRYPTO] §2.2.1)
+
+extension OOXMLCrypto {
+    private static func buildAgileEncryptionInfoStream(_ params: AgileXMLBuildParameters) -> Data {
+        let kdSaltB64 = Data(params.keyDataSalt).base64EncodedString()
+        let pwSaltB64 = Data(params.passwordWrap.passwordSalt).base64EncodedString()
+        let hmacKeyB64 = Data(params.integrity.encryptedHmacKey).base64EncodedString()
+        let hmacValB64 = Data(params.integrity.encryptedHmacValue).base64EncodedString()
+        let verInB64 = Data(params.passwordWrap.encVerifierInput).base64EncodedString()
+        let verHashB64 = Data(params.passwordWrap.encVerifierHash).base64EncodedString()
+        let keyValB64 = Data(params.passwordWrap.encKeyValue).base64EncodedString()
+
+        var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        xml += "<encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\""
+        xml += " xmlns:p=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\""
+        xml += " xmlns:c=\"http://schemas.microsoft.com/office/2006/keyEncryptor/certificate\">"
+        xml += "<keyData saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashSize=\"64\""
+        xml += " cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\""
+        xml += " hashAlgorithm=\"SHA512\" saltValue=\"\(kdSaltB64)\"/>"
+        xml += "<dataIntegrity encryptedHmacKey=\"\(hmacKeyB64)\" encryptedHmacValue=\"\(hmacValB64)\"/>"
+        xml += "<keyEncryptors><keyEncryptor uri=\"\(passwordEncryptorURI)\">"
+        xml += "<p:encryptedKey spinCount=\"\(params.spinCount)\" saltSize=\"16\" blockSize=\"16\""
+        xml += " keyBits=\"256\" hashSize=\"64\" cipherAlgorithm=\"AES\""
+        xml += " cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\""
+        xml += " saltValue=\"\(pwSaltB64)\" encryptedVerifierHashInput=\"\(verInB64)\""
+        xml += " encryptedVerifierHashValue=\"\(verHashB64)\" encryptedKeyValue=\"\(keyValB64)\"/>"
+        xml += "</keyEncryptor></keyEncryptors></encryption>"
+
+        var stream = Data([0x04, 0x00, 0x04, 0x00, 0x40, 0x00, 0x00, 0x00])
+        stream.append(Data(xml.utf8))
+        return stream
+    }
+
+    private static func assembleEncryptedCFB(encryptionInfo: Data, encryptedPackage: Data) throws(OfficeError) -> Data {
+        var container = CFBContainer()
+        container.setStream(makeDataSpacesVersionStream(), atPath: "\u{0006}DataSpaces/Version")
+        container.setStream(makeDataSpaceMapStream(), atPath: "\u{0006}DataSpaces/DataSpaceMap")
+        container.setStream(
+            makeStrongEncryptionDataSpaceStream(),
+            atPath: "\u{0006}DataSpaces/DataSpaceInfo/StrongEncryptionDataSpace"
+        )
+        container.setStream(
+            makeTransformPrimaryStream(),
+            atPath: "\u{0006}DataSpaces/TransformInfo/StrongEncryptionTransform/\u{0006}Primary"
+        )
+        container.setStream(encryptionInfo, atPath: encryptionInfoStreamName)
+        container.setStream(encryptedPackage, atPath: encryptedPackageStreamName)
+
+        do {
+            let serializeClosure: () throws -> Data = { try container.serialize() }
+            return try serializeClosure()
+        } catch {
+            if let officeErr = error as? OfficeError { throw officeErr }
+            throw .ioError("Failed to serialize encrypted CFB container: \(error)")
+        }
+    }
+
+    private static func makeDataSpacesVersionStream() -> Data {
+        var bytes = encodeUnicodeLPP4("Microsoft.Container.DataSpaces")
+        let version10: [UInt8] = [0x01, 0x00, 0x00, 0x00]
+        bytes.append(contentsOf: version10)
+        bytes.append(contentsOf: version10)
+        bytes.append(contentsOf: version10)
+        return Data(bytes)
+    }
+
+    private static func makeDataSpaceMapStream() -> Data {
+        var entryBody = [UInt8]()
+        entryBody.append(contentsOf: encodeLE32(1))
+        entryBody.append(contentsOf: encodeLE32(0))
+        entryBody.append(contentsOf: encodeUnicodeLPP4(encryptedPackageStreamName))
+        entryBody.append(contentsOf: encodeUnicodeLPP4("StrongEncryptionDataSpace"))
+
+        var bytes = [UInt8]()
+        bytes.append(contentsOf: encodeLE32(8))
+        bytes.append(contentsOf: encodeLE32(1))
+        bytes.append(contentsOf: encodeLE32(UInt32(4 + entryBody.count)))
+        bytes.append(contentsOf: entryBody)
+        return Data(bytes)
+    }
+
+    private static func makeStrongEncryptionDataSpaceStream() -> Data {
+        var bytes = [UInt8]()
+        bytes.append(contentsOf: encodeLE32(8))
+        bytes.append(contentsOf: encodeLE32(1))
+        bytes.append(contentsOf: encodeUnicodeLPP4("StrongEncryptionTransform"))
+        return Data(bytes)
+    }
+
+    private static func makeTransformPrimaryStream() -> Data {
+        let transformID = encodeUnicodeLPP4("{FF9A3F03-56EF-4613-BDD5-5A41C1D07246}")
+        let headerPrefixLen = UInt32(8 + transformID.count)
+        let version10: [UInt8] = [0x01, 0x00, 0x00, 0x00]
+
+        var bytes = [UInt8]()
+        bytes.append(contentsOf: encodeLE32(headerPrefixLen))
+        bytes.append(contentsOf: encodeLE32(1))
+        bytes.append(contentsOf: transformID)
+        bytes.append(contentsOf: encodeUnicodeLPP4("Microsoft.Container.EncryptionTransform"))
+        bytes.append(contentsOf: version10)
+        bytes.append(contentsOf: version10)
+        bytes.append(contentsOf: version10)
+        bytes.append(contentsOf: encodeLE32(4))
+        bytes.append(contentsOf: encodeLE32(0))
+        bytes.append(contentsOf: encodeLE32(4))
+        return Data(bytes)
+    }
+
+    private static func encodeUnicodeLPP4(_ text: String) -> [UInt8] {
+        let units = Array(text.utf16)
+        let byteLen = units.count * 2
+        let padCount = (4 - (byteLen % 4)) % 4
+        var out = [UInt8]()
+        out.reserveCapacity(4 + byteLen + padCount)
+        out.append(contentsOf: encodeLE32(UInt32(byteLen)))
+        for unit in units {
+            out.append(UInt8(truncatingIfNeeded: unit))
+            out.append(UInt8(truncatingIfNeeded: unit >> 8))
+        }
+        if padCount > 0 { out.append(contentsOf: repeatElement(UInt8(0), count: padCount)) }
+        return out
+    }
+}
+
+// MARK: - XML Attribute & Little-Endian Binary Helpers
+
+extension OOXMLCrypto {
+    private static func readRequiredStringAttribute(_ name: String, on element: XMLElement) throws(OfficeError) -> String {
+        guard let rawValue = element.attribute(localName: name), !rawValue.isEmpty else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing attribute '\(name)'")
+        }
+        return rawValue
+    }
+
+    private static func readRequiredIntAttribute(_ name: String, on element: XMLElement) throws(OfficeError) -> Int {
+        let raw = try readRequiredStringAttribute(name, on: element)
+        guard let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Invalid integer attribute '\(name)'")
+        }
+        return parsed
+    }
+
+    private static func decodeBase64Attribute(_ name: String, on element: XMLElement) throws(OfficeError) -> [UInt8] {
+        let raw = try readRequiredStringAttribute(name, on: element)
+        let cleaned = String(raw.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        guard let decoded = Data(base64Encoded: cleaned) else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "Invalid Base64 in '\(name)'")
+        }
+        return [UInt8](decoded)
+    }
+
+    private static func decodeRequiredBase64Attribute(
+        _ name: String,
+        on element: XMLElement,
+        blockSize: Int
+    ) throws(OfficeError) -> [UInt8] {
+        let decoded = try decodeBase64Attribute(name, on: element)
+        guard !decoded.isEmpty, decoded.count.isMultiple(of: blockSize) else {
+            throw .malformedXML(
+                part: encryptionInfoStreamName,
+                reason: "Attribute '\(name)' length (\(decoded.count)) is not a positive multiple of \(blockSize)"
+            )
+        }
+        return decoded
+    }
+
+    @inline(__always)
+    private static func readLE16(_ bytes: [UInt8], offset: Int) -> UInt16 {
+        UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+    }
+
+    @inline(__always)
+    private static func readLE32(_ bytes: [UInt8], offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    @inline(__always)
+    private static func readLE64(_ bytes: [UInt8], offset: Int) -> UInt64 {
+        UInt64(readLE32(bytes, offset: offset)) | (UInt64(readLE32(bytes, offset: offset + 4)) << 32)
+    }
+
+    @inline(__always)
+    private static func encodeLE32(_ value: UInt32) -> [UInt8] {
+        [
+            UInt8(truncatingIfNeeded: value),
+            UInt8(truncatingIfNeeded: value >> 8),
+            UInt8(truncatingIfNeeded: value >> 16),
+            UInt8(truncatingIfNeeded: value >> 24)
+        ]
+    }
+
+    @inline(__always)
+    private static func encodeLE64(_ value: UInt64) -> [UInt8] {
+        (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+    }
+}

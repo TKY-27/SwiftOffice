@@ -286,4 +286,9 @@ public struct RotationAngle: Sendable, Hashable, Codable {
     public var degrees: Double {
         Double(sixtiethsOfDegree) / Double(Self.unitsPerDegree)
     }
+
+    /// Alias for `sixtiethsOfDegree` (60,000 units per degree in DrawingML).
+    public var units: Int32 {
+        sixtiethsOfDegree
+    }
 }

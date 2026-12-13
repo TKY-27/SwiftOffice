@@ -8,6 +8,7 @@ struct SpreadsheetSource: Sendable {
     let sharedStringsPath: String?
     let themePalette: [String]
     let originals: [String: Worksheet]
+    let originalPivotTables: [PivotTable]
     let hiddenDefinedNames: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)]
     let epoch1904: Bool
     let limits: SecurityLimits
@@ -367,6 +368,7 @@ extension Workbook {
         uses1904DateSystem = SpreadsheetXML.flag(root.firstChild(localName: "workbookPr")?[attribute: "date1904"])
         properties = (try? package.readDocumentProperties(limits: limits)) ?? .init()
         definedNames = [:]
+        pivotTables = []
 
         let relationships = package.relationships(for: path)
         func target(_ kind: String) throws -> String? {
@@ -457,6 +459,8 @@ extension Workbook {
                 )
             }
         }
+        let readPivots = (try? PivotTableEngine.readPivots(from: package, sheets: sheets, limits: limits)) ?? []
+        self.pivotTables = readPivots
         for sheet in sheets {
             if let sp = sheet.sourcePath { originals[sp] = sheet }
         }
@@ -467,6 +471,7 @@ extension Workbook {
             sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
             originals: originals,
+            originalPivotTables: readPivots,
             hiddenDefinedNames: hiddenDefinedNames,
             epoch1904: uses1904DateSystem,
             limits: limits
@@ -602,6 +607,7 @@ extension Worksheet {
         result.conditionalFormats = readConditionalFormats(root, dxfStyles: dxfStyles, theme: themePalette)
         result.dataValidations = readDataValidations(root)
         result.pageSetup = readPageSetup(root)
+        result.sparklineGroups = SparklineXMLCodec.parse(from: root)
 
         let sheetRels = Dictionary(
             package.relationships(for: sheetPath).map { ($0.id, $0) },
@@ -735,9 +741,9 @@ extension Worksheet {
             let vType = node[attribute: "type"]
                 .flatMap(DataValidation.ValidationType.init(rawValue:)) ?? .none
             let op = node[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
-            let allowBlank = node[attribute: "allowBlank"].map(SpreadsheetXML.flag) ?? true
-            let showInput = node[attribute: "showInputMessage"].map(SpreadsheetXML.flag) ?? true
-            let showError = node[attribute: "showErrorMessage"].map(SpreadsheetXML.flag) ?? true
+            let allowBlank = node[attribute: "allowBlank"].map(SpreadsheetXML.flag) ?? false
+            let showInput = node[attribute: "showInputMessage"].map(SpreadsheetXML.flag) ?? false
+            let showError = node[attribute: "showErrorMessage"].map(SpreadsheetXML.flag) ?? false
             let errStyle = node[attribute: "errorStyle"]
                 .flatMap(DataValidation.ErrorStyle.init(rawValue:)) ?? .stop
             return DataValidation(
