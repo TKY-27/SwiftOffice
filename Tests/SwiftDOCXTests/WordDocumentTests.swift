@@ -348,14 +348,18 @@ struct WordTextTests {
                     WordTableRow(cells: [WordTableCell(blocks: [.paragraph("M")], verticalMerge: .restart), WordTableCell("x")]),
                     WordTableRow(cells: [WordTableCell(verticalMerge: .continue), WordTableCell("y")])
                 ])),
-                .paragraph(WordParagraph(content: [.image(WordImage(asset: ImageAsset(data: WordFixtures.png), width: 10, height: 10, altText: "a\"b"))]))
+                .paragraph(WordParagraph(content: [
+                    .image(WordImage(asset: ImageAsset(data: WordFixtures.png), width: 10, height: 10, altText: "a\"b"))
+                ]))
             ],
             header: [.paragraph("Top")]
         )
         let html = document.html()
         #expect(html.hasPrefix("<!DOCTYPE html>"))
         #expect(html.contains("<h1>A &amp; B</h1>"))
-        #expect(html.contains("<p>&lt;script&gt;<a href=\"https://e.com/?a=1&amp;b=2\"><em><span style=\"color: #FF0000\">ok</span></em></a></p>"))
+        let expectedLinkHTML = "<p>&lt;script&gt;<a href=\"https://e.com/?a=1&amp;b=2\">"
+            + "<em><span style=\"color: #FF0000\">ok</span></em></a></p>"
+        #expect(html.contains(expectedLinkHTML))
         #expect(!html.contains("javascript:"))
         #expect(html.contains("<ol>\n<li>one<ul>\n<li>nested</li></ul>\n</li>\n<li>two</li></ol>"))
         #expect(html.contains("<td rowspan=\"2\"><p>M</p>\n</td><td><p>x</p>\n</td></tr>\n<tr><td><p>y</p>\n</td></tr>"))

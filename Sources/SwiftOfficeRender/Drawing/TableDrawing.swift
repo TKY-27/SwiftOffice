@@ -6,6 +6,26 @@ extension VisualElements {
 
     // MARK: - Table Lowering
 
+    private struct TableLayerElements {
+        var fills: [SlideElement] = []
+        var fallbackBorders: [SlideElement] = []
+        var explicitBorders: [SlideElement] = []
+        var texts: [SlideElement] = []
+
+        var flattened: [SlideElement] {
+            fills + fallbackBorders + explicitBorders + texts
+        }
+    }
+
+    private struct TableRenderContext {
+        let table: SlideTable
+        let builtInStyle: ResolvedTableStylePalette?
+        let effectiveGridBorder: StrokeStyle?
+        let colEdges: [Length]
+        let rowEdges: [Length]
+        let theme: Theme
+    }
+
     static func expandTable(_ tableElement: TableElement, theme: Theme, remaining: inout Int) throws -> [SlideElement] {
         let table = tableElement.table
         let grid = ResolvedTableGrid(table: table, maxColumns: maxTableColumns + 1)
@@ -20,8 +40,89 @@ extension VisualElements {
         guard colCount > 0 else { return [] }
 
         let builtInStyle = table.customStylePalette ?? BuiltInTableStyles.lookup(table.styleGUID)
+        guard let (colEdges, rowEdges) = resolveTableGridGeometry(
+            tableElement: tableElement, table: table, rowCount: rowCount, colCount: colCount
+        ) else {
+            return []
+        }
 
-        // Resolve column widths and scale to tableElement.frame.width when positive.
+        let context = TableRenderContext(
+            table: table,
+            builtInStyle: builtInStyle,
+            effectiveGridBorder: resolveEffectiveGridBorder(table: table, builtInStyle: builtInStyle, theme: theme),
+            colEdges: colEdges,
+            rowEdges: rowEdges,
+            theme: theme
+        )
+
+        var layers = TableLayerElements()
+        for r in 0..<rowCount {
+            for c in 0..<colCount {
+                appendExpandedTableCell(slot: grid.slots[r][c], row: r, col: c, context: context, into: &layers)
+            }
+        }
+        return layers.flattened
+    }
+
+    private static func appendExpandedTableCell(
+        slot: ResolvedTableGrid.Slot,
+        row r: Int,
+        col c: Int,
+        context: TableRenderContext,
+        into layers: inout TableLayerElements
+    ) {
+        let cell: TableCell
+        let cSpan: Int
+        let rSpan: Int
+        switch slot {
+        case .origin(let originCell, let cs, let rs):
+            (cell, cSpan, rSpan) = (originCell, cs, rs)
+        case .empty:
+            (cell, cSpan, rSpan) = (TableCell(""), 1, 1)
+        case .continuation:
+            return
+        }
+
+        let cellX = context.colEdges[c]
+        let cellY = context.rowEdges[r]
+        let cellW = max(.zero, context.colEdges[c + cSpan] - cellX)
+        let cellH = max(.zero, context.rowEdges[r + rSpan] - cellY)
+        guard cellW > .zero, cellH > .zero else { return }
+        let cellFrame = SlideFrame(x: cellX, y: cellY, width: cellW, height: cellH)
+
+        let (resolvedFill, usedHeaderFallback) = resolveTableCellFill(
+            cell: cell, row: r, column: c, table: context.table, builtInStyle: context.builtInStyle, theme: context.theme
+        )
+        if resolvedFill != .none {
+            layers.fills.append(.shape(AutoShape(
+                .rectangle, frame: cellFrame, fill: resolvedFill, stroke: nil, name: "TableCellFill_\(r)_\(c)"
+            )))
+        }
+
+        appendTableCellBorders(
+            cell: cell, row: r, col: c, frame: cellFrame,
+            effectiveGridBorder: context.effectiveGridBorder,
+            explicitOut: &layers.explicitBorders,
+            fallbackOut: &layers.fallbackBorders
+        )
+
+        if let textEl = makeTableCellTextElement(
+            cell: cell, row: r, col: c, frame: cellFrame,
+            isHeaderRow: context.table.hasHeaderRow && r == 0,
+            resolvedFill: resolvedFill,
+            usedHeaderFallback: usedHeaderFallback,
+            context: context
+        ) {
+            layers.texts.append(textEl)
+        }
+    }
+
+    private static func resolveTableGridGeometry(
+        tableElement: TableElement,
+        table: SlideTable,
+        rowCount: Int,
+        colCount: Int
+    ) -> (colEdges: [Length], rowEdges: [Length])? {
         let rawWidths = resolveTableColumnWidths(
             table: table,
             colCount: colCount,
@@ -34,7 +135,7 @@ extension VisualElements {
         } else if rawTotalWidth > .zero {
             targetWidth = rawTotalWidth
         } else {
-            return []
+            return nil
         }
 
         let colEdges = computeScaledEdges(
@@ -43,7 +144,6 @@ extension VisualElements {
             targetTotal: targetWidth
         )
 
-        // Resolve row heights and scale to tableElement.frame.height when positive.
         let rawHeights = table.rows.map { max(.zero, $0.height) }
         let rawTotalHeight = rawHeights.reduce(.zero, +)
         let targetHeight: Length
@@ -63,172 +163,153 @@ extension VisualElements {
             rawSegments: effectiveRawHeights,
             targetTotal: targetHeight
         )
+        return (colEdges, rowEdges)
+    }
 
-        let effectiveGridBorder: StrokeStyle?
+    private static func resolveEffectiveGridBorder(
+        table: SlideTable,
+        builtInStyle: ResolvedTableStylePalette?,
+        theme: Theme
+    ) -> StrokeStyle? {
         if let explicitBorder = table.gridBorder {
-            effectiveGridBorder = explicitBorder
-        } else if let builtInStyle {
-            effectiveGridBorder = builtInStyle.gridBorder
-        } else if table.styleGUID != nil {
-            effectiveGridBorder = StrokeStyle(width: .pt(0.75), color: subtleGridColor(theme: theme))
-        } else {
-            effectiveGridBorder = nil
+            return explicitBorder
+        }
+        if let builtInStyle {
+            return builtInStyle.gridBorder
+        }
+        if table.styleGUID != nil {
+            return StrokeStyle(width: .pt(0.75), color: subtleGridColor(theme: theme))
+        }
+        return nil
+    }
+
+    private static func appendTableCellBorders(
+        cell: TableCell,
+        row r: Int,
+        col c: Int,
+        frame: SlideFrame,
+        effectiveGridBorder: StrokeStyle?,
+        explicitOut: inout [SlideElement],
+        fallbackOut: inout [SlideElement]
+    ) {
+        func appendBorder(
+            explicit: StrokeStyle?,
+            from start: SlidePoint,
+            to end: SlidePoint,
+            name: String
+        ) {
+            if let stroke = sanitizeBorderStroke(explicit) {
+                explicitOut.append(.connector(Connector(
+                    from: start, to: end, presetGeometry: "line", stroke: stroke, name: name
+                )))
+            } else if explicit == nil, let stroke = sanitizeBorderStroke(effectiveGridBorder) {
+                fallbackOut.append(.connector(Connector(
+                    from: start, to: end, presetGeometry: "line", stroke: stroke, name: name
+                )))
+            }
         }
 
-        var fillElements: [SlideElement] = []
-        var fallbackBorderElements: [SlideElement] = []
-        var explicitBorderElements: [SlideElement] = []
-        var textElements: [SlideElement] = []
+        let (cellX, cellY, maxX, maxY) = (frame.x, frame.y, frame.maxX, frame.maxY)
+        appendBorder(
+            explicit: cell.borders.top,
+            from: SlidePoint(x: cellX, y: cellY),
+            to: SlidePoint(x: maxX, y: cellY),
+            name: "TableBorderT_\(r)_\(c)"
+        )
+        appendBorder(
+            explicit: cell.borders.bottom,
+            from: SlidePoint(x: cellX, y: maxY),
+            to: SlidePoint(x: maxX, y: maxY),
+            name: "TableBorderB_\(r)_\(c)"
+        )
+        appendBorder(
+            explicit: cell.borders.leading,
+            from: SlidePoint(x: cellX, y: cellY),
+            to: SlidePoint(x: cellX, y: maxY),
+            name: "TableBorderL_\(r)_\(c)"
+        )
+        appendBorder(
+            explicit: cell.borders.trailing,
+            from: SlidePoint(x: maxX, y: cellY),
+            to: SlidePoint(x: maxX, y: maxY),
+            name: "TableBorderR_\(r)_\(c)"
+        )
+    }
 
-        for r in 0..<rowCount {
-            let isHeaderRow = table.hasHeaderRow && r == 0
-            for c in 0..<colCount {
-                let cell: TableCell
-                let cSpan: Int
-                let rSpan: Int
-                switch grid.slots[r][c] {
-                case .origin(let originCell, let cs, let rs):
-                    cell = originCell
-                    cSpan = cs
-                    rSpan = rs
-                case .empty:
-                    cell = TableCell("")
-                    cSpan = 1
-                    rSpan = 1
-                case .continuation:
-                    continue
+    private static func makeTableCellTextElement(
+        cell: TableCell,
+        row r: Int,
+        col c: Int,
+        frame: SlideFrame,
+        isHeaderRow: Bool,
+        resolvedFill: FillStyle,
+        usedHeaderFallback: Bool,
+        context: TableRenderContext
+    ) -> SlideElement? {
+        guard !cell.text.plainText.isEmpty else { return nil }
+        var body = cell.text
+        body.insets = SlideInsets(
+            top: max(.zero, cell.insets.top),
+            leading: max(.zero, cell.insets.leading),
+            bottom: max(.zero, cell.insets.bottom),
+            trailing: max(.zero, cell.insets.trailing)
+        )
+        body.verticalAnchor = cell.verticalAnchor
+
+        let fallbackColor = resolveTableCellFallbackTextColor(
+            isHeaderRow: isHeaderRow,
+            resolvedFill: resolvedFill,
+            usedHeaderFallback: usedHeaderFallback,
+            table: context.table,
+            builtInStyle: context.builtInStyle,
+            theme: context.theme
+        )
+        let fallbackFontSize: Double = isHeaderRow ? 14.0 : 13.0
+
+        for pIdx in body.paragraphs.indices {
+            if body.paragraphs[pIdx].endParagraphStyle?.fontSize == nil {
+                var endStyle = body.paragraphs[pIdx].endParagraphStyle ?? TextStyle()
+                endStyle.fontSize = fallbackFontSize
+                if endStyle.color == nil, let fallbackColor {
+                    endStyle.color = fallbackColor
                 }
-
-                let cellX = colEdges[c]
-                let cellY = rowEdges[r]
-                let cellW = max(.zero, colEdges[c + cSpan] - cellX)
-                let cellH = max(.zero, rowEdges[r + rSpan] - cellY)
-                guard cellW > .zero, cellH > .zero else { continue }
-                let cellFrame = SlideFrame(x: cellX, y: cellY, width: cellW, height: cellH)
-
-                let (resolvedFill, usedHeaderFallback) = resolveTableCellFill(
-                    cell: cell,
-                    row: r,
-                    column: c,
-                    table: table,
-                    builtInStyle: builtInStyle,
-                    theme: theme
-                )
-                if resolvedFill != .none {
-                    fillElements.append(.shape(AutoShape(
-                        .rectangle,
-                        frame: cellFrame,
-                        fill: resolvedFill,
-                        stroke: nil,
-                        name: "TableCellFill_\(r)_\(c)"
-                    )))
+                body.paragraphs[pIdx].endParagraphStyle = endStyle
+            }
+            for rIdx in body.paragraphs[pIdx].runs.indices {
+                if body.paragraphs[pIdx].runs[rIdx].style.color == nil, let fallbackColor {
+                    body.paragraphs[pIdx].runs[rIdx].style.color = fallbackColor
                 }
-
-                func appendBorder(
-                    explicit: StrokeStyle?,
-                    from start: SlidePoint,
-                    to end: SlidePoint,
-                    name: String
-                ) {
-                    if let stroke = sanitizeBorderStroke(explicit) {
-                        explicitBorderElements.append(.connector(Connector(
-                            from: start,
-                            to: end,
-                            presetGeometry: "line",
-                            stroke: stroke,
-                            name: name
-                        )))
-                    } else if explicit == nil, let stroke = sanitizeBorderStroke(effectiveGridBorder) {
-                        fallbackBorderElements.append(.connector(Connector(
-                            from: start,
-                            to: end,
-                            presetGeometry: "line",
-                            stroke: stroke,
-                            name: name
-                        )))
-                    }
-                }
-
-                appendBorder(
-                    explicit: cell.borders.top,
-                    from: SlidePoint(x: cellX, y: cellY),
-                    to: SlidePoint(x: cellX + cellW, y: cellY),
-                    name: "TableBorderT_\(r)_\(c)"
-                )
-                appendBorder(
-                    explicit: cell.borders.bottom,
-                    from: SlidePoint(x: cellX, y: cellY + cellH),
-                    to: SlidePoint(x: cellX + cellW, y: cellY + cellH),
-                    name: "TableBorderB_\(r)_\(c)"
-                )
-                appendBorder(
-                    explicit: cell.borders.leading,
-                    from: SlidePoint(x: cellX, y: cellY),
-                    to: SlidePoint(x: cellX, y: cellY + cellH),
-                    name: "TableBorderL_\(r)_\(c)"
-                )
-                appendBorder(
-                    explicit: cell.borders.trailing,
-                    from: SlidePoint(x: cellX + cellW, y: cellY),
-                    to: SlidePoint(x: cellX + cellW, y: cellY + cellH),
-                    name: "TableBorderR_\(r)_\(c)"
-                )
-
-                if !cell.text.plainText.isEmpty {
-                    var body = cell.text
-                    body.insets = SlideInsets(
-                        top: max(.zero, cell.insets.top),
-                        leading: max(.zero, cell.insets.leading),
-                        bottom: max(.zero, cell.insets.bottom),
-                        trailing: max(.zero, cell.insets.trailing)
-                    )
-                    body.verticalAnchor = cell.verticalAnchor
-
-                    let fallbackColor: SlideColor?
-                    if isHeaderRow {
-                        if let explicitHeaderText = table.headerTextColor ?? builtInStyle?.headerTextColor {
-                            fallbackColor = explicitHeaderText
-                        } else if usedHeaderFallback, case .solid(let bg) = resolvedFill {
-                            fallbackColor = contrastingTextColor(on: bg, theme: theme)
-                        } else {
-                            fallbackColor = nil
-                        }
-                    } else {
-                        fallbackColor = .scheme(.tx1)
-                    }
-
-                    let fallbackFontSize: Double = isHeaderRow ? 14.0 : 13.0
-                    for pIdx in body.paragraphs.indices {
-                        if body.paragraphs[pIdx].endParagraphStyle?.fontSize == nil {
-                            var endStyle = body.paragraphs[pIdx].endParagraphStyle ?? TextStyle()
-                            endStyle.fontSize = fallbackFontSize
-                            if endStyle.color == nil, let fallbackColor {
-                                endStyle.color = fallbackColor
-                            }
-                            body.paragraphs[pIdx].endParagraphStyle = endStyle
-                        }
-                        for rIdx in body.paragraphs[pIdx].runs.indices {
-                            if body.paragraphs[pIdx].runs[rIdx].style.color == nil, let fallbackColor {
-                                body.paragraphs[pIdx].runs[rIdx].style.color = fallbackColor
-                            }
-                            if body.paragraphs[pIdx].runs[rIdx].style.fontSize == nil {
-                                body.paragraphs[pIdx].runs[rIdx].style.fontSize = fallbackFontSize
-                            }
-                        }
-                    }
-
-                    textElements.append(.textBox(TextBox(
-                        body,
-                        frame: cellFrame,
-                        fill: .none,
-                        stroke: nil,
-                        name: "TableCellText_\(r)_\(c)"
-                    )))
+                if body.paragraphs[pIdx].runs[rIdx].style.fontSize == nil {
+                    body.paragraphs[pIdx].runs[rIdx].style.fontSize = fallbackFontSize
                 }
             }
         }
 
-        return fillElements + fallbackBorderElements + explicitBorderElements + textElements
+        return .textBox(TextBox(
+            body,
+            frame: frame,
+            fill: .none,
+            stroke: nil,
+            name: "TableCellText_\(r)_\(c)"
+        ))
+    }
+
+    private static func resolveTableCellFallbackTextColor(
+        isHeaderRow: Bool,
+        resolvedFill: FillStyle,
+        usedHeaderFallback: Bool,
+        table: SlideTable,
+        builtInStyle: ResolvedTableStylePalette?,
+        theme: Theme
+    ) -> SlideColor? {
+        guard isHeaderRow else { return .scheme(.tx1) }
+        if let explicitHeaderText = table.headerTextColor ?? builtInStyle?.headerTextColor {
+            return explicitHeaderText
+        }
+        if usedHeaderFallback, case .solid(let bg) = resolvedFill {
+            return contrastingTextColor(on: bg, theme: theme)
+        }
+        return nil
     }
 
     private static func resolveTableColumnWidths(

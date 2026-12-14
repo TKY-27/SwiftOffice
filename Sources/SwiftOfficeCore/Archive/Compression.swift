@@ -18,7 +18,9 @@ private func c_inflate(_ stream: z_streamp, _ flush: Int32) -> Int32 {
 
 package enum CRC32 {
     package static func checksum(_ data: Data) -> UInt32 {
-        data.withUnsafeBytes { checksum($0) }
+        data.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            checksum(raw)
+        }
     }
 
     package static func checksum(_ rawBuffer: UnsafeRawBufferPointer, initial: UInt32 = 0) -> UInt32 {
@@ -118,7 +120,9 @@ package enum Compression {
             )
         }
     }
+}
 
+extension Compression {
     private static func compress(
         _ data: Data,
         level: Int32,
@@ -142,31 +146,8 @@ package enum Compression {
             deflateEnd(&stream)
         }
 
-        let maxSingleShot = Int(min(UInt64(uInt.max) - 1024, UInt64(Int.max)))
-        if data.count <= maxSingleShot {
-            let bound = Int(deflateBound(&stream, uLong(data.count))) + 32
-            if bound <= maxSingleShot {
-                var singleOut = Data(count: bound)
-                let singleResult: (status: Int32, produced: Int) = data.withUnsafeBytes { rawIn in
-                    singleOut.withUnsafeMutableBytes { rawOut in
-                        if let inPtr = rawIn.baseAddress?.assumingMemoryBound(to: Bytef.self) {
-                            stream.next_in = UnsafeMutablePointer(mutating: inPtr)
-                        } else {
-                            stream.next_in = nil
-                        }
-                        stream.avail_in = uInt(rawIn.count)
-                        stream.next_out = rawOut.baseAddress?.assumingMemoryBound(to: Bytef.self)
-                        stream.avail_out = uInt(bound)
-                        let st = c_deflate(&stream, Z_FINISH)
-                        return (st, bound - Int(stream.avail_out))
-                    }
-                }
-                if singleResult.status == Z_STREAM_END {
-                    singleOut.count = singleResult.produced
-                    return singleOut
-                }
-                deflateReset(&stream)
-            }
+        if let singleShot = trySingleShotCompress(data, stream: &stream) {
+            return singleShot
         }
 
         var output = Data()
@@ -218,6 +199,35 @@ package enum Compression {
         return output
     }
 
+    private static func trySingleShotCompress(_ data: Data, stream: inout z_stream) -> Data? {
+        let maxSingleShot = Int(min(UInt64(uInt.max) - 1024, UInt64(Int.max)))
+        guard data.count <= maxSingleShot else { return nil }
+        let bound = Int(deflateBound(&stream, uLong(data.count))) + 32
+        guard bound <= maxSingleShot else { return nil }
+
+        var singleOut = Data(count: bound)
+        let singleResult: (status: Int32, produced: Int) = data.withTypedUnsafeBytes { (rawIn: UnsafeRawBufferPointer) in
+            singleOut.withTypedUnsafeMutableBytes { (rawOut: UnsafeMutableRawBufferPointer) in
+                if let inPtr = rawIn.baseAddress?.assumingMemoryBound(to: Bytef.self) {
+                    stream.next_in = UnsafeMutablePointer(mutating: inPtr)
+                } else {
+                    stream.next_in = nil
+                }
+                stream.avail_in = uInt(rawIn.count)
+                stream.next_out = rawOut.baseAddress?.assumingMemoryBound(to: Bytef.self)
+                stream.avail_out = uInt(bound)
+                let st = c_deflate(&stream, Z_FINISH)
+                return (st, bound - Int(stream.avail_out))
+            }
+        }
+        if singleResult.status == Z_STREAM_END {
+            singleOut.count = singleResult.produced
+            return singleOut
+        }
+        deflateReset(&stream)
+        return nil
+    }
+
     private static func decompress(
         _ rawBuffer: UnsafeRawBufferPointer,
         windowBits: Int32,
@@ -249,23 +259,69 @@ package enum Compression {
         }
 
         let compressedSize = max(rawBuffer.count, 1)
-        let ratioLimit: Int? = {
-            guard maxCompressionRatio > 0 else { return nil }
-            let (product, overflow) = compressedSize.multipliedReportingOverflow(by: maxCompressionRatio)
-            return overflow ? nil : product
-        }()
+        let ratioLimit = computeRatioLimit(
+            compressedSize: compressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
+        let safeCap = computeSafeInitialCapacity(
+            compressedSize: compressedSize,
+            expectedSize: expectedSize,
+            maxUncompressedSize: maxUncompressedSize
+        )
 
+        let (output, runningCRC) = try runInflateLoop(
+            stream: &stream,
+            rawBuffer: rawBuffer,
+            ptr: ptr,
+            initialCapacity: max(64, safeCap),
+            expectedSize: expectedSize,
+            expectedCRC32: expectedCRC32,
+            maxUncompressedSize: maxUncompressedSize,
+            maxCompressionRatio: maxCompressionRatio,
+            ratioLimit: ratioLimit
+        )
+
+        try verifyDecompressedIntegrity(
+            outputCount: output.count,
+            runningCRC: runningCRC,
+            expectedSize: expectedSize,
+            expectedCRC32: expectedCRC32
+        )
+        return output
+    }
+
+    private static func computeRatioLimit(compressedSize: Int, maxCompressionRatio: Int) -> Int? {
+        guard maxCompressionRatio > 0 else { return nil }
+        let (product, overflow) = compressedSize.multipliedReportingOverflow(by: maxCompressionRatio)
+        return overflow ? nil : product
+    }
+
+    private static func computeSafeInitialCapacity(
+        compressedSize: Int,
+        expectedSize: Int?,
+        maxUncompressedSize: Int
+    ) -> Int {
         // Cap initial allocation so an untrusted header claiming 256 MB on a tiny payload cannot pre-allocate 256 MB.
-        let safeCap: Int = {
-            let hardMax = min(maxUncompressedSize, 4 * 1024 * 1024)
-            let scaledComp = min(hardMax, max(chunkSize, compressedSize.saturatingMultiply(16)))
-            if let expectedSize, expectedSize >= 0 {
-                return min(expectedSize, scaledComp)
-            }
-            return min(hardMax, chunkSize)
-        }()
+        let hardMax = min(maxUncompressedSize, 4 * 1024 * 1024)
+        let scaledComp = min(hardMax, max(chunkSize, compressedSize.saturatingMultiply(16)))
+        if let expectedSize, expectedSize >= 0 {
+            return min(expectedSize, scaledComp)
+        }
+        return min(hardMax, chunkSize)
+    }
 
-        var capacity = max(64, safeCap)
+    private static func runInflateLoop(
+        stream: inout z_stream,
+        rawBuffer: UnsafeRawBufferPointer,
+        ptr: UnsafePointer<Bytef>,
+        initialCapacity: Int,
+        expectedSize: Int?,
+        expectedCRC32: UInt32?,
+        maxUncompressedSize: Int,
+        maxCompressionRatio: Int,
+        ratioLimit: Int?
+    ) throws(OfficeError) -> (Data, uLong) {
+        var capacity = initialCapacity
         var output = Data(count: capacity)
         var totalOut = 0
         var runningCRC: uLong = expectedCRC32 != nil ? crc32(0, nil, 0) : 0
@@ -284,19 +340,12 @@ package enum Compression {
             }
 
             if totalOut == capacity {
-                // Allow at least 1 extra byte beyond maxUncompressedSize so inflate can detect overflow vs Z_STREAM_END.
-                let maxGrow = min(maxUncompressedSize.saturatingAdd(1), capacity.saturatingMultiply(2))
-                let nextCap = max(totalOut + min(chunkSize, 4096), maxGrow)
-                if nextCap <= capacity {
-                    capacity = capacity.saturatingAdd(4096)
-                } else {
-                    capacity = nextCap
-                }
+                capacity = grownCapacity(current: capacity, totalOut: totalOut, maxUncompressedSize: maxUncompressedSize)
                 output.count = capacity
             }
 
             let availSpace = min(capacity - totalOut, maxFeed)
-            let status: Int32 = output.withUnsafeMutableBytes { rawOut in
+            let status: Int32 = output.withTypedUnsafeMutableBytes { (rawOut: UnsafeMutableRawBufferPointer) -> Int32 in
                 let outPtr = rawOut.baseAddress?.assumingMemoryBound(to: Bytef.self).advanced(by: totalOut)
                 stream.next_out = outPtr
                 stream.avail_out = uInt(availSpace)
@@ -310,23 +359,14 @@ package enum Compression {
 
             let produced = availSpace - Int(stream.avail_out)
             if produced > 0 {
-                let (newTotal, overflow) = totalOut.addingReportingOverflow(produced)
-                if overflow || newTotal > maxUncompressedSize {
-                    throw .securityLimitExceeded(
-                        "Decompressed data exceeds maximum entry size of \(maxUncompressedSize) bytes"
-                    )
-                }
-                if let expectedSize, newTotal > expectedSize {
-                    throw .invalidArchive(
-                        "Decompressed size mismatch: expected \(expectedSize), got \(newTotal)"
-                    )
-                }
-                if let ratioLimit, newTotal > ratioGraceBytes, newTotal > ratioLimit {
-                    throw .securityLimitExceeded(
-                        "Compression ratio exceeds maximum allowed ratio of \(maxCompressionRatio):1"
-                    )
-                }
-                totalOut = newTotal
+                totalOut = try validatedNewTotal(
+                    currentTotal: totalOut,
+                    produced: produced,
+                    expectedSize: expectedSize,
+                    maxUncompressedSize: maxUncompressedSize,
+                    maxCompressionRatio: maxCompressionRatio,
+                    ratioLimit: ratioLimit
+                )
             }
 
             if status == Z_STREAM_END {
@@ -342,22 +382,62 @@ package enum Compression {
         }
 
         output.count = totalOut
+        return (output, runningCRC)
+    }
 
-        if let expectedSize, totalOut != expectedSize {
+    private static func grownCapacity(current: Int, totalOut: Int, maxUncompressedSize: Int) -> Int {
+        // Allow at least 1 extra byte beyond maxUncompressedSize so inflate can detect overflow vs Z_STREAM_END.
+        let maxGrow = min(maxUncompressedSize.saturatingAdd(1), current.saturatingMultiply(2))
+        let nextCap = max(totalOut + min(chunkSize, 4096), maxGrow)
+        return nextCap <= current ? current.saturatingAdd(4096) : nextCap
+    }
+
+    private static func validatedNewTotal(
+        currentTotal: Int,
+        produced: Int,
+        expectedSize: Int?,
+        maxUncompressedSize: Int,
+        maxCompressionRatio: Int,
+        ratioLimit: Int?
+    ) throws(OfficeError) -> Int {
+        let (newTotal, overflow) = currentTotal.addingReportingOverflow(produced)
+        if overflow || newTotal > maxUncompressedSize {
+            throw .securityLimitExceeded(
+                "Decompressed data exceeds maximum entry size of \(maxUncompressedSize) bytes"
+            )
+        }
+        if let expectedSize, newTotal > expectedSize {
             throw .invalidArchive(
-                "Decompressed size mismatch: expected \(expectedSize), got \(totalOut)"
+                "Decompressed size mismatch: expected \(expectedSize), got \(newTotal)"
+            )
+        }
+        if let ratioLimit, newTotal > ratioGraceBytes, newTotal > ratioLimit {
+            throw .securityLimitExceeded(
+                "Compression ratio exceeds maximum allowed ratio of \(maxCompressionRatio):1"
+            )
+        }
+        return newTotal
+    }
+
+    private static func verifyDecompressedIntegrity(
+        outputCount: Int,
+        runningCRC: uLong,
+        expectedSize: Int?,
+        expectedCRC32: UInt32?
+    ) throws(OfficeError) {
+        if let expectedSize, outputCount != expectedSize {
+            throw .invalidArchive(
+                "Decompressed size mismatch: expected \(expectedSize), got \(outputCount)"
             )
         }
         if let expectedCRC32 {
             let actualCRC = UInt32(runningCRC & 0xFFFF_FFFF)
             if actualCRC != expectedCRC32 {
-                throw .invalidArchive(
-                    "CRC-32 mismatch: expected \(String(format: "0x%08X", expectedCRC32)), got \(String(format: "0x%08X", actualCRC))"
-                )
+                let expHex = String(format: "0x%08X", expectedCRC32)
+                let actHex = String(format: "0x%08X", actualCRC)
+                throw .invalidArchive("CRC-32 mismatch: expected \(expHex), got \(actHex)")
             }
         }
-
-        return output
     }
 }
 
@@ -421,6 +501,7 @@ package enum Compression {
         }
         let output = try PureDeflateCodec.inflate(
             rawBuffer,
+            expectedSize: expectedSize,
             maxUncompressedSize: maxUncompressedSize,
             maxCompressionRatio: maxCompressionRatio
         )
@@ -430,9 +511,9 @@ package enum Compression {
         if let expectedCRC32 {
             let actualCRC = PureCRC32.checksum(output)
             if actualCRC != expectedCRC32 {
-                throw .invalidArchive(
-                    "CRC-32 mismatch: expected \(String(format: "0x%08X", expectedCRC32)), got \(String(format: "0x%08X", actualCRC))"
-                )
+                let expHex = String(format: "0x%08X", expectedCRC32)
+                let actHex = String(format: "0x%08X", actualCRC)
+                throw .invalidArchive("CRC-32 mismatch: expected \(expHex), got \(actHex)")
             }
         }
         return output

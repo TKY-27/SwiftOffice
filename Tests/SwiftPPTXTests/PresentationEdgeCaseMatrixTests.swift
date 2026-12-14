@@ -119,8 +119,9 @@ struct PresentationEdgeCaseMatrixTests {
             showsDataLabels: true,
             showsPercentDataLabels: true
         )
+        let pieFrame = SlideFrame(x: .pt(40), y: .pt(40), width: .pt(300), height: .pt(220))
         let deck = Presentation(slides: [
-            Slide(elements: [.chart(ChartElement(pie, frame: SlideFrame(x: .pt(40), y: .pt(40), width: .pt(300), height: .pt(220)), altText: "Share pie"))])
+            Slide(elements: [.chart(ChartElement(pie, frame: pieFrame, altText: "Share pie"))])
         ])
         let reopened = try Presentation(data: deck.data())
         guard case .chart(let rc) = reopened.slides[0].elements[0] else {
@@ -138,8 +139,9 @@ struct PresentationEdgeCaseMatrixTests {
             title: "Deals",
             series: [ChartSeries(name: "Q4", values: [20, 45], xValues: [10, 30], bubbleSizes: [5, 15])]
         )
+        let bubbleFrame = SlideFrame(x: .pt(40), y: .pt(40), width: .pt(320), height: .pt(220))
         let deck = Presentation(slides: [
-            Slide(elements: [.chart(ChartElement(bubble, frame: SlideFrame(x: .pt(40), y: .pt(40), width: .pt(320), height: .pt(220)), altText: "Bubble"))])
+            Slide(elements: [.chart(ChartElement(bubble, frame: bubbleFrame, altText: "Bubble"))])
         ])
         let reopened = try Presentation(data: deck.data())
         guard case .chart(let rb) = reopened.slides[0].elements[0] else {
@@ -152,20 +154,22 @@ struct PresentationEdgeCaseMatrixTests {
     }
 
     @Test func slideNavigationHyperlinksRoundTripAndEmitPDFInternalDestinations() throws {
+        let btnLeft = SlideFrame(x: .pt(40), y: .pt(200), width: .pt(100), height: .pt(40))
+        let btnRight = SlideFrame(x: .pt(160), y: .pt(200), width: .pt(100), height: .pt(40))
         let s1 = Slide(
             id: SlideID("s1"),
             title: "First",
             elements: [
-                .shape(AutoShape(.rectangle, frame: SlideFrame(x: .pt(40), y: .pt(200), width: .pt(100), height: .pt(40)), hyperlink: .nextSlide())),
-                .shape(AutoShape(.rectangle, frame: SlideFrame(x: .pt(160), y: .pt(200), width: .pt(100), height: .pt(40)), hyperlink: .lastSlide()))
+                .shape(AutoShape(.rectangle, frame: btnLeft, hyperlink: .nextSlide())),
+                .shape(AutoShape(.rectangle, frame: btnRight, hyperlink: .lastSlide()))
             ]
         )
         let s2 = Slide(
             id: SlideID("s2"),
             title: "Second",
             elements: [
-                .shape(AutoShape(.rectangle, frame: SlideFrame(x: .pt(40), y: .pt(200), width: .pt(100), height: .pt(40)), hyperlink: .previousSlide())),
-                .shape(AutoShape(.rectangle, frame: SlideFrame(x: .pt(160), y: .pt(200), width: .pt(100), height: .pt(40)), hyperlink: .firstSlide()))
+                .shape(AutoShape(.rectangle, frame: btnLeft, hyperlink: .previousSlide())),
+                .shape(AutoShape(.rectangle, frame: btnRight, hyperlink: .firstSlide()))
             ]
         )
         let reopened = try Presentation(data: Presentation(slides: [s1, s2]).data())

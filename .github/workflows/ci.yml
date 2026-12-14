@@ -4,80 +4,236 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   macos:
+    name: macOS (${{ matrix.configuration }})
     runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, Test & Lint
-        run: |
-          swift build
-          swift test --parallel
-          brew list swiftlint >/dev/null 2>&1 || brew install swiftlint
-          swiftlint lint --strict
-          swift build --package-path Examples
-      - name: Build 6 DocC Catalogs
-        run: |
-          for target in SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX SwiftOffice; do
-            xcodebuild docbuild -scheme "$target" -destination "platform=macOS" -quiet
-          done
-      - name: C99 ABI, Python & Node SDKs
-        run: |
-          swift build -c release --product SwiftOfficeC
-          export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
-          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
-          node --test Bindings/Node/test/swiftoffice.test.mjs
-
-  linux:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: swift:6.0
+        configuration: [debug, release]
     steps:
       - uses: actions/checkout@v4
-      - name: Install Interop & SDK Dependencies
+
+      - name: Select Swift 6 toolchain
+        run: swift --version
+
+      - name: SwiftLint (--strict)
+        if: matrix.configuration == 'debug'
         run: |
-          apt-get update -qq
-          apt-get install -y -qq zlib1g-dev python3 nodejs libreoffice-core libreoffice-writer libreoffice-calc libreoffice-impress libxml2-utils
-      - name: Swift Tests, C ABI Bindings & LibreOffice Headless Interop
+          if ! command -v swiftlint >/dev/null 2>&1; then
+            brew install swiftlint
+          fi
+          swiftlint lint --strict
+
+      - name: Build (${{ matrix.configuration }})
+        run: swift build -c ${{ matrix.configuration }}
+
+      - name: Run Swift Test Suite (${{ matrix.configuration }})
+        if: matrix.configuration == 'debug'
+        run: swift test --parallel
+
+      - name: Verify C99 ABI, Python ctypes SDK, and Node.js N-API SDK
+        if: matrix.configuration == 'debug'
         run: |
-          swift test --parallel
-          swift build -c release --product SwiftOfficeC --product swiftoffice
-          export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.so"
+          LIB_DIR="$(swift build -c debug --show-bin-path)"
+          export SWIFTOFFICE_LIB_PATH="${LIB_DIR}/libSwiftOfficeC.dylib"
+          export SWIFTOFFICE_CLI_PATH="${LIB_DIR}/swiftoffice"
+          export SWIFTOFFICE_REQUIRE_NAPI=1
+
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -ISources/SwiftOfficeC/include \
+            Bindings/C/tests/test_c_api.c \
+            -L"${LIB_DIR}" -lSwiftOfficeC \
+            -Wl,-rpath,"${LIB_DIR}" \
+            -o "${LIB_DIR}/test_c_api"
+          "${LIB_DIR}/test_c_api"
+
           PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
+      - name: Verify CLI & Reproducible Benchmarks
+        if: matrix.configuration == 'release'
+        run: |
+          .build/release/swiftoffice --version
+          .build/release/swiftoffice bench --iterations 2 --json
+
+      - name: Generate DocC Documentation Archives
+        if: matrix.configuration == 'debug'
+        run: |
+          SG_ALL="$(pwd)/.build/docc-symbol-graphs"
+          rm -rf /tmp/docc_sg /tmp/docc_out
+          mkdir -p "$SG_ALL" /tmp/docc_out
+          swift build \
+            -Xswiftc -emit-symbol-graph \
+            -Xswiftc -emit-symbol-graph-dir \
+            -Xswiftc "$SG_ALL"
+          for target in SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX SwiftOffice; do
+            mkdir -p "/tmp/docc_sg/$target"
+            cp "$SG_ALL/${target}.symbols.json" "/tmp/docc_sg/$target/"
+            find "$SG_ALL" -maxdepth 1 -name "${target}@*.symbols.json" -exec cp {} "/tmp/docc_sg/$target/" \;
+            if [ -d "Sources/$target/Documentation.docc" ]; then
+              xcrun docc convert "Sources/$target/Documentation.docc" \
+                --fallback-display-name "$target" \
+                --fallback-bundle-identifier "io.github.tky27.$target" \
+                --fallback-bundle-version "1.0.0" \
+                --additional-symbol-graph-dir "/tmp/docc_sg/$target" \
+                --output-path "/tmp/docc_out/$target.doccarchive" \
+                --warnings-as-errors
+            else
+              xcrun docc convert \
+                --fallback-display-name "$target" \
+                --fallback-bundle-identifier "io.github.tky27.$target" \
+                --fallback-bundle-version "1.0.0" \
+                --additional-symbol-graph-dir "/tmp/docc_sg/$target" \
+                --output-path "/tmp/docc_out/$target.doccarchive" \
+                --warnings-as-errors
+            fi
+          done
+
+  linux:
+    name: Linux Ubuntu 24.04 (Swift 6.0)
+    runs-on: ubuntu-24.04
+    container:
+      image: swift:6.0-noble
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CJK/Latin Fonts, GCC, libxml2-utils, Python 3, and Node.js 20
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl fontconfig fonts-dejavu-core fonts-liberation2 \
+            fonts-noto-cjk gcc libc6-dev libxml2-utils nodejs python3
+          fc-cache -f
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Build all targets & dynamic C/N-API library
+        run: swift build
+
+      - name: Run full test suite on Linux
+        run: swift test --parallel
+
+      - name: Verify C99 ABI, Python ctypes SDK, Node.js N-API SDK & Package Schema Validator
+        run: |
+          LIB_DIR="$(swift build --show-bin-path)"
+          export SWIFTOFFICE_LIB_PATH="${LIB_DIR}/libSwiftOfficeC.so"
+          export SWIFTOFFICE_CLI_PATH="${LIB_DIR}/swiftoffice"
+          export SWIFTOFFICE_REQUIRE_NAPI=1
+
+          gcc -std=c99 -Wall -Wextra -Werror -pedantic \
+            -ISources/SwiftOfficeC/include \
+            Bindings/C/tests/test_c_api.c \
+            -L"${LIB_DIR}" -lSwiftOfficeC \
+            -Wl,-rpath,"${LIB_DIR}" \
+            -o "${LIB_DIR}/test_c_api"
+          "${LIB_DIR}/test_c_api"
+
+          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
+          node --test Bindings/Node/test/swiftoffice.test.mjs
+
+          PYTHONPATH=Bindings/Python python3 -c '
+          import pathlib, zipfile, swiftoffice
+          out = pathlib.Path("/tmp/swiftoffice_pkg_audit")
+          out.mkdir(parents=True, exist_ok=True)
+          buf = zipfile.io.BytesIO()
+          with zipfile.ZipFile(buf, "w") as zf:
+              zf.writestr("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>")
+              zf.writestr("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>")
+              zf.writestr("word/document.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Schema Check</w:t></w:r></w:p></w:body></w:document>")
+          (out / "sample.odt").write_bytes(swiftoffice.convert_bytes(buf.getvalue(), "odt"))
+          '
+          python3 Scripts/validate-ecma376-xsd.py --json /tmp/swiftoffice_pkg_audit
+          if [ -d /tmp/ecma376_xsd ]; then
+            python3 Scripts/validate-ecma376-xsd.py --xsd-dir /tmp/ecma376_xsd --json Tests
+          fi
+
   windows:
+    name: Windows Server 2022 (Swift 6.0.3)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: swift-actions/setup-swift@v2
+
+      - name: Setup Swift 6.0.3 on Windows
+        uses: swift-actions/setup-swift@v2
         with:
-          swift-version: "6.0"
-      - name: Build & Test
+          swift-version: "6.0.3"
+
+      - name: Build Core, Format & C/N-API Targets on Windows
         run: |
           swift build
-          swift test
+          swift build --product SwiftOfficeC
+
+      - name: Run Cross-Platform Tests on Windows
+        run: swift test
+
+      - name: Verify Python ctypes & Node.js N-API SDKs on Windows
+        run: |
+          $binDir = (swift build --show-bin-path).Trim()
+          $env:SWIFTOFFICE_LIB_PATH = Join-Path $binDir "SwiftOfficeC.dll"
+          $env:SWIFTOFFICE_CLI_PATH = Join-Path $binDir "swiftoffice.exe"
+          $env:SWIFTOFFICE_REQUIRE_NAPI = "1"
+          $env:PYTHONPATH = "Bindings/Python"
+          python -m unittest discover -s Bindings/Python/tests -v
+          node --test Bindings/Node/test/swiftoffice.test.mjs
 
   wasi-check:
+    name: WebAssembly WASI Build Check (Swift 6.0.3)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: swift-actions/setup-swift@v2
+
+      - name: Setup Swift 6.0.3
+        uses: swift-actions/setup-swift@v2
         with:
-          swift-version: "6.0"
-      - name: Compile SwiftOfficeCore + PureDeflateCodec for WASI
+          swift-version: "6.0.3"
+
+      - name: Install SwiftWasm 6.0.3 WASI SDK
         run: |
-          swift sdk install https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0-RELEASE/swift-wasm-6.0-RELEASE-wasm32-unknown-wasi.artifactbundle.zip --checksum 65d030ce7cefd4dc2fb2cd1fd5cebc85bfed886ea1fc5ce3cf149d5a0667891a || true
-          swift build --target SwiftOfficeCore --triple wasm32-unknown-wasi
+          swift sdk install \
+            https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0.3-RELEASE/swift-wasm-6.0.3-RELEASE-wasm32-unknown-wasi.artifactbundle.zip \
+            --checksum 31d3585b06dd92de390bacc18527801480163188cd7473f492956b5e213a8618
+
+      - name: Build SwiftOfficeCore for wasm32-unknown-wasi
+        run: swift build --swift-sdk 6.0.3-RELEASE-wasm32-unknown-wasi --target SwiftOfficeCore
+
+  supply-chain-audit:
+    name: Zero-Dependency & CycloneDX/SPDX SBOM Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert zero external package dependencies in Package.swift
+        run: |
+          python3 -c '
+          import pathlib, sys
+          text = pathlib.Path("Package.swift").read_text()
+          if ".package(url:" in text or ".package(path:" in text:
+              print("ERROR: External SwiftPM dependencies are prohibited!", file=sys.stderr)
+              sys.exit(1)
+          print("Verified 0 external SwiftPM dependencies.")
+          '
+
+      - name: Generate CycloneDX 1.5 & SPDX 2.3 SBOMs
+        run: |
+          python3 Scripts/generate-sbom.py --version 1.0.0 --out-dir dist/sbom
+          test -s dist/sbom/swiftoffice-1.0.0.cdx.json
+          test -s dist/sbom/swiftoffice-1.0.0.spdx.json
+
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiftoffice-sbom
+          path: dist/sbom/

@@ -1,0 +1,587 @@
+import Foundation
+
+// MARK: - High-Precision Pure-Swift Numerical Special Functions (macOS & Linux Portable)
+
+enum SpecialMath: Sendable {
+    private static let lanczosG: Double = 7.0
+    private static let sqrtTwoPi: Double = 2.50662827463100050241576528481104525
+    private static let sqrtPi: Double = 1.77245385090551602729816748334114518
+    private static let sqrtTwo: Double = 1.41421356237309504880168872420969808
+    private static let eulerGamma: Double = 0.57721566490153286060651209008240243
+    private static let tinyVal: Double = 1.0e-300
+    private static let epsilon: Double = 1.0e-15
+
+    private static let lanczosCoeffs: [Double] = [
+        0.99999999999980993227684700473478,
+        676.520368121885098567009190444019,
+        -1259.13921672240287047156078755283,
+        771.3234287776530788486528258894,
+        -176.61502916214059906584551354,
+        12.507343278686904814458936853,
+        -0.13857109526572011689554707,
+        9.984369578019570859563e-6,
+        1.50563273514931155834e-7
+    ]
+
+    static func logGamma(_ val: Double) throws(ExcelError) -> Double {
+        guard val.isFinite, val > 0.0 else { throw .num }
+        if val == 1.0 || val == 2.0 { return 0.0 }
+        if val < 0.5 {
+            let sinArg = Foundation.sin(Double.pi * val)
+            guard sinArg > 0.0 else { throw .num }
+            let reflected = try logGamma(1.0 - val)
+            let res = Foundation.log(Double.pi) - Foundation.log(sinArg) - reflected
+            guard res.isFinite else { throw .num }
+            return res
+        }
+        let shifted = val - 1.0
+        var acc = lanczosCoeffs[0]
+        for idx in 1..<lanczosCoeffs.count {
+            acc += lanczosCoeffs[idx] / (shifted + Double(idx))
+        }
+        let base = shifted + lanczosG + 0.5
+        let res = 0.5 * Foundation.log(2.0 * Double.pi)
+            + (shifted + 0.5) * Foundation.log(base)
+            - base
+            + Foundation.log(acc)
+        guard res.isFinite else { throw .num }
+        return res
+    }
+
+    static func gamma(_ val: Double) throws(ExcelError) -> Double {
+        guard val.isFinite else { throw .num }
+        if val <= 0.0 && val == Foundation.floor(val) { throw .num }
+        if val > 0.0 && val <= 21.0 && val == Foundation.floor(val) {
+            let limit = Int(val) - 1
+            return limit >= 2 ? (2...limit).reduce(1.0) { $0 * Double($1) } : 1.0
+        }
+        if val < 0.5 {
+            let flr = Foundation.floor(val), frac = val - flr
+            let parity = Int(flr.truncatingRemainder(dividingBy: 2.0)) == 0 ? 1.0 : -1.0
+            let sinPiX = parity * Foundation.sin(Double.pi * frac)
+            guard sinPiX != 0.0 else { throw .num }
+            let logDenom = try logGamma(1.0 - val)
+            let mag = Foundation.exp(Foundation.log(Double.pi / abs(sinPiX)) - logDenom)
+            let res = sinPiX > 0.0 ? mag : -mag
+            guard res.isFinite else { throw .num }
+            return res
+        }
+        let res = Foundation.exp(try logGamma(val))
+        guard res.isFinite else { throw .num }
+        return res
+    }
+
+    static func erf(_ val: Double) -> Double {
+        if val.isNaN { return Double.nan }
+        if !val.isFinite { return val > 0.0 ? 1.0 : -1.0 }
+        if val == 0.0 { return 0.0 }
+        let absX = abs(val)
+        let res = absX <= 1.25 ? erfKummerSeries(absX) : (1.0 - erfcContinuedFraction(absX))
+        return val >= 0.0 ? res : -res
+    }
+
+    static func erfc(_ val: Double) -> Double {
+        if val.isNaN { return Double.nan }
+        if !val.isFinite { return val > 0.0 ? 0.0 : 2.0 }
+        if val == 0.0 { return 1.0 }
+        let absX = abs(val)
+        if absX <= 1.25 {
+            return val >= 0.0 ? (1.0 - erfKummerSeries(absX)) : (1.0 + erfKummerSeries(absX))
+        }
+        let tail = erfcContinuedFraction(absX)
+        return val >= 0.0 ? tail : (2.0 - tail)
+    }
+
+    private static func erfKummerSeries(_ absX: Double) -> Double {
+        let twoXSq = 2.0 * absX * absX
+        var term = absX, sum = absX
+        for step in 1...80 {
+            term *= twoXSq / Double(2 * step + 1)
+            sum += term
+            if term <= sum * 1.0e-16 { break }
+        }
+        return (2.0 / sqrtPi) * Foundation.exp(-absX * absX) * sum
+    }
+
+    private static func erfcContinuedFraction(_ absX: Double) -> Double {
+        if absX > 27.3 { return 0.0 }
+        let xSq = absX * absX
+        var bTerm = xSq + 0.5, cVal = 1.0 / tinyVal, dVal = 1.0 / bTerm, hVal = dVal
+        for step in 1...120 {
+            let kVal = Double(step), aTerm = -kVal * (kVal - 0.5)
+            bTerm += 2.0
+            dVal = aTerm * dVal + bTerm
+            if abs(dVal) < tinyVal { dVal = tinyVal }
+            cVal = bTerm + aTerm / cVal
+            if abs(cVal) < tinyVal { cVal = tinyVal }
+            dVal = 1.0 / dVal
+            let delta = dVal * cVal
+            hVal *= delta
+            if abs(delta - 1.0) <= 1.0e-16 { break }
+        }
+        let halfExp = Foundation.exp(-0.5 * xSq)
+        return ((halfExp * absX / sqrtPi) * hVal) * halfExp
+    }
+
+    static func stdNormalPDF(_ val: Double) -> Double {
+        Foundation.exp(-0.5 * val * val) / sqrtTwoPi
+    }
+
+    static func stdNormalCDF(_ val: Double) -> Double {
+        0.5 * erfc(-val / sqrtTwo)
+    }
+
+    static func standardNormalPDF(_ z: Double) -> Double { stdNormalPDF(z) }
+    static func standardNormalCDF(_ z: Double) -> Double { stdNormalCDF(z) }
+
+    static func standardNormalInv(_ p: Double) -> Double {
+        (try? inverseStdNormal(p: p)) ?? .nan
+    }
+
+    static func inverseStdNormal(p prob: Double) throws(ExcelError) -> Double {
+        guard prob.isFinite, prob > 0.0, prob < 1.0 else { throw .num }
+        if prob == 0.5 { return 0.0 }
+        let tail = min(prob, 1.0 - prob)
+        let tVal = Foundation.sqrt(-2.0 * Foundation.log(tail))
+        let num = 2.515517 + tVal * (0.802853 + tVal * 0.010328)
+        let den = 1.0 + tVal * (1.432788 + tVal * (0.189269 + tVal * 0.001308))
+        var uVal = max(0.0, tVal - num / den)
+        for _ in 0..<4 {
+            let pdf = stdNormalPDF(uVal)
+            guard pdf > 0.0 else { break }
+            let diff = tail > 0.25 ? ((0.5 - tail) - 0.5 * erf(uVal / sqrtTwo)) : (0.5 * erfc(uVal / sqrtTwo) - tail)
+            let ratio = -diff / pdf
+            let denom = 1.0 + 0.5 * uVal * ratio
+            let step = denom > 0.1 ? (ratio / denom) : ratio
+            uVal = max(0.0, uVal - step)
+            if abs(step) <= 1.0e-16 * max(1.0, uVal) { break }
+        }
+        return prob < 0.5 ? -uVal : uVal
+    }
+
+    static func incompleteGammaP(a shape: Double, x val: Double) throws(ExcelError) -> Double {
+        guard shape.isFinite, val.isFinite, shape > 0.0, val >= 0.0 else { throw .num }
+        if val == 0.0 { return 0.0 }
+        if val < shape + 1.0 { return try gammaSeriesP(shape: shape, val: val) }
+        return min(1.0, max(0.0, 1.0 - (try gammaContinuedFractionQ(shape: shape, val: val))))
+    }
+
+    static func incompleteGammaQ(a shape: Double, x val: Double) throws(ExcelError) -> Double {
+        guard shape.isFinite, val.isFinite, shape > 0.0, val >= 0.0 else { throw .num }
+        if val == 0.0 { return 1.0 }
+        if val < shape + 1.0 { return min(1.0, max(0.0, 1.0 - (try gammaSeriesP(shape: shape, val: val)))) }
+        return try gammaContinuedFractionQ(shape: shape, val: val)
+    }
+
+    private static func gammaSeriesP(shape: Double, val: Double) throws(ExcelError) -> Double {
+        let lgShape = try logGamma(shape)
+        let logPref = -val + shape * Foundation.log(val) - lgShape
+        var term = 1.0 / shape, sum = term
+        for step in 1...1000 {
+            term *= val / (shape + Double(step))
+            sum += term
+            if abs(term) <= abs(sum) * 1.0e-16 { break }
+        }
+        guard sum > 0.0 else { return 0.0 }
+        let logRes = logPref + Foundation.log(sum)
+        return logRes < -745.0 ? 0.0 : min(1.0, max(0.0, Foundation.exp(logRes)))
+    }
+
+    private static func gammaContinuedFractionQ(shape: Double, val: Double) throws(ExcelError) -> Double {
+        let lgShape = try logGamma(shape)
+        let logPref = -val + shape * Foundation.log(val) - lgShape
+        var bTerm = val + 1.0 - shape, cVal = 1.0 / tinyVal, dVal = 1.0 / max(bTerm, tinyVal), hVal = dVal
+        for step in 1...1000 {
+            let kVal = Double(step), aTerm = -kVal * (kVal - shape)
+            bTerm += 2.0
+            dVal = aTerm * dVal + bTerm
+            if abs(dVal) < tinyVal { dVal = tinyVal }
+            cVal = bTerm + aTerm / cVal
+            if abs(cVal) < tinyVal { cVal = tinyVal }
+            dVal = 1.0 / dVal
+            let delta = dVal * cVal
+            hVal *= delta
+            if abs(delta - 1.0) <= 1.0e-16 { break }
+        }
+        guard hVal > 0.0 else { return 0.0 }
+        let logRes = logPref + Foundation.log(hVal)
+        return logRes < -745.0 ? 0.0 : min(1.0, max(0.0, Foundation.exp(logRes)))
+    }
+
+    static func inverseIncompleteGamma(p prob: Double, q comp: Double, a shape: Double) throws(ExcelError) -> Double {
+        guard prob.isFinite, comp.isFinite, shape.isFinite,
+              prob >= 0.0, prob <= 1.0, comp >= 0.0, comp <= 1.0, shape > 0.0 else { throw .num }
+        if prob == 0.0 { return 0.0 }
+        if comp == 0.0 { throw .num }
+        let lgShape = try logGamma(shape)
+        var curX = try initialGammaGuess(prob: prob, comp: comp, shape: shape, lgShape: lgShape)
+        var low = 0.0, high = Double.infinity
+
+        for _ in 0..<80 {
+            let err = prob <= 0.5
+                ? ((try incompleteGammaP(a: shape, x: curX)) - prob)
+                : (comp - (try incompleteGammaQ(a: shape, x: curX)))
+            if err == 0.0 { return curX }
+            if err < 0.0 { low = max(low, curX) } else { high = min(high, curX) }
+            let logPdf = -curX + (shape - 1.0) * Foundation.log(curX) - lgShape
+            let pdf = logPdf > -745.0 ? Foundation.exp(logPdf) : 0.0
+            var cand: Double
+            if pdf > 0.0 && pdf.isFinite {
+                let delta = err / pdf
+                let slopeRatio = (shape - 1.0) / curX - 1.0
+                let denom = 1.0 - 0.5 * delta * slopeRatio
+                cand = curX - (denom > 0.1 ? (delta / denom) : delta)
+            } else {
+                cand = .nan
+            }
+            if !cand.isFinite || cand <= low || cand >= high {
+                cand = high.isFinite ? (low > 0.0 ? 0.5 * (low + high) : 0.5 * high) : max(curX * 2.0, low + 1.0)
+            }
+            if abs(cand - curX) <= epsilon * max(cand, tinyVal) ||
+               (high.isFinite && (high - low) <= epsilon * max(cand, tinyVal)) {
+                return cand
+            }
+            curX = cand
+        }
+        return curX
+    }
+
+    private static func initialGammaGuess(prob: Double, comp: Double, shape: Double, lgShape: Double) throws(ExcelError) -> Double {
+        if shape >= 1.0 {
+            let zVal = prob <= 0.5 ? (try inverseStdNormal(p: prob)) : -(try inverseStdNormal(p: comp))
+            let nineA = 9.0 * shape
+            let wilson = 1.0 - 1.0 / nineA + zVal * Foundation.sqrt(1.0 / nineA)
+            if wilson > 0.15 { return max(tinyVal, shape * wilson * wilson * wilson) }
+        }
+        let logGammaA1 = lgShape + Foundation.log(shape)
+        if prob < 0.5 || shape < 1.0 {
+            let logGuess = (Foundation.log(max(prob, tinyVal)) + logGammaA1) / shape
+            if logGuess < 20.0 {
+                let guess = Foundation.exp(max(-700.0, logGuess))
+                if guess > 0.0 && guess < shape + 0.5 { return guess }
+            }
+        }
+        let negLogQ = -Foundation.log(max(comp, tinyVal))
+        return max(1.0e-12, negLogQ + (shape - 1.0) * Foundation.log(max(1.0, negLogQ)) - lgShape)
+    }
+
+    static func inverseChiSquareP(p prob: Double, df deg: Double) throws(ExcelError) -> Double {
+        guard deg.isFinite, deg >= 1.0 else { throw .num }
+        return 2.0 * (try inverseIncompleteGamma(p: prob, q: 1.0 - prob, a: 0.5 * deg))
+    }
+
+    static func incompleteBeta(x val: Double, a alpha: Double, b beta: Double) throws(ExcelError) -> Double {
+        guard val.isFinite, alpha.isFinite, beta.isFinite,
+              alpha > 0.0, beta > 0.0, val >= 0.0, val <= 1.0 else { throw .num }
+        if val == 0.0 { return 0.0 }
+        if val == 1.0 { return 1.0 }
+        let logBeta = (try logGamma(alpha)) + (try logGamma(beta)) - (try logGamma(alpha + beta))
+        let logBt = alpha * Foundation.log(val) + beta * Foundation.log1p(-val) - logBeta
+        let threshold = (alpha + 1.0) / (alpha + beta + 2.0)
+        if val < threshold {
+            let cfVal = betaContinuedFraction(val: val, alpha: alpha, beta: beta)
+            guard cfVal > 0.0 else { return 0.0 }
+            let logRes = logBt + Foundation.log(cfVal) - Foundation.log(alpha)
+            return logRes < -745.0 ? 0.0 : min(1.0, max(0.0, Foundation.exp(logRes)))
+        }
+        let cfVal = betaContinuedFraction(val: 1.0 - val, alpha: beta, beta: alpha)
+        guard cfVal > 0.0 else { return 1.0 }
+        let logRes = logBt + Foundation.log(cfVal) - Foundation.log(beta)
+        let tail = logRes < -745.0 ? 0.0 : Foundation.exp(logRes)
+        return min(1.0, max(0.0, 1.0 - tail))
+    }
+
+    private static func betaContinuedFraction(val: Double, alpha: Double, beta: Double) -> Double {
+        let qab = alpha + beta, qap = alpha + 1.0, qam = alpha - 1.0
+        var cVal = 1.0, dVal = 1.0 - qab * val / qap
+        if abs(dVal) < tinyVal { dVal = tinyVal }
+        dVal = 1.0 / dVal
+        var hVal = dVal
+        for step in 1...500 {
+            let mVal = Double(step), twoM = 2.0 * mVal
+            let evenTerm = mVal * (beta - mVal) * val / ((qam + twoM) * (alpha + twoM))
+            dVal = 1.0 + evenTerm * dVal
+            if abs(dVal) < tinyVal { dVal = tinyVal }
+            cVal = 1.0 + evenTerm / cVal
+            if abs(cVal) < tinyVal { cVal = tinyVal }
+            dVal = 1.0 / dVal
+            hVal *= dVal * cVal
+
+            let oddTerm = -(alpha + mVal) * (qab + mVal) * val / ((alpha + twoM) * (qap + twoM))
+            dVal = 1.0 + oddTerm * dVal
+            if abs(dVal) < tinyVal { dVal = tinyVal }
+            cVal = 1.0 + oddTerm / cVal
+            if abs(cVal) < tinyVal { cVal = tinyVal }
+            dVal = 1.0 / dVal
+            let delta = dVal * cVal
+            hVal *= delta
+            if abs(delta - 1.0) <= 1.0e-16 { break }
+        }
+        return hVal
+    }
+
+    static func inverseIncompleteBeta(p prob: Double, a alpha: Double, b beta: Double) throws(ExcelError) -> Double {
+        guard prob.isFinite, alpha.isFinite, beta.isFinite,
+              prob >= 0.0, prob <= 1.0, alpha > 0.0, beta > 0.0 else { throw .num }
+        if prob == 0.0 { return 0.0 }
+        if prob == 1.0 { return 1.0 }
+        let logBeta = (try logGamma(alpha)) + (try logGamma(beta)) - (try logGamma(alpha + beta))
+        var curX = min(1.0 - 1.0e-16, max(tinyVal, try initialBetaGuess(prob: prob, alpha: alpha, beta: beta)))
+        var low = 0.0, high = 1.0
+        for _ in 0..<80 {
+            let err = (try incompleteBeta(x: curX, a: alpha, b: beta)) - prob
+            if err == 0.0 { return curX }
+            if err < 0.0 { low = max(low, curX) } else { high = min(high, curX) }
+            let logPdf = (alpha - 1.0) * Foundation.log(curX) + (beta - 1.0) * Foundation.log1p(-curX) - logBeta
+            let pdf = logPdf > -745.0 ? Foundation.exp(logPdf) : 0.0
+            var cand: Double
+            if pdf > 0.0 && pdf.isFinite {
+                let delta = err / pdf
+                let slopeRatio = (alpha - 1.0) / curX - (beta - 1.0) / (1.0 - curX)
+                let denom = 1.0 - 0.5 * delta * slopeRatio
+                cand = curX - (denom > 0.1 ? (delta / denom) : delta)
+            } else {
+                cand = .nan
+            }
+            if !cand.isFinite || cand <= low || cand >= high { cand = 0.5 * (low + high) }
+            if abs(cand - curX) <= epsilon * max(cand, tinyVal) || (high - low) <= epsilon * max(cand, tinyVal) {
+                return cand
+            }
+            curX = cand
+        }
+        return curX
+    }
+
+    private static func initialBetaGuess(prob: Double, alpha: Double, beta: Double) throws(ExcelError) -> Double {
+        if alpha >= 1.0 && beta >= 1.0 {
+            let zVal = try inverseStdNormal(p: prob)
+            let alVal = (zVal * zVal - 3.0) / 6.0
+            let invA = 1.0 / (2.0 * alpha - 1.0), invB = 1.0 / (2.0 * beta - 1.0)
+            let hVal = 2.0 / (invA + invB)
+            let wVal = (zVal * Foundation.sqrt(alVal + hVal) / hVal) - (invB - invA) * (alVal + 5.0 / 6.0 - 2.0 / (3.0 * hVal))
+            return alpha / (alpha + beta * Foundation.exp(2.0 * wVal))
+        }
+        let lna = Foundation.log(alpha / (alpha + beta)), lnb = Foundation.log(beta / (alpha + beta))
+        let tVal = Foundation.exp(alpha * lna) / alpha, uVal = Foundation.exp(beta * lnb) / beta, wVal = tVal + uVal
+        if prob < tVal / wVal { return Foundation.pow(alpha * wVal * prob, 1.0 / alpha) }
+        return 1.0 - Foundation.pow(beta * wVal * (1.0 - prob), 1.0 / beta)
+    }
+
+    static func logChoose(total: Double, choose: Double) throws(ExcelError) -> Double {
+        (try logGamma(total + 1.0)) - (try logGamma(choose + 1.0)) - (try logGamma(total - choose + 1.0))
+    }
+
+    // MARK: - Cylindrical & Modified Bessel Functions (`BESSELJ`, `BESSELI`, `BESSELY`, `BESSELK`)
+
+    static func besselJ(n: Int, x: Double) throws(ExcelError) -> Double {
+        guard n >= 0, x.isFinite else { throw .num }
+        if x == 0.0 { return n == 0 ? 1.0 : 0.0 }
+        let sign = (x < 0.0 && n % 2 == 1) ? -1.0 : 1.0
+        let ax = abs(x)
+        if ax <= 8.0 {
+            let half = 0.5 * ax
+            var term = try Foundation.exp(Double(n) * Foundation.log(half) - logGamma(Double(n + 1)))
+            var sum = term
+            let negHalfSq = -(half * half)
+            for k in 1...120 {
+                term *= negHalfSq / (Double(k) * Double(n + k))
+                sum += term
+                if abs(term) <= 1e-16 * abs(sum) { break }
+            }
+            return sign * sum
+        }
+        if ax > max(30.0, Double(n * n) * 0.5) {
+            return sign * besselJYAsymptotic(n: n, x: ax, isY: false)
+        }
+        // Miller's downward recurrence normalized via Neumann identity `J_0 + 2 * sum_{m>=1} J_{2m} == 1`
+        let startM = 2 * ((max(n, Int(ceil(ax))) + 24) / 2)
+        var jNext = 0.0, jCurr = 1e-30, normSum = 0.0, targetVal = 0.0
+        for m in stride(from: startM, through: 0, by: -1) {
+            if m == n { targetVal = jCurr }
+            if m % 2 == 0 { normSum += (m == 0 ? 1.0 : 2.0) * jCurr }
+            if m > 0 {
+                let jPrev = (2.0 * Double(m) / ax) * jCurr - jNext
+                jNext = jCurr; jCurr = jPrev
+                if abs(jCurr) > 1e30 {
+                    jCurr *= 1e-30; jNext *= 1e-30; normSum *= 1e-30; targetVal *= 1e-30
+                }
+            }
+        }
+        guard normSum != 0.0 else { throw .num }
+        return sign * (targetVal / normSum)
+    }
+
+    static func besselI(n: Int, x: Double) throws(ExcelError) -> Double {
+        guard n >= 0, x.isFinite else { throw .num }
+        if x == 0.0 { return n == 0 ? 1.0 : 0.0 }
+        let sign = (x < 0.0 && n % 2 == 1) ? -1.0 : 1.0
+        let ax = abs(x)
+        if ax <= 40.0 {
+            let half = 0.5 * ax
+            let logLead = Double(n) * Foundation.log(half) - (try logGamma(Double(n + 1)))
+            if logLead < -740.0 { return 0.0 }
+            var term = Foundation.exp(logLead), sum = term
+            let halfSq = half * half
+            for k in 1...200 {
+                term *= halfSq / (Double(k) * Double(n + k))
+                sum += term
+                if !sum.isFinite { throw .num }
+                if term <= 1e-16 * sum { break }
+            }
+            return sign * sum
+        }
+        let mu = 4.0 * Double(n * n)
+        var term = 1.0, sum = 1.0
+        for k in 1...40 {
+            let twoKMinus1 = Double(2 * k - 1)
+            term *= -(mu - twoKMinus1 * twoKMinus1) / (Double(k) * 8.0 * ax)
+            sum += term
+            if abs(term) <= 1e-16 * abs(sum) { break }
+        }
+        let res = (Foundation.exp(ax) / Foundation.sqrt(2.0 * .pi * ax)) * sum
+        guard res.isFinite else { throw .num }
+        return sign * res
+    }
+
+    static func besselK(n: Int, x: Double) throws(ExcelError) -> Double {
+        guard n >= 0, x.isFinite, x > 0.0 else { throw .num }
+        let k0: Double, k1: Double
+        if x <= 2.0 {
+            let i0 = try besselI(n: 0, x: x), i1 = try besselI(n: 1, x: x)
+            let half = 0.5 * x, halfSq = half * half, lnHalf = Foundation.log(half)
+            var s0 = -(lnHalf + eulerGamma) * i0
+            var term0 = 1.0, hk = 0.0
+            for k in 1...60 {
+                term0 *= halfSq / Double(k * k)
+                hk += 1.0 / Double(k)
+                let add = hk * term0
+                s0 += add
+                if abs(add) <= 1e-16 * abs(s0) { break }
+            }
+            k0 = s0
+            var s1 = (1.0 / x) + lnHalf * i1
+            var term1 = 0.5 * half, hA = 0.0, hB = 1.0
+            s1 -= term1 * (hA + hB - 2.0 * eulerGamma)
+            for k in 1...60 {
+                term1 *= halfSq / (Double(k) * Double(k + 1))
+                hA += 1.0 / Double(k); hB += 1.0 / Double(k + 1)
+                let add = term1 * (hA + hB - 2.0 * eulerGamma)
+                s1 -= add
+                if abs(add) <= 1e-16 * abs(s1) { break }
+            }
+            k1 = s1
+        } else {
+            // Steed / Temme continued fraction for K_0, K_1 (x > 2)
+            (k0, k1) = besselK01LargeX(x)
+        }
+        if n == 0 { return k0 }
+        if n == 1 { return k1 }
+        var km1 = k0, km = k1
+        for m in 1..<n {
+            let kp1 = km1 + (2.0 * Double(m) / x) * km
+            guard kp1.isFinite else { throw .num }
+            km1 = km; km = kp1
+        }
+        return km
+    }
+
+    private static func besselK01LargeX(_ x: Double) -> (Double, Double) {
+        // Rational Chebyshev minimax / asymptotic Hankel-Kumme evaluation for x > 2
+        if x >= 18.0 {
+            func asymK(order: Int) -> Double {
+                let mu = 4.0 * Double(order * order)
+                var term = 1.0, sum = 1.0
+                for k in 1...35 {
+                    let odd = Double(2 * k - 1)
+                    term *= (mu - odd * odd) / (Double(k) * 8.0 * x)
+                    sum += term
+                    if abs(term) <= 1e-16 * abs(sum) { break }
+                }
+                return Foundation.sqrt(.pi / (2.0 * x)) * Foundation.exp(-x) * sum
+            }
+            return (asymK(order: 0), asymK(order: 1))
+        }
+        // Continued fraction for K_1(x)/K_0(x) + Wronskian `I_0(x)*K_1(x) + I_1(x)*K_0(x) = 1/x`
+        var b = 2.0 * (1.0 + x), d = 1.0 / b, h = d, c = b
+        for k in 1...200 {
+            let ak = -(Double(k) - 0.5) * (Double(k) - 0.5)
+            b += 2.0
+            d = b + ak * d
+            if abs(d) < tinyVal { d = tinyVal }
+            c = b + ak / c
+            if abs(c) < tinyVal { c = tinyVal }
+            d = 1.0 / d
+            let del = c * d
+            h *= del
+            if abs(del - 1.0) <= 1e-16 { break }
+        }
+        let ratioK1OverK0 = 1.0 + 0.5 / x + (-0.25) * h / x
+        let i0 = (try? besselI(n: 0, x: x)) ?? 1.0
+        let i1 = (try? besselI(n: 1, x: x)) ?? 1.0
+        let k0 = (1.0 / x) / (i0 * ratioK1OverK0 + i1)
+        return (k0, k0 * ratioK1OverK0)
+    }
+
+    static func besselY(n: Int, x: Double) throws(ExcelError) -> Double {
+        guard n >= 0, x.isFinite, x > 0.0 else { throw .num }
+        let y0: Double, y1: Double
+        if x <= 12.0 {
+            let j0 = try besselJ(n: 0, x: x), j1 = try besselJ(n: 1, x: x)
+            let half = 0.5 * x, negHalfSq = -(half * half), lnHalf = Foundation.log(half)
+            var s0 = (lnHalf + eulerGamma) * j0
+            var term0 = 1.0, hk = 0.0
+            for k in 1...100 {
+                term0 *= negHalfSq / Double(k * k)
+                hk += 1.0 / Double(k)
+                let add = -hk * term0
+                s0 += add
+                if abs(add) <= 1e-16 * max(1.0, abs(s0)) { break }
+            }
+            y0 = (2.0 / .pi) * s0
+
+            var s1 = -(1.0 / half) + 2.0 * lnHalf * j1
+            var term1 = half, hA = 0.0, hB = 1.0
+            s1 -= term1 * (hA + hB - 2.0 * eulerGamma)
+            for k in 1...100 {
+                term1 *= negHalfSq / (Double(k) * Double(k + 1))
+                hA += 1.0 / Double(k); hB += 1.0 / Double(k + 1)
+                let add = term1 * (hA + hB - 2.0 * eulerGamma)
+                s1 -= add
+                if abs(add) <= 1e-16 * max(1.0, abs(s1)) { break }
+            }
+            y1 = s1 / .pi
+        } else {
+            y0 = besselJYAsymptotic(n: 0, x: x, isY: true)
+            y1 = besselJYAsymptotic(n: 1, x: x, isY: true)
+        }
+        if n == 0 { return y0 }
+        if n == 1 { return y1 }
+        var ym1 = y0, ym = y1
+        for m in 1..<n {
+            let yp1 = (2.0 * Double(m) / x) * ym - ym1
+            guard yp1.isFinite else { throw .num }
+            ym1 = ym; ym = yp1
+        }
+        return ym
+    }
+
+    private static func besselJYAsymptotic(n: Int, x: Double, isY: Bool) -> Double {
+        let mu = 4.0 * Double(n * n), eightX = 8.0 * x
+        var p = 1.0, q = 0.0, term = 1.0
+        for k in 1...40 {
+            let odd = Double(2 * k - 1)
+            term *= (mu - odd * odd) / (Double(k) * eightX)
+            if abs(term) <= 1e-16 { break }
+            switch k % 4 {
+            case 1: q += term
+            case 2: p -= term
+            case 3: q -= term
+            default: p += term
+            }
+        }
+        let chi = x - (0.5 * Double(n) + 0.25) * .pi
+        let amp = Foundation.sqrt(2.0 / (.pi * x))
+        let c = Foundation.cos(chi), s = Foundation.sin(chi)
+        return isY ? (amp * (p * s + q * c)) : (amp * (p * c - q * s))
+    }
+}

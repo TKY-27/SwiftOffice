@@ -1,8 +1,11 @@
 class Swiftoffice < Formula
-  desc "Zero-dependency Swift 6 SDK and CLI for Word, Excel, PowerPoint, and ODF files"
+  # Stamped automatically by `.github/workflows/release.yml` when tagging a GitHub release tarball.
+  RELEASE_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000".freeze
+
+  desc "Zero-dependency Swift 6 SDK, C99 FFI, and CLI for Office and ODF documents"
   homepage "https://github.com/TKY-27/SwiftOffice"
   url "https://github.com/TKY-27/SwiftOffice/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 RELEASE_SHA256
   license "MIT"
   head "https://github.com/TKY-27/SwiftOffice.git", branch: "main"
 
@@ -15,13 +18,22 @@ class Swiftoffice < Formula
     bin.install ".build/release/swiftoffice"
     lib.install ".build/release/#{shared_library("SwiftOfficeC")}"
     include.install "Sources/SwiftOfficeC/include/swiftoffice.h"
-    (bash_completion/"swiftoffice").write Utils.safe_popen_read(bin/"swiftoffice", "completions", "bash")
-    (zsh_completion/"_swiftoffice").write Utils.safe_popen_read(bin/"swiftoffice", "completions", "zsh")
-    (fish_completion/"swiftoffice.fish").write Utils.safe_popen_read(bin/"swiftoffice", "completions", "fish")
+    generate_completions_from_executable(bin/"swiftoffice", "completions")
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/swiftoffice --version")
-    assert_match "docx", shell_output("#{bin}/swiftoffice bench --json")
+    assert_match "xlsx_recalc_10k_dag", shell_output("#{bin}/swiftoffice bench --iterations 1 --json")
+
+    (testpath/"test.c").write <<~C
+      #include <swiftoffice.h>
+      #include <stdio.h>
+      int main(void) {
+        printf("%s\\n", swiftoffice_version());
+        return 0;
+      }
+    C
+    system ENV.cc, "test.c", "-I#{include}", "-L#{lib}", "-Wl,-rpath,#{lib}", "-lSwiftOfficeC", "-o", "test"
+    assert_match version.to_s, shell_output("./test")
   end
 end

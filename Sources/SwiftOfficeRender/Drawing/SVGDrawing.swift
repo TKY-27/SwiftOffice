@@ -1,4 +1,17 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
+#elseif canImport(ucrt)
+import ucrt
+#elseif canImport(WASILibc)
+import WASILibc
+#endif
 import SwiftOfficeCore
 
 /// Maps slide-space frames (EMU) into SVG point space so group child-coordinate scaling
@@ -8,6 +21,8 @@ private struct SVGFrameMapping {
     var offsetY: Double = 0
     var scaleX: Double = 1
     var scaleY: Double = 1
+    var mirrorX: Bool = false
+    var mirrorY: Bool = false
 
     func rect(_ frame: SlideFrame) -> (x: Double, y: Double, width: Double, height: Double) {
         (
@@ -77,39 +92,25 @@ struct SVGDrawing {
         mapping: SVGFrameMapping
     ) -> SwiftOfficeCore.XMLElement {
         let r = mapping.rect(shape.frame)
-        let w = r.width
-        let h = r.height
+        let (w, h) = (r.width, r.height)
         let adjOverrides = Dictionary(uniqueKeysWithValues: shape.adjustments.map { ($0.key, Double($0.value)) })
 
         var shapeNodes: [SwiftOfficeCore.XMLElement]
         if shape.customGeometry == nil && shape.geometry == .line {
-            if let stroke = shape.stroke {
-                shapeNodes = renderConnectorPaths(
-                    preset: "line",
-                    width: w,
-                    height: h,
-                    flipH: shape.isFlippedHorizontally,
-                    flipV: shape.isFlippedVertically,
-                    adjustments: shape.adjustments,
-                    stroke: stroke
+            shapeNodes = shape.stroke.map {
+                renderConnectorPaths(
+                    preset: "line", width: w, height: h,
+                    flipH: shape.isFlippedHorizontally, flipV: shape.isFlippedVertically,
+                    adjustments: shape.adjustments, stroke: $0
                 )
-            } else {
-                shapeNodes = []
-            }
+            } ?? []
         } else {
             shapeNodes = paintedShape(
-                preset: shape.geometry,
-                width: w,
-                height: h,
-                fill: shape.fill,
-                stroke: shape.stroke,
-                id: id,
-                adjustments: shape.adjustments,
-                customGeometry: shape.customGeometry
+                preset: shape.geometry, width: w, height: h, fill: shape.fill, stroke: shape.stroke,
+                id: id, adjustments: shape.adjustments, customGeometry: shape.customGeometry
             )
             if shape.isFlippedHorizontally || shape.isFlippedVertically {
-                let fx = shape.isFlippedHorizontally
-                let fy = shape.isFlippedVertically
+                let (fx, fy) = (shape.isFlippedHorizontally, shape.isFlippedVertically)
                 let mirror = "translate(\(number(fx ? w : 0)) \(number(fy ? h : 0))) "
                     + "scale(\(fx ? -1 : 1) \(fy ? -1 : 1))"
                 shapeNodes = [SwiftOfficeCore.XMLElement("g", [("transform", mirror)], elements: shapeNodes)]
@@ -119,23 +120,19 @@ struct SVGDrawing {
         shapeNodes = wrapWithHyperlink(shape.hyperlink, elements: shapeNodes)
 
         if let body = shape.text {
-            let tr: ResolvedRect
-            if let customGeom = shape.customGeometry {
-                tr = customGeom.resolveTextRect(width: w, height: h, adjustOverrides: adjOverrides)
-            } else if let preset = DrawingMLPresetShape(rawValue: shape.geometry.ooxmlName) {
-                tr = preset.resolveTextRect(width: w, height: h, adjustValues: adjOverrides)
-            } else {
-                tr = ResolvedRect(x: 0, y: 0, width: w, height: h)
+            var tr = resolveShapeTextRect(shape, width: w, height: h, adjustOverrides: adjOverrides)
+            if shape.isFlippedHorizontally {
+                tr = ResolvedRect(x: w - tr.x - tr.width, y: tr.y, width: tr.width, height: tr.height)
+            }
+            if shape.isFlippedVertically {
+                tr = ResolvedRect(x: tr.x, y: h - tr.y - tr.height, width: tr.width, height: tr.height)
             }
             let usesMajor = shape.placeholder?.type == "title" || shape.placeholder?.type == "ctrTitle"
-            var textNode = renderText(body, rect: tr, usesMajorFont: usesMajor)
-            if shape.isFlippedVertically {
-                textNode = SwiftOfficeCore.XMLElement(
-                    "g",
-                    [("transform", "rotate(180 \(number(w / 2)) \(number(h / 2)))")],
-                    elements: [textNode]
-                )
-            }
+            let textNode = unmirrorTextIfNeeded(
+                renderText(body, rect: tr, usesMajorFont: usesMajor),
+                rect: tr,
+                mapping: mapping
+            )
             shapeNodes.append(textNode)
         }
 
@@ -144,6 +141,35 @@ struct SVGDrawing {
             transform += " rotate(\(number(shape.rotation.degrees)) \(number(w / 2)) \(number(h / 2)))"
         }
         return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: shapeNodes)
+    }
+
+    private func resolveShapeTextRect(
+        _ shape: AutoShape,
+        width w: Double,
+        height h: Double,
+        adjustOverrides: [String: Double]
+    ) -> ResolvedRect {
+        if let customGeom = shape.customGeometry {
+            return customGeom.resolveTextRect(width: w, height: h, adjustOverrides: adjustOverrides)
+        }
+        if let preset = DrawingMLPresetShape(rawValue: shape.geometry.ooxmlName) {
+            return preset.resolveTextRect(width: w, height: h, adjustValues: adjustOverrides)
+        }
+        return ResolvedRect(x: 0, y: 0, width: w, height: h)
+    }
+
+    private func unmirrorTextIfNeeded(
+        _ node: SwiftOfficeCore.XMLElement,
+        rect: ResolvedRect,
+        mapping: SVGFrameMapping
+    ) -> SwiftOfficeCore.XMLElement {
+        guard mapping.mirrorX || mapping.mirrorY else { return node }
+        let cx = rect.x + rect.width * 0.5
+        let cy = rect.y + rect.height * 0.5
+        let sx = mapping.mirrorX ? -1 : 1
+        let sy = mapping.mirrorY ? -1 : 1
+        let xf = "translate(\(number(cx)) \(number(cy))) scale(\(sx) \(sy)) translate(\(number(-cx)) \(number(-cy)))"
+        return SwiftOfficeCore.XMLElement("g", [("transform", xf)], elements: [node])
     }
 
     private func drawTextBox(
@@ -155,20 +181,18 @@ struct SVGDrawing {
         var nodes: [SwiftOfficeCore.XMLElement] = []
         if box.fill != .none || box.stroke != nil {
             nodes = paintedShape(
-                preset: .rectangle,
-                width: r.width,
-                height: r.height,
-                fill: box.fill,
-                stroke: box.stroke,
-                id: id
+                preset: .rectangle, width: r.width, height: r.height,
+                fill: box.fill, stroke: box.stroke, id: id
             )
         }
         let usesMajor = box.placeholder?.type == "title" || box.placeholder?.type == "ctrTitle"
-        nodes.append(renderText(
-            box.text,
-            rect: ResolvedRect(x: 0, y: 0, width: r.width, height: r.height),
-            usesMajorFont: usesMajor
-        ))
+        let tr = ResolvedRect(x: 0, y: 0, width: r.width, height: r.height)
+        let textNode = unmirrorTextIfNeeded(
+            renderText(box.text, rect: tr, usesMajorFont: usesMajor),
+            rect: tr,
+            mapping: mapping
+        )
+        nodes.append(textNode)
         nodes = wrapWithHyperlink(box.hyperlink, elements: nodes)
 
         var transform = "translate(\(number(r.x)) \(number(r.y)))"
@@ -184,19 +208,13 @@ struct SVGDrawing {
     ) -> SwiftOfficeCore.XMLElement {
         let r = mapping.rect(connector.frame)
         let nodes = renderConnectorPaths(
-            preset: connector.presetGeometry,
-            width: r.width,
-            height: r.height,
-            flipH: connector.isFlippedHorizontally,
-            flipV: connector.isFlippedVertically,
-            adjustments: connector.adjustments,
-            stroke: connector.stroke
+            preset: connector.presetGeometry, width: r.width, height: r.height,
+            flipH: connector.isFlippedHorizontally, flipV: connector.isFlippedVertically,
+            adjustments: connector.adjustments, stroke: connector.stroke
         )
         var transform = "translate(\(number(r.x)) \(number(r.y)))"
         if connector.rotation != .zero {
-            let cx = number(r.width / 2)
-            let cy = number(r.height / 2)
-            transform += " rotate(\(number(connector.rotation.degrees)) \(cx) \(cy))"
+            transform += " rotate(\(number(connector.rotation.degrees)) \(number(r.width / 2)) \(number(r.height / 2)))"
         }
         return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: nodes)
     }
@@ -213,11 +231,12 @@ struct SVGDrawing {
         inner.scaleY = child.height.points > 0 ? r.height / child.height.points : 1
         inner.offsetX = -child.x.points * inner.scaleX
         inner.offsetY = -child.y.points * inner.scaleY
+        inner.mirrorX = mapping.mirrorX != group.isFlippedHorizontally
+        inner.mirrorY = mapping.mirrorY != group.isFlippedVertically
 
         var children = draw(group.elements, prefix: id, mapping: inner)
         if group.isFlippedHorizontally || group.isFlippedVertically {
-            let fx = group.isFlippedHorizontally
-            let fy = group.isFlippedVertically
+            let (fx, fy) = (group.isFlippedHorizontally, group.isFlippedVertically)
             let mirror = "translate(\(number(fx ? r.width : 0)) \(number(fy ? r.height : 0))) "
                 + "scale(\(fx ? -1 : 1) \(fy ? -1 : 1))"
             children = [SwiftOfficeCore.XMLElement("g", [("transform", mirror)], elements: children)]
@@ -225,9 +244,7 @@ struct SVGDrawing {
 
         var transform = "translate(\(number(r.x)) \(number(r.y)))"
         if group.rotation != .zero {
-            let cx = number(r.width / 2)
-            let cy = number(r.height / 2)
-            transform += " rotate(\(number(group.rotation.degrees)) \(cx) \(cy))"
+            transform += " rotate(\(number(group.rotation.degrees)) \(number(r.width / 2)) \(number(r.height / 2)))"
         }
         return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: children)
     }
@@ -254,8 +271,7 @@ struct SVGDrawing {
             manualCrop: picture.crop
         )
         let r = mapping.rect(placedFrame)
-        let w = r.width
-        let h = r.height
+        let (w, h) = (r.width, r.height)
         guard w > 0, h > 0 else { return nil }
 
         let fullW = w * 100 / max(1, 100 - crop.leadingPercent - crop.trailingPercent)
@@ -275,12 +291,7 @@ struct SVGDrawing {
         var nodes: [SwiftOfficeCore.XMLElement] = [clip, img]
         if let stroke = picture.stroke {
             nodes += paintedShape(
-                preset: picture.maskGeometry,
-                width: w,
-                height: h,
-                fill: .none,
-                stroke: stroke,
-                id: id + "-border"
+                preset: picture.maskGeometry, width: w, height: h, fill: .none, stroke: stroke, id: id + "-border"
             )
         }
         nodes = wrapWithHyperlink(picture.hyperlink, elements: nodes)
@@ -306,20 +317,8 @@ struct SVGDrawing {
         var nodes: [SwiftOfficeCore.XMLElement] = []
         for cmd in commands {
             if case let .path(subpaths, evenOdd, fill, stroke, strokeWidth, _) = cmd {
-                var pathStr = ""
-                for sub in subpaths {
-                    for seg in sub {
-                        switch seg {
-                        case let .moveTo(px, py): pathStr += "M \(number(px)) \(number(py)) "
-                        case let .lineTo(px, py): pathStr += "L \(number(px)) \(number(py)) "
-                        case let .cubicTo(x1, y1, x2, y2, px, py):
-                            pathStr += "C \(number(x1)) \(number(y1)) \(number(x2)) \(number(y2)) "
-                                + "\(number(px)) \(number(py)) "
-                        case .close: pathStr += "Z "
-                        }
-                    }
-                }
-                var attrs: [(String, String)] = [("d", pathStr.trimmingCharacters(in: .whitespaces))]
+                let pathStr = buildMetafileSVGPath(subpaths)
+                var attrs: [(String, String)] = [("d", pathStr)]
                 if evenOdd { attrs.append(("fill-rule", "evenodd")) }
                 if let fl = fill {
                     attrs.append(("fill", String(format: "#%02X%02X%02X", fl.0, fl.1, fl.2)))
@@ -333,13 +332,34 @@ struct SVGDrawing {
                 nodes.append(SwiftOfficeCore.XMLElement("path", attrs))
             }
         }
-        let transform = "translate(\(number(rect.x)) \(number(rect.y)))"
-        return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: nodes)
+        return SwiftOfficeCore.XMLElement(
+            "g",
+            [("transform", "translate(\(number(rect.x)) \(number(rect.y)))")],
+            elements: nodes
+        )
     }
 
-    // MARK: - Geometry, Fill & Stroke
+    private func buildMetafileSVGPath(_ subpaths: [[MetafileSegment]]) -> String {
+        var pathStr = ""
+        for sub in subpaths {
+            for seg in sub {
+                switch seg {
+                case let .moveTo(px, py): pathStr += "M \(number(px)) \(number(py)) "
+                case let .lineTo(px, py): pathStr += "L \(number(px)) \(number(py)) "
+                case let .cubicTo(x1, y1, x2, y2, px, py):
+                    pathStr += "C \(number(x1)) \(number(y1)) \(number(x2)) \(number(y2)) \(number(px)) \(number(py)) "
+                case .close: pathStr += "Z "
+                }
+            }
+        }
+        return pathStr.trimmingCharacters(in: .whitespaces)
+    }
+}
 
-    private func resolveSubpaths(
+// MARK: - SVG Geometry, Fill, Stroke & Kinsoku Text
+
+extension SVGDrawing {
+    fileprivate func resolveSubpaths(
         preset: PresetGeometry,
         width w: Double,
         height h: Double,
@@ -364,7 +384,7 @@ struct SVGDrawing {
         ]
     }
 
-    private func clipGeometryElement(
+    fileprivate func clipGeometryElement(
         _ preset: PresetGeometry,
         width w: Double,
         height h: Double
@@ -385,10 +405,8 @@ struct SVGDrawing {
 
     private static func adjustedFill(_ fill: FillStyle, mode: PathFillMode) -> FillStyle {
         switch mode {
-        case .none:
-            return .none
-        case .norm:
-            return fill
+        case .none: return .none
+        case .norm: return fill
         case .lighten, .lightenLess, .darken, .darkenLess:
             guard case .solid(let base) = fill else { return fill }
             switch mode {
@@ -401,7 +419,7 @@ struct SVGDrawing {
         }
     }
 
-    private func paintedShape(
+    fileprivate func paintedShape(
         preset: PresetGeometry,
         width w: Double,
         height h: Double,
@@ -413,24 +431,16 @@ struct SVGDrawing {
     ) -> [SwiftOfficeCore.XMLElement] {
         var nodes: [SwiftOfficeCore.XMLElement] = []
 
-        // Fast primitive representation for simple unadjusted rectangle/ellipse
         if customGeometry == nil && adjustments.isEmpty && (preset == .rectangle || preset == .ellipse) {
             var prim = clipGeometryElement(preset, width: w, height: h)
-            let fillDefs = applyFillAttributes(to: &prim, fill: fill, width: w, height: h, defID: id)
-            nodes.append(contentsOf: fillDefs)
-            if let stroke {
-                applyStrokeAttributes(to: &prim, stroke: stroke)
-            }
+            nodes.append(contentsOf: applyFillAttributes(to: &prim, fill: fill, width: w, height: h, defID: id))
+            if let stroke { applyStrokeAttributes(to: &prim, stroke: stroke) }
             nodes.append(prim)
             return nodes
         }
 
         let subpaths = resolveSubpaths(
-            preset: preset,
-            width: w,
-            height: h,
-            adjustments: adjustments,
-            customGeometry: customGeometry
+            preset: preset, width: w, height: h, adjustments: adjustments, customGeometry: customGeometry
         )
         guard !subpaths.isEmpty else { return nodes }
 
@@ -440,9 +450,7 @@ struct SVGDrawing {
             var pathEl = SwiftOfficeCore.XMLElement("path", [("d", d.isEmpty ? "M 0 0" : d), ("fill-rule", "evenodd")])
             let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
             nodes.append(contentsOf: applyFillAttributes(to: &pathEl, fill: spFill, width: w, height: h, defID: id))
-            if sp.stroke, let stroke {
-                applyStrokeAttributes(to: &pathEl, stroke: stroke)
-            }
+            if sp.stroke, let stroke { applyStrokeAttributes(to: &pathEl, stroke: stroke) }
             nodes.append(pathEl)
             return nodes
         }
@@ -453,8 +461,9 @@ struct SVGDrawing {
             let d = sp.svgPathData()
             guard !d.isEmpty else { continue }
             var fillEl = SwiftOfficeCore.XMLElement("path", [("d", d), ("fill-rule", "evenodd")])
-            let defs = applyFillAttributes(to: &fillEl, fill: spFill, width: w, height: h, defID: "\(id)-f\(spIdx)")
-            nodes.append(contentsOf: defs)
+            nodes.append(contentsOf: applyFillAttributes(
+                to: &fillEl, fill: spFill, width: w, height: h, defID: "\(id)-f\(spIdx)"
+            ))
             nodes.append(fillEl)
         }
 
@@ -483,80 +492,16 @@ struct SVGDrawing {
         case .solid(let value):
             element.attributes += color(value, property: "fill").map(SwiftOfficeCore.XMLAttribute.init)
         case .linearGradient(let stops, let angle):
-            let radians = angle * .pi / 180
-            let dx = cos(radians)
-            let dy = sin(radians)
-            let length = (abs(w * dx) + abs(h * dy)) / 2
-            var sortedStops = stops.sorted { $0.position < $1.position }
-            if sortedStops.count == 1, let first = sortedStops.first {
-                sortedStops.append(GradientStop(position: 1, color: first.color))
-            }
-            defs.append(SwiftOfficeCore.XMLElement(
-                "linearGradient",
-                [
-                    ("id", defID),
-                    ("gradientUnits", "userSpaceOnUse"),
-                    ("x1", number(w / 2 - dx * length)),
-                    ("y1", number(h / 2 - dy * length)),
-                    ("x2", number(w / 2 + dx * length)),
-                    ("y2", number(h / 2 + dy * length))
-                ],
-                elements: sortedStops.map {
-                    SwiftOfficeCore.XMLElement(
-                        "stop",
-                        [("offset", number($0.position))] + color($0.color, property: "stop-color")
-                    )
-                }
-            ))
+            defs.append(makeLinearGradientDef(stops: stops, angle: angle, width: w, height: h, defID: defID))
             element[attribute: "fill"] = "url(#\(defID))"
         case .radialGradient(let stops, let centerX, let centerY):
-            let cx = w * min(max(centerX, 0), 1)
-            let cy = h * min(max(centerY, 0), 1)
-            let radius = max(1, hypot(max(cx, w - cx), max(cy, h - cy)))
-            var sortedStops = stops.sorted { $0.position < $1.position }
-            if sortedStops.count == 1, let first = sortedStops.first {
-                sortedStops.append(GradientStop(position: 1, color: first.color))
-            }
-            defs.append(SwiftOfficeCore.XMLElement(
-                "radialGradient",
-                [
-                    ("id", defID),
-                    ("gradientUnits", "userSpaceOnUse"),
-                    ("cx", number(cx)),
-                    ("cy", number(cy)),
-                    ("r", number(radius))
-                ],
-                elements: sortedStops.map {
-                    SwiftOfficeCore.XMLElement(
-                        "stop",
-                        [("offset", number($0.position))] + color($0.color, property: "stop-color")
-                    )
-                }
+            defs.append(makeRadialGradientDef(
+                stops: stops, centerX: centerX, centerY: centerY, width: w, height: h, defID: defID
             ))
             element[attribute: "fill"] = "url(#\(defID))"
         case .picture(let asset, let crop):
-            if let meta = try? asset.inspectMetadata(), meta.format != .unknown {
-                let imgW = w * 100 / max(1, 100 - crop.leadingPercent - crop.trailingPercent)
-                let imgH = h * 100 / max(1, 100 - crop.topPercent - crop.bottomPercent)
-                defs.append(SwiftOfficeCore.XMLElement(
-                    "pattern",
-                    [
-                        ("id", defID),
-                        ("patternUnits", "userSpaceOnUse"),
-                        ("width", number(max(1, w))),
-                        ("height", number(max(1, h)))
-                    ],
-                    elements: [
-                        SwiftOfficeCore.XMLElement("image", [
-                            ("x", number(-imgW * crop.leadingPercent / 100)),
-                            ("y", number(-imgH * crop.topPercent / 100)),
-                            ("width", number(imgW)),
-                            ("height", number(imgH)),
-                            ("preserveAspectRatio", "none"),
-                            ("href", "data:\(meta.format.mimeType);base64,\(asset.data.base64EncodedString())")
-                        ])
-                    ]
-                ))
+            if let pat = makePicturePatternDef(asset: asset, crop: crop, width: w, height: h, defID: defID) {
+                defs.append(pat)
                 element[attribute: "fill"] = "url(#\(defID))"
             } else {
                 element[attribute: "fill"] = "none"
@@ -565,7 +510,85 @@ struct SVGDrawing {
         return defs
     }
 
-    private func applyStrokeAttributes(to element: inout SwiftOfficeCore.XMLElement, stroke: StrokeStyle) {
+    private func makeLinearGradientDef(
+        stops: [GradientStop], angle: Double, width w: Double, height h: Double, defID: String
+    ) -> SwiftOfficeCore.XMLElement {
+        let radians = angle * .pi / 180
+        let (dx, dy) = (cos(radians), sin(radians))
+        let length = (abs(w * dx) + abs(h * dy)) / 2
+        var sortedStops = stops.sorted { $0.position < $1.position }
+        if sortedStops.count == 1, let first = sortedStops.first {
+            sortedStops.append(GradientStop(position: 1, color: first.color))
+        }
+        return SwiftOfficeCore.XMLElement(
+            "linearGradient",
+            [
+                ("id", defID),
+                ("gradientUnits", "userSpaceOnUse"),
+                ("x1", number(w / 2 - dx * length)),
+                ("y1", number(h / 2 - dy * length)),
+                ("x2", number(w / 2 + dx * length)),
+                ("y2", number(h / 2 + dy * length))
+            ],
+            elements: sortedStops.map {
+                SwiftOfficeCore.XMLElement("stop", [("offset", number($0.position))] + color($0.color, property: "stop-color"))
+            }
+        )
+    }
+
+    private func makeRadialGradientDef(
+        stops: [GradientStop], centerX: Double, centerY: Double, width w: Double, height h: Double, defID: String
+    ) -> SwiftOfficeCore.XMLElement {
+        let cx = w * min(max(centerX, 0), 1)
+        let cy = h * min(max(centerY, 0), 1)
+        let radius = max(1, hypot(max(cx, w - cx), max(cy, h - cy)))
+        var sortedStops = stops.sorted { $0.position < $1.position }
+        if sortedStops.count == 1, let first = sortedStops.first {
+            sortedStops.append(GradientStop(position: 1, color: first.color))
+        }
+        return SwiftOfficeCore.XMLElement(
+            "radialGradient",
+            [
+                ("id", defID),
+                ("gradientUnits", "userSpaceOnUse"),
+                ("cx", number(cx)),
+                ("cy", number(cy)),
+                ("r", number(radius))
+            ],
+            elements: sortedStops.map {
+                SwiftOfficeCore.XMLElement("stop", [("offset", number($0.position))] + color($0.color, property: "stop-color"))
+            }
+        )
+    }
+
+    private func makePicturePatternDef(
+        asset: ImageAsset, crop: ImageCrop, width w: Double, height h: Double, defID: String
+    ) -> SwiftOfficeCore.XMLElement? {
+        guard let meta = try? asset.inspectMetadata(), meta.format != .unknown else { return nil }
+        let imgW = w * 100 / max(1, 100 - crop.leadingPercent - crop.trailingPercent)
+        let imgH = h * 100 / max(1, 100 - crop.topPercent - crop.bottomPercent)
+        return SwiftOfficeCore.XMLElement(
+            "pattern",
+            [
+                ("id", defID),
+                ("patternUnits", "userSpaceOnUse"),
+                ("width", number(max(1, w))),
+                ("height", number(max(1, h)))
+            ],
+            elements: [
+                SwiftOfficeCore.XMLElement("image", [
+                    ("x", number(-imgW * crop.leadingPercent / 100)),
+                    ("y", number(-imgH * crop.topPercent / 100)),
+                    ("width", number(imgW)),
+                    ("height", number(imgH)),
+                    ("preserveAspectRatio", "none"),
+                    ("href", "data:\(meta.format.mimeType);base64,\(asset.data.base64EncodedString())")
+                ])
+            ]
+        )
+    }
+
+    fileprivate func applyStrokeAttributes(to element: inout SwiftOfficeCore.XMLElement, stroke: StrokeStyle) {
         let width = max(stroke.width.points, 0.25)
         element.attributes += color(stroke.color, property: "stroke").map(SwiftOfficeCore.XMLAttribute.init)
         element[attribute: "stroke-width"] = number(width)
@@ -576,7 +599,7 @@ struct SVGDrawing {
         }
     }
 
-    private func renderConnectorPaths(
+    fileprivate func renderConnectorPaths(
         preset: String,
         width w: Double,
         height h: Double,
@@ -587,15 +610,9 @@ struct SVGDrawing {
     ) -> [SwiftOfficeCore.XMLElement] {
         let lineWidth = max(stroke.width.points, 0.25)
         let resolved = DrawingMLConnectorGeometry.resolve(
-            preset: preset,
-            width: w,
-            height: h,
-            flipH: flipH,
-            flipV: flipV,
-            adjustments: adjustments,
-            strokeWidth: lineWidth,
-            headArrow: stroke.headArrow,
-            tailArrow: stroke.tailArrow
+            preset: preset, width: w, height: h, flipH: flipH, flipV: flipV,
+            adjustments: adjustments, strokeWidth: lineWidth,
+            headArrow: stroke.headArrow, tailArrow: stroke.tailArrow
         )
         var out: [SwiftOfficeCore.XMLElement] = []
         let lineD = resolved.lineOperations.svgPathData()
@@ -608,10 +625,7 @@ struct SVGDrawing {
             let ad = arrow.operations.svgPathData()
             guard !ad.isEmpty else { continue }
             if arrow.isFilled {
-                out.append(SwiftOfficeCore.XMLElement(
-                    "path",
-                    [("d", ad)] + color(stroke.color, property: "fill")
-                ))
+                out.append(SwiftOfficeCore.XMLElement("path", [("d", ad)] + color(stroke.color, property: "fill")))
             } else {
                 var openArrow = SwiftOfficeCore.XMLElement("path", [("d", ad), ("fill", "none")])
                 openArrow.attributes += color(stroke.color, property: "stroke").map(SwiftOfficeCore.XMLAttribute.init)
@@ -623,7 +637,7 @@ struct SVGDrawing {
         return out
     }
 
-    private static func dashPattern(_ dash: LineDash) -> [Double] {
+    static func dashPattern(_ dash: LineDash) -> [Double] {
         switch dash {
         case .solid: return []
         case .dot: return [1, 3]
@@ -636,10 +650,12 @@ struct SVGDrawing {
         case .sysDash: return [3, 1]
         }
     }
+}
 
-    // MARK: - Kinsoku Text & Hyperlinks
+// MARK: - SVG Text & Hyperlink Serialization
 
-    private func renderText(
+extension SVGDrawing {
+    fileprivate func renderText(
         _ body: TextBody,
         rect: ResolvedRect,
         usesMajorFont: Bool
@@ -648,19 +664,12 @@ struct SVGDrawing {
         let insetTop = rect.y + body.insets.top.points
         let insetW = max(1.0, rect.width - body.insets.leading.points - body.insets.trailing.points)
         let insetH = max(1.0, rect.height - body.insets.top.points - body.insets.bottom.points)
-        let insetFrame = SlideFrame(
-            x: .pt(insetLeft),
-            y: .pt(insetTop),
-            width: .pt(insetW),
-            height: .pt(insetH)
-        )
+        let insetFrame = SlideFrame(x: .pt(insetLeft), y: .pt(insetTop), width: .pt(insetW), height: .pt(insetH))
 
-        var fontScale = 1.0
-        var lineReduction = 0.0
+        var (fontScale, lineReduction) = (1.0, 0.0)
         if case .shrinkText(let scalePercent, let reductionPercent) = body.autofit {
             let metrics = DefaultTextMeasurer.shared.measure(
-                body,
-                in: SlideSize(width: .pt(rect.width), height: .pt(rect.height))
+                body, in: SlideSize(width: .pt(rect.width), height: .pt(rect.height))
             )
             fontScale = Double(max(1, min(scalePercent, metrics.recommendedFontScalePercent))) / 100.0
             lineReduction = Double(min(max(reductionPercent, 0), 90)) / 100.0
@@ -670,45 +679,64 @@ struct SVGDrawing {
             return verticalText(body, in: insetFrame, scale: fontScale, usesMajorFont: usesMajorFont)
         }
 
-        let flowWidth = (body.direction == .rotate90 || body.direction == .rotate270) ? insetH : insetW
-        let flowHeight = (body.direction == .rotate90 || body.direction == .rotate270) ? insetW : insetH
+        let rotated = body.direction == .rotate90 || body.direction == .rotate270
+        let flowWidth = rotated ? insetH : insetW
+        let flowHeight = rotated ? insetW : insetH
         let columns = max(1, body.columnCount)
         let colGap = body.columnSpacing.points
         let colWidth = max(1.0, (flowWidth - colGap * Double(columns - 1)) / Double(columns))
 
         let laidOut = KinsokuTextLayout.layoutLines(
-            body: body,
-            columnWidthPoints: colWidth,
-            fontScale: fontScale,
-            lineReduction: lineReduction
+            body: body, columnWidthPoints: colWidth, fontScale: fontScale, lineReduction: lineReduction
         ) { ch, style, fSize in
             let factor = HeuristicTextMeasurer.characterWidthFactor(ch)
             let tracking = (style.characterSpacingPoints ?? 0.0) * fontScale
             return max(0.0, factor * fSize + (factor > 0 ? tracking : 0.0))
         }
 
-        let totalHeight = laidOut.reduce(0.0) {
-            $0 + $1.spaceBeforePoints + $1.lineHeightPoints + $1.spaceAfterPoints
-        }
-        let verticalOffset: Double
-        if columns > 1 {
-            verticalOffset = 0.0
-        } else {
-            switch body.verticalAnchor {
-            case .top: verticalOffset = 0.0
-            case .middle: verticalOffset = (flowHeight - totalHeight) * 0.5
-            case .bottom: verticalOffset = flowHeight - totalHeight
-            }
-        }
+        let totalHeight = laidOut.reduce(0.0) { $0 + $1.spaceBeforePoints + $1.lineHeightPoints + $1.spaceAfterPoints }
+        let verticalOffset = columns > 1 ? 0.0 : computeVerticalAnchorOffset(
+            anchor: body.verticalAnchor, flowHeight: flowHeight, totalHeight: totalHeight
+        )
+        let lineNodes = buildHorizontalLineNodes(
+            laidOut: laidOut, columns: columns, colWidth: colWidth, colGap: colGap,
+            flowHeight: flowHeight, usesMajorFont: usesMajorFont
+        )
 
+        var transform = "translate(\(number(insetLeft)) \(number(insetTop)))"
+        if body.direction == .rotate90 {
+            transform += " translate(\(number(insetW)) 0) rotate(90)"
+        } else if body.direction == .rotate270 {
+            transform += " translate(0 \(number(insetH))) rotate(-90)"
+        }
+        if verticalOffset != 0.0 {
+            transform += " translate(0 \(number(verticalOffset)))"
+        }
+        return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: lineNodes)
+    }
+
+    private func computeVerticalAnchorOffset(anchor: VerticalTextAnchor, flowHeight: Double, totalHeight: Double) -> Double {
+        switch anchor {
+        case .top: return 0.0
+        case .middle: return (flowHeight - totalHeight) * 0.5
+        case .bottom: return flowHeight - totalHeight
+        }
+    }
+
+    private func buildHorizontalLineNodes(
+        laidOut: [KinsokuLaidOutLine],
+        columns: Int,
+        colWidth: Double,
+        colGap: Double,
+        flowHeight: Double,
+        usesMajorFont: Bool
+    ) -> [SwiftOfficeCore.XMLElement] {
         var lineNodes: [SwiftOfficeCore.XMLElement] = []
-        var y = 0.0
-        var col = 0
+        var (y, col) = (0.0, 0)
         for line in laidOut {
             if columns > 1, col < columns - 1, y > 0,
                y + line.spaceBeforePoints + line.lineHeightPoints > flowHeight {
-                col += 1
-                y = 0.0
+                col += 1; y = 0.0
             }
             y += line.spaceBeforePoints
             let colOriginX = Double(col) * (colWidth + colGap)
@@ -724,88 +752,74 @@ struct SVGDrawing {
             }
 
             if !line.spans.isEmpty {
-                let x: Double
-                let anchor: String
-                switch line.alignment {
-                case .center:
-                    x = colOriginX + line.indentPoints + line.availableWidthPoints * 0.5
-                    anchor = "middle"
-                case .trailing:
-                    x = colOriginX + line.indentPoints + line.availableWidthPoints
-                    anchor = "end"
-                case .leading, .justified, .distributed:
-                    x = colOriginX + line.indentPoints
-                    anchor = "start"
-                }
-
-                var spanChildren: [SwiftOfficeCore.XMLElement] = []
-                for sp in line.spans {
-                    let sAttrs = spanAttributes(
-                        sp.style,
-                        size: sp.fontSize,
-                        hasHyperlink: sp.hyperlink != nil,
-                        usesMajor: usesMajorFont
-                    )
-                    let tspan = SwiftOfficeCore.XMLElement("tspan", sAttrs, text: sp.text)
-                    if let link = sp.hyperlink, let href = HyperlinkSanitizer.svgHref(for: link) {
-                        spanChildren.append(SwiftOfficeCore.XMLElement("a", [("href", href)], elements: [tspan]))
-                    } else {
-                        spanChildren.append(tspan)
-                    }
-                }
-                let preserveWrapSpace = !line.isLastInSegment && line.hadTrailingWhitespace
-                let canInlineWrapSpace = spanChildren.count == 1
-                    && line.spans.first?.hyperlink == nil
-                    && line.alignment == .leading
-                if preserveWrapSpace && !canInlineWrapSpace {
-                    spanChildren.append(SwiftOfficeCore.XMLElement("tspan", [("font-size", "0")], text: " "))
-                }
-
-                var textEl = SwiftOfficeCore.XMLElement(
-                    "text",
-                    [
-                        ("x", number(x)),
-                        ("y", number(baselineY)),
-                        ("text-anchor", anchor),
-                        ("xml:space", "preserve"),
-                        ("direction", line.isRightToLeft ? "rtl" : "ltr")
-                    ],
-                    elements: spanChildren
-                )
-                if let firstSpan = line.spans.first {
-                    let lifted = spanAttributes(
-                        firstSpan.style,
-                        size: firstSpan.fontSize,
-                        hasHyperlink: firstSpan.hyperlink != nil,
-                        usesMajor: usesMajorFont
-                    )
-                    if spanChildren.count == 1 && firstSpan.hyperlink == nil {
-                        let inlineText = preserveWrapSpace && canInlineWrapSpace
-                            ? firstSpan.text + " "
-                            : firstSpan.text
-                        textEl.children = [.text(inlineText)]
-                        textEl.attributes += lifted.map(SwiftOfficeCore.XMLAttribute.init)
-                    } else {
-                        textEl.attributes += lifted
-                            .filter { ["font-family", "font-size", "fill"].contains($0.0) }
-                            .map(SwiftOfficeCore.XMLAttribute.init)
-                    }
-                }
-                lineNodes.append(textEl)
+                lineNodes.append(buildLineTextElement(
+                    line: line, colOriginX: colOriginX, baselineY: baselineY, usesMajorFont: usesMajorFont
+                ))
             }
             y += line.lineHeightPoints + line.spaceAfterPoints
         }
+        return lineNodes
+    }
 
-        var transform = "translate(\(number(insetLeft)) \(number(insetTop)))"
-        if body.direction == .rotate90 {
-            transform += " translate(\(number(insetW)) 0) rotate(90)"
-        } else if body.direction == .rotate270 {
-            transform += " translate(0 \(number(insetH))) rotate(-90)"
+    private func buildLineTextElement(
+        line: KinsokuLaidOutLine,
+        colOriginX: Double,
+        baselineY: Double,
+        usesMajorFont: Bool
+    ) -> SwiftOfficeCore.XMLElement {
+        let (x, anchor): (Double, String) = switch line.alignment {
+        case .center: (colOriginX + line.indentPoints + line.availableWidthPoints * 0.5, "middle")
+        case .trailing: (colOriginX + line.indentPoints + line.availableWidthPoints, "end")
+        case .leading, .justified, .distributed: (colOriginX + line.indentPoints, "start")
         }
-        if verticalOffset != 0.0 {
-            transform += " translate(0 \(number(verticalOffset)))"
+
+        var spanChildren: [SwiftOfficeCore.XMLElement] = []
+        for sp in line.spans {
+            let sAttrs = spanAttributes(sp.style, size: sp.fontSize, hasHyperlink: sp.hyperlink != nil, usesMajor: usesMajorFont)
+            let tspan = SwiftOfficeCore.XMLElement("tspan", sAttrs, text: sp.text)
+            if let link = sp.hyperlink, let href = HyperlinkSanitizer.svgHref(for: link) {
+                spanChildren.append(SwiftOfficeCore.XMLElement("a", [("href", href)], elements: [tspan]))
+            } else {
+                spanChildren.append(tspan)
+            }
         }
-        return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: lineNodes)
+        let preserveWrapSpace = !line.isLastInSegment && line.hadTrailingWhitespace
+        let canInlineWrapSpace = spanChildren.count == 1
+            && line.spans.first?.hyperlink == nil
+            && line.alignment == .leading
+        if preserveWrapSpace && !canInlineWrapSpace {
+            spanChildren.append(SwiftOfficeCore.XMLElement("tspan", [("font-size", "0")], text: " "))
+        }
+
+        var textEl = SwiftOfficeCore.XMLElement(
+            "text",
+            [
+                ("x", number(x)),
+                ("y", number(baselineY)),
+                ("text-anchor", anchor),
+                ("xml:space", "preserve"),
+                ("direction", line.isRightToLeft ? "rtl" : "ltr")
+            ],
+            elements: spanChildren
+        )
+        if let firstSpan = line.spans.first {
+            let lifted = spanAttributes(
+                firstSpan.style,
+                size: firstSpan.fontSize,
+                hasHyperlink: firstSpan.hyperlink != nil,
+                usesMajor: usesMajorFont
+            )
+            if spanChildren.count == 1 && firstSpan.hyperlink == nil {
+                let inlineText = preserveWrapSpace && canInlineWrapSpace ? firstSpan.text + " " : firstSpan.text
+                textEl.children = [.text(inlineText)]
+                textEl.attributes += lifted.map(SwiftOfficeCore.XMLAttribute.init)
+            } else {
+                textEl.attributes += lifted
+                    .filter { ["font-family", "font-size", "fill"].contains($0.0) }
+                    .map(SwiftOfficeCore.XMLAttribute.init)
+            }
+        }
+        return textEl
     }
 
     private func verticalText(
@@ -823,16 +837,10 @@ struct SVGDrawing {
             right -= (paragraph.style.spaceBeforePoints ?? 0) * scale
             for run in paragraph.runs {
                 let size = max(1, run.style.fontSize ?? 18) * scale
-                let attributes = spanAttributes(
-                    run.style,
-                    size: size,
-                    hasHyperlink: run.hyperlink != nil,
-                    usesMajor: usesMajorFont
-                )
+                let attributes = spanAttributes(run.style, size: size, hasHyperlink: run.hyperlink != nil, usesMajor: usesMajorFont)
                 for ch in run.plainText {
                     if ch.isNewline || (body.wrapsText && y > frame.y.points && y + size > frame.maxY.points) {
-                        right -= advance
-                        y = frame.y.points
+                        right -= advance; y = frame.y.points
                     }
                     if ch.isNewline { continue }
                     let x = right - em / 2
@@ -854,14 +862,11 @@ struct SVGDrawing {
         return SwiftOfficeCore.XMLElement("g", elements: glyphs)
     }
 
-    private func wrapWithHyperlink(
+    fileprivate func wrapWithHyperlink(
         _ hyperlink: SlideHyperlink?,
         elements: [SwiftOfficeCore.XMLElement]
     ) -> [SwiftOfficeCore.XMLElement] {
-        guard !elements.isEmpty,
-              let hyperlink,
-              let href = HyperlinkSanitizer.svgHref(for: hyperlink)
-        else {
+        guard !elements.isEmpty, let hyperlink, let href = HyperlinkSanitizer.svgHref(for: hyperlink) else {
             return elements
         }
         return [SwiftOfficeCore.XMLElement("a", [("href", href)], elements: elements)]
@@ -875,20 +880,7 @@ struct SVGDrawing {
     ) -> [(String, String)] {
         let defaults = usesMajor ? theme.fonts.major : theme.fonts.minor
         let names = [style.fonts.latin ?? defaults.latin, style.fonts.eastAsian ?? defaults.eastAsian]
-        let families = names.compactMap { name -> String? in
-            guard let name, !name.isEmpty else { return nil }
-            let resolved: String?
-            if name.hasPrefix("+mj") {
-                resolved = name.hasSuffix("-ea") ? theme.fonts.major.eastAsian : theme.fonts.major.latin
-            } else if name.hasPrefix("+mn") {
-                resolved = name.hasSuffix("-ea") ? theme.fonts.minor.eastAsian : theme.fonts.minor.latin
-            } else {
-                resolved = name
-            }
-            guard let finalName = resolved, !finalName.isEmpty, !finalName.hasPrefix("+") else { return nil }
-            let cleaned = finalName.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
-            return cleaned.isEmpty ? nil : "'\(cleaned)'"
-        } + ["sans-serif"]
+        let families = names.compactMap { resolveSVGFontFamily($0) } + ["sans-serif"]
 
         let effectiveColor = hasHyperlink ? .scheme(.hlink) : (style.color ?? .scheme(.tx1))
         var attributes = color(effectiveColor, property: "fill")
@@ -908,7 +900,22 @@ struct SVGDrawing {
         return attributes
     }
 
-    private func color(_ value: SlideColor, property: String) -> [(String, String)] {
+    private func resolveSVGFontFamily(_ name: String?) -> String? {
+        guard let name, !name.isEmpty else { return nil }
+        let resolved: String?
+        if name.hasPrefix("+mj") {
+            resolved = name.hasSuffix("-ea") ? theme.fonts.major.eastAsian : theme.fonts.major.latin
+        } else if name.hasPrefix("+mn") {
+            resolved = name.hasSuffix("-ea") ? theme.fonts.minor.eastAsian : theme.fonts.minor.latin
+        } else {
+            resolved = name
+        }
+        guard let finalName = resolved, !finalName.isEmpty, !finalName.hasPrefix("+") else { return nil }
+        let cleaned = finalName.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
+        return cleaned.isEmpty ? nil : "'\(cleaned)'"
+    }
+
+    fileprivate func color(_ value: SlideColor, property: String) -> [(String, String)] {
         let rgba = theme.resolveRGBA(value)
         func byte(_ channel: Double) -> Int { clampedInt(channel * 255, min: 0, max: 255) }
         let hex = String(format: "#%02X%02X%02X", byte(rgba.red), byte(rgba.green), byte(rgba.blue))
@@ -920,7 +927,7 @@ struct SVGDrawing {
         return attributes
     }
 
-    private func number(_ value: Double) -> String {
+    fileprivate func number(_ value: Double) -> String {
         guard value.isFinite else { return "0" }
         let rounded = (value * 1_000).rounded() / 1_000
         if rounded == 0 { return "0" }

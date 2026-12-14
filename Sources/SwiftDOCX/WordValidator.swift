@@ -2,6 +2,88 @@ import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
 
+// MARK: - Hardened Hyperlink & UNC Path Safety Policy
+
+enum WordLinkSafety {
+    private static let allowedExportSchemes: Set<String> = [
+        "http", "https", "mailto", "tel"
+    ]
+
+    private static let unsafeValidationSchemes: Set<String> = [
+        "file", "smb", "cifs", "javascript", "vbscript", "data",
+        "ms-msdt", "ms-officecmd", "ms-word", "ms-excel", "ms-powerpoint",
+        "search-ms", "mhtml", "jar", "mk", "its", "ms-its", "res", "hcp", "shell"
+    ]
+
+    private static func strippedControlAndWhitespace(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars.filter { scalar in
+            scalar.value > 0x20 && scalar.value != 0x7F && !CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    static func isUNCOrLocalFilesystemPath(_ raw: String) -> Bool {
+        let cleaned = strippedControlAndWhitespace(raw)
+        guard !cleaned.isEmpty else { return false }
+        if cleaned.hasPrefix("\\\\") || cleaned.hasPrefix("//")
+            || cleaned.hasPrefix("\\/") || cleaned.hasPrefix("/\\") {
+            return true
+        }
+        let bytes = Array(cleaned.utf8)
+        if bytes.count >= 3,
+           (bytes[0] >= 0x41 && bytes[0] <= 0x5A) || (bytes[0] >= 0x61 && bytes[0] <= 0x7A),
+           bytes[1] == 0x3A,
+           bytes[2] == 0x5C || bytes[2] == 0x2F {
+            return true
+        }
+        return false
+    }
+
+    static func extractedScheme(_ raw: String) -> String? {
+        let cleaned = strippedControlAndWhitespace(raw)
+        guard let colon = cleaned.firstIndex(of: ":") else { return nil }
+        let prefix = cleaned[..<colon].lowercased()
+        guard !prefix.isEmpty,
+              prefix.unicodeScalars.allSatisfy({
+                  ($0.value >= 0x61 && $0.value <= 0x7A)
+                      || ($0.value >= 0x30 && $0.value <= 0x39)
+                      || $0 == "+" || $0 == "-" || $0 == "."
+              }) else {
+            return nil
+        }
+        return prefix
+    }
+
+    static func isUnsafeForValidation(_ rawLink: String) -> Bool {
+        let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { return false }
+        if isUNCOrLocalFilesystemPath(trimmed) { return true }
+        if let scheme = extractedScheme(trimmed) {
+            if unsafeValidationSchemes.contains(scheme) || scheme.hasPrefix("ms-") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isSafeForExport(_ rawLink: String) -> Bool {
+        let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isUnsafeForValidation(trimmed) else { return false }
+        if trimmed.hasPrefix("#") { return true }
+        guard let scheme = extractedScheme(trimmed),
+              allowedExportSchemes.contains(scheme) else {
+            return false
+        }
+        if scheme == "http" || scheme == "https" {
+            let cleaned = strippedControlAndWhitespace(trimmed)
+            guard let range = cleaned.range(of: "://") else { return false }
+            let afterScheme = cleaned[range.upperBound...]
+            return !afterScheme.isEmpty && !afterScheme.hasPrefix("/")
+        }
+        return true
+    }
+}
+
 extension WordDocument {
     /// Validates ECMA-376 WordprocessingML structure, links, notes, tables, images, math, and accessibility.
     public func validate(limits: SecurityLimits = .standard) -> ValidationReport {
@@ -176,52 +258,15 @@ extension WordDocument {
                 if let link = run.link {
                     validateLink(link, sectionIndex: sectionIndex, bookmarks: bookmarks, into: &issues)
                 }
-            case .image(let img):
-                if img.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                    issues.append(ValidationIssue(
-                        severity: .warning,
-                        code: "DOCX_MISSING_ALT_TEXT",
-                        location: .section(sectionIndex),
-                        elementName: img.asset.suggestedFileName ?? "WordImage",
-                        message: "Image has no alternative text description."
-                    ))
-                }
-                if !img.asset.data.isEmpty, (try? img.asset.inspectMetadata(limits: limits)) == nil {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_INVALID_IMAGE",
-                        location: .section(sectionIndex),
-                        elementName: img.asset.suggestedFileName ?? "WordImage",
-                        message: "Image payload is malformed or exceeds configured security limits."
-                    ))
-                }
-            case .footnoteReference(let id):
-                if !footnoteIDs.contains(id) {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_UNRESOLVED_FOOTNOTE",
-                        location: .section(sectionIndex),
-                        message: "Footnote reference \(id) has no matching entry in footnotes."
-                    ))
-                }
-            case .endnoteReference(let id):
-                if !endnoteIDs.contains(id) {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_UNRESOLVED_ENDNOTE",
-                        location: .section(sectionIndex),
-                        message: "Endnote reference \(id) has no matching entry in endnotes."
-                    ))
-                }
-            case .commentReference(let id):
-                if !commentIDs.contains(id) {
-                    issues.append(ValidationIssue(
-                        severity: .warning,
-                        code: "DOCX_UNRESOLVED_COMMENT",
-                        location: .section(sectionIndex),
-                        message: "Comment reference \(id) has no matching entry in comments."
-                    ))
-                }
+            case .footnoteReference, .endnoteReference, .commentReference:
+                validateReferenceInline(
+                    inline,
+                    sectionIndex: sectionIndex,
+                    footnoteIDs: footnoteIDs,
+                    endnoteIDs: endnoteIDs,
+                    commentIDs: commentIDs,
+                    into: &issues
+                )
             case .revision(let rev):
                 validateInlines(
                     rev.content,
@@ -244,38 +289,117 @@ extension WordDocument {
                     limits: limits,
                     into: &issues
                 )
-            case .chart(let wordChart):
-                if wordChart.chart.series.isEmpty {
-                    issues.append(ValidationIssue(
-                        severity: .warning,
-                        code: "DOCX_EMPTY_CHART",
-                        location: .section(sectionIndex),
-                        elementName: wordChart.chart.title ?? "Chart",
-                        message: "Chart contains no data series."
-                    ))
-                }
-            case .math(let math):
-                if math.text.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_INVALID_XML_CHAR",
-                        location: .section(sectionIndex),
-                        message: "Math text contains control characters forbidden in XML 1.0."
-                    ))
-                }
-            case .ruby(let ruby):
-                let combined = ruby.base + ruby.phonetic
-                if combined.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_INVALID_XML_CHAR",
-                        location: .section(sectionIndex),
-                        message: "Ruby annotation contains control characters forbidden in XML 1.0."
-                    ))
-                }
+            case .image, .chart, .math, .ruby:
+                validateMediaAndMathInline(
+                    inline,
+                    sectionIndex: sectionIndex,
+                    limits: limits,
+                    into: &issues
+                )
             case .tab, .lineBreak, .pageBreak, .columnBreak, .field, .preserved:
                 break
             }
+        }
+    }
+
+    private static func validateReferenceInline(
+        _ inline: WordInline,
+        sectionIndex: Int,
+        footnoteIDs: Set<Int>,
+        endnoteIDs: Set<Int>,
+        commentIDs: Set<Int>,
+        into issues: inout [ValidationIssue]
+    ) {
+        switch inline {
+        case .footnoteReference(let id):
+            if !footnoteIDs.contains(id) {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "DOCX_UNRESOLVED_FOOTNOTE",
+                    location: .section(sectionIndex),
+                    message: "Footnote reference \(id) has no matching entry in footnotes."
+                ))
+            }
+        case .endnoteReference(let id):
+            if !endnoteIDs.contains(id) {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "DOCX_UNRESOLVED_ENDNOTE",
+                    location: .section(sectionIndex),
+                    message: "Endnote reference \(id) has no matching entry in endnotes."
+                ))
+            }
+        case .commentReference(let id):
+            if !commentIDs.contains(id) {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "DOCX_UNRESOLVED_COMMENT",
+                    location: .section(sectionIndex),
+                    message: "Comment reference \(id) has no matching entry in comments."
+                ))
+            }
+        default:
+            break
+        }
+    }
+
+    private static func validateMediaAndMathInline(
+        _ inline: WordInline,
+        sectionIndex: Int,
+        limits: SecurityLimits,
+        into issues: inout [ValidationIssue]
+    ) {
+        switch inline {
+        case .image(let img):
+            if img.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "DOCX_MISSING_ALT_TEXT",
+                    location: .section(sectionIndex),
+                    elementName: img.asset.suggestedFileName ?? "WordImage",
+                    message: "Image has no alternative text description."
+                ))
+            }
+            if !img.asset.data.isEmpty, (try? img.asset.inspectMetadata(limits: limits)) == nil {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "DOCX_INVALID_IMAGE",
+                    location: .section(sectionIndex),
+                    elementName: img.asset.suggestedFileName ?? "WordImage",
+                    message: "Image payload is malformed or exceeds configured security limits."
+                ))
+            }
+        case .chart(let wordChart):
+            if wordChart.chart.series.isEmpty {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "DOCX_EMPTY_CHART",
+                    location: .section(sectionIndex),
+                    elementName: wordChart.chart.title ?? "Chart",
+                    message: "Chart contains no data series."
+                ))
+            }
+        case .math(let math):
+            if math.text.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "DOCX_INVALID_XML_CHAR",
+                    location: .section(sectionIndex),
+                    message: "Math text contains control characters forbidden in XML 1.0."
+                ))
+            }
+        case .ruby(let ruby):
+            let combined = ruby.base + ruby.phonetic
+            if combined.unicodeScalars.contains(where: { !isValidXMLScalar($0) }) {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "DOCX_INVALID_XML_CHAR",
+                    location: .section(sectionIndex),
+                    message: "Ruby annotation contains control characters forbidden in XML 1.0."
+                ))
+            }
+        default:
+            break
         }
     }
 
@@ -305,11 +429,13 @@ extension WordDocument {
             var colCursor = 0
             for cell in row.cells {
                 if cell.verticalMerge == .continue && !activeVerticalMerges.contains(colCursor) {
+                    let mergeMsg = "Table row \(rIdx + 1), column \(colCursor + 1) continues a vertical merge"
+                        + " without a preceding restart cell."
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_ORPHAN_VERTICAL_MERGE",
                         location: .section(sectionIndex),
-                        message: "Table row \(rIdx + 1), column \(colCursor + 1) continues a vertical merge without a preceding restart cell."
+                        message: mergeMsg
                     ))
                 }
                 if cell.verticalMerge == .restart {
@@ -350,14 +476,12 @@ extension WordDocument {
             }
             return
         }
-        let lower = link.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let unsafePrefixes = ["javascript:", "vbscript:", "data:", "file:"]
-        if unsafePrefixes.contains(where: lower.hasPrefix) {
+        if WordLinkSafety.isUnsafeForValidation(link) {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_UNSAFE_HYPERLINK",
                 location: .section(sectionIndex),
-                message: "Hyperlink uses disallowed URI scheme: \(link)"
+                message: "Hyperlink uses disallowed URI scheme or UNC path: \(link)"
             ))
         }
     }

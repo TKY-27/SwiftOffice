@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#elseif os(Windows)
+import WinSDK
+#endif
 import SwiftOfficeCore
 
 public enum MetafileSegment: Sendable, Equatable {
@@ -67,7 +72,8 @@ public enum MetafileDecoder: Sendable {
         let base = data.startIndex
         let recType = readU32LE(data, at: base)
         let recSize = readU32LE(data, at: base + 4)
-        return recType == 0x0000_0001 && recSize >= 88 && (recSize % 4 == 0) && readU32LE(data, at: base + 40) == 0x464D_4520
+        return recType == 0x0000_0001 && recSize >= 88 && (recSize % 4 == 0)
+            && readU32LE(data, at: base + 40) == 0x464D_4520
     }
 
     public static func isWMF(_ data: Data) -> Bool {
@@ -114,11 +120,12 @@ public enum MetafileDecoder: Sendable {
 
     @inline(__always)
     private static func readU32LE(_ data: Data, at idx: Data.Index) -> UInt32 {
-        UInt32(data[idx]) | (UInt32(data[idx + 1]) << 8) | (UInt32(data[idx + 2]) << 16) | (UInt32(data[idx + 3]) << 24)
+        UInt32(data[idx]) | (UInt32(data[idx + 1]) << 8)
+            | (UInt32(data[idx + 2]) << 16) | (UInt32(data[idx + 3]) << 24)
     }
 }
 
-private typealias GDIRGBA = (UInt8, UInt8, UInt8, UInt8)
+typealias GDIRGBA = (UInt8, UInt8, UInt8, UInt8)
 
 @inline(__always)
 private func u16(_ buf: [UInt8], _ off: Int) -> UInt16 { UInt16(buf[off]) | (UInt16(buf[off + 1]) << 8) }
@@ -134,13 +141,7 @@ private func u32(_ buf: [UInt8], _ off: Int) -> UInt32 {
 @inline(__always)
 private func i32W(_ buf: [UInt8], _ off: Int) -> Int64 { Int64(Int32(bitPattern: u32(buf, off))) }
 
-@inline(__always)
-private func f32(_ buf: [UInt8], _ off: Int) -> Double {
-    let val = Float(bitPattern: u32(buf, off))
-    return val.isFinite ? Double(val) : 0.0
-}
-
-private struct GDIAffine: Sendable {
+struct GDIAffine: Sendable {
     var m11: Double = 1.0
     var m12: Double = 0.0
     var m21: Double = 0.0
@@ -161,7 +162,7 @@ private struct GDIAffine: Sendable {
     }
 }
 
-private struct GDIPen: Sendable {
+struct GDIPen: Sendable {
     var style: UInt32
     var widthLogical: Double
     var color: GDIRGBA?
@@ -172,7 +173,7 @@ private struct GDIPen: Sendable {
     static let nullPen = GDIPen(style: 5, widthLogical: 0.0, color: nil, userDash: [])
 }
 
-private struct GDIBrush: Sendable {
+struct GDIBrush: Sendable {
     var color: GDIRGBA?
 
     static let defaultWhite = GDIBrush(color: (255, 255, 255, 255))
@@ -183,24 +184,27 @@ private struct GDIBrush: Sendable {
     static let nullBrush = GDIBrush(color: nil)
 }
 
-private struct GDIFont: Sendable {
+struct GDIFont: Sendable {
     var heightLogical: Double
     var family: String?
     var bold: Bool
     var italic: Bool
     var escapementDeg: Double
+    var charSet: UInt8 = 0
 
-    static let defaultFont = GDIFont(heightLogical: 12.0, family: "Arial", bold: false, italic: false, escapementDeg: 0.0)
+    static let defaultFont = GDIFont(
+        heightLogical: 12.0, family: "Arial", bold: false, italic: false, escapementDeg: 0.0, charSet: 0
+    )
 }
 
-private enum GDIObject: Sendable {
+enum GDIObject: Sendable {
     case pen(GDIPen)
     case brush(GDIBrush)
     case font(GDIFont)
     case placeholder
 }
 
-private struct GDIState: Sendable {
+struct GDIState: Sendable {
     var worldTransform: GDIAffine = .identity
     var mapMode: UInt32 = 1
     var windowOrgX: Int64 = 0
@@ -246,12 +250,22 @@ private struct GDIState: Sendable {
         let useCP = (textAlign & 0x01) != 0
         var pt = map(useCP ? curX : refX, useCP ? curY : refY)
         let fontPt = max(1.0, font.heightLogical * scale)
+        var (dx, dy) = (0.0, 0.0)
         let vAlign = textAlign & 0x18
-        if vAlign == 0x18 { pt.1 -= fontPt * 0.8 } else if vAlign == 0x08 { pt.1 -= fontPt }
+        if vAlign == 0x18 { dy -= fontPt * 0.8 } else if vAlign == 0x08 { dy -= fontPt }
         let hAlign = textAlign & 0x06
         if hAlign != 0 {
-            let estW = Double(text.count) * fontPt * 0.54
-            if hAlign == 0x06 { pt.0 -= estW * 0.5 } else if hAlign == 0x02 { pt.0 -= estW }
+            let estW = MetafileBinary.estimatedTextWidth(text, fontPt: fontPt)
+            if hAlign == 0x06 { dx -= estW * 0.5 } else if hAlign == 0x02 { dx -= estW }
+        }
+        if abs(font.escapementDeg) > 1e-6 {
+            let rad = font.escapementDeg * .pi / 180.0
+            let (cosA, sinA) = (cos(rad), sin(rad))
+            pt.0 += dx * cosA - dy * sinA
+            pt.1 += dx * sinA + dy * cosA
+        } else {
+            pt.0 += dx
+            pt.1 += dy
         }
         return .text(
             string: text, xPt: pt.0, yPt: pt.1, fontSizePt: fontPt, fontFamily: font.family,
@@ -260,7 +274,7 @@ private struct GDIState: Sendable {
     }
 }
 
-private enum MetafileBinary {
+enum MetafileBinary {
     static let kappa = 0.5522847498307936
     static let maxSavedDC = 64
     static let maxObjectSlots = 65_536
@@ -313,6 +327,130 @@ private enum MetafileBinary {
         0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
         0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
     ]
+
+    static func estimatedTextWidth(_ text: String, fontPt: Double) -> Double {
+        var units = 0.0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isWide = (0x1100...0x11FF).contains(v)
+                || (0x2E80...0x9FFF).contains(v)
+                || (0xAC00...0xD7FF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFE10...0xFE6F).contains(v)
+                || (0xFF01...0xFF60).contains(v)
+                || (0xFFE0...0xFFE6).contains(v)
+                || (0x20000...0x323AF).contains(v)
+            units += isWide ? 1.0 : 0.54
+        }
+        return units * fontPt
+    }
+
+    static func decodeMBCSString(
+        _ bytes: [UInt8], start: Int, count: Int, charSet: UInt8, stopAtNull: Bool = true
+    ) -> String {
+        guard count > 0, checkArrayBounds(offset: start, count: count, stride: 1, end: bytes.count) else { return "" }
+        var endIdx = start + count
+        if stopAtNull {
+            for idx in start..<endIdx where bytes[idx] == 0 {
+                endIdx = idx
+                break
+            }
+        } else {
+            while endIdx > start && bytes[endIdx - 1] == 0 {
+                endIdx -= 1
+            }
+        }
+        guard endIdx > start else { return "" }
+        if charSet == 128 {
+            let sliceData = Data(bytes[start..<endIdx])
+            if let decoded = decodeShiftJISOrCP932(sliceData) {
+                return decoded
+            }
+        }
+        return decodeLatinString(bytes, start: start, count: endIdx - start)
+    }
+
+    private static func decodeShiftJISOrCP932(_ data: Data) -> String? {
+        #if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS))
+        let cfCP932 = CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)
+        let nsCP932 = CFStringConvertEncodingToNSStringEncoding(cfCP932)
+        if nsCP932 != UInt(kCFStringEncodingInvalidId),
+           let str = String(data: data, encoding: String.Encoding(rawValue: nsCP932)) {
+            return str
+        }
+        #endif
+        if let str = String(data: data, encoding: .shiftJIS) {
+            return str
+        }
+        #if canImport(Glibc)
+        if let converted = decodeWithGlibcIconvCP932(data) {
+            return converted
+        }
+        #elseif os(Windows)
+        if let converted = decodeWithWindowsCP932(data) {
+            return converted
+        }
+        #endif
+        if data.allSatisfy({ $0 < 0x80 || ($0 >= 0xA1 && $0 <= 0xDF) }) {
+            var scalars = String.UnicodeScalarView()
+            scalars.reserveCapacity(data.count)
+            for byte in data {
+                if byte >= 0xA1 && byte <= 0xDF, let us = Unicode.Scalar(0xFF61 + UInt32(byte - 0xA1)) {
+                    scalars.append(us)
+                } else {
+                    scalars.append(Unicode.Scalar(byte))
+                }
+            }
+            return String(scalars)
+        }
+        return nil
+    }
+
+    #if canImport(Glibc)
+    private static func decodeWithGlibcIconvCP932(_ rawData: Data) -> String? {
+        if rawData.isEmpty { return "" }
+        let invalidHandle = iconv_t(bitPattern: -1)
+        for charset in ["CP932", "SHIFT_JIS"] {
+            let descriptor = "UTF-8".withCString { toPtr in
+                charset.withCString { fromPtr in iconv_open(toPtr, fromPtr) }
+            }
+            guard let cd = descriptor, cd != invalidHandle else { continue }
+            defer { _ = iconv_close(cd) }
+            var inBytes = rawData.map { CChar(bitPattern: $0) }
+            var outBytes = [CChar](repeating: 0, count: rawData.count * 4 + 8)
+            let outCap = outBytes.count
+            var inLeft = inBytes.count
+            var outLeft = outCap
+            let rc = inBytes.withUnsafeMutableBufferPointer { inBuf in
+                outBytes.withUnsafeMutableBufferPointer { outBuf -> Int in
+                    var inPtr: UnsafeMutablePointer<CChar>? = inBuf.baseAddress
+                    var outPtr: UnsafeMutablePointer<CChar>? = outBuf.baseAddress
+                    return iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft)
+                }
+            }
+            if rc != Int(bitPattern: ~0) && inLeft == 0 {
+                let utf8 = outBytes.prefix(outCap - outLeft).map { UInt8(bitPattern: $0) }
+                return String(decoding: utf8, as: UTF8.self)
+            }
+        }
+        return nil
+    }
+    #elseif os(Windows)
+    private static func decodeWithWindowsCP932(_ rawData: Data) -> String? {
+        if rawData.isEmpty { return "" }
+        return rawData.withUnsafeBytes { rawBuf -> String? in
+            guard let base = rawBuf.bindMemory(to: CHAR.self).baseAddress else { return nil }
+            let needed = MultiByteToWideChar(932, 0, base, Int32(rawData.count), nil, 0)
+            guard needed > 0 else { return nil }
+            var wide = [WCHAR](repeating: 0, count: Int(needed))
+            let written = wide.withUnsafeMutableBufferPointer { wBuf in
+                MultiByteToWideChar(932, 0, base, Int32(rawData.count), wBuf.baseAddress, needed)
+            }
+            guard written > 0 else { return nil }
+            return String(utf16CodeUnits: wide, count: Int(written))
+        }
+    }
+    #endif
 
     static func decodeLatinString(_ bytes: [UInt8], start: Int, count: Int) -> String {
         guard count > 0, checkArrayBounds(offset: start, count: count, stride: 1, end: bytes.count) else { return "" }
@@ -463,742 +601,9 @@ private enum MetafileBinary {
             stack.removeSubrange(idx..<stack.count)
         }
     }
-
-    struct DIBCrop {
-        let x: Int
-        let y: Int
-        let w: Int
-        let h: Int
-    }
-
-    static func unpackDIB(
-        _ bytes: [UInt8], bmiStart: Int, bmiLength: Int, bitsStart: Int, bitsLength: Int,
-        srcRect: DIBCrop?, limits: SecurityLimits
-    ) throws(OfficeError) -> (rgba: [UInt8], width: Int, height: Int)? {
-        guard bmiLength >= 12, bmiStart >= 0, bitsStart >= 0,
-              bmiStart + bmiLength <= bytes.count, bitsStart + bitsLength <= bytes.count else { return nil }
-        let headerSize = Int(u32(bytes, bmiStart))
-        guard headerSize >= 12, headerSize <= bmiLength else { return nil }
-
-        let (dibW, dibH, topDown, bpp): (Int, Int, Bool, Int)
-        var (compression, clrUsed) = (UInt32(0), 0)
-        if headerSize == 12 {
-            guard u16(bytes, bmiStart + 8) == 1 else { return nil }
-            (dibW, dibH, topDown, bpp) = (Int(u16(bytes, bmiStart + 4)), Int(u16(bytes, bmiStart + 6)), false, Int(u16(bytes, bmiStart + 10)))
-        } else {
-            guard bmiLength >= 40 else { return nil }
-            let (rawW, rawH) = (i32W(bytes, bmiStart + 4), i32W(bytes, bmiStart + 8))
-            guard rawW > 0, rawH != 0, u16(bytes, bmiStart + 12) == 1 else { return nil }
-            (dibW, topDown, dibH) = (Int(clamping: rawW), rawH < 0, Int(clamping: rawH < 0 ? -rawH : rawH))
-            bpp = Int(u16(bytes, bmiStart + 14))
-            compression = u32(bytes, bmiStart + 16)
-            clrUsed = Int(u32(bytes, bmiStart + 32))
-        }
-
-        guard compression == 0 || (compression == 3 && (bpp == 16 || bpp == 32)),
-              bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32 else { return nil }
-        guard dibW <= min(16_384, limits.maxImageDimension), dibH <= min(16_384, limits.maxImageDimension) else {
-            throw .securityLimitExceeded("Metafile DIB dimension exceeds security limits")
-        }
-        let (totalPx, pxOv) = dibW.multipliedReportingOverflow(by: dibH)
-        guard !pxOv, totalPx <= min(32_000_000, limits.maxImagePixels) else {
-            throw .securityLimitExceeded("Metafile DIB pixel count exceeds security limits")
-        }
-        let (rowBits, rOv) = dibW.multipliedReportingOverflow(by: bpp)
-        guard !rOv else { return nil }
-        let rowStride = ((rowBits + 31) / 32) * 4
-        let (neededBytes, bOv) = rowStride.multipliedReportingOverflow(by: dibH)
-        guard !bOv, neededBytes <= bitsLength else { return nil }
-
-        var masks: (UInt32, UInt32, UInt32) = bpp == 16 ? (0x7C00, 0x03E0, 0x001F) : (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
-        if compression == 3 && headerSize + 12 <= bmiLength {
-            let mOff = bmiStart + headerSize
-            masks = (u32(bytes, mOff), u32(bytes, mOff + 4), u32(bytes, mOff + 8))
-        }
-        let palette = readDIBPalette(bytes, bmiStart: bmiStart, bmiLength: bmiLength, headerSize: headerSize, bpp: bpp, clrUsed: clrUsed)
-
-        let (cropX, cropY, outW, outH): (Int, Int, Int, Int)
-        if let sr = srcRect, sr.w > 0, sr.h > 0 {
-            let cx = max(0, min(dibW - 1, sr.x))
-            let cy = max(0, min(dibH - 1, sr.y))
-            (cropX, cropY, outW, outH) = (cx, cy, max(1, min(dibW - cx, sr.w)), max(1, min(dibH - cy, sr.h)))
-        } else {
-            (cropX, cropY, outW, outH) = (0, 0, dibW, dibH)
-        }
-        let outPixels = outW * outH
-        let (outBytes, outOv) = outPixels.multipliedReportingOverflow(by: 4)
-        guard !outOv, outBytes <= limits.maxEntryUncompressedSize else {
-            throw .securityLimitExceeded("Metafile DIB RGBA buffer exceeds security limits")
-        }
-
-        var rgba = [UInt8](repeating: 255, count: outBytes)
-        var anyAlpha = false
-        for dy in 0..<outH {
-            let sy = cropY + dy
-            let rowOff = bitsStart + (topDown ? sy : (dibH - 1 - sy)) * rowStride
-            let dstRow = dy * outW * 4
-            for dx in 0..<outW {
-                let (sx, dOff) = (cropX + dx, dstRow + dx * 4)
-                switch bpp {
-                case 32 where compression == 0:
-                    let sOff = rowOff + sx * 4
-                    let alpha = bytes[sOff + 3]
-                    if alpha != 0 { anyAlpha = true }
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (bytes[sOff + 2], bytes[sOff + 1], bytes[sOff], alpha)
-                case 32:
-                    let px = u32(bytes, rowOff + sx * 4)
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (
-                        scaleMask(px, masks.0), scaleMask(px, masks.1), scaleMask(px, masks.2), 255
-                    )
-                case 24:
-                    let sOff = rowOff + sx * 3
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (bytes[sOff + 2], bytes[sOff + 1], bytes[sOff], 255)
-                case 16:
-                    let px = UInt32(u16(bytes, rowOff + sx * 2))
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (
-                        scaleMask(px, masks.0), scaleMask(px, masks.1), scaleMask(px, masks.2), 255
-                    )
-                case 8:
-                    let clr = palette[Int(bytes[rowOff + sx])]
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (clr.0, clr.1, clr.2, 255)
-                case 4:
-                    let raw = bytes[rowOff + (sx >> 1)]
-                    let clr = palette[(sx & 1) == 0 ? Int(raw >> 4) : Int(raw & 0x0F)]
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (clr.0, clr.1, clr.2, 255)
-                default:
-                    let clr = palette[Int((bytes[rowOff + (sx >> 3)] >> UInt8(7 - (sx & 7))) & 1)]
-                    (rgba[dOff], rgba[dOff + 1], rgba[dOff + 2], rgba[dOff + 3]) = (clr.0, clr.1, clr.2, 255)
-                }
-            }
-        }
-        if bpp == 32 && compression == 0 && !anyAlpha {
-            for idx in 0..<outPixels { rgba[idx * 4 + 3] = 255 }
-        }
-        return (rgba, outW, outH)
-    }
-
-    private static func readDIBPalette(
-        _ bytes: [UInt8], bmiStart: Int, bmiLength: Int, headerSize: Int, bpp: Int, clrUsed: Int
-    ) -> [(UInt8, UInt8, UInt8)] {
-        guard bpp <= 8 else { return [] }
-        let (entrySize, maxColors) = (headerSize == 12 ? 3 : 4, 1 << bpp)
-        let count = (clrUsed > 0 && clrUsed <= maxColors) ? clrUsed : maxColors
-        let palBase = bmiStart + headerSize
-        let avail = max(0, (bmiStart + bmiLength - palBase) / entrySize)
-        var pal = [(UInt8, UInt8, UInt8)]()
-        pal.reserveCapacity(maxColors)
-        for idx in 0..<min(count, avail) {
-            let off = palBase + idx * entrySize
-            pal.append((bytes[off + 2], bytes[off + 1], bytes[off]))
-        }
-        while pal.count < maxColors {
-            let fill: UInt8 = pal.isEmpty ? 0 : 255
-            pal.append((fill, fill, fill))
-        }
-        return pal
-    }
-
-    @inline(__always)
-    private static func scaleMask(_ px: UInt32, _ mask: UInt32) -> UInt8 {
-        guard mask != 0 else { return 0 }
-        let shift = mask.trailingZeroBitCount
-        let maxVal = mask >> shift
-        let raw = (px & mask) >> shift
-        return UInt8(clamping: (UInt64(raw) * 255 + UInt64(maxVal / 2)) / UInt64(maxVal))
-    }
 }
 
-private struct EMFEngine {
-    let bytes: [UInt8]
-    let targetW: Double
-    let targetH: Double
-    let limits: SecurityLimits
-
-    private var (refLeftDev, refTopDev, refWidthDev, refHeightDev) = (0.0, 0.0, 1.0, 1.0)
-    private var (devPxPerMmX, devPxPerMmY) = (96.0 / 25.4, 96.0 / 25.4)
-    private var state = GDIState()
-    private var savedStack = [GDIState]()
-    private var objects = [UInt32: GDIObject]()
-    private var inPathBracket = false
-    private var bracketSubpaths = [[MetafileSegment]]()
-    private var activeSubpath = [MetafileSegment]()
-    private var commands = [MetafileCommand]()
-
-    init(bytes: [UInt8], targetW: Double, targetH: Double, limits: SecurityLimits) {
-        self.bytes = bytes
-        self.targetW = targetW
-        self.targetH = targetH
-        self.limits = limits
-    }
-
-    mutating func run() throws(OfficeError) -> [MetafileCommand] {
-        parseHeader()
-        let maxRecords = max(limits.maxXMLNodeCount, 100_000)
-        var (offset, recordCount) = (0, 0)
-        while offset + 8 <= bytes.count {
-            recordCount += 1
-            if recordCount > maxRecords { throw .securityLimitExceeded("EMF record count exceeds security limit") }
-            let recType = u32(bytes, offset)
-            let recSize = Int(u32(bytes, offset + 4))
-            guard recSize >= 8, (recSize % 4) == 0 else { throw .unsupportedMediaFormat("Malformed EMF record size") }
-            let (recEnd, ov) = offset.addingReportingOverflow(recSize)
-            guard !ov, recEnd <= bytes.count else { throw .unsupportedMediaFormat("Truncated EMF record") }
-            if recType == 14 { break }
-            try dispatchRecord(type: recType, start: offset, end: recEnd)
-            offset = recEnd
-        }
-        return commands
-    }
-
-    private mutating func parseHeader() {
-        let (bLeft, bTop, bRight, bBottom) = (i32W(bytes, 8), i32W(bytes, 12), i32W(bytes, 16), i32W(bytes, 20))
-        let (fLeft, fTop, fRight, fBottom) = (i32W(bytes, 24), i32W(bytes, 28), i32W(bytes, 32), i32W(bytes, 36))
-        let (devCx, devCy, mmCx, mmCy) = (i32W(bytes, 72), i32W(bytes, 76), i32W(bytes, 80), i32W(bytes, 84))
-        if devCx > 0 && mmCx > 0 { devPxPerMmX = Double(devCx) / Double(mmCx) }
-        if devCy > 0 && mmCy > 0 { devPxPerMmY = Double(devCy) / Double(mmCy) }
-
-        let (boundsW, boundsH) = (Double(bRight - bLeft), Double(bBottom - bTop))
-        let (frameW, frameH) = (Double(fRight - fLeft), Double(fBottom - fTop))
-        if frameW > 0 && frameH > 0 && devCx > 0 && mmCx > 0 && devCy > 0 && mmCy > 0 {
-            (refLeftDev, refTopDev) = (Double(fLeft) * 0.01 * devPxPerMmX, Double(fTop) * 0.01 * devPxPerMmY)
-            (refWidthDev, refHeightDev) = (frameW * 0.01 * devPxPerMmX, frameH * 0.01 * devPxPerMmY)
-        } else if boundsW > 0 && boundsH > 0 {
-            (refLeftDev, refTopDev, refWidthDev, refHeightDev) = (Double(bLeft), Double(bTop), boundsW, boundsH)
-        } else {
-            (refLeftDev, refTopDev, refWidthDev, refHeightDev) = (0.0, 0.0, targetW, targetH)
-        }
-    }
-
-    private func logicalToTargetPt(_ lx: Double, _ ly: Double) -> (Double, Double) {
-        let (wx, wy) = state.worldTransform.apply(x: lx, y: ly)
-        let (sx, sy) = effectiveWindowToViewportScale()
-        let devX = (wx - Double(state.windowOrgX)) * sx + Double(state.viewportOrgX)
-        let devY = (wy - Double(state.windowOrgY)) * sy + Double(state.viewportOrgY)
-        return (((devX - refLeftDev) / max(1e-9, refWidthDev)) * targetW, ((devY - refTopDev) / max(1e-9, refHeightDev)) * targetH)
-    }
-
-    private func logicalScaleFactorPt() -> Double {
-        let (p0, px, py) = (logicalToTargetPt(0, 0), logicalToTargetPt(1, 0), logicalToTargetPt(0, 1))
-        return max(1e-6, (hypot(px.0 - p0.0, px.1 - p0.1) + hypot(py.0 - p0.0, py.1 - p0.1)) * 0.5)
-    }
-
-    private func effectiveWindowToViewportScale() -> (Double, Double) {
-        switch state.mapMode {
-        case 2: return (0.1 * devPxPerMmX, -0.1 * devPxPerMmY)
-        case 3: return (0.01 * devPxPerMmX, -0.01 * devPxPerMmY)
-        case 4: return (0.254 * devPxPerMmX, -0.254 * devPxPerMmY)
-        case 5: return (0.0254 * devPxPerMmX, -0.0254 * devPxPerMmY)
-        case 6: return ((25.4 / 1_440.0) * devPxPerMmX, -(25.4 / 1_440.0) * devPxPerMmY)
-        case 7, 8:
-            let wx = state.windowExtX != 0 ? Double(state.windowExtX) : 1.0
-            let wy = state.windowExtY != 0 ? Double(state.windowExtY) : 1.0
-            var sx = (state.viewportExtX != 0 ? Double(state.viewportExtX) : wx) / wx
-            var sy = (state.viewportExtY != 0 ? Double(state.viewportExtY) : wy) / wy
-            if state.mapMode == 7 {
-                let mag = min(abs(sx), abs(sy))
-                (sx, sy) = (sx < 0 ? -mag : mag, sy < 0 ? -mag : mag)
-            }
-            return (sx, sy)
-        default:
-            if state.hasExplicitWindowExt && state.hasExplicitViewportExt && state.windowExtX != 0 && state.windowExtY != 0 {
-                return (Double(state.viewportExtX) / Double(state.windowExtX), Double(state.viewportExtY) / Double(state.windowExtY))
-            }
-            return (1.0, 1.0)
-        }
-    }
-
-    private mutating func dispatchRecord(type: UInt32, start: Int, end: Int) throws(OfficeError) {
-        if processStateAndObjectRecord(type: type, start: start, end: end) { return }
-        if processPathBracketAndPolyRecord(type: type, start: start, end: end) { return }
-        try processShapeTextAndBitmapRecord(type: type, start: start, end: end)
-    }
-
-    private mutating func processStateAndObjectRecord(type: UInt32, start: Int, end: Int) -> Bool {
-        let len = end - start
-        switch type {
-        case 9 where len >= 16:
-            let (cx, cy) = (i32W(bytes, start + 8), i32W(bytes, start + 12))
-            if cx != 0 { state.windowExtX = cx }
-            if cy != 0 { state.windowExtY = cy }
-            state.hasExplicitWindowExt = true
-        case 10 where len >= 16:
-            (state.windowOrgX, state.windowOrgY) = (i32W(bytes, start + 8), i32W(bytes, start + 12))
-        case 11 where len >= 16:
-            let (cx, cy) = (i32W(bytes, start + 8), i32W(bytes, start + 12))
-            if cx != 0 { state.viewportExtX = cx }
-            if cy != 0 { state.viewportExtY = cy }
-            state.hasExplicitViewportExt = true
-        case 12 where len >= 16:
-            (state.viewportOrgX, state.viewportOrgY) = (i32W(bytes, start + 8), i32W(bytes, start + 12))
-        case 17 where len >= 12: state.mapMode = u32(bytes, start + 8)
-        case 18 where len >= 12: state.bkMode = u32(bytes, start + 8)
-        case 19 where len >= 12: state.polyFillEvenOdd = u32(bytes, start + 8) != 2
-        case 22 where len >= 12: state.textAlign = u32(bytes, start + 8)
-        case 24 where len >= 12: state.textColor = MetafileBinary.colorRef(u32(bytes, start + 8))
-        case 25 where len >= 12: state.bkColor = MetafileBinary.colorRef(u32(bytes, start + 8))
-        case 33:
-            if savedStack.count >= MetafileBinary.maxSavedDC { savedStack.removeFirst() }
-            savedStack.append(state)
-        case 34 where len >= 12:
-            MetafileBinary.restoreSavedDC(stack: &savedStack, current: &state, relativeIndex: i32W(bytes, start + 8))
-        case 35 where len >= 32:
-            state.worldTransform = readXForm(at: start + 8)
-        case 36 where len >= 36:
-            let xf = readXForm(at: start + 8)
-            switch u32(bytes, start + 32) {
-            case 1: state.worldTransform = .identity
-            case 2: state.worldTransform = xf.concatenating(state.worldTransform)
-            case 3: state.worldTransform = state.worldTransform.concatenating(xf)
-            case 4: state.worldTransform = xf
-            default: break
-            }
-        case 37 where len >= 12:
-            selectObject(handle: u32(bytes, start + 8))
-        case 38 where len >= 28:
-            let wRaw = i32W(bytes, start + 16)
-            let pen = MetafileBinary.makePen(style: u32(bytes, start + 12), widthLogical: Double(abs(wRaw)), colorRaw: u32(bytes, start + 24))
-            storeObject(u32(bytes, start + 8), .pen(pen))
-        case 39 where len >= 24:
-            storeObject(u32(bytes, start + 8), .brush(MetafileBinary.makeBrush(style: u32(bytes, start + 12), colorRaw: u32(bytes, start + 16))))
-        case 40 where len >= 12:
-            objects.removeValue(forKey: u32(bytes, start + 8))
-        case 57 where len >= 12:
-            state.arcCounterClockwise = u32(bytes, start + 8) != 2
-        case 82:
-            parseExtCreateFontW(start: start, end: end)
-        case 95:
-            parseExtCreatePen(start: start, end: end)
-        default:
-            return false
-        }
-        return true
-    }
-
-    private mutating func processPathBracketAndPolyRecord(type: UInt32, start: Int, end: Int) -> Bool {
-        let len = end - start
-        switch type {
-        case 2: parsePolyPoints(start: start, end: end, is16Bit: false, kind: .polyBezier(rel: false))
-        case 3: parsePolyPoints(start: start, end: end, is16Bit: false, kind: .polygon)
-        case 4: parsePolyPoints(start: start, end: end, is16Bit: false, kind: .polyline(rel: false))
-        case 5: parsePolyPoints(start: start, end: end, is16Bit: false, kind: .polyBezier(rel: true))
-        case 6: parsePolyPoints(start: start, end: end, is16Bit: false, kind: .polyline(rel: true))
-        case 7: parsePolyPoly(start: start, end: end, is16Bit: false, closed: false)
-        case 8: parsePolyPoly(start: start, end: end, is16Bit: false, closed: true)
-        case 27 where len >= 16: handleMoveTo(lx: Double(i32W(bytes, start + 8)), ly: Double(i32W(bytes, start + 12)))
-        case 54 where len >= 16: handleLineTo(lx: Double(i32W(bytes, start + 8)), ly: Double(i32W(bytes, start + 12)))
-        case 59:
-            inPathBracket = true
-            bracketSubpaths.removeAll(keepingCapacity: true)
-            activeSubpath.removeAll(keepingCapacity: true)
-        case 60:
-            flushActiveSubpath()
-            inPathBracket = false
-        case 61:
-            if !activeSubpath.isEmpty {
-                activeSubpath.append(.close)
-                flushActiveSubpath()
-            }
-        case 62, 63, 64:
-            flushActiveSubpath()
-            emitPathCommand(subpaths: bracketSubpaths, fill: type != 64, stroke: type != 62)
-            bracketSubpaths.removeAll(keepingCapacity: true)
-        case 68:
-            inPathBracket = false
-            bracketSubpaths.removeAll(keepingCapacity: true)
-            activeSubpath.removeAll(keepingCapacity: true)
-        case 85: parsePolyPoints(start: start, end: end, is16Bit: true, kind: .polyBezier(rel: false))
-        case 86: parsePolyPoints(start: start, end: end, is16Bit: true, kind: .polygon)
-        case 87: parsePolyPoints(start: start, end: end, is16Bit: true, kind: .polyline(rel: false))
-        case 88: parsePolyPoints(start: start, end: end, is16Bit: true, kind: .polyBezier(rel: true))
-        case 89: parsePolyPoints(start: start, end: end, is16Bit: true, kind: .polyline(rel: true))
-        case 90: parsePolyPoly(start: start, end: end, is16Bit: true, closed: false)
-        case 91: parsePolyPoly(start: start, end: end, is16Bit: true, closed: true)
-        default:
-            return false
-        }
-        return true
-    }
-
-    private mutating func processShapeTextAndBitmapRecord(type: UInt32, start: Int, end: Int) throws(OfficeError) {
-        let len = end - start
-        switch type {
-        case 42 where len >= 24:
-            let sub = MetafileBinary.ellipseSubpath(
-                left: i32W(bytes, start + 8), top: i32W(bytes, start + 12),
-                right: i32W(bytes, start + 16), bottom: i32W(bytes, start + 20), map: logicalToTargetPt
-            )
-            emitOrRecordClosedShape(sub)
-        case 43 where len >= 24:
-            let sub = MetafileBinary.rectSubpath(
-                left: i32W(bytes, start + 8), top: i32W(bytes, start + 12),
-                right: i32W(bytes, start + 16), bottom: i32W(bytes, start + 20), map: logicalToTargetPt
-            )
-            emitOrRecordClosedShape(sub)
-        case 44 where len >= 32:
-            let sub = MetafileBinary.roundRectSubpath(
-                left: i32W(bytes, start + 8), top: i32W(bytes, start + 12),
-                right: i32W(bytes, start + 16), bottom: i32W(bytes, start + 20),
-                ew: i32W(bytes, start + 24), eh: i32W(bytes, start + 28), map: logicalToTargetPt
-            )
-            emitOrRecordClosedShape(sub)
-        case 45, 46, 47, 55:
-            guard len >= 40 else { break }
-            let box = MetafileBinary.Int64Box(
-                left: i32W(bytes, start + 8), top: i32W(bytes, start + 12),
-                right: i32W(bytes, start + 16), bottom: i32W(bytes, start + 20)
-            )
-            let kind: MetafileBinary.ArcKind = type == 46 ? .chord : (type == 47 ? .pie : .openArc)
-            let segs = MetafileBinary.arcSubpath(
-                box: box, startPt: (i32W(bytes, start + 24), i32W(bytes, start + 28)),
-                endPt: (i32W(bytes, start + 32), i32W(bytes, start + 36)),
-                counterClockwise: state.arcCounterClockwise, kind: kind, map: logicalToTargetPt
-            )
-            guard !segs.isEmpty else { break }
-            if inPathBracket {
-                flushActiveSubpath()
-                bracketSubpaths.append(segs)
-            } else {
-                emitPathCommand(subpaths: [segs], fill: kind != .openArc, stroke: true)
-            }
-        case 76: try parseBitBlt(start: start, end: end)
-        case 81: try parseStretchDIBits(start: start, end: end)
-        case 83: parseExtTextOut(start: start, end: end, isWide: false)
-        case 84: parseExtTextOut(start: start, end: end, isWide: true)
-        default: break
-        }
-    }
-
-    private enum PolyKind {
-        case polyline(rel: Bool), polygon, polyBezier(rel: Bool)
-    }
-
-    private mutating func parsePolyPoints(start: Int, end: Int, is16Bit: Bool, kind: PolyKind) {
-        guard end - start >= 28 else { return }
-        let count = Int(u32(bytes, start + 24))
-        let stride = is16Bit ? 4 : 8
-        guard count > 0, MetafileBinary.checkArrayBounds(offset: start + 28, count: count, stride: stride, end: end) else { return }
-        var pts = [(Double, Double)]()
-        pts.reserveCapacity(count)
-        for idx in 0..<count {
-            let off = start + 28 + idx * stride
-            pts.append(is16Bit
-                ? (Double(i16W(bytes, off)), Double(i16W(bytes, off + 2)))
-                : (Double(i32W(bytes, off)), Double(i32W(bytes, off + 4))))
-        }
-        switch kind {
-        case .polyline(let rel): applyPolylinePoints(pts, rel: rel)
-        case .polygon: applyPolygonPoints(pts)
-        case .polyBezier(let rel): applyPolyBezierPoints(pts, rel: rel)
-        }
-    }
-
-    private mutating func applyPolylinePoints(_ pts: [(Double, Double)], rel: Bool) {
-        var segs = [MetafileSegment]()
-        if rel {
-            if !inPathBracket || activeSubpath.isEmpty {
-                let p0 = logicalToTargetPt(state.curX, state.curY)
-                segs.append(.moveTo(p0.0, p0.1))
-            }
-            for pt in pts {
-                let mp = logicalToTargetPt(pt.0, pt.1)
-                segs.append(.lineTo(mp.0, mp.1))
-            }
-        } else if inPathBracket || pts.count >= 2 {
-            let p0 = logicalToTargetPt(pts[0].0, pts[0].1)
-            segs.append(.moveTo(p0.0, p0.1))
-            for pt in pts.dropFirst() {
-                let mp = logicalToTargetPt(pt.0, pt.1)
-                segs.append(.lineTo(mp.0, mp.1))
-            }
-        }
-        if inPathBracket {
-            if !rel { flushActiveSubpath() }
-            activeSubpath.append(contentsOf: segs)
-        } else if segs.count >= 2 {
-            emitPathCommand(subpaths: [segs], fill: false, stroke: true)
-        }
-        if rel, let last = pts.last { (state.curX, state.curY) = last }
-    }
-
-    private mutating func applyPolygonPoints(_ pts: [(Double, Double)]) {
-        guard pts.count >= 2 else { return }
-        var segs = [MetafileSegment]()
-        segs.reserveCapacity(pts.count + 1)
-        let p0 = logicalToTargetPt(pts[0].0, pts[0].1)
-        segs.append(.moveTo(p0.0, p0.1))
-        for pt in pts.dropFirst() {
-            let mp = logicalToTargetPt(pt.0, pt.1)
-            segs.append(.lineTo(mp.0, mp.1))
-        }
-        segs.append(.close)
-        emitOrRecordClosedShape(segs)
-    }
-
-    private mutating func applyPolyBezierPoints(_ pts: [(Double, Double)], rel: Bool) {
-        let startIdx: Int
-        var segs = [MetafileSegment]()
-        if rel {
-            guard pts.count >= 3 else { return }
-            startIdx = 0
-            if !inPathBracket || activeSubpath.isEmpty {
-                let p0 = logicalToTargetPt(state.curX, state.curY)
-                segs.append(.moveTo(p0.0, p0.1))
-            }
-        } else {
-            guard pts.count >= 4 else { return }
-            startIdx = 1
-            let p0 = logicalToTargetPt(pts[0].0, pts[0].1)
-            segs.append(.moveTo(p0.0, p0.1))
-        }
-        var idx = startIdx
-        var lastLogical: (Double, Double)?
-        while idx + 2 < pts.count {
-            let c1 = logicalToTargetPt(pts[idx].0, pts[idx].1)
-            let c2 = logicalToTargetPt(pts[idx + 1].0, pts[idx + 1].1)
-            let ep = logicalToTargetPt(pts[idx + 2].0, pts[idx + 2].1)
-            segs.append(.cubicTo(c1.0, c1.1, c2.0, c2.1, ep.0, ep.1))
-            lastLogical = pts[idx + 2]
-            idx += 3
-        }
-        if inPathBracket {
-            if !rel { flushActiveSubpath() }
-            activeSubpath.append(contentsOf: segs)
-        } else if segs.count >= 2 {
-            emitPathCommand(subpaths: [segs], fill: false, stroke: true)
-        }
-        if rel, let last = lastLogical { (state.curX, state.curY) = last }
-    }
-
-    private mutating func parsePolyPoly(start: Int, end: Int, is16Bit: Bool, closed: Bool) {
-        guard end - start >= 32 else { return }
-        let (nPolys, totalPts) = (Int(u32(bytes, start + 24)), Int(u32(bytes, start + 28)))
-        guard nPolys > 0, MetafileBinary.checkArrayBounds(offset: start + 32, count: nPolys, stride: 4, end: end) else { return }
-        let (ptsOffset, ptStride) = (start + 32 + nPolys * 4, is16Bit ? 4 : 8)
-        guard MetafileBinary.checkArrayBounds(offset: ptsOffset, count: totalPts, stride: ptStride, end: end) else { return }
-
-        var subpaths = [[MetafileSegment]]()
-        var ptCursor = 0
-        for pIdx in 0..<nPolys {
-            let cnt = Int(u32(bytes, start + 32 + pIdx * 4))
-            guard cnt >= 0, ptCursor + cnt <= totalPts else { return }
-            defer { ptCursor += cnt }
-            guard cnt >= 2 else { continue }
-            var segs = [MetafileSegment]()
-            segs.reserveCapacity(cnt + (closed ? 1 : 0))
-            for kIdx in 0..<cnt {
-                let off = ptsOffset + (ptCursor + kIdx) * ptStride
-                let mp = is16Bit
-                    ? logicalToTargetPt(Double(i16W(bytes, off)), Double(i16W(bytes, off + 2)))
-                    : logicalToTargetPt(Double(i32W(bytes, off)), Double(i32W(bytes, off + 4)))
-                segs.append(kIdx == 0 ? .moveTo(mp.0, mp.1) : .lineTo(mp.0, mp.1))
-            }
-            if closed { segs.append(.close) }
-            subpaths.append(segs)
-        }
-        guard !subpaths.isEmpty else { return }
-        if inPathBracket {
-            flushActiveSubpath()
-            bracketSubpaths.append(contentsOf: subpaths)
-        } else {
-            emitPathCommand(subpaths: subpaths, fill: closed, stroke: true)
-        }
-    }
-
-    private mutating func parseExtCreatePen(start: Int, end: Int) {
-        guard end - start >= 52 else { return }
-        let (ih, penStyle, penWidth) = (u32(bytes, start + 8), u32(bytes, start + 28), Double(u32(bytes, start + 32)))
-        let (brushStyle, colorRaw, numEntries) = (u32(bytes, start + 36), u32(bytes, start + 40), Int(u32(bytes, start + 48)))
-        if brushStyle == 1 {
-            storeObject(ih, .pen(.nullPen))
-            return
-        }
-        var userDash = [Double]()
-        if (penStyle & 0x0F) == 7 && numEntries > 0
-            && MetafileBinary.checkArrayBounds(offset: start + 52, count: numEntries, stride: 4, end: end) {
-            for idx in 0..<min(numEntries, 16) { userDash.append(Double(u32(bytes, start + 52 + idx * 4))) }
-        }
-        storeObject(ih, .pen(MetafileBinary.makePen(style: penStyle, widthLogical: penWidth, colorRaw: colorRaw, userDash: userDash)))
-    }
-
-    private mutating func parseExtCreateFontW(start: Int, end: Int) {
-        guard end - start >= 72 else { return }
-        let (ih, rawH, esc, weight) = (u32(bytes, start + 8), i32W(bytes, start + 12), i32W(bytes, start + 20), i32W(bytes, start + 28))
-        let italic = bytes[start + 32] != 0
-        let family = MetafileBinary.decodeUTF16LEString(
-            bytes, start: start + 40, charCount: min(32, max(0, (end - (start + 40)) / 2)), stopAtNull: true
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        storeObject(ih, .font(GDIFont(
-            heightLogical: rawH == 0 ? 12.0 : Double(rawH < 0 ? -rawH : rawH),
-            family: family.isEmpty ? nil : family, bold: weight >= 600, italic: italic, escapementDeg: -Double(esc) * 0.1
-        )))
-    }
-
-    private mutating func parseExtTextOut(start: Int, end: Int, isWide: Bool) {
-        guard end - start >= 76 else { return }
-        let (refX, refY) = (Double(i32W(bytes, start + 36)), Double(i32W(bytes, start + 40)))
-        let (nChars, offString, fOptions) = (Int(u32(bytes, start + 44)), Int(u32(bytes, start + 48)), u32(bytes, start + 52))
-        guard nChars > 0, (fOptions & 0x0010) == 0 else { return }
-        let (strStart, ov) = start.addingReportingOverflow(offString)
-        guard !ov, strStart >= start, strStart <= end else { return }
-
-        let text: String
-        if isWide {
-            guard MetafileBinary.checkArrayBounds(offset: strStart, count: nChars, stride: 2, end: end) else { return }
-            text = MetafileBinary.decodeUTF16LEString(bytes, start: strStart, charCount: nChars, stopAtNull: false)
-        } else {
-            guard MetafileBinary.checkArrayBounds(offset: strStart, count: nChars, stride: 1, end: end) else { return }
-            text = MetafileBinary.decodeLatinString(bytes, start: strStart, count: nChars)
-        }
-        if let cmd = state.buildTextCommand(text: text, refX: refX, refY: refY, scale: logicalScaleFactorPt(), map: logicalToTargetPt) {
-            commands.append(cmd)
-        }
-    }
-
-    private mutating func parseStretchDIBits(start: Int, end: Int) throws(OfficeError) {
-        guard end - start >= 80 else { return }
-        let (xDest, yDest) = (i32W(bytes, start + 24), i32W(bytes, start + 28))
-        let crop = MetafileBinary.DIBCrop(
-            x: Int(clamping: i32W(bytes, start + 32)), y: Int(clamping: i32W(bytes, start + 36)),
-            w: Int(clamping: i32W(bytes, start + 40)), h: Int(clamping: i32W(bytes, start + 44))
-        )
-        let (offBmi, cbBmi) = (Int(u32(bytes, start + 48)), Int(u32(bytes, start + 52)))
-        let (offBits, cbBits) = (Int(u32(bytes, start + 56)), Int(u32(bytes, start + 60)))
-        let (cxDest, cyDest) = (i32W(bytes, start + 72), i32W(bytes, start + 76))
-        guard MetafileBinary.checkSlice(base: start, relOffset: offBmi, length: cbBmi, end: end),
-              MetafileBinary.checkSlice(base: start, relOffset: offBits, length: cbBits, end: end),
-              let unpacked = try MetafileBinary.unpackDIB(
-                  bytes, bmiStart: start + offBmi, bmiLength: cbBmi, bitsStart: start + offBits, bitsLength: cbBits,
-                  srcRect: crop, limits: limits
-              ) else { return }
-        emitBitmapCommand(unpacked: unpacked, xDest: xDest, yDest: yDest, cxDest: cxDest, cyDest: cyDest)
-    }
-
-    private mutating func parseBitBlt(start: Int, end: Int) throws(OfficeError) {
-        guard end - start >= 100 else { return }
-        let (xDest, yDest, cxDest, cyDest) = (i32W(bytes, start + 24), i32W(bytes, start + 28), i32W(bytes, start + 32), i32W(bytes, start + 36))
-        let rop = u32(bytes, start + 40)
-        let (xSrc, ySrc) = (Int(clamping: i32W(bytes, start + 44)), Int(clamping: i32W(bytes, start + 48)))
-        let (offBmi, cbBmi, offBits, cbBits) = (
-            Int(u32(bytes, start + 84)), Int(u32(bytes, start + 88)), Int(u32(bytes, start + 92)), Int(u32(bytes, start + 96))
-        )
-        if MetafileBinary.checkSlice(base: start, relOffset: offBmi, length: cbBmi, end: end),
-           MetafileBinary.checkSlice(base: start, relOffset: offBits, length: cbBits, end: end) {
-            let crop = MetafileBinary.DIBCrop(
-                x: xSrc, y: ySrc, w: Int(clamping: cxDest < 0 ? -cxDest : cxDest), h: Int(clamping: cyDest < 0 ? -cyDest : cyDest)
-            )
-            if let unpacked = try MetafileBinary.unpackDIB(
-                bytes, bmiStart: start + offBmi, bmiLength: cbBmi, bitsStart: start + offBits, bitsLength: cbBits,
-                srcRect: crop, limits: limits
-            ) {
-                emitBitmapCommand(unpacked: unpacked, xDest: xDest, yDest: yDest, cxDest: cxDest, cyDest: cyDest)
-                return
-            }
-        }
-        let patFill: GDIRGBA? = switch rop {
-        case 0x0000_0042: (0, 0, 0, 255)
-        case 0x00FF_0062: (255, 255, 255, 255)
-        case 0x00F0_0021: state.brush.color
-        default: nil
-        }
-        if let fill = patFill, cxDest != 0, cyDest != 0 {
-            let sub = MetafileBinary.rectSubpath(left: xDest, top: yDest, right: xDest + cxDest, bottom: yDest + cyDest, map: logicalToTargetPt)
-            commands.append(.path(subpaths: [sub], fillRuleEvenOdd: state.polyFillEvenOdd, fillRGBA: fill, strokeRGBA: nil, strokeWidthPt: 0, dash: []))
-        }
-    }
-
-    private mutating func emitBitmapCommand(
-        unpacked: (rgba: [UInt8], width: Int, height: Int), xDest: Int64, yDest: Int64, cxDest: Int64, cyDest: Int64
-    ) {
-        let p0 = logicalToTargetPt(Double(xDest), Double(yDest))
-        let p1 = logicalToTargetPt(Double(xDest + cxDest), Double(yDest + cyDest))
-        let (wPt, hPt) = (abs(p1.0 - p0.0), abs(p1.1 - p0.1))
-        guard wPt > 1e-4, hPt > 1e-4 else { return }
-        commands.append(.bitmap(
-            rgba: unpacked.rgba, pixelWidth: unpacked.width, pixelHeight: unpacked.height,
-            xPt: min(p0.0, p1.0), yPt: min(p0.1, p1.1), widthPt: wPt, heightPt: hPt
-        ))
-    }
-
-    private func readXForm(at off: Int) -> GDIAffine {
-        GDIAffine(
-            m11: f32(bytes, off), m12: f32(bytes, off + 4), m21: f32(bytes, off + 8),
-            m22: f32(bytes, off + 12), dx: f32(bytes, off + 16), dy: f32(bytes, off + 20)
-        )
-    }
-
-    private mutating func storeObject(_ handle: UInt32, _ obj: GDIObject) {
-        if handle >= 1 && handle < UInt32(MetafileBinary.maxObjectSlots) { objects[handle] = obj }
-    }
-
-    private mutating func selectObject(handle: UInt32) {
-        if (handle & 0x8000_0000) != 0 {
-            switch handle & 0x7FFF_FFFF {
-            case 0, 18: state.brush = .defaultWhite
-            case 1: state.brush = .ltGray
-            case 2: state.brush = .gray
-            case 3: state.brush = .dkGray
-            case 4: state.brush = .defaultBlack
-            case 5: state.brush = .nullBrush
-            case 6: state.pen = .defaultWhite
-            case 7, 19: state.pen = .defaultBlack
-            case 8: state.pen = .nullPen
-            case 10, 11, 12, 13, 14, 16, 17: state.font = .defaultFont
-            default: break
-            }
-            return
-        }
-        guard let obj = objects[handle] else { return }
-        switch obj {
-        case .pen(let pen): state.pen = pen
-        case .brush(let brush): state.brush = brush
-        case .font(let font): state.font = font
-        case .placeholder: break
-        }
-    }
-
-    private mutating func handleMoveTo(lx: Double, ly: Double) {
-        (state.curX, state.curY) = (lx, ly)
-        if inPathBracket {
-            flushActiveSubpath()
-            let pt = logicalToTargetPt(lx, ly)
-            activeSubpath.append(.moveTo(pt.0, pt.1))
-        }
-    }
-
-    private mutating func handleLineTo(lx: Double, ly: Double) {
-        let (p0, p1) = (logicalToTargetPt(state.curX, state.curY), logicalToTargetPt(lx, ly))
-        (state.curX, state.curY) = (lx, ly)
-        if inPathBracket {
-            if activeSubpath.isEmpty { activeSubpath.append(.moveTo(p0.0, p0.1)) }
-            activeSubpath.append(.lineTo(p1.0, p1.1))
-        } else {
-            emitPathCommand(subpaths: [[.moveTo(p0.0, p0.1), .lineTo(p1.0, p1.1)]], fill: false, stroke: true)
-        }
-    }
-
-    private mutating func flushActiveSubpath() {
-        if activeSubpath.count >= 2 { bracketSubpaths.append(activeSubpath) }
-        activeSubpath.removeAll(keepingCapacity: true)
-    }
-
-    private mutating func emitOrRecordClosedShape(_ segs: [MetafileSegment]) {
-        guard !segs.isEmpty else { return }
-        if inPathBracket {
-            flushActiveSubpath()
-            bracketSubpaths.append(segs)
-        } else {
-            emitPathCommand(subpaths: [segs], fill: true, stroke: true)
-        }
-    }
-
-    private mutating func emitPathCommand(subpaths: [[MetafileSegment]], fill: Bool, stroke: Bool) {
-        if let cmd = state.buildPathCommand(subpaths: subpaths, fill: fill, stroke: stroke, scale: logicalScaleFactorPt()) {
-            commands.append(cmd)
-        }
-    }
-}
-
-private struct WMFEngine {
+struct WMFEngine {
     let bytes: [UInt8]
     let targetW: Double
     let targetH: Double
@@ -1281,6 +686,12 @@ private struct WMFEngine {
 
     private mutating func processStateAndObjectRecord(funcCode: UInt16, pStart: Int, end: Int) -> Bool {
         let pLen = end - pStart
+        if processModeAndColorRecord(funcCode: funcCode, pStart: pStart, pLen: pLen) { return true }
+        if processWindowAndViewportRecord(funcCode: funcCode, pStart: pStart, pLen: pLen) { return true }
+        return processObjectSlotRecord(funcCode: funcCode, pStart: pStart, end: end)
+    }
+
+    private mutating func processModeAndColorRecord(funcCode: UInt16, pStart: Int, pLen: Int) -> Bool {
         switch funcCode {
         case 0x001E:
             if savedStack.count >= MetafileBinary.maxSavedDC { savedStack.removeFirst() }
@@ -1293,6 +704,13 @@ private struct WMFEngine {
         case 0x012E where pLen >= 2: state.textAlign = UInt32(u16(bytes, pStart))
         case 0x0201 where pLen >= 4: state.bkColor = MetafileBinary.colorRef(u32(bytes, pStart))
         case 0x0209 where pLen >= 4: state.textColor = MetafileBinary.colorRef(u32(bytes, pStart))
+        default: return false
+        }
+        return true
+    }
+
+    private mutating func processWindowAndViewportRecord(funcCode: UInt16, pStart: Int, pLen: Int) -> Bool {
+        switch funcCode {
         case 0x020B where pLen >= 4: (state.windowOrgY, state.windowOrgX) = (i16W(bytes, pStart), i16W(bytes, pStart + 2))
         case 0x020C where pLen >= 4:
             let (ey, ex) = (i16W(bytes, pStart), i16W(bytes, pStart + 2))
@@ -1307,7 +725,8 @@ private struct WMFEngine {
             state.windowOrgY += i16W(bytes, pStart)
             state.windowOrgX += i16W(bytes, pStart + 2)
         case 0x0410 where pLen >= 8:
-            let (yDen, yNum, xDen, xNum) = (i16W(bytes, pStart), i16W(bytes, pStart + 2), i16W(bytes, pStart + 4), i16W(bytes, pStart + 6))
+            let (yDen, yNum) = (i16W(bytes, pStart), i16W(bytes, pStart + 2))
+            let (xDen, xNum) = (i16W(bytes, pStart + 4), i16W(bytes, pStart + 6))
             if xDen != 0 && xNum != 0 {
                 let (prod, ov) = state.windowExtX.multipliedReportingOverflow(by: xNum)
                 if !ov && (prod / xDen) != 0 { state.windowExtX = prod / xDen }
@@ -1316,6 +735,14 @@ private struct WMFEngine {
                 let (prod, ov) = state.windowExtY.multipliedReportingOverflow(by: yNum)
                 if !ov && (prod / yDen) != 0 { state.windowExtY = prod / yDen }
             }
+        default: return false
+        }
+        return true
+    }
+
+    private mutating func processObjectSlotRecord(funcCode: UInt16, pStart: Int, end: Int) -> Bool {
+        let pLen = end - pStart
+        switch funcCode {
         case 0x00F7, 0x01F9, 0x06FF, 0x0142:
             allocateSlot(.placeholder)
         case 0x02FA where pLen >= 10:
@@ -1324,16 +751,19 @@ private struct WMFEngine {
                 style: UInt32(u16(bytes, pStart)), widthLogical: Double(abs(wX)), colorRaw: u32(bytes, pStart + 6)
             )))
         case 0x02FC where pLen >= 8:
-            allocateSlot(.brush(MetafileBinary.makeBrush(style: UInt32(u16(bytes, pStart)), colorRaw: u32(bytes, pStart + 2))))
+            allocateSlot(.brush(MetafileBinary.makeBrush(
+                style: UInt32(u16(bytes, pStart)), colorRaw: u32(bytes, pStart + 2)
+            )))
         case 0x02FB where pLen >= 18:
             let (rawH, esc, weight) = (i16W(bytes, pStart), i16W(bytes, pStart + 4), i16W(bytes, pStart + 8))
-            let face = MetafileBinary.decodeLatinString(
-                bytes, start: pStart + 18, count: min(32, end - (pStart + 18))
+            let lfCharSet = bytes[pStart + 13]
+            let face = MetafileBinary.decodeMBCSString(
+                bytes, start: pStart + 18, count: min(32, end - (pStart + 18)), charSet: lfCharSet
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             allocateSlot(.font(GDIFont(
                 heightLogical: rawH == 0 ? 12.0 : Double(rawH < 0 ? -rawH : rawH),
                 family: face.isEmpty ? nil : face, bold: weight >= 600, italic: bytes[pStart + 10] != 0,
-                escapementDeg: -Double(esc) * 0.1
+                escapementDeg: -Double(esc) * 0.1, charSet: lfCharSet
             )))
         case 0x012D where pLen >= 2:
             let idx = Int(u16(bytes, pStart))
@@ -1348,13 +778,19 @@ private struct WMFEngine {
         case 0x01F0 where pLen >= 2:
             let idx = Int(u16(bytes, pStart))
             if idx < objectSlots.count { objectSlots[idx] = nil }
-        default:
-            return false
+        default: return false
         }
         return true
     }
+}
 
+extension WMFEngine {
     private mutating func processDrawingRecord(funcCode: UInt16, pStart: Int, end: Int) throws(OfficeError) {
+        if processShapeAndPolyRecord(funcCode: funcCode, pStart: pStart, end: end) { return }
+        try processTextAndBitmapRecord(funcCode: funcCode, pStart: pStart, end: end)
+    }
+
+    private mutating func processShapeAndPolyRecord(funcCode: UInt16, pStart: Int, end: Int) -> Bool {
         let pLen = end - pStart
         switch funcCode {
         case 0x0214 where pLen >= 4:
@@ -1400,24 +836,35 @@ private struct WMFEngine {
             parsePolygonOrPolyline(pStart: pStart, end: end, closed: funcCode == 0x0324)
         case 0x0538:
             parsePolyPolygon(pStart: pStart, end: end)
+        default: return false
+        }
+        return true
+    }
+
+    private mutating func processTextAndBitmapRecord(funcCode: UInt16, pStart: Int, end: Int) throws(OfficeError) {
+        let pLen = end - pStart
+        switch funcCode {
         case 0x0521:
             guard pLen >= 6 else { break }
             let rawLen = Int(i16W(bytes, pStart))
             let coordOff = pStart + 2 + ((rawLen + 1) & ~1)
             guard rawLen > 0, coordOff + 4 <= end else { break }
-            let text = MetafileBinary.decodeLatinString(bytes, start: pStart + 2, count: rawLen)
+            let text = MetafileBinary.decodeMBCSString(
+                bytes, start: pStart + 2, count: rawLen, charSet: state.font.charSet, stopAtNull: false
+            )
             if let cmd = state.buildTextCommand(
                 text: text, refX: Double(i16W(bytes, coordOff + 2)), refY: Double(i16W(bytes, coordOff)),
                 scale: logicalScalePt(), map: logicalToTargetPt
             ) { commands.append(cmd) }
         case 0x0A32:
             guard pLen >= 8 else { break }
-            let (ly, lx, strLen, opts) = (
-                Double(i16W(bytes, pStart)), Double(i16W(bytes, pStart + 2)), Int(i16W(bytes, pStart + 4)), u16(bytes, pStart + 6)
-            )
+            let (ly, lx) = (Double(i16W(bytes, pStart)), Double(i16W(bytes, pStart + 2)))
+            let (strLen, opts) = (Int(i16W(bytes, pStart + 4)), u16(bytes, pStart + 6))
             let strOff = pStart + 8 + ((opts & 0x0006) != 0 ? 8 : 0)
             guard strLen > 0, MetafileBinary.checkArrayBounds(offset: strOff, count: strLen, stride: 1, end: end) else { break }
-            let text = MetafileBinary.decodeLatinString(bytes, start: strOff, count: strLen)
+            let text = MetafileBinary.decodeMBCSString(
+                bytes, start: strOff, count: strLen, charSet: state.font.charSet, stopAtNull: false
+            )
             if let cmd = state.buildTextCommand(text: text, refX: lx, refY: ly, scale: logicalScalePt(), map: logicalToTargetPt) {
                 commands.append(cmd)
             }
@@ -1482,7 +929,8 @@ private struct WMFEngine {
             x: Int(i16W(bytes, base + 6)), y: Int(i16W(bytes, base + 4)),
             w: Int(i16W(bytes, base + 2)), h: Int(i16W(bytes, base))
         )
-        let (dstH, dstW, yDst, xDst) = (i16W(bytes, base + 8), i16W(bytes, base + 10), i16W(bytes, base + 12), i16W(bytes, base + 14))
+        let (dstH, dstW) = (i16W(bytes, base + 8), i16W(bytes, base + 10))
+        let (yDst, xDst) = (i16W(bytes, base + 12), i16W(bytes, base + 14))
         let (dibStart, dibTotal) = (base + 16, end - (base + 16))
         let headerSize = Int(u32(bytes, dibStart))
         guard headerSize >= 12, dibStart + headerSize <= end else { return }
@@ -1507,7 +955,8 @@ private struct WMFEngine {
         }
         guard bmiBytes < dibTotal,
               let unpacked = try MetafileBinary.unpackDIB(
-                  bytes, bmiStart: dibStart, bmiLength: bmiBytes, bitsStart: dibStart + bmiBytes, bitsLength: dibTotal - bmiBytes,
+                  bytes, bmiStart: dibStart, bmiLength: bmiBytes,
+                  bitsStart: dibStart + bmiBytes, bitsLength: dibTotal - bmiBytes,
                   srcRect: crop, limits: limits
               ) else { return }
 

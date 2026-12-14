@@ -129,7 +129,7 @@ extension Worksheet {
     }
 
     /// Large sparse sheets use address/value rows instead of materializing the entire grid.
-    fileprivate func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
+    func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
         if let bounds = rectangularBounds {
             if bounds.rows > 0 {
                 for row in 1...bounds.rows {
@@ -187,7 +187,8 @@ extension Workbook {
     public func html() -> String {
         var result = """
         <!doctype html><html><head><meta charset="utf-8"><title>Workbook</title>
-        <style>table{border-collapse:collapse}td{border-collapse:collapse;border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
+        <style>table{border-collapse:collapse}td{border-collapse:collapse;\
+        border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
         </head><body>
         """
         let use1904 = uses1904DateSystem

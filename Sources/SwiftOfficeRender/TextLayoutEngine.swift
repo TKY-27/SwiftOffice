@@ -1,0 +1,838 @@
+import Foundation
+import SwiftOfficeCore
+
+// MARK: - Shared Kinsoku Tokenizer & Styled-Run Layout
+
+package struct KinsokuStyledSpan: Sendable {
+    package var text: String
+    package var style: TextStyle
+    package var hyperlink: SlideHyperlink?
+    package var fontSize: Double
+    package var widthPoints: Double
+}
+
+package struct KinsokuLaidOutLine: Sendable {
+    package var spans: [KinsokuStyledSpan]
+    package var bullet: KinsokuStyledSpan?
+    package var indentPoints: Double
+    package var bulletOffsetPoints: Double
+    package var availableWidthPoints: Double
+    package var textWidthPoints: Double
+    package var maxFontSize: Double
+    package var lineHeightPoints: Double
+    package var spaceBeforePoints: Double
+    package var spaceAfterPoints: Double
+    package var alignment: TextAlignment
+    package var isRightToLeft: Bool
+    package var isLastInSegment: Bool
+    package var hadTrailingWhitespace: Bool = false
+}
+
+package enum KinsokuTextLayout {
+    package static let bulletHangingPoints = 18.0
+    package static let levelStepPoints = 27.0
+
+    package struct IndexedGrapheme {
+        var character: Character
+        var runIndex: Int
+        var fontSize: Double
+        var advancePoints: Double
+        var isWhitespace: Bool
+        var isCJKOrFullwidth: Bool
+        var isLatinWordChar: Bool
+    }
+
+    package struct BreakToken {
+        var graphemes: [IndexedGrapheme]
+        var widthPoints: Double
+        var maxFontSize: Double
+        var isAllWhitespace: Bool
+
+        var nonWhitespaceWidth: Double {
+            if isAllWhitespace { return 0 }
+            var total = widthPoints
+            for g in graphemes.reversed() {
+                if g.isWhitespace {
+                    total -= g.advancePoints
+                } else {
+                    break
+                }
+            }
+            return max(0, total)
+        }
+
+        mutating func append(_ other: BreakToken) {
+            graphemes.append(contentsOf: other.graphemes)
+            widthPoints += other.widthPoints
+            maxFontSize = max(maxFontSize, other.maxFontSize)
+            isAllWhitespace = isAllWhitespace && other.isAllWhitespace
+        }
+    }
+
+    package static func tokenizeWithKinsoku(_ graphemes: [IndexedGrapheme]) -> [BreakToken] {
+        let base = buildBaseTokens(graphemes)
+        guard base.count > 1 else { return base }
+        let forwardBound = bindForwardProhibitedTokens(base)
+        return bindBackwardProhibitedTokens(forwardBound)
+    }
+
+    private static func buildBaseTokens(_ graphemes: [IndexedGrapheme]) -> [BreakToken] {
+        var base: [BreakToken] = []
+        var i = 0
+        while i < graphemes.count {
+            let g = graphemes[i]
+            if g.isWhitespace {
+                var (group, w, mf) = ([g], g.advancePoints, g.fontSize)
+                i += 1
+                while i < graphemes.count && graphemes[i].isWhitespace {
+                    group.append(graphemes[i])
+                    w += graphemes[i].advancePoints
+                    mf = max(mf, graphemes[i].fontSize)
+                    i += 1
+                }
+                base.append(BreakToken(graphemes: group, widthPoints: w, maxFontSize: mf, isAllWhitespace: true))
+            } else if HeuristicTextMeasurer.isInseparableCharacter(g.character) {
+                var (group, w, mf) = ([g], g.advancePoints, g.fontSize)
+                i += 1
+                while i < graphemes.count && graphemes[i].character == g.character {
+                    group.append(graphemes[i])
+                    w += graphemes[i].advancePoints
+                    mf = max(mf, graphemes[i].fontSize)
+                    i += 1
+                }
+                base.append(BreakToken(graphemes: group, widthPoints: w, maxFontSize: mf, isAllWhitespace: false))
+            } else if g.isLatinWordChar {
+                var (group, w, mf) = ([g], g.advancePoints, g.fontSize)
+                i += 1
+                while i < graphemes.count && graphemes[i].isLatinWordChar {
+                    let next = graphemes[i]
+                    group.append(next)
+                    w += next.advancePoints
+                    mf = max(mf, next.fontSize)
+                    i += 1
+                    if next.character == "-" { break }
+                }
+                base.append(BreakToken(graphemes: group, widthPoints: w, maxFontSize: mf, isAllWhitespace: false))
+            } else {
+                base.append(BreakToken(
+                    graphemes: [g], widthPoints: g.advancePoints,
+                    maxFontSize: g.fontSize, isAllWhitespace: false
+                ))
+                i += 1
+            }
+        }
+        return base
+    }
+
+    private static func bindForwardProhibitedTokens(_ base: [BreakToken]) -> [BreakToken] {
+        var forwardBound: [BreakToken] = []
+        forwardBound.reserveCapacity(base.count)
+        var pendingPrefix: BreakToken?
+        for token in base {
+            if var prefix = pendingPrefix {
+                prefix.append(token)
+                if token.isAllWhitespace {
+                    pendingPrefix = prefix
+                } else if let lastChar = prefix.graphemes.last?.character,
+                          HeuristicTextMeasurer.isLineEndProhibited(lastChar) {
+                    pendingPrefix = prefix
+                } else {
+                    forwardBound.append(prefix)
+                    pendingPrefix = nil
+                }
+            } else if !token.isAllWhitespace,
+                      let lastChar = token.graphemes.last?.character,
+                      HeuristicTextMeasurer.isLineEndProhibited(lastChar) {
+                pendingPrefix = token
+            } else {
+                forwardBound.append(token)
+            }
+        }
+        if let remaining = pendingPrefix {
+            forwardBound.append(remaining)
+        }
+        return forwardBound
+    }
+
+    private static func bindBackwardProhibitedTokens(_ tokens: [BreakToken]) -> [BreakToken] {
+        var result: [BreakToken] = []
+        result.reserveCapacity(tokens.count)
+        for token in tokens {
+            if !token.isAllWhitespace,
+               let firstChar = token.graphemes.first?.character,
+               HeuristicTextMeasurer.isLineStartProhibited(firstChar),
+               !result.isEmpty,
+               !result[result.count - 1].isAllWhitespace {
+                result[result.count - 1].append(token)
+            } else {
+                result.append(token)
+            }
+        }
+        return result
+    }
+
+    package static func trailingWhitespaceWidth(of tokens: [BreakToken]) -> Double {
+        var trailing = 0.0
+        for token in tokens.reversed() {
+            if token.isAllWhitespace {
+                trailing += token.widthPoints
+            } else {
+                trailing += (token.widthPoints - token.nonWhitespaceWidth)
+                break
+            }
+        }
+        return trailing
+    }
+}
+
+// MARK: - Paragraph Line Layout & Auto-Numbering
+
+extension KinsokuTextLayout {
+    private struct ParagraphLayoutParams {
+        let baseSize: Double
+        let marginLeft: Double
+        let available: Double
+        let breakLimit: Double
+        let lineMultiple: Double
+        let alignment: TextAlignment
+        let isRightToLeft: Bool
+    }
+
+    package static func layoutLines(
+        body: TextBody,
+        columnWidthPoints: Double,
+        fontScale: Double = 1.0,
+        lineReduction: Double = 0.0,
+        defaultFontSize: Double = 18.0,
+        measureGrapheme: (Character, TextStyle, Double) -> Double
+    ) -> [KinsokuLaidOutLine] {
+        var allLines: [KinsokuLaidOutLine] = []
+        var numbering: [Int: Int] = [:]
+
+        for paragraph in body.paragraphs {
+            let pStyle = paragraph.style
+            let level = pStyle.indentLevel
+            let firstRunStyle = paragraph.runs.first(where: {
+                if case .lineBreak = $0.content { return false }
+                return true
+            })?.style ?? paragraph.endParagraphStyle ?? TextStyle()
+            let baseSize = max(1.0, (firstRunStyle.fontSize ?? defaultFontSize) * fontScale)
+
+            let bulletSpan = resolveBulletSpan(
+                paragraph: paragraph,
+                firstRunStyle: firstRunStyle,
+                baseSize: baseSize,
+                numbering: &numbering,
+                measureGrapheme: measureGrapheme
+            )
+
+            let marginLeft = Double(level) * levelStepPoints + (bulletSpan == nil ? 0.0 : bulletHangingPoints)
+            let available = max(1.0, columnWidthPoints - marginLeft)
+            let params = ParagraphLayoutParams(
+                baseSize: baseSize,
+                marginLeft: marginLeft,
+                available: available,
+                breakLimit: body.wrapsText ? available : .greatestFiniteMagnitude,
+                lineMultiple: max((pStyle.lineSpacingMultiple ?? 1.2) - lineReduction, 0.2),
+                alignment: pStyle.alignment ?? (pStyle.isRightToLeft ? .trailing : .leading),
+                isRightToLeft: pStyle.isRightToLeft
+            )
+
+            var paragraphLines: [KinsokuLaidOutLine] = []
+            for segRuns in splitIntoHardSegments(paragraph.runs) {
+                let segGraphemes = collectSegmentGraphemes(
+                    segRuns: segRuns,
+                    defaultFontSize: defaultFontSize,
+                    fontScale: fontScale,
+                    measureGrapheme: measureGrapheme
+                )
+                if segGraphemes.isEmpty {
+                    paragraphLines.append(makeEmptySegmentLine(params: params))
+                } else {
+                    let tokens = tokenizeWithKinsoku(segGraphemes)
+                    paragraphLines.append(contentsOf: wrapSegmentTokens(
+                        tokens: tokens, segRuns: segRuns, params: params
+                    ))
+                }
+            }
+
+            if let bulletSpan, !paragraphLines.isEmpty {
+                paragraphLines[0].bullet = bulletSpan
+            }
+            if !paragraphLines.isEmpty {
+                paragraphLines[0].spaceBeforePoints = (pStyle.spaceBeforePoints ?? 0.0) * fontScale
+                paragraphLines[paragraphLines.count - 1].spaceAfterPoints += (pStyle.spaceAfterPoints ?? 0.0) * fontScale
+            }
+            allLines.append(contentsOf: paragraphLines)
+        }
+
+        return allLines
+    }
+
+    private static func resolveBulletSpan(
+        paragraph: TextParagraph,
+        firstRunStyle: TextStyle,
+        baseSize: Double,
+        numbering: inout [Int: Int],
+        measureGrapheme: (Character, TextStyle, Double) -> Double
+    ) -> KinsokuStyledSpan? {
+        let pStyle = paragraph.style
+        let level = pStyle.indentLevel
+        var bulletString: String?
+        switch pStyle.bullet {
+        case .character(let ch, _):
+            if !paragraph.plainText.isEmpty { bulletString = ch }
+        case .numbered(let scheme, let startAt):
+            if !paragraph.plainText.isEmpty {
+                let idx = numbering[level].map { $0 == Int.max ? $0 : $0 + 1 } ?? startAt
+                numbering[level] = idx
+                bulletString = autoNumber(idx, scheme: scheme)
+            }
+        case .none, .inherited:
+            numbering[level] = nil
+        }
+        numbering = numbering.filter { $0.key <= level }
+
+        guard let bulletString else { return nil }
+        var bStyle = firstRunStyle
+        bStyle.isUnderlined = false
+        bStyle.isStrikethrough = false
+        bStyle.highlight = nil
+        bStyle.baselineOffsetPercent = nil
+        if case .character(_, let bFont?) = pStyle.bullet {
+            bStyle.fonts = FontSet(latin: bFont, eastAsian: firstRunStyle.fonts.eastAsian)
+        }
+        bStyle.fontSize = baseSize
+        var bw = 0.0
+        for ch in bulletString {
+            bw += measureGrapheme(ch, bStyle, baseSize)
+        }
+        return KinsokuStyledSpan(
+            text: bulletString, style: bStyle, hyperlink: nil, fontSize: baseSize, widthPoints: bw
+        )
+    }
+
+    private static func splitIntoHardSegments(_ runs: [TextRun]) -> [[TextRun]] {
+        var segments: [[TextRun]] = [[]]
+        for run in runs {
+            if case .lineBreak = run.content {
+                segments.append([])
+            } else {
+                segments[segments.count - 1].append(run)
+            }
+        }
+        return segments
+    }
+
+    private static func collectSegmentGraphemes(
+        segRuns: [TextRun],
+        defaultFontSize: Double,
+        fontScale: Double,
+        measureGrapheme: (Character, TextStyle, Double) -> Double
+    ) -> [IndexedGrapheme] {
+        var segGraphemes: [IndexedGrapheme] = []
+        for (rIdx, run) in segRuns.enumerated() {
+            let text = run.plainText
+            guard !text.isEmpty else { continue }
+            let rSize = max(1.0, (run.style.fontSize ?? defaultFontSize) * fontScale)
+            for ch in text where ch != "\n" && ch != "\r" {
+                let adv = measureGrapheme(ch, run.style, rSize)
+                let isSpace = ch == " " || ch == "\t" || ch == "\u{00A0}"
+                let isCJK = HeuristicTextMeasurer.isCJKOrFullwidthCharacter(ch)
+                let isWord = !isSpace && !isCJK && HeuristicTextMeasurer.isLatinWordCharacter(ch)
+                segGraphemes.append(IndexedGrapheme(
+                    character: ch, runIndex: rIdx, fontSize: rSize, advancePoints: adv,
+                    isWhitespace: isSpace, isCJKOrFullwidth: isCJK, isLatinWordChar: isWord
+                ))
+            }
+        }
+        return segGraphemes
+    }
+
+    private static func makeEmptySegmentLine(params: ParagraphLayoutParams) -> KinsokuLaidOutLine {
+        KinsokuLaidOutLine(
+            spans: [],
+            bullet: nil,
+            indentPoints: params.marginLeft,
+            bulletOffsetPoints: max(0.0, params.marginLeft - bulletHangingPoints),
+            availableWidthPoints: params.available,
+            textWidthPoints: 0.0,
+            maxFontSize: params.baseSize,
+            lineHeightPoints: params.baseSize * params.lineMultiple,
+            spaceBeforePoints: 0.0,
+            spaceAfterPoints: 0.0,
+            alignment: params.alignment,
+            isRightToLeft: params.isRightToLeft,
+            isLastInSegment: true
+        )
+    }
+
+    private static func wrapSegmentTokens(
+        tokens: [BreakToken],
+        segRuns: [TextRun],
+        params: ParagraphLayoutParams
+    ) -> [KinsokuLaidOutLine] {
+        var lineTokens: [BreakToken] = []
+        var lineWidth = 0.0
+        var lineMaxFont = params.baseSize
+        var segLines: [KinsokuLaidOutLine] = []
+
+        func flushSegLine(isLast: Bool) {
+            let trailW = trailingWhitespaceWidth(of: lineTokens)
+            let visibleW = max(0.0, lineWidth - trailW)
+            let spans = buildSpans(from: lineTokens, runs: segRuns, trimTrailingWhitespace: true)
+            segLines.append(KinsokuLaidOutLine(
+                spans: spans,
+                bullet: nil,
+                indentPoints: params.marginLeft,
+                bulletOffsetPoints: max(0.0, params.marginLeft - bulletHangingPoints),
+                availableWidthPoints: params.available,
+                textWidthPoints: visibleW,
+                maxFontSize: lineMaxFont,
+                lineHeightPoints: lineMaxFont * params.lineMultiple,
+                spaceBeforePoints: 0.0,
+                spaceAfterPoints: 0.0,
+                alignment: params.alignment,
+                isRightToLeft: params.isRightToLeft,
+                isLastInSegment: isLast,
+                hadTrailingWhitespace: trailW > 0
+            ))
+            lineTokens.removeAll(keepingCapacity: true)
+            lineWidth = 0.0
+            lineMaxFont = params.baseSize
+        }
+
+        let breakLimit = params.breakLimit
+        for token in tokens {
+            if lineTokens.isEmpty && token.isAllWhitespace { continue }
+            if breakLimit.isFinite && !lineTokens.isEmpty && (lineWidth + token.nonWhitespaceWidth > breakLimit) {
+                flushSegLine(isLast: false)
+                if token.isAllWhitespace { continue }
+            }
+            if !breakLimit.isFinite || token.nonWhitespaceWidth <= breakLimit || token.graphemes.count <= 1 {
+                lineTokens.append(token)
+                lineWidth += token.widthPoints
+                lineMaxFont = max(lineMaxFont, token.maxFontSize)
+            } else {
+                for g in token.graphemes {
+                    if !lineTokens.isEmpty && (lineWidth + g.advancePoints > breakLimit) {
+                        flushSegLine(isLast: false)
+                    }
+                    lineTokens.append(BreakToken(
+                        graphemes: [g], widthPoints: g.advancePoints,
+                        maxFontSize: g.fontSize, isAllWhitespace: g.isWhitespace
+                    ))
+                    lineWidth += g.advancePoints
+                    lineMaxFont = max(lineMaxFont, g.fontSize)
+                }
+            }
+        }
+        if !lineTokens.isEmpty || segLines.isEmpty {
+            flushSegLine(isLast: true)
+        } else {
+            segLines[segLines.count - 1].isLastInSegment = true
+        }
+        return segLines
+    }
+
+    private static func buildSpans(
+        from tokens: [BreakToken],
+        runs: [TextRun],
+        trimTrailingWhitespace: Bool
+    ) -> [KinsokuStyledSpan] {
+        var flat: [IndexedGrapheme] = []
+        for t in tokens {
+            flat.append(contentsOf: t.graphemes)
+        }
+        if trimTrailingWhitespace {
+            while let last = flat.last, last.isWhitespace {
+                flat.removeLast()
+            }
+        }
+        guard !flat.isEmpty else { return [] }
+
+        var spans: [KinsokuStyledSpan] = []
+        var curIdx = flat[0].runIndex
+        var curText = ""
+        var curWidth = 0.0
+        var curSize = flat[0].fontSize
+
+        for g in flat {
+            if g.runIndex != curIdx {
+                let run = runs[curIdx]
+                spans.append(KinsokuStyledSpan(
+                    text: curText, style: run.style, hyperlink: run.hyperlink,
+                    fontSize: curSize, widthPoints: curWidth
+                ))
+                curIdx = g.runIndex
+                curText = ""
+                curWidth = 0.0
+                curSize = g.fontSize
+            }
+            curText.append(g.character)
+            curWidth += g.advancePoints
+        }
+        if !curText.isEmpty {
+            let run = runs[curIdx]
+            spans.append(KinsokuStyledSpan(
+                text: curText, style: run.style, hyperlink: run.hyperlink,
+                fontSize: curSize, widthPoints: curWidth
+            ))
+        }
+        return spans
+    }
+
+    package static func autoNumber(_ n: Int, scheme: String) -> String {
+        let value: String
+        if scheme.hasPrefix("alphaLc") {
+            value = alpha(n).lowercased()
+        } else if scheme.hasPrefix("alphaUc") {
+            value = alpha(n)
+        } else if scheme.hasPrefix("romanLc") {
+            value = roman(n).lowercased()
+        } else if scheme.hasPrefix("romanUc") {
+            value = roman(n)
+        } else if scheme.hasPrefix("circleNum"), (1...20).contains(n),
+                  let circled = UnicodeScalar(0x2460 + n - 1) {
+            return String(Character(circled))
+        } else {
+            value = String(n)
+        }
+        if scheme.hasSuffix("ParenBoth") { return "(\(value))" }
+        if scheme.hasSuffix("ParenR") { return "\(value))" }
+        if scheme.hasSuffix("Plain") { return value }
+        return "\(value)."
+    }
+
+    private static func alpha(_ n: Int) -> String {
+        guard (1...32_767).contains(n) else { return String(n) }
+        let letter = Character(UnicodeScalar(UInt8(65 + (n - 1) % 26)))
+        return String(repeating: letter, count: (n - 1) / 26 + 1)
+    }
+
+    private static func roman(_ n: Int) -> String {
+        guard (1...3_999).contains(n) else { return String(n) }
+        let table: [(Int, String)] = [
+            (1_000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+            (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")
+        ]
+        var remaining = n
+        var out = ""
+        for (value, symbol) in table {
+            while remaining >= value {
+                out += symbol
+                remaining -= value
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - Heuristic Character Metrics, Kinsoku Classification & Line Wrapping
+
+extension HeuristicTextMeasurer {
+    struct WrappedLine {
+        let widthPoints: Double
+        let maxFontSize: Double
+    }
+
+    static func dominantFontSize(
+        in paragraph: TextParagraph,
+        fallback: Double,
+        fontScale: Double
+    ) -> Double {
+        var maxFound: Double?
+        for run in paragraph.runs {
+            if let size = run.style.fontSize, size.isFinite, size > 0 {
+                let scaled = size * fontScale
+                maxFound = max(maxFound ?? scaled, scaled)
+            }
+        }
+        if let maxFound { return maxFound }
+        if let endSize = paragraph.endParagraphStyle?.fontSize, endSize.isFinite, endSize > 0 {
+            return endSize * fontScale
+        }
+        return fallback
+    }
+
+    static func distributeAcrossColumns(lineHeights: [Double], columns: Int) -> Double {
+        guard !lineHeights.isEmpty else { return 0.0 }
+        guard columns > 1 else {
+            return lineHeights.reduce(0.0, +)
+        }
+
+        let total = lineHeights.reduce(0.0, +)
+        let targetPerColumn = total / Double(columns)
+        var maxColumnHeight = 0.0
+        var currentColumnHeight = 0.0
+        var columnIndex = 0
+
+        for h in lineHeights {
+            if columnIndex < columns - 1
+                && currentColumnHeight > 0
+                && (currentColumnHeight + h * 0.5 > targetPerColumn) {
+                maxColumnHeight = max(maxColumnHeight, currentColumnHeight)
+                currentColumnHeight = h
+                columnIndex += 1
+            } else {
+                currentColumnHeight += h
+            }
+        }
+        return max(maxColumnHeight, currentColumnHeight)
+    }
+
+    static func computeRecommendedScale(
+        body: TextBody,
+        maxLinePoints: Double,
+        limitPoints: Double,
+        hasWidthConstraint: Bool,
+        appliedFontScale: Double
+    ) -> Int {
+        var scale = 100
+        if appliedFontScale == 1.0, case .shrinkText(let explicitScale, _) = body.autofit {
+            scale = min(max(explicitScale, 25), 100)
+        }
+        if hasWidthConstraint && limitPoints > 0 && maxLinePoints > limitPoints {
+            let ratio = Int(floor((limitPoints / maxLinePoints) * 100.0))
+            scale = min(scale, min(max(ratio, 25), 100))
+        }
+        return scale
+    }
+
+    static func splitOnHardLineBreaks(
+        paragraph: TextParagraph,
+        defaultFontSize: Double,
+        fontScale: Double
+    ) -> [(graphemes: [KinsokuTextLayout.IndexedGrapheme], emptyFontSize: Double)] {
+        var segments: [(graphemes: [KinsokuTextLayout.IndexedGrapheme], emptyFontSize: Double)] = []
+        var current: [KinsokuTextLayout.IndexedGrapheme] = []
+        var currentFallbackSize = defaultFontSize
+
+        for (rIdx, run) in paragraph.runs.enumerated() {
+            let rawSize = run.style.fontSize.flatMap { $0.isFinite && $0 > 0 ? $0 * fontScale : nil }
+            let fontSize = rawSize ?? defaultFontSize
+            let tracking = (run.style.characterSpacingPoints.flatMap { $0.isFinite ? $0 * fontScale : nil }) ?? 0.0
+            currentFallbackSize = fontSize
+
+            switch run.content {
+            case .lineBreak:
+                segments.append((current, currentFallbackSize))
+                current = []
+            case .text(let s):
+                for ch in s {
+                    current.append(makeGrapheme(ch, runIndex: rIdx, fontSize: fontSize, tracking: tracking))
+                }
+            case .field(_, _, let display):
+                for ch in display {
+                    current.append(makeGrapheme(ch, runIndex: rIdx, fontSize: fontSize, tracking: tracking))
+                }
+            }
+        }
+        segments.append((current, currentFallbackSize))
+        return segments
+    }
+
+    private static func makeGrapheme(
+        _ ch: Character,
+        runIndex: Int,
+        fontSize: Double,
+        tracking: Double
+    ) -> KinsokuTextLayout.IndexedGrapheme {
+        let widthFactor = characterWidthFactor(ch)
+        let advance = max(0.0, widthFactor * fontSize + (widthFactor > 0 ? tracking : 0.0))
+        let isSpace = ch == " " || ch == "\t" || ch == "\u{00A0}"
+        let isCJK = isCJKOrFullwidthCharacter(ch)
+        let isWord = !isSpace && !isCJK && isLatinWordCharacter(ch)
+        return KinsokuTextLayout.IndexedGrapheme(
+            character: ch,
+            runIndex: runIndex,
+            fontSize: fontSize,
+            advancePoints: advance,
+            isWhitespace: isSpace,
+            isCJKOrFullwidth: isCJK,
+            isLatinWordChar: isWord
+        )
+    }
+
+    static func wrapSegment(
+        _ segment: (graphemes: [KinsokuTextLayout.IndexedGrapheme], emptyFontSize: Double),
+        limitPoints: Double,
+        isVertical: Bool
+    ) -> [WrappedLine] {
+        guard !segment.graphemes.isEmpty else {
+            return [WrappedLine(widthPoints: 0.0, maxFontSize: segment.emptyFontSize)]
+        }
+
+        var adjusted = segment.graphemes
+        if isVertical {
+            adjusted = adjusted.map { g in
+                var copy = g
+                copy.advancePoints = g.isCJKOrFullwidth ? g.fontSize : max(g.advancePoints, g.fontSize * 0.6)
+                return copy
+            }
+        }
+
+        let rawTokens = KinsokuTextLayout.tokenizeWithKinsoku(adjusted)
+        guard limitPoints.isFinite else {
+            let totalW = rawTokens.reduce(0.0) { $0 + $1.widthPoints }
+            let trailingSpace = KinsokuTextLayout.trailingWhitespaceWidth(of: rawTokens)
+            let maxF = rawTokens.reduce(segment.emptyFontSize) { max($0, $1.maxFontSize) }
+            return [WrappedLine(widthPoints: max(0.0, totalW - trailingSpace), maxFontSize: maxF)]
+        }
+
+        var lines: [WrappedLine] = []
+        var lineTokens: [KinsokuTextLayout.BreakToken] = []
+        var lineWidth = 0.0
+        var lineMaxFont = segment.emptyFontSize
+
+        func flushLine() {
+            let visibleW = max(0.0, lineWidth - KinsokuTextLayout.trailingWhitespaceWidth(of: lineTokens))
+            lines.append(WrappedLine(widthPoints: visibleW, maxFontSize: lineMaxFont))
+            lineTokens.removeAll(keepingCapacity: true)
+            lineWidth = 0.0
+            lineMaxFont = segment.emptyFontSize
+        }
+
+        for token in rawTokens {
+            if lineTokens.isEmpty && token.isAllWhitespace { continue }
+            if !lineTokens.isEmpty && (lineWidth + token.nonWhitespaceWidth > limitPoints) {
+                flushLine()
+                if token.isAllWhitespace { continue }
+            }
+            if token.nonWhitespaceWidth <= limitPoints || token.graphemes.count <= 1 {
+                lineTokens.append(token)
+                lineWidth += token.widthPoints
+                lineMaxFont = max(lineMaxFont, token.maxFontSize)
+            } else {
+                for g in token.graphemes {
+                    if !lineTokens.isEmpty && (lineWidth + g.advancePoints > limitPoints) {
+                        flushLine()
+                    }
+                    let single = KinsokuTextLayout.BreakToken(
+                        graphemes: [g], widthPoints: g.advancePoints,
+                        maxFontSize: g.fontSize, isAllWhitespace: g.isWhitespace
+                    )
+                    lineTokens.append(single)
+                    lineWidth += g.advancePoints
+                    lineMaxFont = max(lineMaxFont, g.fontSize)
+                }
+            }
+        }
+
+        if !lineTokens.isEmpty || lines.isEmpty {
+            flushLine()
+        }
+        return lines
+    }
+
+    private static let narrowASCIISet: Set<Character> = [
+        "i", "l", "I", "1", ".", ",", ":", ";", "!", "|", "'", "\""
+    ]
+
+    private static let wideASCIISet: Set<Character> = [
+        "W", "M", "@", "%"
+    ]
+
+    package static func characterWidthFactor(_ ch: Character) -> Double {
+        if ch == "\t" {
+            return 0.28 * 4.0
+        }
+        if ch == " " || ch == "\u{00A0}" {
+            return 0.28
+        }
+
+        let scalars = ch.unicodeScalars
+        guard let first = scalars.first else { return 0.0 }
+
+        if scalars.count == 1 && isZeroWidthOrCombining(first) {
+            return 0.0
+        }
+        if isCJKOrFullwidthCharacter(ch) {
+            return 1.0
+        }
+        if (0xFF61...0xFF9F).contains(first.value) {
+            return 0.50
+        }
+        if narrowASCIISet.contains(ch) {
+            return 0.30
+        }
+        if wideASCIISet.contains(ch) {
+            return 0.82
+        }
+        return 0.54
+    }
+
+    private static func isZeroWidthOrCombining(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .enclosingMark, .format:
+            return true
+        default:
+            let v = scalar.value
+            return (0x200B...0x200D).contains(v) || (0xFE00...0xFE0F).contains(v)
+        }
+    }
+
+    package static func isCJKOrFullwidthCharacter(_ ch: Character) -> Bool {
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            if (0x1100...0x11FF).contains(v)
+                || (0x2600...0x27BF).contains(v)
+                || (0x2E80...0x9FFF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFE10...0xFE6F).contains(v)
+                || (0xFF01...0xFF60).contains(v)
+                || (0xFFE0...0xFFE6).contains(v)
+                || (0x1F1E6...0x1F1FF).contains(v)
+                || (0x1F300...0x1FAFF).contains(v)
+                || (0x20000...0x323AF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    package static func isLatinWordCharacter(_ ch: Character) -> Bool {
+        guard let first = ch.unicodeScalars.first else { return false }
+        if ch == "-" || ch == "_" || ch == "'" || ch == "\u{2019}" {
+            return true
+        }
+        return first.properties.isAlphabetic || first.properties.numericType != nil
+    }
+
+    package static func isInseparableCharacter(_ ch: Character) -> Bool {
+        ch == "\u{2026}" || ch == "\u{2025}" || ch == "\u{2014}" || ch == "\u{2015}"
+    }
+
+    private static let lineStartProhibitedSet: Set<Character> = [
+        ")", "]", "}", "›", "»", "’", "”",
+        "）", "］", "｝", "〉", "》", "」", "』", "】", "〕", "〗", "〘", "〙", "〛", "｠", "｣",
+        ".", ",", ":", ";", "!", "?",
+        "、", "。", "，", "．", "・", "：", "；", "？", "！", "‼", "⁇", "⁈", "⁉", "｡", "､", "･",
+        "ー", "ｰ", "々", "〻", "ゝ", "ゞ", "ヽ", "ヾ", "‐", "゠", "–", "〜", "～",
+        "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "っ", "ゃ", "ゅ", "ょ", "ゎ", "ゕ", "ゖ",
+        "ァ", "ィ", "ゥ", "ェ", "ォ", "ッ", "ャ", "ュ", "ョ", "ヮ", "ヵ", "ヶ",
+        "ｧ", "ｨ", "ｩ", "ｪ", "ｫ", "ｯ", "ｬ", "ｭ", "ｮ",
+        "°", "′", "″", "℃", "%", "％", "‰"
+    ]
+
+    private static let lineEndProhibitedSet: Set<Character> = [
+        "(", "[", "{", "‹", "«", "‘", "“",
+        "（", "［", "｛", "〈", "《", "「", "『", "【", "〔", "〖", "〘", "〚", "｟", "｢",
+        "$", "£", "¥", "€", "₩", "＄", "￡", "￥", "￦"
+    ]
+
+    package static func isLineStartProhibited(_ ch: Character) -> Bool {
+        if lineStartProhibitedSet.contains(ch) {
+            return true
+        }
+        if let v = ch.unicodeScalars.first?.value, (0x31F0...0x31FF).contains(v) {
+            return true
+        }
+        return false
+    }
+
+    package static func isLineEndProhibited(_ ch: Character) -> Bool {
+        lineEndProhibitedSet.contains(ch)
+    }
+}

@@ -129,7 +129,9 @@ public indirect enum SlideColor: Sendable, Hashable, Codable {
             return last.count == 6 ? last.uppercased() : nil
         case .modified(let inner, _):
             return inner.hexString
-        case .scheme, .preset:
+        case .preset(let name):
+            return Theme.lookupPresetColorHex(name)
+        case .scheme:
             return nil
         }
     }

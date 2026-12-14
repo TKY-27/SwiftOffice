@@ -74,14 +74,51 @@ public enum OfficeExportError: Error, Equatable, Sendable, CustomStringConvertib
 // MARK: - Hyperlink Sanitization
 
 package enum HyperlinkSanitizer {
+    private static let allowedSchemes: Set<String> = ["http", "https", "mailto"]
+    private static let blockedSchemePrefixes: [String] = [
+        "file:", "smb:", "javascript:", "vbscript:", "data:", "ms-msdt:"
+    ]
+
+    package static func isBlockedOrUnsafeExternalURI(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed.hasPrefix("\\\\") || trimmed.hasPrefix("//") {
+            return true
+        }
+        let compactLower = String(trimmed.unicodeScalars.filter { $0.value > 0x20 }).lowercased()
+        if compactLower.hasPrefix("\\\\") || compactLower.hasPrefix("//") {
+            return true
+        }
+        for blocked in blockedSchemePrefixes where compactLower.hasPrefix(blocked) {
+            return true
+        }
+        guard let colon = compactLower.firstIndex(of: ":") else {
+            return true
+        }
+        let scheme = String(compactLower[..<colon])
+        return !allowedSchemes.contains(scheme)
+    }
+
     package static func safeExternalURLString(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let colon = trimmed.firstIndex(of: ":") else {
+        guard !trimmed.isEmpty, !isBlockedOrUnsafeExternalURI(trimmed) else {
+            return nil
+        }
+        for scalar in trimmed.unicodeScalars where scalar.value < 0x20 || scalar.value == 0x7F {
+            return nil
+        }
+        guard let colon = trimmed.firstIndex(of: ":") else {
             return nil
         }
         let scheme = trimmed[..<colon].lowercased()
-        guard scheme == "http" || scheme == "https" || scheme == "mailto" else {
+        guard allowedSchemes.contains(scheme) else {
             return nil
+        }
+        if scheme == "http" || scheme == "https" {
+            let remainder = trimmed[trimmed.index(after: colon)...]
+            guard remainder.hasPrefix("//"), remainder.dropFirst(2).first != nil else {
+                return nil
+            }
         }
         if URL(string: trimmed) != nil {
             return trimmed

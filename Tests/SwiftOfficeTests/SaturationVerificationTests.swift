@@ -477,11 +477,12 @@ struct SaturationVerificationTests {
         let docEntry = try #require(archive.entries.first(where: { $0.path == "word/document.xml" }))
         let docRaw = try docEntry.decodedData()
         let digest = Data(OfficeCryptoPrimitives.hash(.sha256, Array(docRaw))).base64EncodedString()
+        let mainCT = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
         let sigXML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <Signature xmlns="http://www.w3.org/2000/09/xmldsig#">
           <SignedInfo>
-            <Reference URI="/word/document.xml?ContentType=application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <Reference URI="/word/document.xml?ContentType=\(mainCT)">
               <DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
               <DigestValue>\(digest)</DigestValue>
             </Reference>

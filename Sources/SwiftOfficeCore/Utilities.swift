@@ -15,7 +15,51 @@ extension Data {
     package func withTypedUnsafeBytes<R, E: Error>(
         _ body: (UnsafeRawBufferPointer) throws(E) -> R
     ) throws(E) -> R {
-        let outcome: Result<R, E> = self.withUnsafeBytes { rawBuffer in
+        let outcome: Result<R, E> = self.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) -> Result<R, E> in
+            do throws(E) {
+                return .success(try body(rawBuffer))
+            } catch {
+                return .failure(error)
+            }
+        }
+        return try outcome.get()
+    }
+
+    @inline(__always)
+    package mutating func withTypedUnsafeMutableBytes<R, E: Error>(
+        _ body: (UnsafeMutableRawBufferPointer) throws(E) -> R
+    ) throws(E) -> R {
+        let outcome: Result<R, E> = self.withUnsafeMutableBytes { (rawBuffer: UnsafeMutableRawBufferPointer) -> Result<R, E> in
+            do throws(E) {
+                return .success(try body(rawBuffer))
+            } catch {
+                return .failure(error)
+            }
+        }
+        return try outcome.get()
+    }
+}
+
+extension Array where Element == UInt8 {
+    @inline(__always)
+    package func withTypedUnsafeBytes<R, E: Error>(
+        _ body: (UnsafeRawBufferPointer) throws(E) -> R
+    ) throws(E) -> R {
+        let outcome: Result<R, E> = self.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) -> Result<R, E> in
+            do throws(E) {
+                return .success(try body(rawBuffer))
+            } catch {
+                return .failure(error)
+            }
+        }
+        return try outcome.get()
+    }
+
+    @inline(__always)
+    package mutating func withTypedUnsafeMutableBytes<R, E: Error>(
+        _ body: (UnsafeMutableRawBufferPointer) throws(E) -> R
+    ) throws(E) -> R {
+        let outcome: Result<R, E> = self.withUnsafeMutableBytes { (rawBuffer: UnsafeMutableRawBufferPointer) -> Result<R, E> in
             do throws(E) {
                 return .success(try body(rawBuffer))
             } catch {

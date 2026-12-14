@@ -1,40 +1,40 @@
 # Compatibility Matrix
 
-SwiftOffice processes ECMA-376 Office Open XML (Transitional and Strict) packages locally across Apple platforms and Linux without an installed Office suite.
+SwiftOffice processes OOXML, OASIS OpenDocument 1.2/1.3, legacy binary Office 97–2003 / `.xlsb`, and RFC 4180 CSV/TSV documents locally across Apple platforms, Linux, Windows, and WebAssembly (`wasm32-unknown-wasi`) without an installed Office suite.
 
 ## Host Platforms
 
-| Capability | macOS 14+ | iOS / iPadOS 17+ / visionOS 1+ | tvOS 17+ / watchOS 10+ | Linux (`swift:6.0+`, `zlib1g-dev`) |
-| --- | --- | --- | --- | --- |
-| Read, Write & Round-Trip `.docx`, `.xlsx`, `.pptx` | Full | Full | Full | Full |
-| Macro-Free Templates (`.dotx`, `.xltx`, `.potx`, `.ppsx`) | Full | Full | Full | Full |
-| Macro-Enabled Packages (`.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm`, `.ppsm`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) |
-| Excel Formula Recalculation (230+ functions, `LAMBDA`, spill `#`) | Full | Full | Full | Full |
-| Structural, Formula & Accessibility Validation (`validate()`) | Full | Full | Full | Full |
-| Export: Vector PDF (`OfficeExportFormat.pdf`) | Full (CoreGraphics / CoreText) | Full (CoreGraphics / CoreText) | Full (CoreGraphics / CoreText) | Full (Pure-Swift PDF 1.4 vector engine) |
-| Export: SVG, HTML5, Markdown, Plain Text, JSON, CSV | Full | Full | Full | Full |
-| Export: PNG, JPEG & `CGImage` Thumbnails | Full (CoreGraphics / ImageIO) | Full (CoreGraphics / ImageIO) | Full (CoreGraphics / ImageIO) | Not available (requires CoreGraphics / ImageIO) |
-| `swiftoffice` CLI | Full | N/A | N/A | Full (PDF, SVG, HTML, MD, TXT, JSON, CSV, `info`, `validate`, `recalc`, `replace`, `text`, `bench`) |
+| Capability | macOS 14+ / iOS 17+ / visionOS 1+ / tvOS 17+ / watchOS 10+ | Linux (`x86_64`, `aarch64`) | Windows & `wasm32-unknown-wasi` |
+| --- | --- | --- | --- |
+| Read, Write & Round-Trip `.docx`, `.xlsx`, `.pptx` | Full | Full | Full (`PureDeflateCodec`) |
+| Macro-Free Templates (`.dotx`, `.xltx`, `.potx`, `.ppsx`) | Full | Full | Full |
+| Macro-Enabled Packages (`.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm`, `.ppsm`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) |
+| OASIS OpenDocument 1.2 / 1.3 (`.odt`, `.ods`, `.odp`) | Full (read & write, sparse `XFD1048576` + 3D OpenFormula) | Full | Full |
+| Legacy Binary Office (`.doc`, `.xls` BIFF8 + `FILEPASS`, `.ppt`, `.xlsb`) | Full (import & convert) | Full | Full |
+| `[MS-OFFCRYPTO]` Agile v4.4 Encrypt/Decrypt & Standard v2.2–4.2 Decrypt | Full | Full | Full |
+| Excel Formula Recalculation (325+ Excel 365 + 26 Fixed-Income Bond functions) | Full | Full | Full |
+| O(1) 64 KB `StreamingXLSXReader` & ZIP64 `StreamingXLSXWriter` | Full | Full | Full |
+| `.government` Clean-Room CDR, Myers LCS `diff` & RSA/ECDSA XML-DSig `inspect` | Full | Full | Full |
+| Export: Vector PDF 1.4 (`PDFDrawing` + OpenType CFF `'OTTO'` / TrueType fonts) | Full (CoreGraphics/CoreText or `PDFDrawing`) | Full (`PDFDrawing`) | Full (`PDFDrawing`) |
+| Export: SVG, HTML5, Markdown, Plain Text, JSON, CSV, TSV | Full | Full | Full |
+| Export: Headless PNG & JPEG (`SoftwareCanvas`, `PNGCodec`, `JPEGCodec`) | Full (CoreGraphics/ImageIO + `SoftwareCanvas`) | Full (`SoftwareCanvas`) | Full (`SoftwareCanvas`) |
+| `[MS-EMF]` & `[MS-WMF]` Vector Metafiles (`MetafileDecoder`) | Full | Full | Full |
+| C99 (`libSwiftOfficeC`), Node.js In-Process N-API (`process.dlopen`), Python (`ctypes`) | Full | Full | Full (C99 / Node.js / Python on Windows) |
+| `swiftoffice` CLI | Full | Full | Full (Windows) |
 
 ## Application Interoperability
 
-| Feature Area | Microsoft Office 365 / 2021 | LibreOffice 24.x | Apple iWork 14.x (Pages / Numbers / Keynote) | Notes & Edge Cases |
+| Feature Area | Microsoft Office 365 / 2021 | LibreOffice 24.x | Apple iWork 14.x (Pages / Numbers / Keynote) | Notes |
 | --- | --- | --- | --- | --- |
-| Unedited Round-Trip | Byte-identical | Byte-identical | Byte-identical | Original ZIP archive bytes are returned untouched |
-| Edited Round-Trip Preservation | Preserves themes, styles, `customXml`, SmartArt, opted-in VBA/macros | Preserves standard OOXML parts | Opens without warnings; iWork remaps themes on re-save | Excel `calcChain.xml` is omitted on edit so Excel/Calc rebuilds calculation order cleanly |
-| Word Multi-Section, Columns, Headers & Footers | Full | Full | Full | Mixed portrait/landscape sections and default/first/even headers/footers supported |
-| Word Dynamic Fields (`PAGE`, `NUMPAGES`, `DATE`, `TOC`) | Cached values updated + native field codes retained | Native field codes retained | Cached values displayed | Two-pass pagination updates page numbers across body, headers, and footers |
-| Word Revisions, Comments, Footnotes, Endnotes & Ruby (`w:ruby`) | Full | Full | Ruby & notes supported; revisions flattened on iWork save | `acceptAllRevisions()` and `rejectAllRevisions()` resolve body, headers, notes, and comments |
-| Excel Formulas, `_xlfn.` Prefixing & Dynamic Arrays | Full (`XLOOKUP`, `LAMBDA`, `LET`, `MAP`, `FILTER`, `UNIQUE`, `SORT`, `SEQUENCE`) | Calc 24.8+ evaluates `XLOOKUP`/`FILTER`/`LET`; `LAMBDA` reads cached values | Numbers displays cached values from `recalculate()` | Call `recalculate()` before distributing workbooks to Numbers or previewers |
-| Excel ECMA-376 Number Formats, Wareki (`ggge`) & `[DBNum1..3]` | Full | Standard & Wareki supported; `[DBNum]` partial | Formatted values rendered in `SwiftOfficeRender` | `<conditionalFormatting>` and `<dataValidations>` survive round-trip |
-| PowerPoint `@SlideBuilder` & Master/Layout Inheritance | Full | Full | Full | Slide `<p:timing>` animations survive round-trip via `preservedSlideNodes` |
-| 19-Kind ChartML & 85+ Preset / `a:custGeom` Vector Shapes | Full (embedded chart data preserved/generated) | Full | Full | 3D chart camera (`c:view3D`) renders as a 2D vector projection |
-| SmartArt (`ppt/diagrams/drawingN.xml`) | Editable SmartArt + visual shapes | Visual shapes via `dsp:drawing` | Visual shapes via `dsp:drawing` | Renders cached `dsp:drawing` shape trees while retaining editable `dgm:*` parts |
+| Unedited OOXML Round-Trip | Byte-identical | Byte-identical | Byte-identical | Original ZIP archive bytes are returned untouched |
+| Edited OOXML Preservation | Preserves themes, styles, `customXml`, SmartArt, opted-in VBA | Preserves standard OOXML parts | Opens without warnings | `.government` CDR intentionally discards unmodeled parts via clean-room rebuild |
+| Word Multi-Section, Headers, Footers & Fields | Full (`PAGE`, `NUMPAGES`, `DATE`, `TOC`) | Full | Cached values displayed | Two-pass pagination updates page fields across body, headers, and footers |
+| Word 19-Construct OMML Math & LaTeX / MathML | Full (`m:oMath` / `m:oMathPara`) | Full | Math rendered in PDF/SVG/PNG | Supports LaTeX → OMML parsing and `toLaTeX()` / `toMathML()` export |
+| Excel Dynamic Arrays, `PivotTable` & `x14` Sparklines | Full (`GROUPBY`, `PIVOTBY`, `XLOOKUP`, `LAMBDA`, `LINEST`) | Calc 24.8+ evaluates `XLOOKUP`/`FILTER`/`LET` | Displays cached values from `recalculate()` | Call `recalculate()` before distributing to previewers without formula engines |
+| Excel Wareki (`ggge`, `元年`) & `[DBNum1..3]` | Full | Wareki supported; `[DBNum]` partial | Rendered via `SwiftOfficeRender` | `<conditionalFormatting>` and `<dataValidations>` survive round-trip |
+| PowerPoint Master/Layout Inheritance, 19-Kind Charts & 85+ Shapes | Full | Full | Full | SmartArt renders cached `dsp:drawing` shape trees while retaining `dgm:*` parts |
 
-## Explicitly Rejected or Out of Scope
+## Security Defaults
 
-- **Legacy Binary OLE2 (`.doc`, `.xls`, `.ppt`) & Binary Workbooks (`.xlsb`)**: Detected and rejected with `OfficeError.legacyBinaryFormat`.
-- **Password-Encrypted OOXML (`MS-OFFCRYPTO`)**: Detected via OLE2 `EncryptionInfo` / `EncryptedPackage` streams and rejected with `OfficeError.encryptedDocument`.
-- **VBA / Macro Execution**: Embedded VBA projects are never executed; macro-bearing archives are rejected unless `allowMacroAndTemplateVariants: true` is passed.
-- **External Network, XXE & Remote Media**: XML DTDs (`<!DOCTYPE`, `<!ENTITY`) are blocked unconditionally, and external URLs are never fetched.
-- **Legacy WMF / EMF Vector Metafile Rasterization**: Rejected with `OfficeError.unsupportedMediaFormat` during bitmap/PDF/SVG rendering.
+- **VBA / XLM Macro Execution**: Embedded macros are never executed; macro-bearing OOXML, `.xlsb`, and legacy OLE2/CFB / BIFF8 documents are rejected unless `allowMacroAndTemplateVariants: true` is passed (or disarmed via `.government` clean-room CDR).
+- **External Network & XXE**: XML DTDs (`<!DOCTYPE`, `<!ENTITY`) are rejected unconditionally, and external URLs are never fetched during parsing, recalculation, or rendering.

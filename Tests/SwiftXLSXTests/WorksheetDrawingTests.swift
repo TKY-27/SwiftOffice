@@ -42,7 +42,8 @@ struct WorksheetDrawingTests {
           </xdr:twoCellAnchor>
         </xdr:wsDr>
         """.utf8))
-        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"))
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"
+        let png = try #require(Data(base64Encoded: pngBase64))
         package.setBinaryPart("/xl/media/image1.png", contentType: "image/png", data: png)
         package.setBinaryPart(chartPath, contentType: OPCContentTypes.chart, data: Data("""
         <c:chartSpace xmlns:c="\(OPCNamespaces.chartML)"><c:chart><c:plotArea><c:barChart>

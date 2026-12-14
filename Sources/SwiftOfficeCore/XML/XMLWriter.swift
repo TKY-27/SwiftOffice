@@ -110,7 +110,8 @@ public enum XMLWriter {
             switch stack[top] {
             case .open(let element):
                 stack.removeLast()
-                try validateXMLName(element.name, part: element.name.isEmpty ? "xml" : element.name, label: "element name")
+                let errPart = element.name.isEmpty ? "xml" : element.name
+                try validateXMLName(element.name, part: errPart, label: "element name")
 
                 out.append(0x3C) // '<'
                 appendRawUTF8(element.name, into: &out)
@@ -165,37 +166,41 @@ public enum XMLWriter {
         }
     }
 
+    private static func classifyASCIIName(_ buf: UnsafeBufferPointer<UInt8>) -> Int {
+        guard !buf.isEmpty else { return -1 }
+        let first = buf[0]
+        if first >= 0x80 { return 0 }
+        guard isASCIINameStart(first) else { return -1 }
+        for idx in 1..<buf.count {
+            let byte = buf[idx]
+            if byte >= 0x80 { return 0 }
+            guard isASCIINameChar(byte) else { return -1 }
+        }
+        return 1
+    }
+
+    @inline(__always)
+    private static func isASCIINameStart(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x41...0x5A, 0x61...0x7A, 0x5F, 0x3A: return true
+        default: return false
+        }
+    }
+
+    @inline(__always)
+    private static func isASCIINameChar(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x5F, 0x3A, 0x2D, 0x2E: return true
+        default: return false
+        }
+    }
+
     private static func validateXMLName(_ name: String, part: String, label: String) throws(OfficeError) {
         if name.isEmpty {
             throw .malformedXML(part: part, reason: "XML \(label) cannot be empty")
         }
         var copy = name
-        let asciiResult: Int = copy.withUTF8 { buf in
-            let count = buf.count
-            guard !buf.isEmpty else { return -1 }
-            let first = buf[0]
-            if first >= 0x80 {
-                return 0 // fallback to scalar check
-            }
-            let validStart = (first >= 0x41 && first <= 0x5A)
-                || (first >= 0x61 && first <= 0x7A)
-                || first == 0x5F || first == 0x3A
-            if !validStart { return -1 }
-
-            for idx in 1..<count {
-                let byte = buf[idx]
-                if byte >= 0x80 {
-                    return 0 // fallback to scalar check
-                }
-                let validChar = (byte >= 0x41 && byte <= 0x5A)
-                    || (byte >= 0x61 && byte <= 0x7A)
-                    || (byte >= 0x30 && byte <= 0x39)
-                    || byte == 0x5F || byte == 0x3A
-                    || byte == 0x2D || byte == 0x2E
-                if !validChar { return -1 }
-            }
-            return 1
-        }
+        let asciiResult = copy.withUTF8 { classifyASCIIName($0) }
 
         if asciiResult == 1 {
             return
@@ -240,142 +245,161 @@ public enum XMLWriter {
         try copy.withTypedUTF8 { (buf: UnsafeBufferPointer<UInt8>) throws(OfficeError) in
             guard let base = buf.baseAddress else { return }
             let total = buf.count
-
-            let vSpace = SIMD16<UInt8>(repeating: 0x20)
-            let vDel = SIMD16<UInt8>(repeating: 0x7F)
-            let vAmp = SIMD16<UInt8>(repeating: 0x26)
-            let vLt = SIMD16<UInt8>(repeating: 0x3C)
-            let vGt = SIMD16<UInt8>(repeating: 0x3E)
-            let vQuot = SIMD16<UInt8>(repeating: isAttribute ? 0x22 : 0x26)
-
             var pos = 0
             var chunkStart = 0
 
             while pos < total {
-                while pos + 16 <= total {
-                    let vec = UnsafeRawPointer(base + pos).loadUnaligned(as: SIMD16<UInt8>.self)
-                    let stop = (vec .< vSpace)
-                        .| (vec .>= vDel)
-                        .| (vec .== vAmp)
-                        .| (vec .== vLt)
-                        .| (vec .== vGt)
-                        .| (vec .== vQuot)
-                    if !any(stop) {
-                        pos += 16
-                    } else {
-                        break
-                    }
-                }
-
+                pos = advanceEscapingSIMD(
+                    base: base,
+                    pos: pos,
+                    total: total,
+                    isAttribute: isAttribute
+                )
                 guard pos < total else { break }
+
                 let byte = base[pos]
-
                 if byte < 0x80 {
-                    switch byte {
-                    case 0x26: // &
-                        if chunkStart < pos {
-                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                        }
-                        out.append(contentsOf: ampBytes)
-                        pos += 1
-                        chunkStart = pos
-
-                    case 0x3C: // <
-                        if chunkStart < pos {
-                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                        }
-                        out.append(contentsOf: ltBytes)
-                        pos += 1
-                        chunkStart = pos
-
-                    case 0x3E: // >
-                        if chunkStart < pos {
-                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                        }
-                        out.append(contentsOf: gtBytes)
-                        pos += 1
-                        chunkStart = pos
-
-                    case 0x22 where isAttribute: // "
-                        if chunkStart < pos {
-                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                        }
-                        out.append(contentsOf: quotBytes)
-                        pos += 1
-                        chunkStart = pos
-
-                    case 0x0D: // \r -> &#13; in both attributes and text (preserves \r across XML 1.0 §2.11 normalization)
-                        if chunkStart < pos {
-                            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                        }
-                        out.append(contentsOf: crBytes)
-                        pos += 1
-                        chunkStart = pos
-
-                    case 0x09: // \t
-                        if isAttribute {
-                            if chunkStart < pos {
-                                out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                            }
-                            out.append(contentsOf: tabBytes)
-                            pos += 1
-                            chunkStart = pos
-                        } else {
-                            pos += 1
-                        }
-
-                    case 0x0A: // \n
-                        if isAttribute {
-                            if chunkStart < pos {
-                                out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
-                            }
-                            out.append(contentsOf: lfBytes)
-                            pos += 1
-                            chunkStart = pos
-                        } else {
-                            pos += 1
-                        }
-
-                    default:
-                        if byte < 0x20 {
-                            let scalar = Unicode.Scalar(byte)
-                            throw .malformedXML(
-                                part: part,
-                                reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
-                            )
-                        }
-                        pos += 1
-                    }
-                    continue
-                }
-
-                // Multi-byte UTF-8 sequence in guaranteed-valid Swift String:
-                // Check only for U+FFFE (EF BF BE) and U+FFFF (EF BF BF); all other valid String scalars >= 0x80 are legal XML 1.0.
-                if byte == 0xEF && pos + 2 < total && base[pos + 1] == 0xBF {
-                    let b2 = base[pos + 2]
-                    if b2 == 0xBE || b2 == 0xBF {
-                        let code: UInt32 = b2 == 0xBE ? 0xFFFE : 0xFFFF
-                        if let scalar = Unicode.Scalar(code) {
-                            throw .malformedXML(
-                                part: part,
-                                reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
-                            )
-                        }
-                    }
-                }
-
-                if byte < 0xE0 {
-                    pos += min(2, total - pos)
-                } else if byte < 0xF0 {
-                    pos += min(3, total - pos)
+                    try processASCIIEscapedByte(
+                        byte: byte,
+                        base: base,
+                        pos: &pos,
+                        chunkStart: &chunkStart,
+                        isAttribute: isAttribute,
+                        part: part,
+                        contextLabel: contextLabel,
+                        into: &out
+                    )
                 } else {
-                    pos += min(4, total - pos)
+                    try advanceMultibyteEscapedScalar(
+                        byte: byte,
+                        base: base,
+                        pos: &pos,
+                        total: total,
+                        part: part,
+                        contextLabel: contextLabel
+                    )
                 }
             }
 
             if chunkStart < total {
                 out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: total - chunkStart))
             }
+        }
+    }
+
+    @inline(__always)
+    private static func advanceEscapingSIMD(
+        base: UnsafePointer<UInt8>,
+        pos: Int,
+        total: Int,
+        isAttribute: Bool
+    ) -> Int {
+        let vSpace = SIMD16<UInt8>(repeating: 0x20)
+        let vDel = SIMD16<UInt8>(repeating: 0x7F)
+        let vAmp = SIMD16<UInt8>(repeating: 0x26)
+        let vLt = SIMD16<UInt8>(repeating: 0x3C)
+        let vGt = SIMD16<UInt8>(repeating: 0x3E)
+        let vQuot = SIMD16<UInt8>(repeating: isAttribute ? 0x22 : 0x26)
+
+        var cursor = pos
+        while cursor + 16 <= total {
+            let vec = UnsafeRawPointer(base + cursor).loadUnaligned(as: SIMD16<UInt8>.self)
+            let stop = (vec .< vSpace)
+                .| (vec .>= vDel)
+                .| (vec .== vAmp)
+                .| (vec .== vLt)
+                .| (vec .== vGt)
+                .| (vec .== vQuot)
+            if !any(stop) {
+                cursor += 16
+            } else {
+                break
+            }
+        }
+        return cursor
+    }
+
+    @inline(__always)
+    private static func flushUnescapedChunk(
+        base: UnsafePointer<UInt8>,
+        chunkStart: inout Int,
+        upTo pos: Int,
+        replacement: [UInt8],
+        into out: inout [UInt8]
+    ) {
+        if chunkStart < pos {
+            out.append(contentsOf: UnsafeBufferPointer(start: base + chunkStart, count: pos - chunkStart))
+        }
+        out.append(contentsOf: replacement)
+        chunkStart = pos + 1
+    }
+
+    private static func processASCIIEscapedByte(
+        byte: UInt8,
+        base: UnsafePointer<UInt8>,
+        pos: inout Int,
+        chunkStart: inout Int,
+        isAttribute: Bool,
+        part: String,
+        contextLabel: String,
+        into out: inout [UInt8]
+    ) throws(OfficeError) {
+        switch byte {
+        case 0x26:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: ampBytes, into: &out)
+        case 0x3C:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: ltBytes, into: &out)
+        case 0x3E:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: gtBytes, into: &out)
+        case 0x22 where isAttribute:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: quotBytes, into: &out)
+        case 0x0D:
+            // \r -> &#13; in both attributes and text (preserves \r across XML 1.0 §2.11 normalization)
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: crBytes, into: &out)
+        case 0x09 where isAttribute:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: tabBytes, into: &out)
+        case 0x0A where isAttribute:
+            flushUnescapedChunk(base: base, chunkStart: &chunkStart, upTo: pos, replacement: lfBytes, into: &out)
+        case 0x09, 0x0A, 0x20...0x7F:
+            break
+        default:
+            let scalar = Unicode.Scalar(byte)
+            throw .malformedXML(
+                part: part,
+                reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
+            )
+        }
+        pos += 1
+    }
+
+    private static func advanceMultibyteEscapedScalar(
+        byte: UInt8,
+        base: UnsafePointer<UInt8>,
+        pos: inout Int,
+        total: Int,
+        part: String,
+        contextLabel: String
+    ) throws(OfficeError) {
+        // Check U+FFFE (EF BF BE) and U+FFFF (EF BF BF); all other valid String scalars >= 0x80 are legal XML 1.0.
+        if byte == 0xEF && pos + 2 < total && base[pos + 1] == 0xBF {
+            let b2 = base[pos + 2]
+            if b2 == 0xBE || b2 == 0xBF {
+                let code: UInt32 = b2 == 0xBE ? 0xFFFE : 0xFFFF
+                if let scalar = Unicode.Scalar(code) {
+                    throw .malformedXML(
+                        part: part,
+                        reason: "Illegal XML character \(formatScalar(scalar)) in \(contextLabel)"
+                    )
+                }
+            }
+        }
+
+        if byte < 0xE0 {
+            pos += min(2, total - pos)
+        } else if byte < 0xF0 {
+            pos += min(3, total - pos)
+        } else {
+            pos += min(4, total - pos)
         }
     }
 

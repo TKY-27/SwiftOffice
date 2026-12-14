@@ -91,12 +91,12 @@ package enum OfficeCryptoPrimitives: Sendable {
         algorithm: OfficeHashAlgorithm
     ) -> [UInt8] {
         guard spinCount > 0 else { return initialDigest }
+        #if canImport(CommonCrypto)
         let digestLen = algorithm.digestSize
         var inputBuffer = [UInt8](repeating: 0, count: 4 + digestLen)
         for idx in 0..<min(initialDigest.count, digestLen) {
             inputBuffer[4 + idx] = initialDigest[idx]
         }
-        #if canImport(CommonCrypto)
         var digestBuffer = [UInt8](repeating: 0, count: digestLen)
         for iteration in 0..<spinCount {
             writeLE32(UInt32(truncatingIfNeeded: iteration), into: &inputBuffer)
@@ -105,13 +105,27 @@ package enum OfficeCryptoPrimitives: Sendable {
         }
         return digestBuffer
         #else
-        for iteration in 0..<spinCount {
-            writeLE32(UInt32(truncatingIfNeeded: iteration), into: &inputBuffer)
-            let nextDigest = pureHash(algorithm, inputBuffer)
-            for idx in 0..<digestLen { inputBuffer[4 + idx] = nextDigest[idx] }
-        }
-        return Array(inputBuffer[4..<(4 + digestLen)])
+        return pureIterativeSpinHash(initialDigest: initialDigest, spinCount: spinCount, algorithm: algorithm)
         #endif
+    }
+
+    /// Zero-allocation single-block pure-Swift `[MS-OFFCRYPTO]` iterative spin hash.
+    package static func pureIterativeSpinHash(
+        initialDigest: [UInt8],
+        spinCount: Int,
+        algorithm: OfficeHashAlgorithm
+    ) -> [UInt8] {
+        guard spinCount > 0 else { return initialDigest }
+        switch algorithm {
+        case .sha1:
+            return PureSHA1.spinHash(initialDigest: initialDigest, spinCount: spinCount)
+        case .sha256:
+            return PureSHA256.spinHash(initialDigest: initialDigest, spinCount: spinCount)
+        case .sha384:
+            return PureSHA512.spinHash(initialDigest: initialDigest, spinCount: spinCount, isSHA384: true)
+        case .sha512:
+            return PureSHA512.spinHash(initialDigest: initialDigest, spinCount: spinCount, isSHA384: false)
+        }
     }
 
     package static func hmac(_ algorithm: OfficeHashAlgorithm, key: [UInt8], message: [UInt8]) -> [UInt8] {
@@ -166,7 +180,7 @@ package enum OfficeCryptoPrimitives: Sendable {
         guard count > 0 else { return [] }
         #if canImport(Security)
         var buffer = [UInt8](repeating: 0, count: count)
-        let status = buffer.withUnsafeMutableBytes { rawBuf -> OSStatus in
+        let status = buffer.withTypedUnsafeMutableBytes { (rawBuf: UnsafeMutableRawBufferPointer) -> OSStatus in
             guard let baseAddress = rawBuf.baseAddress else { return errSecParam }
             return SecRandomCopyBytes(kSecRandomDefault, count, baseAddress)
         }
@@ -175,14 +189,30 @@ package enum OfficeCryptoPrimitives: Sendable {
         }
         return buffer
         #else
-        if let handle = FileHandle(forReadingAtPath: "/dev/urandom") {
-            defer { try? handle.close() }
-            if let data = try? handle.read(upToCount: count), data.count == count {
-                return [UInt8](data)
+        var generator = SystemRandomNumberGenerator()
+        var buffer = [UInt8](repeating: 0, count: count)
+        var idx = 0
+        while idx + 8 <= count {
+            let word = generator.next()
+            buffer[idx] = UInt8(truncatingIfNeeded: word)
+            buffer[idx + 1] = UInt8(truncatingIfNeeded: word >> 8)
+            buffer[idx + 2] = UInt8(truncatingIfNeeded: word >> 16)
+            buffer[idx + 3] = UInt8(truncatingIfNeeded: word >> 24)
+            buffer[idx + 4] = UInt8(truncatingIfNeeded: word >> 32)
+            buffer[idx + 5] = UInt8(truncatingIfNeeded: word >> 40)
+            buffer[idx + 6] = UInt8(truncatingIfNeeded: word >> 48)
+            buffer[idx + 7] = UInt8(truncatingIfNeeded: word >> 56)
+            idx += 8
+        }
+        if idx < count {
+            var tail = generator.next()
+            while idx < count {
+                buffer[idx] = UInt8(truncatingIfNeeded: tail)
+                tail >>= 8
+                idx += 1
             }
         }
-        var generator = SystemRandomNumberGenerator()
-        return (0..<count).map { _ in UInt8.random(in: 0...255, using: &generator) }
+        return buffer
         #endif
     }
 
@@ -207,8 +237,8 @@ extension OfficeCryptoPrimitives {
 
     private static func commonCryptoHashInto(_ algorithm: OfficeHashAlgorithm, input: [UInt8], output: inout [UInt8]) {
         var placeholder: UInt8 = 0
-        input.withUnsafeBytes { inputRaw in
-            output.withUnsafeMutableBytes { outputRaw in
+        input.withTypedUnsafeBytes { (inputRaw: UnsafeRawBufferPointer) in
+            output.withTypedUnsafeMutableBytes { (outputRaw: UnsafeMutableRawBufferPointer) in
                 guard let outPtr = outputRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 withUnsafePointer(to: &placeholder) { fallbackPtr in
                     let inPtr = inputRaw.baseAddress ?? UnsafeRawPointer(fallbackPtr)
@@ -234,9 +264,9 @@ extension OfficeCryptoPrimitives {
         }
         var mac = [UInt8](repeating: 0, count: algorithm.digestSize)
         var placeholder: UInt8 = 0
-        key.withUnsafeBytes { keyRaw in
-            message.withUnsafeBytes { msgRaw in
-                mac.withUnsafeMutableBytes { macRaw in
+        key.withTypedUnsafeBytes { (keyRaw: UnsafeRawBufferPointer) in
+            message.withTypedUnsafeBytes { (msgRaw: UnsafeRawBufferPointer) in
+                mac.withTypedUnsafeMutableBytes { (macRaw: UnsafeMutableRawBufferPointer) in
                     guard let macPtr = macRaw.baseAddress else { return }
                     withUnsafePointer(to: &placeholder) { fallbackPtr in
                         let keyPtr = keyRaw.baseAddress ?? UnsafeRawPointer(fallbackPtr)
@@ -292,11 +322,11 @@ extension OfficeCryptoPrimitives {
     ) -> CCCryptorStatus {
         var moved: Int = 0
         let alg = CCAlgorithm(kCCAlgorithmAES)
-        return key.withUnsafeBytes { keyRaw in
-            data.withUnsafeBytes { dataRaw in
-                output.withUnsafeMutableBytes { outRaw in
+        return key.withTypedUnsafeBytes { (keyRaw: UnsafeRawBufferPointer) -> CCCryptorStatus in
+            data.withTypedUnsafeBytes { (dataRaw: UnsafeRawBufferPointer) -> CCCryptorStatus in
+                output.withTypedUnsafeMutableBytes { (outRaw: UnsafeMutableRawBufferPointer) -> CCCryptorStatus in
                     if let vec = initVector {
-                        return vec.withUnsafeBytes { ivRaw in
+                        return vec.withTypedUnsafeBytes { (ivRaw: UnsafeRawBufferPointer) -> CCCryptorStatus in
                             CCCrypt(
                                 operation, alg, options, keyRaw.baseAddress, keyRaw.count,
                                 ivRaw.baseAddress, dataRaw.baseAddress, dataRaw.count,
@@ -333,6 +363,28 @@ package enum PureSHA1: Sendable {
         return digest
     }
 
+    package static func spinHash(initialDigest: [UInt8], spinCount: Int) -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 64)
+        for idx in 0..<min(initialDigest.count, 20) {
+            block[4 + idx] = initialDigest[idx]
+        }
+        block[24] = 0x80
+        block[63] = 192 // 24 bytes * 8 bits
+        var state = [UInt32](repeating: 0, count: 5)
+        var words = [UInt32](repeating: 0, count: 80)
+        for iteration in 0..<spinCount {
+            writeLE32(UInt32(truncatingIfNeeded: iteration), into: &block)
+            state[0] = 0x67452301
+            state[1] = 0xEFCDAB89
+            state[2] = 0x98BADCFE
+            state[3] = 0x10325476
+            state[4] = 0xC3D2E1F0
+            compressBlock(block, offset: 0, state: &state, words: &words)
+            for idx in 0..<5 { storeBE32(state[idx], into: &block, offset: 4 + idx * 4) }
+        }
+        return Array(block[4..<24])
+    }
+
     private static func compressBlock(
         _ padded: [UInt8],
         offset: Int,
@@ -358,8 +410,11 @@ package enum PureSHA1: Sendable {
             regB = regA
             regA = temp
         }
-        let delta = [regA, regB, regC, regD, regE]
-        for idx in 0..<5 { state[idx] &+= delta[idx] }
+        state[0] &+= regA
+        state[1] &+= regB
+        state[2] &+= regC
+        state[3] &+= regD
+        state[4] &+= regE
     }
 
     @inline(__always)
@@ -402,6 +457,26 @@ package enum PureSHA256: Sendable {
         return digest
     }
 
+    package static func spinHash(initialDigest: [UInt8], spinCount: Int) -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 64)
+        for idx in 0..<min(initialDigest.count, 32) {
+            block[4 + idx] = initialDigest[idx]
+        }
+        block[36] = 0x80
+        block[62] = 0x01
+        block[63] = 0x20 // 36 bytes * 8 bits = 288 = 0x0120
+        var state = [UInt32](repeating: 0, count: 8)
+        var words = [UInt32](repeating: 0, count: 64)
+        for iteration in 0..<spinCount {
+            writeLE32(UInt32(truncatingIfNeeded: iteration), into: &block)
+            state[0] = 0x6A09E667; state[1] = 0xBB67AE85; state[2] = 0x3C6EF372; state[3] = 0xA54FF53A
+            state[4] = 0x510E527F; state[5] = 0x9B05688C; state[6] = 0x1F83D9AB; state[7] = 0x5BE0CD19
+            compressBlock(block, offset: 0, state: &state, words: &words)
+            for idx in 0..<8 { storeBE32(state[idx], into: &block, offset: 4 + idx * 4) }
+        }
+        return Array(block[4..<36])
+    }
+
     private static func compressBlock(
         _ padded: [UInt8],
         offset: Int,
@@ -436,8 +511,8 @@ package enum PureSHA256: Sendable {
             regB = regA
             regA = temp1 &+ temp2
         }
-        let delta = [regA, regB, regC, regD, regE, regF, regG, regH]
-        for idx in 0..<8 { state[idx] &+= delta[idx] }
+        state[0] &+= regA; state[1] &+= regB; state[2] &+= regC; state[3] &+= regD
+        state[4] &+= regE; state[5] &+= regF; state[6] &+= regG; state[7] &+= regH
     }
 }
 
@@ -496,6 +571,29 @@ package enum PureSHA512: Sendable {
         return digest
     }
 
+    package static func spinHash(initialDigest: [UInt8], spinCount: Int, isSHA384: Bool) -> [UInt8] {
+        let digestLen = isSHA384 ? 48 : 64
+        let outWords = isSHA384 ? 6 : 8
+        let initial = isSHA384 ? initialSHA384 : initialSHA512
+        var block = [UInt8](repeating: 0, count: 128)
+        for idx in 0..<min(initialDigest.count, digestLen) {
+            block[4 + idx] = initialDigest[idx]
+        }
+        block[4 + digestLen] = 0x80
+        let bitLen = (4 + digestLen) * 8 // 416 (0x01A0) or 544 (0x0220)
+        block[126] = UInt8(truncatingIfNeeded: bitLen >> 8)
+        block[127] = UInt8(truncatingIfNeeded: bitLen)
+        var state = [UInt64](repeating: 0, count: 8)
+        var words = [UInt64](repeating: 0, count: 80)
+        for iteration in 0..<spinCount {
+            writeLE32(UInt32(truncatingIfNeeded: iteration), into: &block)
+            for idx in 0..<8 { state[idx] = initial[idx] }
+            compressBlock(block, offset: 0, state: &state, words: &words)
+            for idx in 0..<outWords { storeBE64(state[idx], into: &block, offset: 4 + idx * 8) }
+        }
+        return Array(block[4..<(4 + digestLen)])
+    }
+
     private static func compressBlock(
         _ padded: [UInt8],
         offset: Int,
@@ -533,8 +631,8 @@ package enum PureSHA512: Sendable {
             regB = regA
             regA = temp1 &+ temp2
         }
-        let delta = [regA, regB, regC, regD, regE, regF, regG, regH]
-        for idx in 0..<8 { state[idx] &+= delta[idx] }
+        state[0] &+= regA; state[1] &+= regB; state[2] &+= regC; state[3] &+= regD
+        state[4] &+= regE; state[5] &+= regF; state[6] &+= regG; state[7] &+= regH
     }
 
     @inline(__always)

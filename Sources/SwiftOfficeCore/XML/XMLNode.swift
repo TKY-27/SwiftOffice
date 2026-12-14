@@ -20,13 +20,20 @@ public struct XMLAttribute: Sendable, Hashable, Codable {
     }
 
     @inline(__always)
+    package var isNamespaceDeclaration: Bool {
+        name == "xmlns" || name.hasPrefix("xmlns:")
+    }
+
+    @inline(__always)
     package func hasLocalName(_ target: StaticString) -> Bool {
-        XMLNameMatch.hasLocalName(name, target: target)
+        guard !isNamespaceDeclaration else { return false }
+        return XMLNameMatch.hasLocalName(name, target: target)
     }
 
     @inline(__always)
     package func hasLocalName(_ target: String) -> Bool {
-        XMLNameMatch.hasLocalName(name, target: target)
+        guard !isNamespaceDeclaration else { return false }
+        return XMLNameMatch.hasLocalName(name, target: target)
     }
 }
 

@@ -1,32 +1,68 @@
 import Foundation
 
-// MARK: - Checksums
+// MARK: - Checksums (Slice-by-8 CRC-32 & Adler-32)
 
 public enum PureCRC32: Sendable {
-    private static let lookupTable: [UInt32] = (0..<256).map { index in
-        var crc = UInt32(index)
-        for _ in 0..<8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >>= 1
+    private static let tables: [[UInt32]] = {
+        let t0: [UInt32] = (0..<256).map { index in
+            var crc = UInt32(index)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB8_8320) : (crc >> 1)
             }
+            return crc
         }
-        return crc
-    }
+        var all = [[UInt32]](repeating: t0, count: 8)
+        for slice in 1..<8 {
+            var next = [UInt32](repeating: 0, count: 256)
+            let prev = all[slice - 1]
+            for idx in 0..<256 {
+                next[idx] = (prev[idx] >> 8) ^ t0[Int(prev[idx] & 0xFF)]
+            }
+            all[slice] = next
+        }
+        return all
+    }()
 
     public static func checksum(_ data: Data) -> UInt32 {
-        data.withUnsafeBytes { buffer in
+        data.withTypedUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             checksum(buffer, initial: 0)
         }
     }
 
     public static func checksum(_ buffer: UnsafeRawBufferPointer, initial: UInt32 = 0) -> UInt32 {
         var crc = ~initial
-        for idx in 0..<buffer.count {
+        let count = buffer.count
+        var idx = 0
+        let t0 = tables[0], t1 = tables[1], t2 = tables[2], t3 = tables[3]
+        let t4 = tables[4], t5 = tables[5], t6 = tables[6], t7 = tables[7]
+
+        while idx + 8 <= count {
+            let low = crc ^ (
+                UInt32(buffer[idx])
+                    | (UInt32(buffer[idx + 1]) << 8)
+                    | (UInt32(buffer[idx + 2]) << 16)
+                    | (UInt32(buffer[idx + 3]) << 24)
+            )
+            let high = UInt32(buffer[idx + 4])
+                | (UInt32(buffer[idx + 5]) << 8)
+                | (UInt32(buffer[idx + 6]) << 16)
+                | (UInt32(buffer[idx + 7]) << 24)
+
+            crc = t7[Int(low & 0xFF)]
+                ^ t6[Int((low >> 8) & 0xFF)]
+                ^ t5[Int((low >> 16) & 0xFF)]
+                ^ t4[Int((low >> 24) & 0xFF)]
+                ^ t3[Int(high & 0xFF)]
+                ^ t2[Int((high >> 8) & 0xFF)]
+                ^ t1[Int((high >> 16) & 0xFF)]
+                ^ t0[Int((high >> 24) & 0xFF)]
+            idx += 8
+        }
+
+        while idx < count {
             let byte = buffer[idx]
-            let tableIndex = Int((crc ^ UInt32(byte)) & 0xFF)
-            crc = (crc >> 8) ^ lookupTable[tableIndex]
+            crc = (crc >> 8) ^ t0[Int((crc ^ UInt32(byte)) & 0xFF)]
+            idx += 1
         }
         return ~crc
     }
@@ -37,7 +73,7 @@ public enum PureAdler32: Sendable {
     private static let chunkSize: Int = 5_552
 
     public static func checksum(_ data: Data) -> UInt32 {
-        data.withUnsafeBytes { buffer in
+        data.withTypedUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             checksum(buffer, initial: 1)
         }
     }
@@ -69,54 +105,57 @@ public enum PureAdler32: Sendable {
 // MARK: - DEFLATE & Zlib Codec
 
 public enum PureDeflateCodec: Sendable {
-    private static let ratioGraceThreshold = 65_536
-
-    private static let lengthBases: [Int] = [
+    static let lengthBases: [Int] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
     ]
 
-    private static let lengthExtraBits: [Int] = [
+    static let lengthExtraBits: [Int] = [
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
         3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
     ]
 
-    private static let distanceBases: [Int] = [
+    static let distanceBases: [Int] = [
         1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
         257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12_289, 16_385, 24_577
     ]
 
-    private static let distanceExtraBits: [Int] = [
+    static let distanceExtraBits: [Int] = [
         0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
         7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
     ]
 
-    private static let codeLengthOrder: [Int] = [
+    static let codeLengthOrder: [Int] = [
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
     ]
 
     private static let fixedLiteralTable: HuffmanTable = buildFixedLiteralTable()
     private static let fixedDistanceTable: HuffmanTable = buildFixedDistanceTable()
 
-    // MARK: Public API
+    static func reverseBits(_ value: Int, count: Int) -> Int {
+        var input = value
+        var reversed = 0
+        for _ in 0..<count {
+            reversed = (reversed << 1) | (input & 1)
+            input >>= 1
+        }
+        return reversed
+    }
+
+    // MARK: Public Inflate & Zlib Decompress API
 
     public static func inflate(
         _ data: Data,
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
-        do {
-            return try data.withUnsafeBytes { buffer in
-                try inflate(
-                    buffer,
-                    maxUncompressedSize: maxUncompressedSize,
-                    maxCompressionRatio: maxCompressionRatio
-                )
-            }
-        } catch let officeError as OfficeError {
-            throw officeError
-        } catch {
-            throw .ioError(error.localizedDescription)
+        try data.withTypedUnsafeBytes { (buffer: UnsafeRawBufferPointer) throws(OfficeError) in
+            try inflate(
+                buffer,
+                expectedSize: nil,
+                maxUncompressedSize: maxUncompressedSize,
+                maxCompressionRatio: maxCompressionRatio
+            )
         }
     }
 
@@ -125,8 +164,32 @@ public enum PureDeflateCodec: Sendable {
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
+        try inflate(
+            buffer,
+            expectedSize: nil,
+            maxUncompressedSize: maxUncompressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
+    }
+
+    package static func inflate(
+        _ buffer: UnsafeRawBufferPointer,
+        expectedSize: Int?,
+        maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
+    ) throws(OfficeError) -> Data {
         guard maxUncompressedSize >= 0 else {
             throw .securityLimitExceeded("Invalid negative maxUncompressedSize: \(maxUncompressedSize)")
+        }
+        if let expectedSize {
+            if expectedSize < 0 {
+                throw .invalidArchive("Invalid negative expectedSize: \(expectedSize)")
+            }
+            if expectedSize > maxUncompressedSize {
+                throw .securityLimitExceeded(
+                    "Expected uncompressed size (\(expectedSize) bytes) exceeds limit of \(maxUncompressedSize) bytes"
+                )
+            }
         }
         guard !buffer.isEmpty else {
             throw .invalidArchive("Empty DEFLATE stream")
@@ -135,6 +198,7 @@ public enum PureDeflateCodec: Sendable {
         var reader = BitReader(buffer: buffer)
         var sink = OutputSink(
             compressedSize: buffer.count,
+            expectedSize: expectedSize,
             maxUncompressedSize: maxUncompressedSize,
             maxCompressionRatio: maxCompressionRatio
         )
@@ -170,50 +234,24 @@ public enum PureDeflateCodec: Sendable {
         return Data(sink.bytes)
     }
 
-    public static func deflate(_ data: Data) -> Data {
-        data.withUnsafeBytes { buffer in
-            let stored = encodeStoredBlocks(buffer)
-            let compressed = encodeFixedHuffmanLZ77(buffer)
-            return compressed.count <= stored.count ? compressed : stored
-        }
-    }
-
-    public static func zlibCompress(_ data: Data) -> Data {
-        let payload = deflate(data)
-        let adler = PureAdler32.checksum(data)
-        var result = Data(capacity: payload.count + 6)
-        result.append(0x78)
-        result.append(0x9C)
-        result.append(payload)
-        result.append(UInt8((adler >> 24) & 0xFF))
-        result.append(UInt8((adler >> 16) & 0xFF))
-        result.append(UInt8((adler >> 8) & 0xFF))
-        result.append(UInt8(adler & 0xFF))
-        return result
-    }
-
     public static func zlibDecompress(
         _ data: Data,
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
-        do {
-            return try data.withUnsafeBytes { buffer in
-                try zlibDecompressBuffer(
-                    buffer,
-                    maxUncompressedSize: maxUncompressedSize,
-                    maxCompressionRatio: maxCompressionRatio
-                )
-            }
-        } catch let officeError as OfficeError {
-            throw officeError
-        } catch {
-            throw .ioError(error.localizedDescription)
+        try data.withTypedUnsafeBytes { (buffer: UnsafeRawBufferPointer) throws(OfficeError) in
+            try zlibDecompressBuffer(
+                buffer,
+                maxUncompressedSize: maxUncompressedSize,
+                maxCompressionRatio: maxCompressionRatio
+            )
         }
     }
+}
 
-    // MARK: Zlib Internal
+// MARK: - Internal Inflate & Zlib Helpers
 
+extension PureDeflateCodec {
     private static func zlibDecompressBuffer(
         _ buffer: UnsafeRawBufferPointer,
         maxUncompressedSize: Int,
@@ -239,6 +277,7 @@ public enum PureDeflateCodec: Sendable {
         let deflateSlice = UnsafeRawBufferPointer(rebasing: buffer[2..<(buffer.count - 4)])
         let decompressed = try inflate(
             deflateSlice,
+            expectedSize: nil,
             maxUncompressedSize: maxUncompressedSize,
             maxCompressionRatio: maxCompressionRatio
         )
@@ -256,8 +295,6 @@ public enum PureDeflateCodec: Sendable {
         return decompressed
     }
 
-    // MARK: Inflate Helpers
-
     private static func inflateStoredBlock(
         reader: inout BitReader,
         sink: inout OutputSink
@@ -268,8 +305,7 @@ public enum PureDeflateCodec: Sendable {
         guard blockLen == (~invertedLen & 0xFFFF) else {
             throw .invalidArchive("Stored DEFLATE block LEN/NLEN mismatch")
         }
-        let length = Int(blockLen)
-        try reader.copyBytes(count: length, into: &sink)
+        try reader.copyBytes(count: Int(blockLen), into: &sink)
     }
 
     private static func inflateHuffmanBlock(
@@ -358,25 +394,19 @@ public enum PureDeflateCodec: Sendable {
                 guard lengths.count + repeatCount <= totalCount else {
                     throw .invalidArchive("DEFLATE code length repeat 16 overflows table")
                 }
-                for _ in 0..<repeatCount {
-                    lengths.append(previous)
-                }
+                lengths.append(contentsOf: repeatElement(previous, count: repeatCount))
             case 17:
                 let repeatCount = 3 + (try reader.readBits(3))
                 guard lengths.count + repeatCount <= totalCount else {
                     throw .invalidArchive("DEFLATE zero repeat 17 overflows table")
                 }
-                for _ in 0..<repeatCount {
-                    lengths.append(0)
-                }
+                lengths.append(contentsOf: repeatElement(0, count: repeatCount))
             case 18:
                 let repeatCount = 11 + (try reader.readBits(7))
                 guard lengths.count + repeatCount <= totalCount else {
                     throw .invalidArchive("DEFLATE zero repeat 18 overflows table")
                 }
-                for _ in 0..<repeatCount {
-                    lengths.append(0)
-                }
+                lengths.append(contentsOf: repeatElement(0, count: repeatCount))
             default:
                 throw .invalidArchive("Invalid DEFLATE code length symbol \(symbol)")
             }
@@ -394,179 +424,11 @@ public enum PureDeflateCodec: Sendable {
     }
 
     private static func buildFixedDistanceTable() -> HuffmanTable {
-        let lengths = [Int](repeating: 5, count: 32)
-        return HuffmanTable.buildUnchecked(lengths: lengths)
-    }
-
-    // MARK: Deflate Compression (LZ77 + Fixed Huffman vs Stored)
-
-    private static func encodeStoredBlocks(_ buffer: UnsafeRawBufferPointer) -> Data {
-        if buffer.isEmpty {
-            return Data([0x01, 0x00, 0x00, 0xFF, 0xFF])
-        }
-
-        let maxBlock = 65_535
-        let blockCount = (buffer.count + maxBlock - 1) / maxBlock
-        var output = Data(capacity: buffer.count + blockCount * 5)
-        var offset = 0
-
-        while offset < buffer.count {
-            let chunkLen = min(maxBlock, buffer.count - offset)
-            let isFinal = (offset + chunkLen) == buffer.count
-            let len16 = UInt16(chunkLen)
-            let nlen16 = ~len16
-
-            output.append(isFinal ? 0x01 : 0x00)
-            output.append(UInt8(len16 & 0xFF))
-            output.append(UInt8((len16 >> 8) & 0xFF))
-            output.append(UInt8(nlen16 & 0xFF))
-            output.append(UInt8((nlen16 >> 8) & 0xFF))
-
-            let slice = UnsafeRawBufferPointer(rebasing: buffer[offset..<(offset + chunkLen)])
-            if let base = slice.baseAddress {
-                output.append(base.assumingMemoryBound(to: UInt8.self), count: chunkLen)
-            }
-            offset += chunkLen
-        }
-        return output
-    }
-
-    private static func encodeFixedHuffmanLZ77(_ buffer: UnsafeRawBufferPointer) -> Data {
-        var writer = BitWriter(capacity: max(16, buffer.count / 2))
-        writer.writeBits(1, count: 1) // BFINAL = 1
-        writer.writeBits(1, count: 2) // BTYPE = 01 (Fixed Huffman)
-
-        let total = buffer.count
-        if total == 0 {
-            writeFixedLiteralOrLength(256, to: &writer)
-            writer.flushToByteBoundary()
-            return Data(writer.bytes)
-        }
-
-        let windowSize = 32_768
-        let hashBuckets = 4_096
-        let maxChainLength = 32
-        var head = [Int](repeating: -1, count: hashBuckets)
-        var prev = [Int](repeating: -1, count: total)
-        var pos = 0
-
-        while pos < total {
-            var bestLen = 0
-            var bestDist = 0
-
-            if pos + 2 < total {
-                let hash = hashTriplet(buffer, at: pos)
-                var candidate = head[hash]
-                prev[pos] = candidate
-                head[hash] = pos
-
-                var chainSteps = 0
-                let maxMatch = min(258, total - pos)
-                while candidate >= 0, (pos - candidate) <= windowSize, chainSteps < maxChainLength {
-                    if buffer[candidate + bestLen] == buffer[pos + bestLen] {
-                        let matchLen = measureMatch(buffer, lhs: candidate, rhs: pos, limit: maxMatch)
-                        if matchLen >= 3, matchLen > bestLen {
-                            bestLen = matchLen
-                            bestDist = pos - candidate
-                            if bestLen == maxMatch {
-                                break
-                            }
-                        }
-                    }
-                    candidate = prev[candidate]
-                    chainSteps += 1
-                }
-            }
-
-            if bestLen >= 3 {
-                writeFixedMatch(length: bestLen, distance: bestDist, to: &writer)
-                let nextPos = pos + bestLen
-                var insertPos = pos + 1
-                while insertPos < nextPos {
-                    if insertPos + 2 < total {
-                        let subHash = hashTriplet(buffer, at: insertPos)
-                        prev[insertPos] = head[subHash]
-                        head[subHash] = insertPos
-                    }
-                    insertPos += 1
-                }
-                pos = nextPos
-            } else {
-                writeFixedLiteralOrLength(Int(buffer[pos]), to: &writer)
-                pos += 1
-            }
-        }
-
-        writeFixedLiteralOrLength(256, to: &writer)
-        writer.flushToByteBoundary()
-        return Data(writer.bytes)
-    }
-
-    private static func hashTriplet(_ buffer: UnsafeRawBufferPointer, at pos: Int) -> Int {
-        let byte0 = Int(buffer[pos])
-        let byte1 = Int(buffer[pos + 1])
-        let byte2 = Int(buffer[pos + 2])
-        return ((byte0 << 10) ^ (byte1 << 5) ^ byte2) & 0x0FFF
-    }
-
-    private static func measureMatch(
-        _ buffer: UnsafeRawBufferPointer,
-        lhs: Int,
-        rhs: Int,
-        limit: Int
-    ) -> Int {
-        var len = 0
-        while len < limit, buffer[lhs + len] == buffer[rhs + len] {
-            len += 1
-        }
-        return len
-    }
-
-    private static func writeFixedLiteralOrLength(_ symbol: Int, to writer: inout BitWriter) {
-        switch symbol {
-        case 0...143:
-            writer.writeHuffmanCode(0x30 + symbol, length: 8)
-        case 144...255:
-            writer.writeHuffmanCode(0x190 + (symbol - 144), length: 9)
-        case 256...279:
-            writer.writeHuffmanCode(symbol - 256, length: 7)
-        default:
-            writer.writeHuffmanCode(0xC0 + (symbol - 280), length: 8)
-        }
-    }
-
-    private static func writeFixedMatch(length: Int, distance: Int, to writer: inout BitWriter) {
-        let lenIdx = findTableIndex(value: length, bases: lengthBases)
-        writeFixedLiteralOrLength(257 + lenIdx, to: &writer)
-        let extraLenBits = lengthExtraBits[lenIdx]
-        if extraLenBits > 0 {
-            writer.writeBits(length - lengthBases[lenIdx], count: extraLenBits)
-        }
-
-        let distIdx = findTableIndex(value: distance, bases: distanceBases)
-        writer.writeHuffmanCode(distIdx, length: 5)
-        let extraDistBits = distanceExtraBits[distIdx]
-        if extraDistBits > 0 {
-            writer.writeBits(distance - distanceBases[distIdx], count: extraDistBits)
-        }
-    }
-
-    private static func findTableIndex(value: Int, bases: [Int]) -> Int {
-        var low = 0
-        var high = bases.count - 1
-        while low < high {
-            let mid = (low + high + 1) / 2
-            if bases[mid] <= value {
-                low = mid
-            } else {
-                high = mid - 1
-            }
-        }
-        return low
+        HuffmanTable.buildUnchecked(lengths: [Int](repeating: 5, count: 32))
     }
 }
 
-// MARK: - Internal Supporting Types
+// MARK: - Internal Inflate Supporting Types
 
 private struct DynamicTables: Sendable {
     let literalTable: HuffmanTable
@@ -647,7 +509,7 @@ private struct HuffmanTable: Sendable {
         for (symbol, len) in lengths.enumerated() where len > 0 {
             let assigned = nextCode[len]
             nextCode[len] += 1
-            let reversed = reverseBits(assigned, count: len)
+            let reversed = PureDeflateCodec.reverseBits(assigned, count: len)
             let packed = (UInt32(symbol) << 8) | UInt32(len)
             let step = 1 << len
             var slot = reversed
@@ -659,16 +521,6 @@ private struct HuffmanTable: Sendable {
 
         return HuffmanTable(maxBits: actualMaxBits, mask: tableSize - 1, entries: entries)
     }
-}
-
-private func reverseBits(_ value: Int, count: Int) -> Int {
-    var input = value
-    var reversed = 0
-    for _ in 0..<count {
-        reversed = (reversed << 1) | (input & 1)
-        input >>= 1
-    }
-    return reversed
 }
 
 private struct BitReader {
@@ -757,15 +609,21 @@ private struct OutputSink {
     private static let ratioGraceThreshold = 65_536
 
     let compressedSize: Int
+    let expectedSize: Int?
     let maxUncompressedSize: Int
     let maxCompressionRatio: Int
     var bytes: [UInt8] = []
 
     mutating func validateGrowth(additionalBytes: Int) throws(OfficeError) {
-        let proposedSize = bytes.count + additionalBytes
-        if proposedSize > maxUncompressedSize {
+        let (proposedSize, overflow) = bytes.count.addingReportingOverflow(additionalBytes)
+        if overflow || proposedSize > maxUncompressedSize {
             throw .securityLimitExceeded(
-                "Decompressed output (\(proposedSize) bytes) exceeds limit of \(maxUncompressedSize) bytes"
+                "Decompressed output exceeds limit of \(maxUncompressedSize) bytes"
+            )
+        }
+        if let expectedSize, proposedSize > expectedSize {
+            throw .invalidArchive(
+                "Decompressed size mismatch: expected \(expectedSize), got at least \(proposedSize)"
             )
         }
         if proposedSize > Self.ratioGraceThreshold, maxCompressionRatio > 0 {
@@ -799,41 +657,6 @@ private struct OutputSink {
                 sourceIndex += 1
             }
             remaining -= step
-        }
-    }
-}
-
-private struct BitWriter {
-    var bytes: [UInt8]
-    var bitBuffer: UInt64 = 0
-    var bitCount: Int = 0
-
-    init(capacity: Int) {
-        self.bytes = []
-        self.bytes.reserveCapacity(capacity)
-    }
-
-    mutating func writeBits(_ value: Int, count: Int) {
-        let mask: UInt64 = count == 64 ? UInt64.max : ((1 << count) - 1)
-        bitBuffer |= (UInt64(value) & mask) << bitCount
-        bitCount += count
-        while bitCount >= 8 {
-            bytes.append(UInt8(bitBuffer & 0xFF))
-            bitBuffer >>= 8
-            bitCount -= 8
-        }
-    }
-
-    mutating func writeHuffmanCode(_ code: Int, length: Int) {
-        let reversed = reverseBits(code, count: length)
-        writeBits(reversed, count: length)
-    }
-
-    mutating func flushToByteBoundary() {
-        if bitCount > 0 {
-            bytes.append(UInt8(bitBuffer & 0xFF))
-            bitBuffer = 0
-            bitCount = 0
         }
     }
 }

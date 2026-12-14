@@ -92,9 +92,32 @@ private struct SheetLayout {
         }
     }
 
-    private func resolvedPageMetrics(
-        contentRight: Double
-    ) -> (size: SlideSize, leftMargin: Double, topMargin: Double, rightMargin: Double, bottomMargin: Double) {
+    private struct PageMetrics {
+        let size: SlideSize
+        let leftMargin: Double
+        let topMargin: Double
+        let rightMargin: Double
+        let bottomMargin: Double
+    }
+
+    private struct LayoutGridContext {
+        let heading: Double
+        let leftMargin: Double
+        let topMargin: Double
+        let width: Double
+        let height: Double
+        let visible: [(CellAddress, CellAddress)]
+        let rowEnds: [Int: Int]
+        let columnEnds: [Int: Int]
+        let columns: Axis
+        let rows: Axis
+        let horizontal: [Int: (page: Int, offset: Double)]
+        let vertical: [Int: (page: Int, offset: Double)]
+        let cfOverrides: [CellAddress: CellStyle]
+        let contents: [CellAddress: TextBody]
+    }
+
+    private func resolvedPageMetrics(contentRight: Double) -> PageMetrics {
         let ps = sheet.pageSetup
         let portraitBase: SlideSize
         if ps?.paperSize == 1 {
@@ -127,20 +150,37 @@ private struct SheetLayout {
             let wide = contentRight > portraitBase.width.points - leftM - rightM
             size = wide ? landscapeBase : portraitBase
         }
-        return (size, leftM, topM, rightM, bottomM)
+        return PageMetrics(
+            size: size, leftMargin: leftM, topMargin: topM, rightMargin: rightM, bottomMargin: bottomM
+        )
     }
 
     func appendPages(to pages: inout [OfficePage], references: WorksheetReferences) throws {
         let heading = 25.0
-        let visible = try visibleCells()
+        let (metrics, ctx) = try buildLayoutGrid(heading: heading)
+        let title = TextBody(sheet.name, style: TextStyle(fontSize: 13, isBold: true), insets: .zero)
+        let label = SlideElement.textBox(
+            TextBox(title, frame: .pt(x: ctx.leftMargin, y: ctx.topMargin, width: ctx.width, height: heading))
+        )
+        var tiles: [Tile: [SlideElement]] = [:]
+        appendCellAndBorderElements(in: ctx, into: &tiles)
+        appendSparklineElements(in: ctx, into: &tiles)
+        try appendDrawingElements(in: ctx, references: references, into: &tiles)
+
+        if tiles.isEmpty { tiles[Tile(row: 0, column: 0)] = [] }
+        guard tiles.count <= SecurityLimits.standard.maxSlideCount - pages.count else {
+            throw SpreadsheetError.outputTooLarge
+        }
+        for key in tiles.keys.sorted() {
+            pages.append(OfficePage(size: metrics.size, elements: [label] + (tiles[key] ?? [])))
+        }
+    }
+
+    private func collectGridSpans(
+        visible: [(CellAddress, CellAddress)]
+    ) -> (rowEnds: [Int: Int], columnEnds: [Int: Int], rowBoundaries: Set<Int>, columnBoundaries: Set<Int>) {
         var rowEnds: [Int: Int] = [:]
         var columnEnds: [Int: Int] = [:]
-        let widths = sheet.columnWidths.mapValues { value in
-            value.isFinite ? min(790, max(4, (value * 7 + 5).rounded() * 0.75)) : 48
-        }
-        var heights = sheet.rowHeights.mapValues { value in
-            value.isFinite ? min(410, max(4, value)) : 15
-        }
         for (address, end) in visible {
             rowEnds[address.row] = max(rowEnds[address.row] ?? 0, end.row)
             columnEnds[address.column] = max(columnEnds[address.column] ?? 0, end.column)
@@ -148,11 +188,14 @@ private struct SheetLayout {
         var columnBoundaries = Set(visible.map { $0.1.column })
         var rowBoundaries = Set(visible.map { $0.1.row })
         for group in sheet.sparklineGroups {
-            for item in group.items where !sheet.hiddenRows.contains(item.location.row) && !sheet.hiddenColumns.contains(item.location.column) {
-                rowEnds[item.location.row] = max(rowEnds[item.location.row] ?? 0, item.location.row)
-                columnEnds[item.location.column] = max(columnEnds[item.location.column] ?? 0, item.location.column)
-                rowBoundaries.insert(item.location.row)
-                columnBoundaries.insert(item.location.column)
+            for item in group.items
+            where !sheet.hiddenRows.contains(item.location.row)
+                && !sheet.hiddenColumns.contains(item.location.column) {
+                let loc = item.location
+                rowEnds[loc.row] = max(rowEnds[loc.row] ?? 0, loc.row)
+                columnEnds[loc.column] = max(columnEnds[loc.column] ?? 0, loc.column)
+                rowBoundaries.insert(loc.row)
+                columnBoundaries.insert(loc.column)
             }
         }
         for drawing in sheet.drawings {
@@ -166,10 +209,28 @@ private struct SheetLayout {
                 rowBoundaries.insert(end.row - 1)
             }
         }
+        return (rowEnds, columnEnds, rowBoundaries, columnBoundaries)
+    }
+
+    private func buildLayoutGrid(
+        heading: Double
+    ) throws -> (metrics: PageMetrics, context: LayoutGridContext) {
+        let visible = try visibleCells()
+        let spans = collectGridSpans(visible: visible)
+        let widths = sheet.columnWidths.mapValues { value in
+            value.isFinite ? min(790, max(4, (value * 7 + 5).rounded() * 0.75)) : 48
+        }
+        var heights = sheet.rowHeights.mapValues { value in
+            value.isFinite ? min(410, max(4, value)) : 15
+        }
         let columns = Axis(
-            spans: columnEnds, ends: columnBoundaries, sizes: widths, hidden: sheet.hiddenColumns, standard: 48
+            spans: spans.columnEnds,
+            ends: spans.columnBoundaries,
+            sizes: widths,
+            hidden: sheet.hiddenColumns,
+            standard: 48
         )
-        var right = columnEnds.values.max().flatMap { columns.positions[$0 + 1] } ?? 0
+        var right = spans.columnEnds.values.max().flatMap { columns.positions[$0 + 1] } ?? 0
         var drawingWidths: [Int: Double] = [:]
         for drawing in sheet.drawings {
             let start = drawing.from.column
@@ -178,11 +239,8 @@ private struct SheetLayout {
             right = max(right, (columns.positions[start] ?? 0) + span)
         }
         let metrics = resolvedPageMetrics(contentRight: right)
-        let size = metrics.size
-        let leftMargin = metrics.leftMargin
-        let topMargin = metrics.topMargin
-        let width = max(72, size.width.points - leftMargin - metrics.rightMargin)
-        let height = max(72, size.height.points - topMargin - metrics.bottomMargin - heading)
+        let width = max(72, metrics.size.width.points - metrics.leftMargin - metrics.rightMargin)
+        let height = max(72, metrics.size.height.points - metrics.topMargin - metrics.bottomMargin - heading)
         let horizontal = columns.bands(limit: width, drawingSpans: drawingWidths)
         let cfOverrides = evaluateConditionalStyleOverrides()
         var contents: [CellAddress: TextBody] = [:]
@@ -198,15 +256,21 @@ private struct SheetLayout {
                 let base = cell.style.fontSize ?? 11
                 var needed = base * 1.2 + 2
                 if body.wrapsText || body.paragraphs.count > 1 {
-                    let metrics = DefaultTextMeasurer.shared.measure(
+                    let measured = DefaultTextMeasurer.shared.measure(
                         body, availableWidth: .pt(span), defaultFontSize: 11
                     )
-                    needed = max(needed, metrics.requiredHeight.points + 1)
+                    needed = max(needed, measured.requiredHeight.points + 1)
                 }
                 heights[address.row] = min(height, max(heights[address.row] ?? 15, needed))
             }
         }
-        let rows = Axis(spans: rowEnds, ends: rowBoundaries, sizes: heights, hidden: sheet.hiddenRows, standard: 15)
+        let rows = Axis(
+            spans: spans.rowEnds,
+            ends: spans.rowBoundaries,
+            sizes: heights,
+            hidden: sheet.hiddenRows,
+            standard: 15
+        )
         var drawingHeights: [Int: Double] = [:]
         for drawing in sheet.drawings {
             let start = drawing.from.row
@@ -214,83 +278,132 @@ private struct SheetLayout {
             drawingHeights[start] = max(drawingHeights[start] ?? 0, span)
         }
         let vertical = rows.bands(limit: height, drawingSpans: drawingHeights)
-        let title = TextBody(sheet.name, style: TextStyle(fontSize: 13, isBold: true), insets: .zero)
-        let label = SlideElement.textBox(
-            TextBox(title, frame: .pt(x: leftMargin, y: topMargin, width: width, height: heading))
+        let ctx = LayoutGridContext(
+            heading: heading,
+            leftMargin: metrics.leftMargin,
+            topMargin: metrics.topMargin,
+            width: width,
+            height: height,
+            visible: visible,
+            rowEnds: spans.rowEnds,
+            columnEnds: spans.columnEnds,
+            columns: columns,
+            rows: rows,
+            horizontal: horizontal,
+            vertical: vertical,
+            cfOverrides: cfOverrides,
+            contents: contents
         )
-        var tiles: [Tile: [SlideElement]] = [:]
+        return (metrics, ctx)
+    }
+
+    private func appendCellAndBorderElements(
+        in ctx: LayoutGridContext,
+        into tiles: inout [Tile: [SlideElement]]
+    ) {
         var borderOverlays: [Tile: [SlideElement]] = [:]
         let grid = StrokeStyle(width: .pt(0.5), color: .hex("D4D4D4"))
-        for (address, end) in visible {
-            guard let x = horizontal[address.column], let y = vertical[address.row],
-                  let body = contents[address], var cell = sheet.cells[address] else { continue }
-            if let overrideStyle = cfOverrides[address] {
+        for (address, end) in ctx.visible {
+            guard let x = ctx.horizontal[address.column], let y = ctx.vertical[address.row],
+                  let body = ctx.contents[address], var cell = sheet.cells[address] else { continue }
+            if let overrideStyle = ctx.cfOverrides[address] {
                 cell.style = Self.mergeConditionalStyle(base: cell.style, override: overrideStyle)
             }
             let tile = Tile(row: y.page, column: x.page)
-            let cellX = leftMargin + x.offset
-            let cellY = topMargin + heading + y.offset
-            let cellW = min(width - x.offset, columns.length(from: address.column, to: end.column))
-            let cellH = min(height - y.offset, rows.length(from: address.row, to: end.row))
+            let cellX = ctx.leftMargin + x.offset
+            let cellY = ctx.topMargin + ctx.heading + y.offset
+            let cellW = min(ctx.width - x.offset, ctx.columns.length(from: address.column, to: end.column))
+            let cellH = min(ctx.height - y.offset, ctx.rows.length(from: address.row, to: end.row))
             let frame = SlideFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
             let fill = cell.style.backgroundColor.map { FillStyle.solid(.hex($0)) } ?? .none
             let box = TextBox(body, frame: frame, fill: fill, stroke: grid, name: address.description)
             tiles[tile, default: []].append(.textBox(box))
 
             if let borders = cell.style.borders, !borders.isEmpty {
-                func addEdge(_ edge: CellBorderEdge?, x1: Double, y1: Double, x2: Double, y2: Double) {
-                    guard let edge, let stroke = edge.strokeStyle else { return }
-                    let conn = Connector(
-                        from: SlidePoint(x: .pt(x1), y: .pt(y1)),
-                        to: SlidePoint(x: .pt(x2), y: .pt(y2)),
-                        stroke: stroke
-                    )
-                    borderOverlays[tile, default: []].append(.connector(conn))
-                }
-                addEdge(borders.top, x1: cellX, y1: cellY, x2: cellX + cellW, y2: cellY)
-                addEdge(borders.bottom, x1: cellX, y1: cellY + cellH, x2: cellX + cellW, y2: cellY + cellH)
-                addEdge(borders.left, x1: cellX, y1: cellY, x2: cellX, y2: cellY + cellH)
-                addEdge(borders.right, x1: cellX + cellW, y1: cellY, x2: cellX + cellW, y2: cellY + cellH)
+                Self.appendBorderConnectors(
+                    borders, x: cellX, y: cellY, width: cellW, height: cellH,
+                    tile: tile, into: &borderOverlays
+                )
             }
         }
         for (tile, overlays) in borderOverlays {
             tiles[tile, default: []].append(contentsOf: overlays)
         }
+    }
+
+    private static func appendBorderConnectors(
+        _ borders: CellBorders,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        tile: Tile,
+        into borderOverlays: inout [Tile: [SlideElement]]
+    ) {
+        func addEdge(_ edge: CellBorderEdge?, x1: Double, y1: Double, x2: Double, y2: Double) {
+            guard let edge, let stroke = edge.strokeStyle else { return }
+            let conn = Connector(
+                from: SlidePoint(x: .pt(x1), y: .pt(y1)),
+                to: SlidePoint(x: .pt(x2), y: .pt(y2)),
+                stroke: stroke
+            )
+            borderOverlays[tile, default: []].append(.connector(conn))
+        }
+        addEdge(borders.top, x1: x, y1: y, x2: x + width, y2: y)
+        addEdge(borders.bottom, x1: x, y1: y + height, x2: x + width, y2: y + height)
+        addEdge(borders.left, x1: x, y1: y, x2: x, y2: y + height)
+        addEdge(borders.right, x1: x + width, y1: y, x2: x + width, y2: y + height)
+    }
+
+    private func appendSparklineElements(
+        in ctx: LayoutGridContext,
+        into tiles: inout [Tile: [SlideElement]]
+    ) {
+        let grid = StrokeStyle(width: .pt(0.5), color: .hex("D4D4D4"))
         for group in sheet.sparklineGroups {
             for item in group.items {
                 guard !sheet.hiddenRows.contains(item.location.row),
                       !sheet.hiddenColumns.contains(item.location.column),
-                      let x = horizontal[item.location.column],
-                      let y = vertical[item.location.row] else { continue }
-                let cellX = leftMargin + x.offset
-                let cellY = topMargin + heading + y.offset
-                let endCol = columnEnds[item.location.column] ?? item.location.column
-                let endRow = rowEnds[item.location.row] ?? item.location.row
-                let cellW = min(width - x.offset, columns.length(from: item.location.column, to: endCol))
-                let cellH = min(height - y.offset, rows.length(from: item.location.row, to: endRow))
+                      let x = ctx.horizontal[item.location.column],
+                      let y = ctx.vertical[item.location.row] else { continue }
+                let cellX = ctx.leftMargin + x.offset
+                let cellY = ctx.topMargin + ctx.heading + y.offset
+                let endCol = ctx.columnEnds[item.location.column] ?? item.location.column
+                let endRow = ctx.rowEnds[item.location.row] ?? item.location.row
+                let cellW = min(ctx.width - x.offset, ctx.columns.length(from: item.location.column, to: endCol))
+                let cellH = min(ctx.height - y.offset, ctx.rows.length(from: item.location.row, to: endRow))
                 let frame = SlideFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
                 let values = resolveSparklineValues(formula: item.formula, includeHidden: group.displayHidden)
                 let sparkEls = renderSparklineElements(group: group, item: item, values: values, cellFrame: frame)
                 if !sparkEls.isEmpty {
                     let tile = Tile(row: y.page, column: x.page)
                     if sheet.cells[item.location] == nil {
-                        let bgBox = TextBox(TextBody(""), frame: frame, fill: .none, stroke: grid, name: item.location.description)
+                        let bgBox = TextBox(
+                            TextBody(""), frame: frame, fill: .none, stroke: grid, name: item.location.description
+                        )
                         tiles[tile, default: []].append(.textBox(bgBox))
                     }
                     tiles[tile, default: []].append(contentsOf: sparkEls)
                 }
             }
         }
+    }
+
+    private func appendDrawingElements(
+        in ctx: LayoutGridContext,
+        references: WorksheetReferences,
+        into tiles: inout [Tile: [SlideElement]]
+    ) throws {
         for drawing in sheet.drawings {
-            guard let x = horizontal[drawing.from.column], let y = vertical[drawing.from.row] else { continue }
+            guard let x = ctx.horizontal[drawing.from.column], let y = ctx.vertical[drawing.from.row] else { continue }
             let left = max(0, x.offset + drawing.fromOffset.x.points)
             let top = max(0, y.offset + drawing.fromOffset.y.points)
-            let w = drawing.width(columns.positions)
-            let h = drawing.height(rows.positions)
-            guard w > 0, h > 0, left < width, top < height else { continue }
-            let scale = min(1, (width - left) / w, (height - top) / h)
+            let w = drawing.width(ctx.columns.positions)
+            let h = drawing.height(ctx.rows.positions)
+            guard w > 0, h > 0, left < ctx.width, top < ctx.height else { continue }
+            let scale = min(1, (ctx.width - left) / w, (ctx.height - top) / h)
             let frame = SlideFrame.pt(
-                x: leftMargin + left, y: topMargin + heading + top, width: w * scale, height: h * scale
+                x: ctx.leftMargin + left, y: ctx.topMargin + ctx.heading + top, width: w * scale, height: h * scale
             )
             let element: SlideElement
             switch drawing.content {
@@ -304,13 +417,6 @@ private struct SheetLayout {
                 element = .chart(ChartElement(chart, frame: frame, name: drawing.name, altText: drawing.altText))
             }
             tiles[Tile(row: y.page, column: x.page), default: []].append(element)
-        }
-        if tiles.isEmpty { tiles[Tile(row: 0, column: 0)] = [] }
-        guard tiles.count <= SecurityLimits.standard.maxSlideCount - pages.count else {
-            throw SpreadsheetError.outputTooLarge
-        }
-        for key in tiles.keys.sorted() {
-            pages.append(OfficePage(size: size, elements: [label] + (tiles[key] ?? [])))
         }
     }
 
@@ -401,7 +507,9 @@ private struct SheetLayout {
         default: return nil
         }
     }
+}
 
+extension SheetLayout {
     private func evaluateConditionalStyleOverrides() -> [CellAddress: CellStyle] {
         guard !sheet.conditionalFormats.isEmpty else { return [:] }
         var overrides: [CellAddress: CellStyle] = [:]

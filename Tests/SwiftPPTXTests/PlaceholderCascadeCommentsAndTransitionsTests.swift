@@ -155,10 +155,12 @@ struct SlideCascadeAndTransitionsTests {
             ]
         )
 
+        let comboFrame = SlideFrame(x: .pt(40), y: .pt(100), width: .pt(400), height: .pt(280))
+        let scatterFrame = SlideFrame(x: .pt(470), y: .pt(100), width: .pt(400), height: .pt(280))
         let deck = Presentation(slides: [
             Slide(title: "Charts", elements: [
-                .chart(ChartElement(combo, frame: SlideFrame(x: .pt(40), y: .pt(100), width: .pt(400), height: .pt(280)), altText: "Combo chart")),
-                .chart(ChartElement(scatter, frame: SlideFrame(x: .pt(470), y: .pt(100), width: .pt(400), height: .pt(280)), altText: "Scatter chart"))
+                .chart(ChartElement(combo, frame: comboFrame, altText: "Combo chart")),
+                .chart(ChartElement(scatter, frame: scatterFrame, altText: "Scatter chart"))
             ])
         ])
 
@@ -167,7 +169,8 @@ struct SlideCascadeAndTransitionsTests {
         // Verify embedded chart .xlsx uses standard ECMA-376 inlineStr cells
         let embeddedXLSX = try #require(try pkg.partData("/ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", limits: .standard))
         let embPkg = try OPCPackage(data: embeddedXLSX)
-        let embSheet = try String(decoding: #require(try embPkg.partData("/xl/worksheets/sheet1.xml", limits: .standard)), as: UTF8.self)
+        let embSheetData = try #require(try embPkg.partData("/xl/worksheets/sheet1.xml", limits: .standard))
+        let embSheet = String(decoding: embSheetData, as: UTF8.self)
         #expect(embSheet.contains("t=\"inlineStr\""))
 
         let reopened = try Presentation(data: bytes)
@@ -216,10 +219,11 @@ struct SlideCascadeAndTransitionsTests {
             headerTextColor: nil,
             bandedRowFill: nil
         )
+        let tblFrame = SlideFrame(x: .pt(60), y: .pt(120), width: .pt(320), height: .pt(140))
         let deck = Presentation(slides: [
             Slide(
                 title: "Table Style",
-                elements: [.table(TableElement(tbl, frame: SlideFrame(x: .pt(60), y: .pt(120), width: .pt(320), height: .pt(140)), altText: "Metrics table"))]
+                elements: [.table(TableElement(tbl, frame: tblFrame, altText: "Metrics table"))]
             )
         ])
         #expect(!deck.validate().hasErrors)

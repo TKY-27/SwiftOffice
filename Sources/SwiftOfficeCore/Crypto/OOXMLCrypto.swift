@@ -265,10 +265,9 @@ extension OOXMLCrypto {
         guard let integrityElem = root.firstChild(localName: "dataIntegrity") else {
             throw .malformedXML(part: encryptionInfoStreamName, reason: "Missing <dataIntegrity> element")
         }
-        let dataIntegrity = AgileDataIntegrity(
-            encryptedHmacKey: try decodeRequiredBase64Attribute("encryptedHmacKey", on: integrityElem, blockSize: keyData.blockSize),
-            encryptedHmacValue: try decodeRequiredBase64Attribute("encryptedHmacValue", on: integrityElem, blockSize: keyData.blockSize)
-        )
+        let hmacKey = try decodeRequiredBase64Attribute("encryptedHmacKey", on: integrityElem, blockSize: keyData.blockSize)
+        let hmacVal = try decodeRequiredBase64Attribute("encryptedHmacValue", on: integrityElem, blockSize: keyData.blockSize)
+        let dataIntegrity = AgileDataIntegrity(encryptedHmacKey: hmacKey, encryptedHmacValue: hmacVal)
         let encryptedKeyElem = try findPasswordEncryptedKeyElement(in: root)
         let passwordKey = try parseAgilePasswordEncryptor(from: encryptedKeyElem, packageKeyByteCount: keyData.keyBits / 8)
         return AgileDescriptor(keyData: keyData, dataIntegrity: dataIntegrity, passwordKey: passwordKey)
@@ -417,8 +416,14 @@ extension OOXMLCrypto {
         guard encryptedPackage.count >= 8 else {
             throw .invalidArchive("EncryptedPackage stream too short (\(encryptedPackage.count) bytes)")
         }
+        guard limits.maxEntryUncompressedSize >= 0 else {
+            throw .securityLimitExceeded(
+                "Invalid negative maxEntryUncompressedSize limit (\(limits.maxEntryUncompressedSize))"
+            )
+        }
         let origSize = readLE64(encryptedPackage, offset: 0)
-        guard origSize <= UInt64(limits.maxEntryUncompressedSize) else {
+        guard origSize <= UInt64(limits.maxEntryUncompressedSize),
+              let origSizeInt = Int(exactly: origSize) else {
             throw .securityLimitExceeded(
                 "EncryptedPackage uncompressed size (\(origSize)) exceeds limit (\(limits.maxEntryUncompressedSize))"
             )
@@ -431,7 +436,7 @@ extension OOXMLCrypto {
             keyData: descriptor.keyData,
             secretKey: secretKey,
             encryptedPackage: encryptedPackage,
-            origSize: Int(origSize)
+            origSize: origSizeInt
         )
     }
 
@@ -446,17 +451,17 @@ extension OOXMLCrypto {
         let pwKeyLen = pwCipher.keyBits / 8
         let passwordIV = fitBytes(pwCipher.saltValue, length: pwCipher.blockSize, padByte: 0x36)
 
-        let kVerIn = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierInput, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
-        let kVerHash = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.verifierHash, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
+        let kVerIn = deriveAgileKey(
+            hSpin: hSpin, blockKey: AgileBlockKeys.verifierInput, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen
+        )
+        let kVerHash = deriveAgileKey(
+            hSpin: hSpin, blockKey: AgileBlockKeys.verifierHash, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen
+        )
         let decVerIn = try OfficeCryptoPrimitives.aesCBCDecrypt(
-            data: descriptor.passwordKey.encryptedVerifierHashInput,
-            key: kVerIn,
-            iv: passwordIV
+            data: descriptor.passwordKey.encryptedVerifierHashInput, key: kVerIn, iv: passwordIV
         )
         let decVerHash = try OfficeCryptoPrimitives.aesCBCDecrypt(
-            data: descriptor.passwordKey.encryptedVerifierHashValue,
-            key: kVerHash,
-            iv: passwordIV
+            data: descriptor.passwordKey.encryptedVerifierHashValue, key: kVerHash, iv: passwordIV
         )
         let expectedHash = Array(decVerHash.prefix(pwCipher.hashSize))
         let actualHash = OfficeCryptoPrimitives.hash(pwCipher.hashAlgorithm, decVerIn)
@@ -464,11 +469,11 @@ extension OOXMLCrypto {
             throw .encryptedDocument("Invalid password")
         }
 
-        let kKeyVal = deriveAgileKey(hSpin: hSpin, blockKey: AgileBlockKeys.keyValue, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen)
+        let kKeyVal = deriveAgileKey(
+            hSpin: hSpin, blockKey: AgileBlockKeys.keyValue, algorithm: pwCipher.hashAlgorithm, keyByteCount: pwKeyLen
+        )
         let decKeyVal = try OfficeCryptoPrimitives.aesCBCDecrypt(
-            data: descriptor.passwordKey.encryptedKeyValue,
-            key: kKeyVal,
-            iv: passwordIV
+            data: descriptor.passwordKey.encryptedKeyValue, key: kKeyVal, iv: passwordIV
         )
         return Array(decKeyVal.prefix(descriptor.keyData.keyBits / 8))
     }
@@ -480,19 +485,19 @@ extension OOXMLCrypto {
     ) throws(OfficeError) {
         let kdParams = descriptor.keyData
         let ivKey = deriveKeyDataIV(
-            salt: kdParams.saltValue,
-            suffix: AgileBlockKeys.hmacKey,
-            algorithm: kdParams.hashAlgorithm,
-            blockSize: kdParams.blockSize
+            salt: kdParams.saltValue, suffix: AgileBlockKeys.hmacKey,
+            algorithm: kdParams.hashAlgorithm, blockSize: kdParams.blockSize
         )
         let ivVal = deriveKeyDataIV(
-            salt: kdParams.saltValue,
-            suffix: AgileBlockKeys.hmacValue,
-            algorithm: kdParams.hashAlgorithm,
-            blockSize: kdParams.blockSize
+            salt: kdParams.saltValue, suffix: AgileBlockKeys.hmacValue,
+            algorithm: kdParams.hashAlgorithm, blockSize: kdParams.blockSize
         )
-        let hmacKeyRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(data: descriptor.dataIntegrity.encryptedHmacKey, key: secretKey, iv: ivKey)
-        let hmacValRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(data: descriptor.dataIntegrity.encryptedHmacValue, key: secretKey, iv: ivVal)
+        let hmacKeyRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(
+            data: descriptor.dataIntegrity.encryptedHmacKey, key: secretKey, iv: ivKey
+        )
+        let hmacValRaw = try OfficeCryptoPrimitives.aesCBCDecrypt(
+            data: descriptor.dataIntegrity.encryptedHmacValue, key: secretKey, iv: ivVal
+        )
         let hmacKey = Array(hmacKeyRaw.prefix(kdParams.hashSize))
         let expectedHmac = Array(hmacValRaw.prefix(kdParams.hashSize))
         let actualHmac = OfficeCryptoPrimitives.hmac(kdParams.hashAlgorithm, key: hmacKey, message: encryptedPackage)
@@ -541,9 +546,11 @@ extension OOXMLCrypto {
         guard (topFlags & 0x0000_0020) != 0 else {
             throw .encryptedDocument("Non-AES Standard Encryption (RC4) is not supported")
         }
-        let headerSize = Int(readLE32(infoBytes, offset: 8))
-        guard headerSize >= 32, 12 + headerSize <= infoBytes.count else {
-            throw .invalidArchive("Invalid Standard EncryptionHeader size (\(headerSize))")
+        let headerSize32 = readLE32(infoBytes, offset: 8)
+        guard headerSize32 >= 32,
+              let headerSize = Int(exactly: headerSize32),
+              headerSize <= infoBytes.count - 12 else {
+            throw .invalidArchive("Invalid Standard EncryptionHeader size (\(headerSize32))")
         }
         let algID = readLE32(infoBytes, offset: 20)
         let algIDHash = readLE32(infoBytes, offset: 24)
@@ -554,7 +561,7 @@ extension OOXMLCrypto {
         let keyBits = try resolveStandardAESKeyBits(algID: algID, rawKeyBits: rawKeyBits)
 
         let verifierOffset = 12 + headerSize
-        guard verifierOffset + 72 <= infoBytes.count else {
+        guard verifierOffset <= infoBytes.count - 72 else {
             throw .invalidArchive("Standard EncryptionVerifier truncated")
         }
         let saltSize = Int(readLE32(infoBytes, offset: verifierOffset))
@@ -613,8 +620,14 @@ extension OOXMLCrypto {
             throw .encryptedDocument("Invalid password")
         }
 
+        guard limits.maxEntryUncompressedSize >= 0 else {
+            throw .securityLimitExceeded(
+                "Invalid negative maxEntryUncompressedSize limit (\(limits.maxEntryUncompressedSize))"
+            )
+        }
         let origSize = readLE64(encryptedPackage, offset: 0)
-        guard origSize <= UInt64(limits.maxEntryUncompressedSize) else {
+        guard origSize <= UInt64(limits.maxEntryUncompressedSize),
+              let origSizeInt = Int(exactly: origSize) else {
             throw .securityLimitExceeded(
                 "EncryptedPackage uncompressed size (\(origSize)) exceeds limit (\(limits.maxEntryUncompressedSize))"
             )
@@ -623,10 +636,10 @@ extension OOXMLCrypto {
         guard ciphertextLen.isMultiple(of: 16), UInt64(ciphertextLen) >= origSize else {
             throw .invalidArchive("Standard EncryptedPackage ciphertext length (\(ciphertextLen)) is invalid")
         }
-        guard origSize > 0 else { return Data() }
+        guard origSizeInt > 0 else { return Data() }
         let ciphertext = Array(encryptedPackage[8..<encryptedPackage.count])
         let decrypted = try OfficeCryptoPrimitives.aesECBDecrypt(data: ciphertext, key: derivedKey)
-        return Data(decrypted.prefix(Int(origSize)))
+        return Data(decrypted.prefix(origSizeInt))
     }
 
     private static func deriveStandardKey(password: String, salt: [UInt8], keyByteCount: Int) -> [UInt8] {
@@ -910,7 +923,15 @@ extension OOXMLCrypto {
 
     private static func decodeBase64Attribute(_ name: String, on element: XMLElement) throws(OfficeError) -> [UInt8] {
         let raw = try readRequiredStringAttribute(name, on: element)
-        let cleaned = String(raw.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        var cleanedBytes: [UInt8] = []
+        cleanedBytes.reserveCapacity(raw.utf8.count)
+        for byte in raw.utf8 {
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                continue
+            }
+            cleanedBytes.append(byte)
+        }
+        let cleaned = String(decoding: cleanedBytes, as: UTF8.self)
         guard let decoded = Data(base64Encoded: cleaned) else {
             throw .malformedXML(part: encryptionInfoStreamName, reason: "Invalid Base64 in '\(name)'")
         }

@@ -31,6 +31,12 @@ public enum ChartLegendPosition: String, Sendable, Hashable, Codable, CaseIterab
     case left = "l"
 }
 
+public enum ChartAxisCrosses: String, Sendable, Hashable, Codable, CaseIterable {
+    case autoZero
+    case min
+    case max
+}
+
 public struct ChartSeries: Sendable, Hashable, Codable {
     public var name: String
     public var values: [Double]
@@ -112,10 +118,15 @@ public struct SlideChart: Sendable, Hashable, Codable {
     public var categoryAxisTitle: String?
     public var valueAxisTitle: String?
     public var secondaryValueAxisTitle: String?
+    public var primaryAxisCrosses: ChartAxisCrosses
+    public var primaryAxisCrossesAt: Double?
+    public var secondaryAxisCrosses: ChartAxisCrosses
+    public var secondaryAxisCrossesAt: Double?
 
     private enum CodingKeys: String, CodingKey {
         case kind, title, categories, series, legendPosition, showsDataLabels
         case showsPercentDataLabels, numberFormat, categoryAxisTitle, valueAxisTitle, secondaryValueAxisTitle
+        case primaryAxisCrosses, primaryAxisCrossesAt, secondaryAxisCrosses, secondaryAxisCrossesAt
     }
 
     public init(
@@ -129,7 +140,11 @@ public struct SlideChart: Sendable, Hashable, Codable {
         categoryAxisTitle: String? = nil,
         valueAxisTitle: String? = nil,
         secondaryValueAxisTitle: String? = nil,
-        showsPercentDataLabels: Bool = false
+        showsPercentDataLabels: Bool = false,
+        primaryAxisCrosses: ChartAxisCrosses = .autoZero,
+        primaryAxisCrossesAt: Double? = nil,
+        secondaryAxisCrosses: ChartAxisCrosses = .autoZero,
+        secondaryAxisCrossesAt: Double? = nil
     ) {
         self.kind = kind
         self.title = title
@@ -142,6 +157,10 @@ public struct SlideChart: Sendable, Hashable, Codable {
         self.categoryAxisTitle = categoryAxisTitle
         self.valueAxisTitle = valueAxisTitle
         self.secondaryValueAxisTitle = secondaryValueAxisTitle
+        self.primaryAxisCrosses = primaryAxisCrosses
+        self.primaryAxisCrossesAt = primaryAxisCrossesAt.flatMap { $0.isFinite ? $0 : nil }
+        self.secondaryAxisCrosses = secondaryAxisCrosses
+        self.secondaryAxisCrossesAt = secondaryAxisCrossesAt.flatMap { $0.isFinite ? $0 : nil }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -157,6 +176,10 @@ public struct SlideChart: Sendable, Hashable, Codable {
         self.categoryAxisTitle = try container.decodeIfPresent(String.self, forKey: .categoryAxisTitle)
         self.valueAxisTitle = try container.decodeIfPresent(String.self, forKey: .valueAxisTitle)
         self.secondaryValueAxisTitle = try container.decodeIfPresent(String.self, forKey: .secondaryValueAxisTitle)
+        self.primaryAxisCrosses = try container.decodeIfPresent(ChartAxisCrosses.self, forKey: .primaryAxisCrosses) ?? .autoZero
+        self.primaryAxisCrossesAt = try container.decodeIfPresent(Double.self, forKey: .primaryAxisCrossesAt)
+        self.secondaryAxisCrosses = try container.decodeIfPresent(ChartAxisCrosses.self, forKey: .secondaryAxisCrosses) ?? .autoZero
+        self.secondaryAxisCrossesAt = try container.decodeIfPresent(Double.self, forKey: .secondaryAxisCrossesAt)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -174,5 +197,13 @@ public struct SlideChart: Sendable, Hashable, Codable {
         try container.encodeIfPresent(categoryAxisTitle, forKey: .categoryAxisTitle)
         try container.encodeIfPresent(valueAxisTitle, forKey: .valueAxisTitle)
         try container.encodeIfPresent(secondaryValueAxisTitle, forKey: .secondaryValueAxisTitle)
+        if primaryAxisCrosses != .autoZero {
+            try container.encode(primaryAxisCrosses, forKey: .primaryAxisCrosses)
+        }
+        try container.encodeIfPresent(primaryAxisCrossesAt, forKey: .primaryAxisCrossesAt)
+        if secondaryAxisCrosses != .autoZero {
+            try container.encode(secondaryAxisCrosses, forKey: .secondaryAxisCrosses)
+        }
+        try container.encodeIfPresent(secondaryAxisCrossesAt, forKey: .secondaryAxisCrossesAt)
     }
 }

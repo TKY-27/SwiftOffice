@@ -171,6 +171,43 @@ struct AdvancedWordFeaturesTests {
         #expect(pages.count == 1)
     }
 
+    private static func makeStyledCapabilitiesTable() -> WordTable {
+        WordTable(
+            rows: [
+                WordTableRow(
+                    cells: [
+                        WordTableCell(
+                            blocks: [.paragraph("Metric")],
+                            backgroundColor: "1F4E79",
+                            verticalAlignment: .center
+                        ),
+                        WordTableCell(
+                            blocks: [.paragraph("Score")],
+                            backgroundColor: "1F4E79",
+                            verticalAlignment: .center
+                        )
+                    ],
+                    isHeader: true,
+                    height: 24,
+                    isExactHeight: true
+                ),
+                WordTableRow(cells: [
+                    WordTableCell(
+                        blocks: [.paragraph("Compatibility")],
+                        borders: WordBorders.box(WordBorder(style: .single, widthPt: 1, colorHex: "4472C4")),
+                        padding: WordCellPadding(top: 6, bottom: 6, left: 8, right: 8),
+                        verticalAlignment: .bottom
+                    ),
+                    WordTableCell("100%")
+                ])
+            ],
+            columnWidths: [200, 120],
+            borders: WordBorders.all(WordBorder(style: .single, widthPt: 1, colorHex: "2F528F")),
+            cellPadding: WordCellPadding(top: 4, bottom: 4, left: 6, right: 6),
+            alignment: .center
+        )
+    }
+
     @Test func rubyBordersFloatingImageCustomShapeAndEmbeddedChart() throws {
         let rubyPara = WordParagraph(
             content: [
@@ -218,41 +255,7 @@ struct AdvancedWordFeaturesTests {
             series: [ChartSeries(name: "SwiftOffice", values: [98, 99, 99, 97, 98])]
         )
         let wordChart = WordChart(chart, width: 360, height: 220, altText: "Radar Chart")
-
-        let styledTable = WordTable(
-            rows: [
-                WordTableRow(
-                    cells: [
-                        WordTableCell(
-                            blocks: [.paragraph("Metric")],
-                            backgroundColor: "1F4E79",
-                            verticalAlignment: .center
-                        ),
-                        WordTableCell(
-                            blocks: [.paragraph("Score")],
-                            backgroundColor: "1F4E79",
-                            verticalAlignment: .center
-                        )
-                    ],
-                    isHeader: true,
-                    height: 24,
-                    isExactHeight: true
-                ),
-                WordTableRow(cells: [
-                    WordTableCell(
-                        blocks: [.paragraph("Compatibility")],
-                        borders: WordBorders.box(WordBorder(style: .single, widthPt: 1, colorHex: "4472C4")),
-                        padding: WordCellPadding(top: 6, bottom: 6, left: 8, right: 8),
-                        verticalAlignment: .bottom
-                    ),
-                    WordTableCell("100%")
-                ])
-            ],
-            columnWidths: [200, 120],
-            borders: WordBorders.all(WordBorder(style: .single, widthPt: 1, colorHex: "2F528F")),
-            cellPadding: WordCellPadding(top: 4, bottom: 4, left: 6, right: 6),
-            alignment: .center
-        )
+        let styledTable = Self.makeStyledCapabilitiesTable()
 
         let doc = WordDocument(blocks: [
             .paragraph(rubyPara),

@@ -17,6 +17,9 @@ struct PreservedPackageStore: Sendable, Equatable {
     var preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement?
     var preservedPresentationNodes: [SwiftOfficeCore.XMLElement]
     var customTableStyles: [String: ResolvedTableStylePalette]
+    var importedTheme: Theme?
+    var importedDefaultLanguage: String?
+    var mergeGeneration: Int
 
     init(
         sourcePackage: OPCPackage? = nil,
@@ -29,7 +32,10 @@ struct PreservedPackageStore: Sendable, Equatable {
         slideExtraRelationships: [String: [PreservedRelationship]] = [:],
         preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement? = nil,
         preservedPresentationNodes: [SwiftOfficeCore.XMLElement] = [],
-        customTableStyles: [String: ResolvedTableStylePalette] = [:]
+        customTableStyles: [String: ResolvedTableStylePalette] = [:],
+        importedTheme: Theme? = nil,
+        importedDefaultLanguage: String? = nil,
+        mergeGeneration: Int = 0
     ) {
         self.sourcePackage = sourcePackage
         self.rawParts = rawParts
@@ -42,6 +48,9 @@ struct PreservedPackageStore: Sendable, Equatable {
         self.preservedHandoutMasterIdLst = preservedHandoutMasterIdLst
         self.preservedPresentationNodes = preservedPresentationNodes
         self.customTableStyles = customTableStyles
+        self.importedTheme = importedTheme
+        self.importedDefaultLanguage = importedDefaultLanguage
+        self.mergeGeneration = mergeGeneration
     }
 
     var allPreservedPartPaths: [String] {
@@ -185,19 +194,31 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         hasher.combine(variant)
     }
 
-    private var usesCustomLayout: Bool {
+    var usesCustomLayout: Bool {
         slideSize != .widescreen16x9 || theme != .office
     }
 
-    private func resolvedSlide(_ slide: Slide) -> Slide {
+    func resolvedSlide(_ slide: Slide) -> Slide {
         guard usesCustomLayout, let resolve = slide.deferredLayout else { return slide }
         var result = slide
         result.elements = resolve(slideSize, theme)
         return result
     }
 
+    private func deduplicatedSlide(_ slide: Slide) -> Slide {
+        var result = resolvedSlide(slide)
+        let used = Set(slides.map(\.id))
+        guard used.contains(result.id) else { return result }
+        var nextNum = max(256 + slides.count, PreservedPackageMerger.maxNumericSlideSuffix(in: slides) + 1)
+        while used.contains(SlideID("slide-\(nextNum)")) {
+            nextNum += 1
+        }
+        result.id = SlideID("slide-\(nextNum)")
+        return result
+    }
+
     public mutating func addSlide(_ slide: Slide) {
-        let resolved = resolvedSlide(slide)
+        let resolved = deduplicatedSlide(slide)
         slides.append(resolved)
         if !sections.isEmpty && !sections.contains(where: { $0.slideIDs.contains(resolved.id) }) {
             sections[sections.count - 1].slideIDs.append(resolved.id)
@@ -206,7 +227,7 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
 
     public mutating func insertSlide(_ slide: Slide, at index: Int) {
         let clamped = min(max(index, 0), slides.count)
-        let resolved = resolvedSlide(slide)
+        let resolved = deduplicatedSlide(slide)
         let prevID = clamped > 0 ? slides[clamped - 1].id : nil
         slides.insert(resolved, at: clamped)
 
@@ -234,10 +255,17 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         return removed
     }
 
-    /// Appends all slides from `other`, resolving deferred layouts against this presentation's size and theme.
+    /// Replaces every occurrence of `target` with `replacement` across document properties,
+    /// slide titles, text boxes, shapes, tables, charts, preserved XML shapes, notes, and comments.
+    @discardableResult
+    public mutating func replaceText(_ target: String, with replacement: String) -> Int {
+        guard !target.isEmpty else { return 0 }
+        return replaceText([target: replacement])
+    }
+
+    /// Appends all slides from `other`, preserving custom slide layouts, masters, media, and extra
+    /// relationships while deduplicating colliding `SlideID`s and remapping internal slide hyperlinks.
     public mutating func append(contentsOf other: Presentation) {
-        for slide in other.slides {
-            addSlide(slide)
-        }
+        PreservedPackageMerger.append(other, into: &self)
     }
 }

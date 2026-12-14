@@ -106,7 +106,12 @@ struct SpreadsheetEdgeCasesAndFormatMatrixTests {
         try sheet.set(Cell(.blank, formula: "Tbl[@Qty]*Tbl[@Price]"), at: "D3")
         try sheet.set(Cell(.blank, formula: "SUM(Tbl[Total])"), at: "F1")
         sheet.tables = [
-            SpreadsheetTable(name: "Tbl", sheetName: "Deals", range: try CellRange("A1:D3"), columnNames: ["Deal", "Qty", "Price", "Total"])
+            SpreadsheetTable(
+                name: "Tbl",
+                sheetName: "Deals",
+                range: try CellRange("A1:D3"),
+                columnNames: ["Deal", "Qty", "Price", "Total"]
+            )
         ]
         var wb = Workbook(sheets: [sheet])
         wb.recalculate()
@@ -169,7 +174,9 @@ struct SpreadsheetEdgeCasesAndFormatMatrixTests {
             try sheet.set(Cell(.number(cf)), at: "A\(i + 1)")
         }
         try sheet.set(Cell(.blank, formula: "ROUND(IRR(A1:A4), 4)"), at: "C1")
-        try sheet.set(Cell(.blank, formula: "ROUND(IPMT(0.06/12, 5, 60, -50000) + PPMT(0.06/12, 5, 60, -50000) - PMT(0.06/12, 60, -50000), 10)"), at: "C2")
+        let pmtIdentity = "ROUND(IPMT(0.06/12, 5, 60, -50000) + PPMT(0.06/12, 5, 60, -50000)"
+            + " - PMT(0.06/12, 60, -50000), 10)"
+        try sheet.set(Cell(.blank, formula: pmtIdentity), at: "C2")
         var wb = Workbook(sheets: [sheet])
         wb.recalculate()
         #expect(try wb.sheets[0].cell(at: "C1")?.value == .number(0.097))

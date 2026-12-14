@@ -1,4 +1,13 @@
 import Foundation
+#if !os(WASI)
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+#endif
 
 /// Office Open XML document families supported by SwiftOffice.
 public enum OfficeFormat: String, Sendable, Codable, CaseIterable {
@@ -76,7 +85,7 @@ public enum OfficePackageVariant: String, Sendable, Codable, CaseIterable {
     }
 
     public static func from(mainContentType: String) -> Self? {
-        allCases.first { $0.mainContentType.caseInsensitiveCompare(mainContentType) == .orderedSame }
+        allCases.first { ZIPArchive.asciiEqualsIgnoreCase($0.mainContentType, mainContentType) }
     }
 }
 
@@ -109,14 +118,67 @@ extension OPCPackage {
         return variant
     }
 
-    /// Reject external, missing, ambiguous, and unsupported main document parts.
-    /// Macro-enabled variants (`.docm`, `.dotm`, `.xlsm`, `.xltm`, `.pptm`, `.potm`, `.ppsm`)
-    /// require `allowMacroAndTemplateVariants: true` (default is `false` for security);
-    /// macro-free templates and slideshows (`.dotx`, `.xltx`, `.potx`, `.ppsx`) are allowed safely.
+    /// Returns `true` when any OPC part path, content type, or relationship carries VBA or XLM macro payloads.
+    package func containsMacroPayloadPartsOrRelationships() -> Bool {
+        for rawPath in partPaths {
+            let lower = ZIPArchive.asciiLowercased(rawPath)
+            if lower.hasSuffix("/vbaproject.bin")
+                || lower == "vbaproject.bin"
+                || lower.contains("vbaproject")
+                || lower.hasSuffix("/vbadata.xml")
+                || lower == "vbadata.xml"
+                || lower.contains("/macrosheets/")
+                || lower.hasPrefix("macrosheets/") {
+                return true
+            }
+            if let mime = contentType(forPart: rawPath) {
+                let lowerMime = ZIPArchive.asciiLowercased(mime)
+                if lowerMime.contains("application/vnd.ms-office.vbaproject")
+                    || lowerMime.contains("vbaproject")
+                    || lowerMime.contains("macrosheet") {
+                    return true
+                }
+            }
+        }
+        for mime in overrideContentTypes.values.map(ZIPArchive.asciiLowercased)
+            + defaultContentTypes.values.map(ZIPArchive.asciiLowercased) {
+            if mime.contains("application/vnd.ms-office.vbaproject")
+                || mime.contains("vbaproject")
+                || mime.contains("macrosheet") {
+                return true
+            }
+        }
+        for relList in relationshipsByPart.values {
+            for rel in relList {
+                let lowerType = ZIPArchive.asciiLowercased(rel.type)
+                let lowerTarget = ZIPArchive.asciiLowercased(rel.target)
+                if lowerType.contains("vbaproject")
+                    || lowerType.contains("xlmacrosheet")
+                    || lowerType.contains("macrosheet")
+                    || lowerTarget.contains("vbaproject.bin")
+                    || lowerTarget.contains("vbadata.xml")
+                    || lowerTarget.contains("macrosheets/") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Reject external, missing, ambiguous, unsupported, and policy-blocked macro packages.
     public func officeFormat(allowMacroAndTemplateVariants: Bool = false) throws(OfficeError) -> OfficeFormat {
         let variant = try officeVariant()
-        if variant.isMacroEnabled && !allowMacroAndTemplateVariants {
-            throw .invalidArchive("Macro-enabled Office documents (\(variant.rawValue)) are rejected by default security policy")
+        if !allowMacroAndTemplateVariants {
+            if variant.isMacroEnabled {
+                throw .securityLimitExceeded(
+                    "Macro-enabled Office documents (\(variant.rawValue)) are rejected by default policy"
+                )
+            }
+            if containsMacroPayloadPartsOrRelationships() {
+                throw .securityLimitExceeded(
+                    "Smuggled VBA or macro-sheet payload detected in Office package"
+                )
+            }
         }
         return variant.baseFormat
     }
@@ -131,7 +193,6 @@ extension OPCPackage {
             return overrideContentTypes[key]
         }
 
-        // Extract extension from final path segment, including dotfiles such as `/_rels/.rels` -> `"rels"`.
         let fileName: Substring
         if let slash = norm.lastIndex(of: "/") {
             fileName = norm[norm.index(after: slash)...]
@@ -156,18 +217,23 @@ extension OPCPackage {
 }
 
 extension SecurityLimits {
-    /// Read from the local filesystem only. Check both the reported and actual byte count.
+    /// Read from the local filesystem only, resolving symlinks and rejecting FIFOs/devices/oversized targets first.
     package func readLocalFile(_ url: URL) throws(OfficeError) -> Data {
         guard url.isFileURL else { throw .ioError("A local file URL is required") }
+        guard maxArchiveSize >= 0 else {
+            throw .securityLimitExceeded("File exceeds the archive byte limit")
+        }
+        #if os(WASI)
+        throw .ioError("Local file system reads are disabled on WASI targets")
+        #else
+        let resolved = url.resolvingSymlinksInPath()
+        try validateResolvedRegularFile(resolved)
         do {
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true else {
-                throw OfficeError.ioError("URL is not a regular local file")
-            }
-            if let size = values.fileSize, size > maxArchiveSize {
-                throw OfficeError.securityLimitExceeded("File exceeds the archive byte limit")
-            }
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            #if os(Windows)
+            let data = try Data(contentsOf: resolved)
+            #else
+            let data = try Data(contentsOf: resolved, options: .mappedIfSafe)
+            #endif
             guard data.count <= maxArchiveSize else {
                 throw OfficeError.securityLimitExceeded("File exceeds the archive byte limit")
             }
@@ -177,5 +243,53 @@ extension SecurityLimits {
         } catch {
             throw .ioError(error.localizedDescription)
         }
+        #endif
     }
+
+    #if !os(WASI)
+    private func validateResolvedRegularFile(_ resolved: URL) throws(OfficeError) {
+        #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        var st = stat()
+        guard stat(resolved.path, &st) == 0 else {
+            throw .ioError(String(cString: strerror(errno)))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .ioError("URL is not a regular local file")
+        }
+        let byteSize = UInt64(max(0, st.st_size))
+        if byteSize > UInt64(maxArchiveSize) {
+            throw .securityLimitExceeded("File exceeds the archive byte limit")
+        }
+        #else
+        do {
+            let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if let isRegular = values.isRegularFile {
+                if !isRegular {
+                    throw OfficeError.ioError("URL is not a regular local file")
+                }
+            } else {
+                let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
+                if (attrs[.type] as? FileAttributeType) != .typeRegular {
+                    throw OfficeError.ioError("URL is not a regular local file")
+                }
+            }
+            if let size = values.fileSize {
+                if size > maxArchiveSize {
+                    throw OfficeError.securityLimitExceeded("File exceeds the archive byte limit")
+                }
+            } else {
+                let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                if size > UInt64(maxArchiveSize) {
+                    throw OfficeError.securityLimitExceeded("File exceeds the archive byte limit")
+                }
+            }
+        } catch let error as OfficeError {
+            throw error
+        } catch {
+            throw .ioError(error.localizedDescription)
+        }
+        #endif
+    }
+    #endif
 }

@@ -24,24 +24,32 @@ jobs:
           cp "$BIN_DIR/libSwiftOfficeC.dylib" stage/lib/
           cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
       - name: Codesign & Notarize (Optional)
-        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
         env:
-          CERT_B64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           KEY_P8: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
         run: |
-          echo "$CERT_B64" | base64 --decode > cert.p12
-          security create-keychain -p temp build.keychain
-          security import cert.p12 -k build.keychain -P "$CERT_PASS" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k temp build.keychain
-          codesign --force --options runtime --timestamp --sign "$SIGN_ID" stage/bin/swiftoffice stage/lib/libSwiftOfficeC.dylib
-          echo "$KEY_P8" > AuthKey.p8
-          ditto -c -k --keepParent stage swiftoffice-notarize.zip
-          xcrun notarytool submit swiftoffice-notarize.zip --key AuthKey.p8 --key-id "$KEY_ID" --issuer "$APPLE_ID" --wait
-          rm -f cert.p12 AuthKey.p8 swiftoffice-notarize.zip
+          if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ]; then
+            printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > cert.p12
+            EXISTING_KEYCHAINS="$(security list-keychains -d user | tr -d '"')"
+            security create-keychain -p temp build.keychain
+            security set-keychain-settings -lut 21600 build.keychain
+            security unlock-keychain -p temp build.keychain
+            # shellcheck disable=SC2086
+            security list-keychains -d user -s build.keychain $EXISTING_KEYCHAINS
+            security import cert.p12 -k build.keychain -P "$CERT_PASS" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k temp build.keychain
+            codesign --force --options runtime --timestamp --sign "$SIGN_ID" stage/bin/swiftoffice stage/lib/libSwiftOfficeC.dylib
+            printf '%s\n' "$KEY_P8" > AuthKey.p8
+            ditto -c -k --keepParent stage swiftoffice-notarize.zip
+            xcrun notarytool submit swiftoffice-notarize.zip --key AuthKey.p8 --key-id "$KEY_ID" --issuer "$APPLE_ID" --wait
+            rm -f cert.p12 AuthKey.p8 swiftoffice-notarize.zip
+          else
+            echo "APPLE_CERTIFICATE_BASE64 not configured; skipping codesign and notarization."
+          fi
       - name: Package macOS Tarball
         run: |
           tar -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME#v}-macos-universal.tar.gz" bin lib include
@@ -66,10 +74,11 @@ jobs:
       - name: Build & Package Linux Tarball
         run: |
           apt-get update -qq && apt-get install -y -qq zlib1g-dev
-          swift build -c release
           mkdir -p stage/bin stage/lib stage/include dist
-          cp .build/release/swiftoffice stage/bin/
+          swift build -c release --product SwiftOfficeC
           cp .build/release/libSwiftOfficeC.so stage/lib/
+          swift build -c release --product swiftoffice --static-swift-stdlib
+          cp .build/release/swiftoffice stage/bin/
           cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
           tar -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}.tar.gz" bin lib include
       - uses: actions/upload-artifact@v4
@@ -86,22 +95,51 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SBOMs & Checksums
+      - name: Compute Release Metadata, SBOMs, Homebrew Formula & Checksums
+        id: meta
         run: |
+          set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          mkdir -p dist/sbom
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
             --version "$VER" --out-dir dist/sbom --binary dist/*.tar.gz
-          (cd dist && sha256sum *.tar.gz sbom/*.json > SHA256SUMS.txt)
+
+          if SRC_SHA="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" | sha256sum | awk '{print $1}')" && [ -n "$SRC_SHA" ]; then
+            true
+          else
+            SRC_SHA="$(git archive --format=tar.gz --prefix="SwiftOffice-${VER}/" HEAD | sha256sum | awk '{print $1}')"
+          fi
+          sed -e "s|/refs/tags/v[0-9A-Za-z._-]*\.tar\.gz|/refs/tags/v${VER}.tar.gz|g" \
+              -e "s|sha256 \"[0-9a-fA-F]*\"|sha256 \"${SRC_SHA}\"|g" \
+              Formula/swiftoffice.rb > dist/swiftoffice.rb
+
+          (
+            cd dist
+            sha256sum *.tar.gz swiftoffice.rb sbom/*.json > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          {
+            echo "## SwiftOffice v${VER}"
+            echo ""
+            echo "### Artifact SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > dist/RELEASE_NOTES.md
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: "dist/*.tar.gz"
       - uses: actions/attest-sbom@v2
         with:
           subject-path: "dist/*.tar.gz"
-          sbom-path: "dist/sbom/swiftoffice-*.spdx.json"
+          sbom-path: "dist/sbom/swiftoffice-${{ steps.meta.outputs.version }}.spdx.json"
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            dist/swiftoffice.rb
             dist/sbom/*.json

@@ -106,9 +106,19 @@ struct RoundTripAndTemplateTests {
                         XMLElement("a:ext", [("cx", "4572000"), ("cy", "2743200")])
                     ]),
                     XMLElement("a:graphic", elements: [
-                        XMLElement("a:graphicData", [("uri", "http://schemas.openxmlformats.org/drawingml/2006/diagram")], elements: [
-                            XMLElement("dgm:relIds", [("xmlns:dgm", "http://schemas.openxmlformats.org/drawingml/2006/diagram"), ("r:dm", relId)])
-                        ])
+                        XMLElement(
+                            "a:graphicData",
+                            [("uri", "http://schemas.openxmlformats.org/drawingml/2006/diagram")],
+                            elements: [
+                                XMLElement(
+                                    "dgm:relIds",
+                                    [
+                                        ("xmlns:dgm", "http://schemas.openxmlformats.org/drawingml/2006/diagram"),
+                                        ("r:dm", relId)
+                                    ]
+                                )
+                            ]
+                        )
                     ])
                 ]
             )

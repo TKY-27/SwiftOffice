@@ -43,7 +43,9 @@ struct CoreEdgeCaseAndSecurityMatrixTests {
     }
 
     @Test func zipRejectsMaxEntryUncompressedSizeOverflow() throws {
-        let archive = try ZIPArchive(entries: [ZIPEntry(path: "big.bin", data: Data(repeating: 0x5A, count: 256))]).serialize()
+        let archive = try ZIPArchive(
+            entries: [ZIPEntry(path: "big.bin", data: Data(repeating: 0x5A, count: 256))]
+        ).serialize()
         let limits = SecurityLimits(maxEntryUncompressedSize: 128)
         #expect(throws: OfficeError.self) {
             let parsed = try ZIPArchive(data: archive, limits: limits)
@@ -81,9 +83,12 @@ struct CoreEdgeCaseAndSecurityMatrixTests {
     }
 
     @Test func opcPackagePercentEncodedTargetFragmentAndRelativeResolution() {
-        #expect(OPCPackage.resolveTarget("slides/slide%201.xml#anchor", relativeTo: "/ppt/presentation.xml") == "/ppt/slides/slide 1.xml")
-        #expect(OPCPackage.resolveTarget("../media/image1.png", relativeTo: "/ppt/slides/slide1.xml") == "/ppt/media/image1.png")
-        #expect(OPCPackage.relativeTarget(to: "/ppt/media/image1.png", from: "/ppt/slides/slide1.xml") == "../media/image1.png")
+        let resolved1 = OPCPackage.resolveTarget("slides/slide%201.xml#anchor", relativeTo: "/ppt/presentation.xml")
+        #expect(resolved1 == "/ppt/slides/slide 1.xml")
+        let resolved2 = OPCPackage.resolveTarget("../media/image1.png", relativeTo: "/ppt/slides/slide1.xml")
+        #expect(resolved2 == "/ppt/media/image1.png")
+        let rel = OPCPackage.relativeTarget(to: "/ppt/media/image1.png", from: "/ppt/slides/slide1.xml")
+        #expect(rel == "../media/image1.png")
     }
 
     @Test func opcPackageDotfileExtensionContentTypeResolution() throws {
@@ -250,5 +255,102 @@ struct CoreEdgeCaseAndSecurityMatrixTests {
         #expect(Length.pt(72).emu == 914_400)
         #expect(Length.cm(2.54).emu == 914_400)
         #expect(RotationAngle.degrees(90).units == 5_400_000)
+    }
+
+    @Test func cfbContainerRejectsCrossStreamSharedRegularSectors() throws {
+        var cfb = CFBContainer()
+        cfb.setStream(Data(repeating: 0x41, count: 4_096), atPath: "StreamA")
+        cfb.setStream(Data(repeating: 0x42, count: 4_096), atPath: "StreamB")
+        var tampered = try cfb.serialize()
+        let markerA = Data("StreamA".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        let markerB = Data("StreamB".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        let dirA = try #require(tampered.range(of: markerA)).lowerBound
+        let dirB = try #require(tampered.range(of: markerB)).lowerBound
+        tampered.replaceSubrange((dirB + 0x74)..<(dirB + 0x78), with: tampered[(dirA + 0x74)..<(dirA + 0x78)])
+        #expect(throws: OfficeError.self) {
+            _ = try CFBContainer(data: tampered)
+        }
+    }
+
+    @Test func opcPackageRejectsDuplicateNormalizedPartEntries() throws {
+        let contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="xml" ContentType="application/xml"/>
+        </Types>
+        """
+        let duplicateZip = try ZIPArchive(entries: [
+            ZIPEntry(path: "[Content_Types].xml", data: Data(contentTypes.utf8)),
+            ZIPEntry(path: "word/document.xml", data: Data("<a/>".utf8)),
+            ZIPEntry(path: "WORD\\document.xml", data: Data("<b/>".utf8))
+        ]).serialize()
+        #expect(throws: OfficeError.self) {
+            _ = try OPCPackage(data: duplicateZip)
+        }
+    }
+
+    @Test("Smuggled vbaProject.bin inside standard .docx content type is blocked by default macro policy")
+    func docxContentTypeSmugglingVBAProjectRejectedUnlessMacrosAllowed() throws {
+        var pkg = try OPCPackage(data: WordDocument(blocks: [.paragraph("Smuggled VBA")]).data())
+        pkg.setBinaryPart(
+            "/word/vbaProject.bin",
+            contentType: "application/vnd.ms-office.vbaProject",
+            data: Data([0xD0, 0xCF, 0x11, 0xE0])
+        )
+        let spoofedBytes = try pkg.serialize()
+        let inspection = try OfficeDocument.inspect(data: spoofedBytes)
+        #expect(inspection.hasVBAMacros)
+        #expect(throws: OfficeError.self) {
+            _ = try OfficeDocument(data: spoofedBytes, allowMacroAndTemplateVariants: false)
+        }
+        let allowed = try OfficeDocument(data: spoofedBytes, allowMacroAndTemplateVariants: true)
+        #expect(allowed.plainText().contains("Smuggled VBA"))
+    }
+
+    @Test("SecurityLimits.readLocalFile resolves symlinks for size caps, blocks directories, and atomic write keeps mode")
+    func readLocalFileSymlinkSizeEnforcementAndAtomicWriteModePreservation() throws {
+        #if !os(WASI)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftoffice-sec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(throws: OfficeError.self) {
+            _ = try SecurityLimits.standard.readLocalFile(tempDir)
+        }
+
+        let targetURL = tempDir.appendingPathComponent("payload.docx")
+        let doc = OfficeDocument(WordDocument(blocks: [.paragraph("Atomic Mode Check")]))
+        try doc.write(to: targetURL)
+
+        let tightLimits = SecurityLimits(maxArchiveSize: 32)
+        #if !os(Windows)
+        let linkURL = tempDir.appendingPathComponent("link.docx")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetURL)
+        #expect(throws: OfficeError.self) {
+            _ = try tightLimits.readLocalFile(linkURL)
+        }
+
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: targetURL.path)
+        let updated = OfficeDocument(WordDocument(blocks: [.paragraph("Atomic Overwrite Preserves 0600")]))
+        try updated.write(to: targetURL)
+        let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((mode & 0o777) == 0o600)
+        #endif
+
+        let reopened = try OfficeDocument(contentsOf: targetURL)
+        #expect(reopened.plainText().contains("0600") || reopened.plainText().contains("Atomic"))
+        #endif
+    }
+
+    @Test("Worksheet.visibility value semantics isolate identical sheets without global registry collision")
+    func worksheetVisibilityValueSemanticsWithoutRegistryCollision() {
+        var first = Worksheet(name: "Template", rows: [["Key", 1]])
+        var second = Worksheet(name: "Template", rows: [["Key", 1]])
+        first.visibility = .veryHidden
+        second.visibility = .visible
+        #expect(first.visibility == .veryHidden && first.isHidden)
+        #expect(second.visibility == .visible && !second.isHidden)
     }
 }

@@ -1,17 +1,30 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 import {
   SwiftOfficeError,
+  backendMode,
   convert,
+  convertDocument,
   decrypt,
+  decryptDocument,
+  detectFormat,
   diff,
+  diffDocuments,
   encrypt,
+  encryptDocument,
+  exportDocument,
   extractText,
   info,
   inspect,
+  recalculateWorkbook,
   render,
+  replaceText,
   sanitize,
+  sanitizeDocument,
+  validate,
   version,
 } from "../src/index.mjs";
 
@@ -19,6 +32,7 @@ const CRC = Uint32Array.from({ length: 256 }, (_, n) => {
   for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
   return n >>> 0;
 });
+
 const crc32 = (buf) => {
   let c = 0xffffffff;
   for (const b of buf) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8);
@@ -29,9 +43,9 @@ function makeZip(entries) {
   const locals = [],
     centrals = [];
   let offset = 0;
-  for (const [name, xml] of entries) {
+  for (const [name, content] of entries) {
     const nb = Buffer.from(name),
-      raw = Buffer.from(xml),
+      raw = Buffer.isBuffer(content) ? content : Buffer.from(content),
       comp = deflateRawSync(raw),
       crc = crc32(raw);
     const lh = Buffer.alloc(30);
@@ -66,7 +80,7 @@ function makeZip(entries) {
   return Buffer.concat([...locals, cd, eocd]);
 }
 
-const makeXlsx = (label, num) =>
+const makeXlsx = (label, n1, n2 = 8, formulaExpr = null) =>
   makeZip([
     [
       "[Content_Types].xml",
@@ -86,36 +100,187 @@ const makeXlsx = (label, num) =>
     ],
     [
       "xl/worksheets/sheet1.xml",
-      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${label}</t></is></c><c r="B1"><v>${num}</v></c></row></sheetData></worksheet>`,
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${label}</t></is></c><c r="B1"><v>${n1}</v></c><c r="C1"><v>${n2}</v></c>${
+        formulaExpr ? `<c r="D1"><f>${formulaExpr}</f><v>0</v></c>` : ""
+      }</row></sheetData></worksheet>`,
     ],
   ]);
 
-test("SwiftOffice Node SDK CLI & FFI dual-backend suite", () => {
-  const a = makeXlsx("QuarterlyRevenue", 42),
-    b = makeXlsx("UpdatedRevenue", 99);
+const makeMacroXlsm = (label, n1 = 15, n2 = 25) =>
+  makeZip([
+    [
+      "[Content_Types].xml",
+      '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+    ],
+    [
+      "_rels/.rels",
+      '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    ],
+    [
+      "xl/workbook.xml",
+      '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    ],
+    [
+      "xl/_rels/workbook.xml.rels",
+      '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>',
+    ],
+    [
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${label}</t></is></c><c r="B1"><v>${n1}</v></c><c r="C1"><v>${n2}</v></c><c r="D1"><f>B1+C1</f><v>0</v></c></row></sheetData></worksheet>`,
+    ],
+    ["xl/vbaProject.bin", Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0x00, 0x00])],
+  ]);
+
+test("SwiftOffice Node SDK native N-API & CLI parity, macro CDR, and schema contract suite", () => {
+  const expectedMode = process.env.SWIFTOFFICE_FORCE_CLI === "1" ? "cli" : "napi";
+  assert.equal(backendMode(), expectedMode);
   assert.ok(version().length > 0);
-  assert.equal(typeof inspect(a), "object");
-  assert.equal(typeof info(a), "object");
-  assert.match(extractText(a), /QuarterlyRevenue/);
 
+  // Reject multi-byte TypedArrays cleanly with TypeError
+  assert.throws(() => detectFormat(new Uint16Array([0x504b, 0x0403])), TypeError);
+  assert.throws(() => detectFormat(new Uint32Array([0x04034b50])), TypeError);
+
+  const a = makeXlsx("Quarterly {{DEPT}}", 42, 8, "B1+C1");
+  const b = makeXlsx("Updated {{DEPT}}", 99, 8, "B1+C1");
+
+  // 1. Format detection, PackageInspectionReport schema & ValidationReport schema
+  assert.equal(detectFormat(a), "xlsx");
+  const inspection = inspect(a);
+  assert.equal(typeof inspection, "object");
+  assert.equal(inspection.isCFBContainer, false);
+  assert.equal(inspection.isEncryptedOOXML, false);
+  assert.equal(typeof inspection.verifiedSignatureDigests, "number");
+  assert.equal(typeof inspection.failedSignatureDigests, "number");
+  assert.equal(typeof inspection.verifiedSignatures, "number");
+  assert.equal(typeof inspection.failedSignatures, "number");
+  assert.ok(Array.isArray(inspection.signerSubjects));
+  assert.equal("cryptographicallyValidSignatures" in inspection, false);
+  assert.equal("encryptionInfo" in inspection, false);
+
+  const summary = info(a);
+  assert.equal(typeof summary, "object");
+
+  const valReport = validate(a);
+  assert.equal(valReport.valid, true);
+  assert.equal(typeof valReport.errorCount, "number");
+  assert.equal(typeof valReport.warningCount, "number");
+  assert.ok(Array.isArray(valReport.issues));
+
+  const invalidXlsx = makeXlsx("BadFormula", 10, 20, "SUM(1 + )");
+  const badVal = validate(invalidXlsx);
+  assert.equal(badVal.valid, false);
+  assert.ok(badVal.errorCount >= 1);
+  assert.equal(typeof badVal.issues[0].code, "string");
+  assert.equal(typeof badVal.issues[0].severity, "string");
+  assert.equal(typeof badVal.issues[0].message, "string");
+  assert.equal(typeof badVal.issues[0].location, "object");
+
+  assert.match(extractText(a), /Quarterly \{\{DEPT\}\}/);
+  assert.match(extractText(a, { markdown: true }), /Quarterly \{\{DEPT\}\}/);
+
+  // 2. Recalculate & Replace Text
+  const recalced = recalculateWorkbook(a);
+  assert.match(extractText(recalced), /50/);
+
+  const replaced = replaceText(recalced, { "{{DEPT}}": "Finance" });
+  assert.equal(replaced.count, 1);
+  assert.match(extractText(replaced.data), /Quarterly Finance/);
+
+  // 3. Export & Render
+  assert.equal(exportDocument(a, { format: "pdf" }).subarray(0, 5).toString(), "%PDF-");
   assert.equal(render(a, { format: "pdf" }).subarray(0, 5).toString(), "%PDF-");
-  assert.match(render(a, { format: "svg", page: 0 }).toString("utf8"), /<svg/);
-  const png = render(a, { format: "png", page: 0, scale: 2 });
+  assert.match(exportDocument(a, { format: "svg", page: 0 }).toString("utf8"), /<svg/);
+  const png = exportDocument(a, { format: "png", page: 0, scale: 2 });
   assert.deepEqual(png.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-  assert.equal(convert(a, "pdf", { filename: "a.xlsx" }).subarray(0, 5).toString(), "%PDF-");
+  assert.match(exportDocument(a, { format: "csv" }).toString("utf8"), /Quarterly/);
 
-  const enc = encrypt(a, "node-pass!");
+  // 4. Convert (ODF, PDF, and password-encrypted OOXML)
+  const odsBytes = convertDocument(replaced.data, "ods");
+  assert.equal(detectFormat(odsBytes), "ods");
+  assert.match(extractText(odsBytes), /Quarterly Finance/);
+  assert.equal(convert(a, "pdf").subarray(0, 5).toString(), "%PDF-");
+
+  const encConverted = convertDocument(odsBytes, "xlsx", { outputPassword: "conv-secret!" });
+  assert.equal(detectFormat(encConverted), "encrypted-ooxml");
+  assert.equal(detectFormat(encConverted, { password: "conv-secret!" }), "xlsx");
+  assert.match(extractText(encConverted, { password: "conv-secret!" }), /Quarterly Finance/);
+
+  // 5. Encrypt, Decrypt & Encrypted PackageInspectionReport.encryptionMetadata
+  const enc = encryptDocument(a, "node-pass!");
+  assert.equal(encrypt(a, "node-pass!").length > 0, true);
+  const encInspection = inspect(enc);
+  assert.equal(encInspection.isEncryptedOOXML, true);
+  assert.equal(encInspection.encryptionMetadata?.scheme, "agile");
+  assert.equal(encInspection.encryptionMetadata?.keyBits, 256);
+  assert.throws(() => decryptDocument(enc, "wrong"), SwiftOfficeError);
   assert.throws(() => decrypt(enc, "wrong"), SwiftOfficeError);
-  assert.match(extractText(decrypt(enc, "node-pass!")), /QuarterlyRevenue/);
+  assert.match(extractText(decryptDocument(enc, "node-pass!")), /Quarterly/);
 
-  const clean = sanitize(a);
-  assert.ok(clean.data.length > 0 && typeof clean.report === "object");
-  assert.equal(typeof diff(a, b), "object");
-
-  globalThis.__swiftofficeFFI = { version: () => "1.0.0-ffi" };
-  try {
-    assert.equal(version(), "1.0.0-ffi");
-  } finally {
-    delete globalThis.__swiftofficeFFI;
+  // 6. Sanitize profiles & Macro-enabled .xlsm Disarmament (CDR + allowMacros forwarding)
+  for (const profile of ["standard", "strict", "government"]) {
+    const clean = sanitizeDocument(a, { profile });
+    assert.ok(clean.data.length > 0 && typeof clean.report === "object");
+    if (profile === "government") {
+      assert.equal(clean.report.performedCleanRoomRebuild, true);
+    }
   }
+  assert.ok(sanitize(a).data.length > 0);
+
+  const xlsmA = makeMacroXlsm("MacroBook {{UNIT}}", 15, 25);
+  const xlsmB = makeMacroXlsm("MacroBook {{UNIT}}", 30, 25);
+  assert.equal(inspect(xlsmA).hasVBAMacros, true);
+  assert.throws(() => extractText(xlsmA), SwiftOfficeError);
+  assert.throws(() => validate(xlsmA), SwiftOfficeError);
+
+  assert.equal(validate(xlsmA, { allowMacros: true }).valid, true);
+  assert.match(extractText(xlsmA, { allowMacros: true }), /MacroBook/);
+  const xlsmRecalced = recalculateWorkbook(xlsmA, { allowMacros: true });
+  assert.match(extractText(xlsmRecalced, { allowMacros: true }), /40/);
+  const xlsmReplaced = replaceText(xlsmRecalced, { "{{UNIT}}": "Ops" }, { allowMacros: true });
+  assert.equal(xlsmReplaced.count, 1);
+  assert.match(exportDocument(xlsmReplaced.data, { format: "csv", allowMacros: true }).toString("utf8"), /Ops/);
+  assert.equal(
+    convertDocument(xlsmReplaced.data, "xlsx", { allowMacros: true }).length > 0,
+    true
+  );
+  assert.equal(diffDocuments(xlsmA, xlsmB, { allowMacros: true }).isIdentical, false);
+
+  // `.government` CDR disarms `.xlsm` -> `.xlsx` without requiring explicit `allowMacros: true`
+  const disarmed = sanitizeDocument(xlsmA, { profile: "government" });
+  assert.equal(disarmed.report.performedCleanRoomRebuild, true);
+  assert.equal(inspect(disarmed.data).hasVBAMacros, false);
+  assert.equal(detectFormat(disarmed.data), "xlsx");
+  assert.match(extractText(disarmed.data), /MacroBook/);
+
+  // 7. Myers LCS Diff
+  const d = diffDocuments(a, b);
+  assert.equal(d.isIdentical, false);
+  assert.ok(Array.isArray(d.entries) && d.entries.length >= 1);
+  assert.equal(diff(a, a).isIdentical, true);
 });
+
+if (process.env.SWIFTOFFICE_FORCE_CLI !== "1") {
+  test("SwiftOffice Node SDK explicit CLI fallback & SWIFTOFFICE_REQUIRE_NAPI guard", () => {
+    const testFile = fileURLToPath(import.meta.url);
+    const cliEnv = { ...process.env, SWIFTOFFICE_FORCE_CLI: "1", SWIFTOFFICE_REQUIRE_NAPI: "0" };
+    delete cliEnv.NODE_TEST_CONTEXT;
+    execFileSync(process.execPath, ["--test", testFile], {
+      env: cliEnv,
+      stdio: "pipe",
+    });
+
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          ["--input-type=module", "-e", 'import { backendMode } from "./Bindings/Node/src/index.mjs"; backendMode();'],
+          {
+            cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+            env: { ...process.env, SWIFTOFFICE_FORCE_CLI: "1", SWIFTOFFICE_REQUIRE_NAPI: "1" },
+            stdio: "pipe",
+          }
+        ),
+      Error
+    );
+  });
+}

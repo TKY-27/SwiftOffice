@@ -57,9 +57,176 @@ struct VisualShowcaseTests {
         return data
     }
 
+    private static func makeDashboardSlide() -> Slide {
+        Slide(
+            id: "dashboard",
+            layout: .titleOnly,
+            title: "Q4 Platform Telemetry & Growth",
+            notes: "All coordinates on this slide were computed automatically by the declarative EMU layout solver."
+        ) {
+            Column(spacing: .pt(16)) {
+                Row(height: .inches(1.3), spacing: .pt(16)) {
+                    Card(title: "Quarterly ARR", value: "$19.4M", detail: "+44% YoY", accent: .hex("156082"))
+                    Card(title: "Build Time", value: "1.9 sec", detail: "Zero external deps", accent: .hex("196B24"))
+                    Card(title: "p99 Export", value: "14.2 ms", detail: "100-slide batch", accent: .hex("E97132"))
+                }
+                Row(spacing: .pt(18)) {
+                    ChartElement(
+                        SlideChart(
+                            .columnClustered,
+                            title: "ARR by Quarter ($M)",
+                            categories: ["Q1", "Q2", "Q3", "Q4"],
+                            series: [
+                                ChartSeries(name: "FY25", values: [9.8, 10.9, 12.1, 13.5], color: .hex("94A3B8")),
+                                ChartSeries(name: "FY26", values: [14.1, 15.8, 17.6, 19.4], color: .hex("156082"))
+                            ]
+                        ),
+                        altText: "Clustered column chart comparing FY25 and FY26 quarterly ARR"
+                    )
+                    TableElement(
+                        SlideTable(
+                            headers: ["Region", "ARR", "YoY", "Net Retention"],
+                            rows: [
+                                ["North America", "$9.1M", "+39%", "129%"],
+                                ["Europe", "$5.4M", "+35%", "124%"],
+                                ["Asia-Pacific", "$4.9M", "+58%", "136%"]
+                            ]
+                        ),
+                        altText: "Regional revenue breakdown table"
+                    )
+                }
+            }
+        }
+    }
+
+    private static func makeArchitectureSlide(heroImage: ImageAsset) -> Slide {
+        Slide(
+            id: "architecture",
+            layout: .titleOnly,
+            title: "Two-Tier Hybrid Architecture & Media Pipeline"
+        ) {
+            AutoShape(
+                .roundedRectangle,
+                frame: .inches(x: 0.9, y: 2.0, width: 3.1, height: 1.4),
+                fill: .solid(.hex("0E2841")),
+                shadow: .subtle,
+                text: TextBody(
+                    "OPC + zlib Archive",
+                    style: TextStyle(fontSize: 18, isBold: true, color: .white),
+                    alignment: .center,
+                    verticalAnchor: .middle
+                ),
+                altText: "OPC Archive box"
+            )
+            Connector(
+                from: .inches(x: 4.0, y: 2.7),
+                to: .inches(x: 4.9, y: 2.7),
+                stroke: StrokeStyle(width: .pt(2.5), color: .hex("156082"), tailArrow: .triangle)
+            )
+            AutoShape(
+                .roundedRectangle,
+                frame: .inches(x: 4.9, y: 2.0, width: 3.3, height: 1.4),
+                fill: .solid(.hex("156082")),
+                shadow: .subtle,
+                text: TextBody(
+                    "Hybrid XML & Layout",
+                    style: TextStyle(fontSize: 18, isBold: true, color: .white),
+                    alignment: .center,
+                    verticalAnchor: .middle
+                ),
+                altText: "Hybrid XML and Layout box"
+            )
+            Connector(
+                from: .inches(x: 8.2, y: 2.7),
+                to: .inches(x: 9.1, y: 2.7),
+                stroke: StrokeStyle(width: .pt(2.5), color: .hex("E97132"), tailArrow: .triangle)
+            )
+            Picture(
+                heroImage,
+                frame: .inches(x: 9.1, y: 1.9, width: 3.2, height: 1.6),
+                placement: .fill,
+                stroke: StrokeStyle(width: .pt(1.5), color: .hex("0E2841")),
+                altText: "Rendered gradient telemetry preview"
+            )
+            TextBox(
+                TextBody.bullets([
+                    "Preserves untouched OPC parts (SmartArt, custom masters, media) byte-for-byte",
+                    "Computes symmetric a:srcRect cropping without enlarging target shape bounds",
+                    "Deduplicates repeated media assets via SHA-256 content addressing"
+                ]),
+                frame: .inches(x: 0.9, y: 4.0, width: 11.4, height: 2.3)
+            )
+        }
+    }
+
+    private static func makeAnalyticsAndJapaneseSlides() -> (Slide, Slide) {
+        let analytics = Slide(
+            id: "analytics",
+            layout: .titleOnly,
+            title: "Latency Trend & Workload Distribution"
+        ) {
+            GridBox(columns: 2, columnSpacing: .pt(20)) {
+                ChartElement(
+                    SlideChart(
+                        .line,
+                        title: "p99 Serialization Latency (ms)",
+                        categories: ["v0.7", "v0.8", "v0.9", "v1.0"],
+                        series: [
+                            ChartSeries(name: "macOS arm64", values: [31.0, 24.5, 18.0, 14.2], color: .hex("156082")),
+                            ChartSeries(name: "Linux aarch64", values: [34.0, 26.2, 19.4, 15.1], color: .hex("E97132"))
+                        ]
+                    ),
+                    altText: "Line chart showing serialization latency reduction"
+                )
+                ChartElement(
+                    SlideChart(
+                        .doughnut,
+                        title: "Workload Mix",
+                        categories: ["Enterprise Templates", "Automated Reports", "CJK Decks"],
+                        series: [
+                            ChartSeries(name: "Share", values: [48.0, 34.0, 18.0])
+                        ],
+                        showsDataLabels: true
+                    ),
+                    altText: "Doughnut chart showing workload distribution"
+                )
+            }
+        }
+
+        let japanese = Slide(
+            id: "japanese",
+            layout: .titleOnly,
+            title: "日本語組版・縦書き・禁則処理のサポート"
+        ) {
+            Row(spacing: .pt(20)) {
+                TextBox(
+                    TextBody.bullets([
+                        "和欧混植フォント（Latin / East Asian）の個別指定",
+                        "禁則処理を考慮したテキスト折り返し・高さ計測",
+                        "PowerPoint・Keynote・LibreOffice間での高い再現性"
+                    ], style: TextStyle(fontSize: 18, fonts: .japanese(), language: "ja-JP")),
+                    altText: "日本語機能の箇条書き"
+                )
+                TextBox(
+                    TextBody(
+                        "縦書きレイアウトと組み文字（2026年）にも標準対応しています。",
+                        style: TextStyle(fontSize: 18, fonts: .japanese(), language: "ja-JP", isKumimoji: true),
+                        direction: .eastAsianVertical
+                    ),
+                    fill: .solid(.hex("F8FAFC")),
+                    stroke: StrokeStyle(width: .pt(1), color: .hex("CBD5E1")),
+                    altText: "縦書きサンプルボックス"
+                )
+            }
+        }
+        return (analytics, japanese)
+    }
+
     @Test("Builds complete 5-slide executive showcase deck and validates zero structural errors")
     func buildCompleteShowcaseDeck() throws {
-        let heroImage = ImageAsset(data: Self.makeGradientBMP(width: 240, height: 150), suggestedFileName: "telemetry.bmp")
+        let heroBlob = Self.makeGradientBMP(width: 240, height: 150)
+        let heroImage = ImageAsset(data: heroBlob, suggestedFileName: "telemetry.bmp")
+        let (analyticsSlide, japaneseSlide) = Self.makeAnalyticsAndJapaneseSlides()
 
         let deck = Presentation(
             slideSize: .widescreen16x9,
@@ -79,164 +246,10 @@ struct VisualShowcaseTests {
                 subtitle: "Zero-Dependency PresentationML Authoring & Lossless Round-Trip Engine",
                 notes: "Welcome to the SwiftPPTX end-to-end verification deck."
             )
-
-            Slide(
-                id: "dashboard",
-                layout: .titleOnly,
-                title: "Q4 Platform Telemetry & Growth",
-                notes: "All coordinates on this slide were computed automatically by the declarative EMU layout solver."
-            ) {
-                Column(spacing: .pt(16)) {
-                    Row(height: .inches(1.3), spacing: .pt(16)) {
-                        Card(title: "Quarterly ARR", value: "$19.4M", detail: "+44% YoY", accent: .hex("156082"))
-                        Card(title: "Build Time", value: "1.9 sec", detail: "Zero external deps", accent: .hex("196B24"))
-                        Card(title: "p99 Export", value: "14.2 ms", detail: "100-slide batch", accent: .hex("E97132"))
-                    }
-                    Row(spacing: .pt(18)) {
-                        ChartElement(
-                            SlideChart(
-                                .columnClustered,
-                                title: "ARR by Quarter ($M)",
-                                categories: ["Q1", "Q2", "Q3", "Q4"],
-                                series: [
-                                    ChartSeries(name: "FY25", values: [9.8, 10.9, 12.1, 13.5], color: .hex("94A3B8")),
-                                    ChartSeries(name: "FY26", values: [14.1, 15.8, 17.6, 19.4], color: .hex("156082"))
-                                ]
-                            ),
-                            altText: "Clustered column chart comparing FY25 and FY26 quarterly ARR"
-                        )
-                        TableElement(
-                            SlideTable(
-                                headers: ["Region", "ARR", "YoY", "Net Retention"],
-                                rows: [
-                                    ["North America", "$9.1M", "+39%", "129%"],
-                                    ["Europe", "$5.4M", "+35%", "124%"],
-                                    ["Asia-Pacific", "$4.9M", "+58%", "136%"]
-                                ]
-                            ),
-                            altText: "Regional revenue breakdown table"
-                        )
-                    }
-                }
-            }
-
-            Slide(
-                id: "architecture",
-                layout: .titleOnly,
-                title: "Two-Tier Hybrid Architecture & Media Pipeline"
-            ) {
-                AutoShape(
-                    .roundedRectangle,
-                    frame: .inches(x: 0.9, y: 2.0, width: 3.1, height: 1.4),
-                    fill: .solid(.hex("0E2841")),
-                    shadow: .subtle,
-                    text: TextBody(
-                        "OPC + zlib Archive",
-                        style: TextStyle(fontSize: 18, isBold: true, color: .white),
-                        alignment: .center,
-                        verticalAnchor: .middle
-                    ),
-                    altText: "OPC Archive box"
-                )
-                Connector(
-                    from: .inches(x: 4.0, y: 2.7),
-                    to: .inches(x: 4.9, y: 2.7),
-                    stroke: StrokeStyle(width: .pt(2.5), color: .hex("156082"), tailArrow: .triangle)
-                )
-                AutoShape(
-                    .roundedRectangle,
-                    frame: .inches(x: 4.9, y: 2.0, width: 3.3, height: 1.4),
-                    fill: .solid(.hex("156082")),
-                    shadow: .subtle,
-                    text: TextBody(
-                        "Hybrid XML & Layout",
-                        style: TextStyle(fontSize: 18, isBold: true, color: .white),
-                        alignment: .center,
-                        verticalAnchor: .middle
-                    ),
-                    altText: "Hybrid XML and Layout box"
-                )
-                Connector(
-                    from: .inches(x: 8.2, y: 2.7),
-                    to: .inches(x: 9.1, y: 2.7),
-                    stroke: StrokeStyle(width: .pt(2.5), color: .hex("E97132"), tailArrow: .triangle)
-                )
-                Picture(
-                    heroImage,
-                    frame: .inches(x: 9.1, y: 1.9, width: 3.2, height: 1.6),
-                    placement: .fill,
-                    stroke: StrokeStyle(width: .pt(1.5), color: .hex("0E2841")),
-                    altText: "Rendered gradient telemetry preview"
-                )
-                TextBox(
-                    TextBody.bullets([
-                        "Preserves untouched OPC parts (SmartArt, custom masters, media) byte-for-byte",
-                        "Computes symmetric a:srcRect cropping without enlarging target shape bounds",
-                        "Deduplicates repeated media assets via SHA-256 content addressing"
-                    ]),
-                    frame: .inches(x: 0.9, y: 4.0, width: 11.4, height: 2.3)
-                )
-            }
-
-            Slide(
-                id: "analytics",
-                layout: .titleOnly,
-                title: "Latency Trend & Workload Distribution"
-            ) {
-                GridBox(columns: 2, columnSpacing: .pt(20)) {
-                    ChartElement(
-                        SlideChart(
-                            .line,
-                            title: "p99 Serialization Latency (ms)",
-                            categories: ["v0.7", "v0.8", "v0.9", "v1.0"],
-                            series: [
-                                ChartSeries(name: "macOS arm64", values: [31.0, 24.5, 18.0, 14.2], color: .hex("156082")),
-                                ChartSeries(name: "Linux aarch64", values: [34.0, 26.2, 19.4, 15.1], color: .hex("E97132"))
-                            ]
-                        ),
-                        altText: "Line chart showing serialization latency reduction"
-                    )
-                    ChartElement(
-                        SlideChart(
-                            .doughnut,
-                            title: "Workload Mix",
-                            categories: ["Enterprise Templates", "Automated Reports", "CJK Decks"],
-                            series: [
-                                ChartSeries(name: "Share", values: [48.0, 34.0, 18.0])
-                            ],
-                            showsDataLabels: true
-                        ),
-                        altText: "Doughnut chart showing workload distribution"
-                    )
-                }
-            }
-
-            Slide(
-                id: "japanese",
-                layout: .titleOnly,
-                title: "日本語組版・縦書き・禁則処理のサポート"
-            ) {
-                Row(spacing: .pt(20)) {
-                    TextBox(
-                        TextBody.bullets([
-                            "和欧混植フォント（Latin / East Asian）の個別指定",
-                            "禁則処理を考慮したテキスト折り返し・高さ計測",
-                            "PowerPoint・Keynote・LibreOffice間での高い再現性"
-                        ], style: TextStyle(fontSize: 18, fonts: .japanese(), language: "ja-JP")),
-                        altText: "日本語機能の箇条書き"
-                    )
-                    TextBox(
-                        TextBody(
-                            "縦書きレイアウトと組み文字（2026年）にも標準対応しています。",
-                            style: TextStyle(fontSize: 18, fonts: .japanese(), language: "ja-JP", isKumimoji: true),
-                            direction: .eastAsianVertical
-                        ),
-                        fill: .solid(.hex("F8FAFC")),
-                        stroke: StrokeStyle(width: .pt(1), color: .hex("CBD5E1")),
-                        altText: "縦書きサンプルボックス"
-                    )
-                }
-            }
+            Self.makeDashboardSlide()
+            Self.makeArchitectureSlide(heroImage: heroImage)
+            analyticsSlide
+            japaneseSlide
         }
 
         let report = deck.validate()

@@ -85,7 +85,7 @@ struct OfficeExportTests {
     private func sample(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {
         let sample = try #require(image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)))
         var pixel = [UInt8](repeating: 0, count: 4)
-        try pixel.withUnsafeMutableBytes { bytes in
+        try pixel.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             let context = try #require(CGContext(data: bytes.baseAddress, width: 1, height: 1,
                 bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))

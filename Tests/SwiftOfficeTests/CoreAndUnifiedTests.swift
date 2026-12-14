@@ -268,41 +268,7 @@ struct CoreAndUnifiedTests {
             properties: DocumentProperties(title: "SwiftOffice Enterprise Report", author: "SwiftOffice")
         )
 
-        var sheet = Worksheet(name: "Financials", rows: [
-            ["Quarter", "Revenue", "Cost"],
-            ["Q1", 1200, 700],
-            ["Q2", 1550, 820],
-            ["Q3", 1900, 910],
-            ["Q4", 2400, 1050]
-        ])
-        sheet.columnWidths = [1: 12, 2: 14, 3: 14, 4: 16]
-        sheet.freezePane = WorksheetFreezePane(frozenRows: 1)
-        try sheet.set("Profit", at: "D1")
-        for row in 2...5 {
-            try sheet.set(
-                Cell(.blank, style: CellStyle(numberFormat: "$#,##0.00"), formula: "B\(row)-C\(row)"),
-                at: "D\(row)"
-            )
-        }
-        try sheet.set(
-            Cell(.blank, style: CellStyle(isBold: true, numberFormat: "$#,##0.00"), formula: "SUM(D2:D5)"),
-            at: "D6"
-        )
-        sheet.addChart(
-            SlideChart(
-                .line,
-                title: "Profit Trajectory",
-                categories: ["Q1", "Q2", "Q3", "Q4"],
-                series: [ChartSeries(name: "Profit", values: [500, 730, 990, 1350])]
-            ),
-            from: try CellAddress("F2"),
-            size: .pt(width: 340, height: 210),
-            altText: "Profit Trajectory Chart"
-        )
-        var wb = Workbook(
-            sheets: [sheet],
-            properties: DocumentProperties(title: "SwiftOffice Financials", author: "SwiftOffice")
-        )
+        var wb = try Self.makeShowcaseWorkbook()
         wb.recalculate()
 
         let deck = Presentation(
@@ -337,5 +303,43 @@ struct CoreAndUnifiedTests {
             try wb.write(to: base.appendingPathComponent("showcase.xlsx"))
             try deck.write(to: base.appendingPathComponent("showcase.pptx"))
         }
+    }
+
+    private static func makeShowcaseWorkbook() throws -> Workbook {
+        var sheet = Worksheet(name: "Financials", rows: [
+            ["Quarter", "Revenue", "Cost"],
+            ["Q1", 1200, 700],
+            ["Q2", 1550, 820],
+            ["Q3", 1900, 910],
+            ["Q4", 2400, 1050]
+        ])
+        sheet.columnWidths = [1: 12, 2: 14, 3: 14, 4: 16]
+        sheet.freezePane = WorksheetFreezePane(frozenRows: 1)
+        try sheet.set("Profit", at: "D1")
+        for row in 2...5 {
+            try sheet.set(
+                Cell(.blank, style: CellStyle(numberFormat: "$#,##0.00"), formula: "B\(row)-C\(row)"),
+                at: "D\(row)"
+            )
+        }
+        try sheet.set(
+            Cell(.blank, style: CellStyle(isBold: true, numberFormat: "$#,##0.00"), formula: "SUM(D2:D5)"),
+            at: "D6"
+        )
+        sheet.addChart(
+            SlideChart(
+                .line,
+                title: "Profit Trajectory",
+                categories: ["Q1", "Q2", "Q3", "Q4"],
+                series: [ChartSeries(name: "Profit", values: [500, 730, 990, 1350])]
+            ),
+            from: try CellAddress("F2"),
+            size: .pt(width: 340, height: 210),
+            altText: "Profit Trajectory Chart"
+        )
+        return Workbook(
+            sheets: [sheet],
+            properties: DocumentProperties(title: "SwiftOffice Financials", author: "SwiftOffice")
+        )
     }
 }

@@ -76,6 +76,8 @@ public struct PresetGeometry: Sendable, Hashable, Codable, ExpressibleByStringLi
     public static let frame = PresetGeometry("frame")
     public static let halfFrame = PresetGeometry("halfFrame")
     public static let corner = PresetGeometry("corner")
+    public static let lShape = PresetGeometry("corner")
+    public static let diagStripe = PresetGeometry("diagStripe")
     public static let foldedCorner = PresetGeometry("foldedCorner")
     public static let bevel = PresetGeometry("bevel")
     public static let cube = PresetGeometry("cube")
@@ -93,6 +95,7 @@ public struct PresetGeometry: Sendable, Hashable, Codable, ExpressibleByStringLi
     public static let rightBrace = PresetGeometry("rightBrace")
     public static let bracketPair = PresetGeometry("bracketPair")
     public static let bracePair = PresetGeometry("bracePair")
+    public static let mathPlus = PresetGeometry("mathPlus")
     public static let mathMinus = PresetGeometry("mathMinus")
     public static let mathMultiply = PresetGeometry("mathMultiply")
     public static let mathDivide = PresetGeometry("mathDivide")
@@ -108,6 +111,18 @@ public struct PresetGeometry: Sendable, Hashable, Codable, ExpressibleByStringLi
     public static let flowChartManualInput = PresetGeometry("flowChartManualInput")
     public static let flowChartConnector = PresetGeometry("flowChartConnector")
     public static let flowChartMagneticDisk = PresetGeometry("flowChartMagneticDisk")
+    public static let actionButtonBlank = PresetGeometry("actionButtonBlank")
+    public static let actionButtonHome = PresetGeometry("actionButtonHome")
+    public static let actionButtonHelp = PresetGeometry("actionButtonHelp")
+    public static let actionButtonInformation = PresetGeometry("actionButtonInformation")
+    public static let actionButtonForwardNext = PresetGeometry("actionButtonForwardNext")
+    public static let actionButtonBackPrevious = PresetGeometry("actionButtonBackPrevious")
+    public static let actionButtonEnd = PresetGeometry("actionButtonEnd")
+    public static let actionButtonBeginning = PresetGeometry("actionButtonBeginning")
+    public static let actionButtonReturn = PresetGeometry("actionButtonReturn")
+    public static let actionButtonDocument = PresetGeometry("actionButtonDocument")
+    public static let actionButtonSound = PresetGeometry("actionButtonSound")
+    public static let actionButtonMovie = PresetGeometry("actionButtonMovie")
 }
 
 public struct PlaceholderDescriptor: Sendable, Hashable, Codable {
@@ -144,6 +159,7 @@ public struct PreservedRelationship: Sendable, Hashable, Codable {
 }
 
 public struct PreservedElement: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame?
     public var xml: SwiftOfficeCore.XMLElement
@@ -151,7 +167,7 @@ public struct PreservedElement: Sendable, Hashable, Codable {
     public var fallbackElements: [SlideElement]
 
     enum CodingKeys: String, CodingKey {
-        case name, frame, xml, relationships, fallbackElements
+        case shapeID, name, frame, xml, relationships, fallbackElements
     }
 
     public init(
@@ -159,8 +175,10 @@ public struct PreservedElement: Sendable, Hashable, Codable {
         frame: SlideFrame? = nil,
         xml: SwiftOfficeCore.XMLElement,
         relationships: [PreservedRelationship] = [],
-        fallbackElements: [SlideElement] = []
+        fallbackElements: [SlideElement] = [],
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.xml = xml
@@ -170,6 +188,7 @@ public struct PreservedElement: Sendable, Hashable, Codable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shapeID = try container.decodeIfPresent(UInt32.self, forKey: .shapeID)
         self.name = try container.decodeIfPresent(String.self, forKey: .name)
         self.frame = try container.decodeIfPresent(SlideFrame.self, forKey: .frame)
         self.xml = try container.decode(SwiftOfficeCore.XMLElement.self, forKey: .xml)
@@ -179,6 +198,7 @@ public struct PreservedElement: Sendable, Hashable, Codable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(shapeID, forKey: .shapeID)
         try container.encodeIfPresent(name, forKey: .name)
         try container.encodeIfPresent(frame, forKey: .frame)
         try container.encode(xml, forKey: .xml)
@@ -190,6 +210,7 @@ public struct PreservedElement: Sendable, Hashable, Codable {
 }
 
 public struct TextBox: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var text: TextBody
@@ -209,8 +230,10 @@ public struct TextBox: Sendable, Hashable, Codable {
         name: String? = nil,
         altText: String? = nil,
         hyperlink: SlideHyperlink? = nil,
-        placeholder: PlaceholderDescriptor? = nil
+        placeholder: PlaceholderDescriptor? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.text = text
@@ -231,14 +254,16 @@ public struct TextBox: Sendable, Hashable, Codable {
         stroke: StrokeStyle? = nil,
         autofit: TextAutofit = .none,
         name: String? = nil,
-        altText: String? = nil
+        altText: String? = nil,
+        shapeID: UInt32? = nil
     ) {
         let body = TextBody(plainText, style: style, alignment: alignment, autofit: autofit)
-        self.init(body, frame: frame, fill: fill, stroke: stroke, name: name, altText: altText)
+        self.init(body, frame: frame, fill: fill, stroke: stroke, name: name, altText: altText, shapeID: shapeID)
     }
 }
 
 public struct AutoShape: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var geometry: PresetGeometry
@@ -272,8 +297,10 @@ public struct AutoShape: Sendable, Hashable, Codable {
         altText: String? = nil,
         isDecorative: Bool = false,
         hyperlink: SlideHyperlink? = nil,
-        placeholder: PlaceholderDescriptor? = nil
+        placeholder: PlaceholderDescriptor? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.geometry = geometry
@@ -307,7 +334,8 @@ public struct AutoShape: Sendable, Hashable, Codable {
         altText: String? = nil,
         isDecorative: Bool = false,
         hyperlink: SlideHyperlink? = nil,
-        placeholder: PlaceholderDescriptor? = nil
+        placeholder: PlaceholderDescriptor? = nil,
+        shapeID: UInt32? = nil
     ) {
         self.init(
             .rectangle,
@@ -325,12 +353,50 @@ public struct AutoShape: Sendable, Hashable, Codable {
             altText: altText,
             isDecorative: isDecorative,
             hyperlink: hyperlink,
-            placeholder: placeholder
+            placeholder: placeholder,
+            shapeID: shapeID
         )
     }
 }
 
+public enum MediaKind: String, Sendable, Hashable, Codable {
+    case video
+    case audio
+}
+
+public struct PictureMedia: Sendable, Hashable, Codable {
+    public var kind: MediaKind
+    public var data: Data?
+    public var externalTarget: String?
+    public var suggestedFileName: String?
+    public var contentType: String?
+    public var hasStandardMediaTag: Bool
+    public var hasP14MediaExtension: Bool
+    public var hasMediaClickAction: Bool
+
+    public init(
+        kind: MediaKind,
+        data: Data? = nil,
+        externalTarget: String? = nil,
+        suggestedFileName: String? = nil,
+        contentType: String? = nil,
+        hasStandardMediaTag: Bool = true,
+        hasP14MediaExtension: Bool = true,
+        hasMediaClickAction: Bool = true
+    ) {
+        self.kind = kind
+        self.data = data
+        self.externalTarget = externalTarget
+        self.suggestedFileName = suggestedFileName
+        self.contentType = contentType
+        self.hasStandardMediaTag = hasStandardMediaTag
+        self.hasP14MediaExtension = hasP14MediaExtension
+        self.hasMediaClickAction = hasMediaClickAction
+    }
+}
+
 public struct Picture: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var image: ImageAsset
@@ -345,6 +411,7 @@ public struct Picture: Sendable, Hashable, Codable {
     public var isDecorative: Bool
     public var hyperlink: SlideHyperlink?
     public var placeholder: PlaceholderDescriptor?
+    public var media: PictureMedia?
 
     public init(
         _ image: ImageAsset,
@@ -360,8 +427,11 @@ public struct Picture: Sendable, Hashable, Codable {
         altText: String? = nil,
         isDecorative: Bool = false,
         hyperlink: SlideHyperlink? = nil,
-        placeholder: PlaceholderDescriptor? = nil
+        placeholder: PlaceholderDescriptor? = nil,
+        media: PictureMedia? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.image = image
@@ -376,10 +446,12 @@ public struct Picture: Sendable, Hashable, Codable {
         self.isDecorative = isDecorative
         self.hyperlink = hyperlink
         self.placeholder = placeholder
+        self.media = media
     }
 }
 
 public struct Connector: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var presetGeometry: String
@@ -390,7 +462,7 @@ public struct Connector: Sendable, Hashable, Codable {
     public var isFlippedVertically: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case name, frame, presetGeometry, stroke, rotation, adjustments
+        case shapeID, name, frame, presetGeometry, stroke, rotation, adjustments
         case isFlippedHorizontally, isFlippedVertically
     }
 
@@ -399,12 +471,14 @@ public struct Connector: Sendable, Hashable, Codable {
         to end: SlidePoint,
         presetGeometry: String = "line",
         stroke: StrokeStyle = StrokeStyle(width: .pt(1.5), color: .scheme(.accent1), tailArrow: .triangle),
-        name: String? = nil
+        name: String? = nil,
+        shapeID: UInt32? = nil
     ) {
         let minX = min(start.x, end.x)
         let minY = min(start.y, end.y)
         let width = max(.zero, max(start.x, end.x) - minX)
         let height = max(.zero, max(start.y, end.y) - minY)
+        self.shapeID = shapeID
         self.name = name
         self.frame = SlideFrame(x: minX, y: minY, width: width, height: height)
         self.presetGeometry = presetGeometry
@@ -423,8 +497,10 @@ public struct Connector: Sendable, Hashable, Codable {
         adjustments: [String: Int] = [:],
         isFlippedHorizontally: Bool = false,
         isFlippedVertically: Bool = false,
-        name: String? = nil
+        name: String? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.presetGeometry = presetGeometry
@@ -433,10 +509,12 @@ public struct Connector: Sendable, Hashable, Codable {
         self.adjustments = adjustments
         self.isFlippedHorizontally = isFlippedHorizontally
         self.isFlippedVertically = isFlippedVertically
+        self.name = name
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shapeID = try container.decodeIfPresent(UInt32.self, forKey: .shapeID)
         self.name = try container.decodeIfPresent(String.self, forKey: .name)
         self.frame = try container.decode(SlideFrame.self, forKey: .frame)
         self.presetGeometry = try container.decode(String.self, forKey: .presetGeometry)
@@ -449,6 +527,7 @@ public struct Connector: Sendable, Hashable, Codable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(shapeID, forKey: .shapeID)
         try container.encodeIfPresent(name, forKey: .name)
         try container.encode(frame, forKey: .frame)
         try container.encode(presetGeometry, forKey: .presetGeometry)
@@ -465,6 +544,7 @@ public struct Connector: Sendable, Hashable, Codable {
 }
 
 public struct ShapeGroup: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var childCoordinateFrame: SlideFrame?
@@ -475,7 +555,7 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
     public var altText: String?
 
     private enum CodingKeys: String, CodingKey {
-        case name, frame, childCoordinateFrame, elements, rotation
+        case shapeID, name, frame, childCoordinateFrame, elements, rotation
         case isFlippedHorizontally, isFlippedVertically, altText
     }
 
@@ -487,8 +567,10 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
         isFlippedHorizontally: Bool = false,
         isFlippedVertically: Bool = false,
         name: String? = nil,
-        altText: String? = nil
+        altText: String? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.childCoordinateFrame = childCoordinateFrame
@@ -501,6 +583,7 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shapeID = try container.decodeIfPresent(UInt32.self, forKey: .shapeID)
         self.name = try container.decodeIfPresent(String.self, forKey: .name)
         self.frame = try container.decode(SlideFrame.self, forKey: .frame)
         self.childCoordinateFrame = try container.decodeIfPresent(SlideFrame.self, forKey: .childCoordinateFrame)
@@ -513,6 +596,7 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(shapeID, forKey: .shapeID)
         try container.encodeIfPresent(name, forKey: .name)
         try container.encode(frame, forKey: .frame)
         try container.encodeIfPresent(childCoordinateFrame, forKey: .childCoordinateFrame)
@@ -529,6 +613,7 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
 }
 
 public struct TableElement: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var table: SlideTable
@@ -538,8 +623,10 @@ public struct TableElement: Sendable, Hashable, Codable {
         _ table: SlideTable,
         frame: SlideFrame = .zero,
         name: String? = nil,
-        altText: String? = nil
+        altText: String? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.table = table
@@ -548,6 +635,7 @@ public struct TableElement: Sendable, Hashable, Codable {
 }
 
 public struct ChartElement: Sendable, Hashable, Codable {
+    public var shapeID: UInt32?
     public var name: String?
     public var frame: SlideFrame
     public var chart: SlideChart
@@ -557,8 +645,10 @@ public struct ChartElement: Sendable, Hashable, Codable {
         _ chart: SlideChart,
         frame: SlideFrame = .zero,
         name: String? = nil,
-        altText: String? = nil
+        altText: String? = nil,
+        shapeID: UInt32? = nil
     ) {
+        self.shapeID = shapeID
         self.name = name
         self.frame = frame
         self.chart = chart
@@ -614,6 +704,33 @@ public indirect enum SlideElement: Sendable, Hashable, Codable {
         case .connector(let v): return v.name
         case .group(let v): return v.name
         case .preserved(let v): return v.name
+        }
+    }
+
+    public var shapeID: UInt32? {
+        get {
+            switch self {
+            case .textBox(let v): return v.shapeID
+            case .shape(let v): return v.shapeID
+            case .picture(let v): return v.shapeID
+            case .table(let v): return v.shapeID
+            case .chart(let v): return v.shapeID
+            case .connector(let v): return v.shapeID
+            case .group(let v): return v.shapeID
+            case .preserved(let v): return v.shapeID
+            }
+        }
+        set {
+            switch self {
+            case .textBox(var v): v.shapeID = newValue; self = .textBox(v)
+            case .shape(var v): v.shapeID = newValue; self = .shape(v)
+            case .picture(var v): v.shapeID = newValue; self = .picture(v)
+            case .table(var v): v.shapeID = newValue; self = .table(v)
+            case .chart(var v): v.shapeID = newValue; self = .chart(v)
+            case .connector(var v): v.shapeID = newValue; self = .connector(v)
+            case .group(var v): v.shapeID = newValue; self = .group(v)
+            case .preserved(var v): v.shapeID = newValue; self = .preserved(v)
+            }
         }
     }
 }

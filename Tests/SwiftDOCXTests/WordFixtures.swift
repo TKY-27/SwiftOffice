@@ -8,7 +8,9 @@ enum WordFixtures {
     static let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 
     /// 1x1 PNG.
-    static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+    static let png = Data(
+        base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )!
 
     static let customXML = Data("<root><keep>me</keep></root>".utf8)
 
@@ -47,27 +49,34 @@ enum WordFixtures {
     <w:body>
       <w:p><w:pPr><w:pStyle w:val="Titel"/></w:pPr><w:r><w:t>Quarterly Report</w:t></w:r></w:p>
       <w:p><w:pPr><w:pStyle w:val="berschrift1"/></w:pPr><w:r><w:t>Summary</w:t></w:r></w:p>
-      <w:p><w:pPr><w:jc w:val="both"/><w:spacing w:before="120" w:after="240" w:line="360" w:lineRule="auto"/><w:ind w:left="720" w:hanging="360"/></w:pPr>
-        <w:r><w:t xml:space="preserve">Revenue </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>grew</w:t></w:r><w:proofErr w:type="spellEnd"/>
+      <w:p><w:pPr><w:jc w:val="both"/><w:spacing w:before="120" w:after="240" w:line="360" \
+    w:lineRule="auto"/><w:ind w:left="720" w:hanging="360"/></w:pPr>
+        <w:r><w:t xml:space="preserve">Revenue </w:t></w:r><w:proofErr w:type="spellStart"/>\
+    <w:r><w:t>grew</w:t></w:r><w:proofErr w:type="spellEnd"/>
         <w:r><w:rPr><w:b/><w:i w:val="0"/><w:color w:val="FF0000"/><w:sz w:val="28"/>
-      <w:rFonts w:ascii="Georgia"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> strongly</w:t></w:r>
+      <w:rFonts w:ascii="Georgia"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr>\
+    <w:t xml:space="preserve"> strongly</w:t></w:r>
         <w:del><w:r><w:delText>deleted</w:delText></w:r></w:del>
         <w:ins><w:r><w:t>.</w:t></w:r></w:ins>
         <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>
     <w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>
-        <w:r><w:tab/><w:t>H</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>O</w:t><w:br/><w:t>next</w:t></w:r>
+        <w:r><w:tab/><w:t>H</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>\
+    <w:r><w:t>O</w:t><w:br/><w:t>next</w:t></w:r>
       </w:p>
       <w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Example</w:t></w:r></w:hyperlink>
-        <w:r><w:t xml:space="preserve"> and </w:t></w:r><w:hyperlink w:anchor="Summary"><w:r><w:t>back</w:t></w:r></w:hyperlink></w:p>
+        <w:r><w:t xml:space="preserve"> and </w:t></w:r>\
+    <w:hyperlink w:anchor="Summary"><w:r><w:t>back</w:t></w:r></w:hyperlink></w:p>
       <w:p><w:pPr><w:pStyle w:val="ListBullet"/></w:pPr><w:r><w:t>Styled bullet</w:t></w:r></w:p>
       <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Nested number</w:t></w:r></w:p>
       <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="9"/></w:numPr></w:pPr><w:r><w:t>Roman</w:t></w:r></w:p>
       <w:p><w:pPr><w:pStyle w:val="Zitat"/></w:pPr><w:r><w:t>Quoted</w:t></w:r></w:p>
       <w:p><w:r><w:br w:type="page"/></w:r></w:p>
       <w:sdt><w:sdtContent>
-      <w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr><w:tblGrid><w:gridCol w:w="2880"/><w:gridCol w:w="2880"/><w:gridCol w:w="1440"/></w:tblGrid>
+      <w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>\
+    <w:tblGrid><w:gridCol w:w="2880"/><w:gridCol w:w="2880"/><w:gridCol w:w="1440"/></w:tblGrid>
         <w:tr><w:trPr><w:tblHeader/></w:trPr>
-          <w:tc><w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="D9E2F3"/></w:tcPr><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc>
+          <w:tc><w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="D9E2F3"/></w:tcPr>\
+    <w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc>
           <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Total</w:t></w:r></w:p></w:tc></w:tr>
         <w:tr><w:tc><w:p><w:r><w:t>EU</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>US</w:t></w:r></w:p></w:tc>
           <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>
@@ -75,7 +84,8 @@ enum WordFixtures {
       </w:sdtContent></w:sdt>
       <w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="5" name="Picture 5" descr="Logo"/>
         <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>
-        <pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        <pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic>\
+    </a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
       <w:sectPr><w:headerReference w:type="first" r:id="rIdHdrFirst"/><w:headerReference w:type="default" r:id="rIdHdr"/>
         <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
         <w:pgMar w:top="1440" w:right="1080" w:bottom="1440" w:left="1080" w:header="708" w:footer="708" w:gutter="0"/>

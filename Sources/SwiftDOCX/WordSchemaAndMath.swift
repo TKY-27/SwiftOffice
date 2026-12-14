@@ -232,125 +232,17 @@ enum WordSchema {
     }
 }
 
-// MARK: - Office Math (OMML) Extraction & Serialization
+// MARK: - Office Math (OMML) Codec Facade
 
 enum WordMathCodec {
-    private static let ignoredMathProperties: Set<String> = [
-        "oMathParaPr", "rPr", "ctrlPr", "argPr", "fPr", "sSupPr", "sSubPr",
-        "sSubSupPr", "sPrePr", "radPr", "naryPr", "dPr", "mPr", "eqArrPr",
-        "funcPr", "accPr", "barPr", "boxPr", "borderBoxPr", "limLowPr",
-        "limUppPr", "groupChrPr", "phantPr"
-    ]
-
     static func extractText(from element: SwiftOfficeCore.XMLElement) -> String {
-        switch element.localName {
-        case "oMathPara":
-            let exprs = element.children(localName: "oMath").map(extractText)
-                .filter { !$0.isEmpty }
-            if !exprs.isEmpty { return exprs.joined(separator: "\n") }
-            return extractChildren(element)
-        case "oMath", "e", "num", "den", "fName", "deg", "sub", "sup", "lim":
-            return extractChildren(element)
-        case "r":
-            let texts = element.children(localName: "t").map(\.textContent)
-            return texts.isEmpty ? extractChildren(element) : texts.joined()
-        case "t":
-            return element.textContent
-        case "f":
-            let num = element.firstChild(localName: "num").map(extractText) ?? ""
-            let den = element.firstChild(localName: "den").map(extractText) ?? ""
-            let lhs = needsParens(num) ? "(\(num))" : num
-            let rhs = needsParens(den) ? "(\(den))" : den
-            return "\(lhs)/\(rhs)"
-        case "sSup":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let sup = element.firstChild(localName: "sup").map(extractText) ?? ""
-            let rhs = sup.count > 1 ? "(\(sup))" : sup
-            return "\(base)^\(rhs)"
-        case "sSub":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let sub = element.firstChild(localName: "sub").map(extractText) ?? ""
-            let rhs = sub.count > 1 ? "(\(sub))" : sub
-            return "\(base)_\(rhs)"
-        case "sSubSup":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let sub = element.firstChild(localName: "sub").map(extractText) ?? ""
-            let sup = element.firstChild(localName: "sup").map(extractText) ?? ""
-            let subPart = sub.count > 1 ? "(\(sub))" : sub
-            let supPart = sup.count > 1 ? "(\(sup))" : sup
-            return "\(base)_\(subPart)^\(supPart)"
-        case "sPre":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let sub = element.firstChild(localName: "sub").map(extractText) ?? ""
-            let sup = element.firstChild(localName: "sup").map(extractText) ?? ""
-            return "_\(sub)^\(sup)\(base)"
-        case "rad":
-            let deg = element.firstChild(localName: "deg").map(extractText) ?? ""
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            return deg.isEmpty ? "√(\(base))" : "√[\(deg)](\(base))"
-        case "nary":
-            let sym = element.firstChild(localName: "naryPr")?
-                .firstChild(localName: "chr")?.attribute(localName: "val") ?? "∫"
-            let sub = element.firstChild(localName: "sub").map(extractText) ?? ""
-            let sup = element.firstChild(localName: "sup").map(extractText) ?? ""
-            let body = element.firstChild(localName: "e").map(extractText) ?? ""
-            var prefix = sym
-            if !sub.isEmpty { prefix += "_(\(sub))" }
-            if !sup.isEmpty { prefix += "^(\(sup))" }
-            return body.isEmpty ? prefix : "\(prefix) \(body)"
-        case "d":
-            let dPr = element.firstChild(localName: "dPr")
-            let beg = dPr?.firstChild(localName: "begChr")?.attribute(localName: "val") ?? "("
-            let end = dPr?.firstChild(localName: "endChr")?.attribute(localName: "val") ?? ")"
-            let sep = dPr?.firstChild(localName: "sepChr")?.attribute(localName: "val") ?? ", "
-            let items = element.children(localName: "e").map(extractText)
-            return "\(beg)\(items.joined(separator: sep))\(end)"
-        case "m":
-            let rows = element.children(localName: "mr").map { row in
-                row.children(localName: "e").map(extractText).joined(separator: ", ")
-            }
-            return "[\(rows.joined(separator: "; "))]"
-        case "eqArr":
-            return element.children(localName: "e").map(extractText).joined(separator: "\n")
-        case "func":
-            let fn = element.firstChild(localName: "fName").map(extractText) ?? ""
-            let arg = element.firstChild(localName: "e").map(extractText) ?? ""
-            return "\(fn)(\(arg))"
-        case "limLow":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let lim = element.firstChild(localName: "lim").map(extractText) ?? ""
-            return lim.isEmpty ? base : "\(base)_(\(lim))"
-        case "limUpp":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            let lim = element.firstChild(localName: "lim").map(extractText) ?? ""
-            return lim.isEmpty ? base : "\(base)^(\(lim))"
-        case "acc":
-            let chr = element.firstChild(localName: "accPr")?
-                .firstChild(localName: "chr")?.attribute(localName: "val") ?? "^"
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            return "\(base)\(chr)"
-        case "bar":
-            let base = element.firstChild(localName: "e").map(extractText) ?? ""
-            return "‾(\(base))"
-        default:
-            if ignoredMathProperties.contains(element.localName) { return "" }
-            return extractChildren(element)
-        }
-    }
-
-    private static func extractChildren(_ element: SwiftOfficeCore.XMLElement) -> String {
-        element.elementChildren
-            .filter { !ignoredMathProperties.contains($0.localName) }
-            .map(extractText)
-            .joined()
-    }
-
-    private static func needsParens(_ expr: String) -> Bool {
-        guard expr.count > 1 else { return false }
-        return expr.contains { "+- */=".contains($0) }
+        OMMLSerializer.plainText(OMMLSerializer.parse(element))
     }
 
     static func buildOMMLElement(for math: WordMath) -> SwiftOfficeCore.XMLElement {
+        if !math.nodes.isEmpty && (OMMLMathRenderer.hasStructuredConstructs(math.nodes) || math.nodes != [.run(math.text)]) {
+            return OMMLSerializer.serialize(math.nodes, isDisplay: math.isDisplay)
+        }
         let lines = math.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let oMaths = (lines.isEmpty ? [""] : lines).map { line in
             SwiftOfficeCore.XMLElement("m:oMath", elements: [
@@ -359,145 +251,44 @@ enum WordMathCodec {
                 ])
             ])
         }
-        if math.isDisplay {
+        if math.isDisplay || oMaths.count > 1 {
             return SwiftOfficeCore.XMLElement("m:oMathPara", elements: oMaths)
         }
-        if oMaths.count == 1 { return oMaths[0] }
-        return SwiftOfficeCore.XMLElement("m:oMathPara", elements: oMaths)
+        return oMaths[0]
     }
 
     static func toLaTeX(from element: SwiftOfficeCore.XMLElement) -> String {
-        switch element.localName {
-        case "oMathPara":
-            return element.children(localName: "oMath").map(toLaTeX).joined(separator: " \\\\ ")
-        case "oMath", "e", "num", "den", "fName", "deg", "sub", "sup", "lim":
-            return element.elementChildren
-                .filter { !ignoredMathProperties.contains($0.localName) }
-                .map(toLaTeX).joined()
-        case "r":
-            let t = element.children(localName: "t").map(\.textContent).joined()
-            return t.isEmpty ? element.elementChildren.map(toLaTeX).joined() : t
-        case "t":
-            return element.textContent
-        case "f":
-            let num = element.firstChild(localName: "num").map(toLaTeX) ?? ""
-            let den = element.firstChild(localName: "den").map(toLaTeX) ?? ""
-            return "\\frac{\(num)}{\(den)}"
-        case "sSup":
-            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
-            return "{\(base)}^{\(sup)}"
-        case "sSub":
-            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
-            return "{\(base)}_{\(sub)}"
-        case "sSubSup":
-            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
-            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
-            return "{\(base)}_{\(sub)}^{\(sup)}"
-        case "rad":
-            let deg = element.firstChild(localName: "deg").map(toLaTeX) ?? ""
-            let base = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            return deg.isEmpty ? "\\sqrt{\(base)}" : "\\sqrt[\(deg)]{\(base)}"
-        case "nary":
-            let sym = element.firstChild(localName: "naryPr")?.firstChild(localName: "chr")?.attribute(localName: "val") ?? "∫"
-            let cmd = sym == "∑" ? "\\sum" : (sym == "∏" ? "\\prod" : "\\int")
-            let sub = element.firstChild(localName: "sub").map(toLaTeX) ?? ""
-            let sup = element.firstChild(localName: "sup").map(toLaTeX) ?? ""
-            let body = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            var out = cmd
-            if !sub.isEmpty { out += "_{\(sub)}" }
-            if !sup.isEmpty { out += "^{\(sup)}" }
-            return body.isEmpty ? out : "\(out) \(body)"
-        case "d":
-            let dPr = element.firstChild(localName: "dPr")
-            let beg = dPr?.firstChild(localName: "begChr")?.attribute(localName: "val") ?? "("
-            let end = dPr?.firstChild(localName: "endChr")?.attribute(localName: "val") ?? ")"
-            let sep = dPr?.firstChild(localName: "sepChr")?.attribute(localName: "val") ?? ", "
-            let items = element.children(localName: "e").map(toLaTeX)
-            return "\\left\(beg)\(items.joined(separator: sep))\\right\(end)"
-        case "m":
-            let rows = element.children(localName: "mr").map { row in
-                row.children(localName: "e").map(toLaTeX).joined(separator: " & ")
-            }
-            return "\\begin{matrix} \(rows.joined(separator: " \\\\ ")) \\end{matrix}"
-        case "func":
-            let fn = element.firstChild(localName: "fName").map(toLaTeX) ?? ""
-            let arg = element.firstChild(localName: "e").map(toLaTeX) ?? ""
-            return "\\operatorname{\(fn)}(\(arg))"
-        default:
-            if ignoredMathProperties.contains(element.localName) { return "" }
-            return element.elementChildren.map(toLaTeX).joined()
-        }
+        OMMLFormatter.toLaTeX(OMMLSerializer.parse(element))
     }
 
     static func toMathML(from element: SwiftOfficeCore.XMLElement, display: Bool) -> String {
-        let mode = display ? "block" : "inline"
-        return "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"\(mode)\">\(toMathMLBody(element))</math>"
-    }
-
-    private static func toMathMLBody(_ element: SwiftOfficeCore.XMLElement) -> String {
-        func esc(_ s: String) -> String {
-            s.replacingOccurrences(of: "&", with: "&amp;")
-                .replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-        }
-        switch element.localName {
-        case "oMathPara", "oMath", "e", "num", "den", "fName", "deg", "sub", "sup", "lim":
-            let inner = element.elementChildren
-                .filter { !ignoredMathProperties.contains($0.localName) }
-                .map(toMathMLBody).joined()
-            return "<mrow>\(inner)</mrow>"
-        case "r", "t":
-            let raw = element.localName == "t"
-                ? element.textContent
-                : element.children(localName: "t").map(\.textContent).joined()
-            if raw.allSatisfy(\.isNumber) && !raw.isEmpty { return "<mn>\(esc(raw))</mn>" }
-            return "<mi>\(esc(raw))</mi>"
-        case "f":
-            let num = element.firstChild(localName: "num").map(toMathMLBody) ?? "<mrow/>"
-            let den = element.firstChild(localName: "den").map(toMathMLBody) ?? "<mrow/>"
-            return "<mfrac>\(num)\(den)</mfrac>"
-        case "sSup":
-            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
-            let p = element.firstChild(localName: "sup").map(toMathMLBody) ?? "<mrow/>"
-            return "<msup>\(b)\(p)</msup>"
-        case "sSub":
-            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
-            let s = element.firstChild(localName: "sub").map(toMathMLBody) ?? "<mrow/>"
-            return "<msub>\(b)\(s)</msub>"
-        case "sSubSup":
-            let b = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
-            let s = element.firstChild(localName: "sub").map(toMathMLBody) ?? "<mrow/>"
-            let p = element.firstChild(localName: "sup").map(toMathMLBody) ?? "<mrow/>"
-            return "<msubsup>\(b)\(s)\(p)</msubsup>"
-        case "rad":
-            let deg = element.firstChild(localName: "deg")
-            let base = element.firstChild(localName: "e").map(toMathMLBody) ?? "<mrow/>"
-            if let deg, !extractText(from: deg).isEmpty {
-                return "<mroot>\(base)\(toMathMLBody(deg))</mroot>"
-            }
-            return "<msqrt>\(base)</msqrt>"
-        default:
-            if ignoredMathProperties.contains(element.localName) { return "" }
-            return element.elementChildren.map(toMathMLBody).joined()
-        }
+        OMMLFormatter.toMathML(OMMLSerializer.parse(element), display: display)
     }
 }
 
 extension WordMath {
     /// Converts this OMML math expression into LaTeX notation.
     public func toLaTeX() -> String {
-        if let preserved = preservedElement {
+        if let preserved = preservedElement,
+           WordMathCodec.extractText(from: preserved.xml) == text {
             return WordMathCodec.toLaTeX(from: preserved.xml)
+        }
+        if !nodes.isEmpty && (OMMLMathRenderer.hasStructuredConstructs(nodes) || nodes != [.run(text)]) {
+            return OMMLFormatter.toLaTeX(nodes)
         }
         return text
     }
 
     /// Converts this OMML math expression into W3C Presentation MathML.
     public func toMathML() -> String {
-        let xml = preservedElement?.xml ?? WordMathCodec.buildOMMLElement(for: self)
+        if let preserved = preservedElement,
+           WordMathCodec.extractText(from: preserved.xml) == text {
+            return WordMathCodec.toMathML(from: preserved.xml, display: isDisplay)
+        }
+        if !nodes.isEmpty {
+            return OMMLFormatter.toMathML(nodes, display: isDisplay)
+        }
+        let xml = WordMathCodec.buildOMMLElement(for: self)
         return WordMathCodec.toMathML(from: xml, display: isDisplay)
     }
 }
@@ -682,10 +473,12 @@ enum WordNumberingFormatter {
         }
 
         var active = (counters[numID] ?? [:]).filter { $0.key <= level }
-        if let current = active[level] {
+        if list.restart {
+            active[level] = list.startAt ?? levelDef?.start ?? 1
+        } else if let current = active[level] {
             active[level] = current + 1
         } else {
-            active[level] = levelDef?.start ?? 1
+            active[level] = list.startAt ?? levelDef?.start ?? 1
         }
         counters[numID] = active
 

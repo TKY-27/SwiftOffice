@@ -8,6 +8,7 @@ DEFAULT_TARGETS = [
     "SwiftPPTX", "SwiftOffice", "SwiftOfficeC", "SwiftOfficeCLI",
 ]
 
+
 def parse_targets(pkg_path: pathlib.Path) -> list[str]:
     if not pkg_path.is_file():
         return list(DEFAULT_TARGETS)
@@ -16,6 +17,7 @@ def parse_targets(pkg_path: pathlib.Path) -> list[str]:
     ordered = [t for t in DEFAULT_TARGETS if t in found]
     return ordered or list(DEFAULT_TARGETS)
 
+
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -23,12 +25,14 @@ def sha256_file(path: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+
 def deterministic_timestamp(version: str) -> str:
     epoch = os.environ.get("SOURCE_DATE_EPOCH")
     if epoch:
         dt = datetime.datetime.fromtimestamp(int(epoch), tz=datetime.timezone.utc)
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     return "2026-01-01T00:00:00Z"
+
 
 def build_cyclonedx(version: str, targets: list[str], binaries: list[tuple[str, str]]) -> dict:
     ns = uuid.uuid5(uuid.NAMESPACE_URL, f"{REPO}@{version}")
@@ -72,6 +76,7 @@ def build_cyclonedx(version: str, targets: list[str], binaries: list[tuple[str, 
         "dependencies": [{"ref": root_ref, "dependsOn": [c["bom-ref"] for c in components]}],
     }
 
+
 def build_spdx(version: str, targets: list[str], binaries: list[tuple[str, str]]) -> dict:
     ns = uuid.uuid5(uuid.NAMESPACE_URL, f"{REPO}/spdx@{version}")
     pkgs = [{
@@ -82,48 +87,96 @@ def build_spdx(version: str, targets: list[str], binaries: list[tuple[str, str]]
         "filesAnalyzed": False,
         "licenseConcluded": "MIT",
         "licenseDeclared": "MIT",
-        "copyrightText": "Copyright (c) SwiftOffice Contributors",
+        "copyrightText": "Copyright (c) 2026 TKY-27",
     }]
-    rels = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-Package-SwiftOffice"}]
+    rels = [{
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-Package-SwiftOffice",
+    }]
     for t in targets:
         sid = f"SPDXRef-Target-{t}"
         pkgs.append({
-            "SPDXID": sid, "name": t, "versionInfo": version, "downloadLocation": REPO,
-            "filesAnalyzed": False, "licenseConcluded": "MIT", "licenseDeclared": "MIT", "copyrightText": "NOASSERTION",
+            "SPDXID": sid,
+            "name": t,
+            "versionInfo": version,
+            "downloadLocation": REPO,
+            "filesAnalyzed": False,
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "NOASSERTION",
         })
-        rels.append({"spdxElementId": "SPDXRef-Package-SwiftOffice", "relationshipType": "CONTAINS", "relatedSpdxElement": sid})
+        rels.append({
+            "spdxElementId": "SPDXRef-Package-SwiftOffice",
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": sid,
+        })
     for idx, (name, digest) in enumerate(binaries):
         sid = f"SPDXRef-Artifact-{idx}"
         pkgs.append({
-            "SPDXID": sid, "name": name, "versionInfo": version, "downloadLocation": f"{REPO}/releases/tag/v{version}",
-            "filesAnalyzed": False, "licenseConcluded": "MIT", "licenseDeclared": "MIT", "copyrightText": "NOASSERTION",
+            "SPDXID": sid,
+            "name": name,
+            "versionInfo": version,
+            "downloadLocation": f"{REPO}/releases/tag/v{version}",
+            "filesAnalyzed": False,
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "NOASSERTION",
             "checksums": [{"algorithm": "SHA256", "checksumValue": digest}],
         })
-        rels.append({"spdxElementId": "SPDXRef-Package-SwiftOffice", "relationshipType": "GENERATED_FROM", "relatedSpdxElement": sid})
+        rels.append({
+            "spdxElementId": "SPDXRef-Package-SwiftOffice",
+            "relationshipType": "GENERATED_FROM",
+            "relatedSpdxElement": sid,
+        })
     return {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
         "name": f"SwiftOffice-{version}",
         "documentNamespace": f"{REPO}/spdx/{ns}",
-        "creationInfo": {"created": deterministic_timestamp(version), "creators": ["Tool: SwiftOffice-generate-sbom-1.0"]},
+        "creationInfo": {
+            "created": deterministic_timestamp(version),
+            "creators": ["Tool: SwiftOffice-generate-sbom-1.0"],
+        },
         "packages": pkgs,
         "relationships": rels,
     }
 
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate deterministic SwiftOffice SBOMs.")
-    ap.add_argument("--version", required=True)
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--output", default=None)
     ap.add_argument("--package-swift", default="Package.swift")
     ap.add_argument("--binary", action="extend", nargs="+", default=[])
     args = ap.parse_args()
-    out = pathlib.Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+
+    if not args.out_dir and not args.output:
+        ap.error("At least one of --out-dir or --output is required.")
+
     targets = parse_targets(pathlib.Path(args.package_swift))
-    binaries = sorted((pathlib.Path(b).name, sha256_file(pathlib.Path(b))) for b in args.binary if pathlib.Path(b).is_file())
-    (out / f"swiftoffice-{args.version}.cdx.json").write_text(json.dumps(build_cyclonedx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    (out / f"swiftoffice-{args.version}.spdx.json").write_text(json.dumps(build_spdx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    binaries = sorted(
+        (pathlib.Path(b).name, sha256_file(pathlib.Path(b)))
+        for b in args.binary
+        if pathlib.Path(b).is_file()
+    )
+    cdx_json = json.dumps(build_cyclonedx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n"
+    spdx_json = json.dumps(build_spdx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n"
+
+    if args.out_dir:
+        out_dir = pathlib.Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"swiftoffice-{args.version}.cdx.json").write_text(cdx_json, encoding="utf-8")
+        (out_dir / f"swiftoffice-{args.version}.spdx.json").write_text(spdx_json, encoding="utf-8")
+
+    if args.output:
+        out_path = pathlib.Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = spdx_json if out_path.name.endswith(".spdx.json") else cdx_json
+        out_path.write_text(payload, encoding="utf-8")
+
 
 if __name__ == "__main__":
     main()

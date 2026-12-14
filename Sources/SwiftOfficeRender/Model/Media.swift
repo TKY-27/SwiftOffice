@@ -7,6 +7,8 @@ public enum ImageFormat: String, Sendable, Hashable, Codable, CaseIterable {
     case gif
     case bmp
     case tiff
+    case emf
+    case wmf
     case svg
     case heic
     case webp
@@ -14,7 +16,7 @@ public enum ImageFormat: String, Sendable, Hashable, Codable, CaseIterable {
 
     public var isNativelyEmbeddable: Bool {
         switch self {
-        case .png, .jpeg, .gif, .bmp, .tiff:
+        case .png, .jpeg, .gif, .bmp, .tiff, .emf, .wmf:
             return true
         case .svg, .heic, .webp, .unknown:
             return false
@@ -28,6 +30,8 @@ public enum ImageFormat: String, Sendable, Hashable, Codable, CaseIterable {
         case .gif: return "image/gif"
         case .bmp: return "image/bmp"
         case .tiff: return "image/tiff"
+        case .emf: return "image/x-emf"
+        case .wmf: return "image/x-wmf"
         case .svg: return "image/svg+xml"
         case .heic: return "image/heic"
         case .webp: return "image/webp"
@@ -42,6 +46,8 @@ public enum ImageFormat: String, Sendable, Hashable, Codable, CaseIterable {
         case .gif: return "gif"
         case .bmp: return "bmp"
         case .tiff: return "tiff"
+        case .emf: return "emf"
+        case .wmf: return "wmf"
         case .svg: return "svg"
         case .heic: return "heic"
         case .webp: return "webp"

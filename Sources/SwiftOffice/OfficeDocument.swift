@@ -1,9 +1,9 @@
 import Foundation
+import SwiftDOCX
 import SwiftOfficeCore
 import SwiftOfficeRender
-import SwiftDOCX
-import SwiftXLSX
 import SwiftPPTX
+import SwiftXLSX
 
 /// Structural overview of an `OfficeDocument`.
 public struct DocumentSummary: Sendable, Hashable, Codable {
@@ -45,7 +45,7 @@ public struct DocumentTextMatch: Sendable, Hashable, Codable {
     }
 }
 
-/// Open, inspect, edit, recalculate, validate, and render OOXML documents (DOCX, XLSX, PPTX)
+/// Open, inspect, edit, recalculate, validate, and render OOXML, ODF, and legacy binary Office documents
 /// without relying on a filename extension or an installed Office suite.
 public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, CustomStringConvertible {
     case word(WordDocument)
@@ -98,7 +98,7 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
     ) throws {
         // 1. [MS-OFFCRYPTO] Encrypted OOXML (Agile v4.4 or Standard v2.2-v4.2)
         if OOXMLCrypto.isEncryptedOOXML(data, limits: limits) {
-            guard let pwd = password else {
+            guard let pwd = password, !pwd.isEmpty else {
                 throw OfficeError.encryptedDocument("Password required to open encrypted Office document")
             }
             let decrypted = try OOXMLCrypto.decrypt(data, password: pwd, limits: limits)
@@ -106,53 +106,31 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
                 data: decrypted,
                 password: nil,
                 limits: limits,
-                allowMacroAndTemplateVariants: true
+                allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
             )
             return
         }
 
         // 2. Legacy OLE2/CFB Binary Office ([MS-DOC] .doc, [MS-XLS] BIFF8 .xls, [MS-PPT] .ppt)
         if CFBContainer.hasCFBSignature(data) {
-            let cfb: CFBContainer
-            do {
-                cfb = try CFBContainer(data: data, limits: limits)
-            } catch {
-                if case .securityLimitExceeded = error {
-                    throw error
-                }
-                _ = try ZIPArchive(data: data, limits: limits)
-                throw error
-            }
-            let names = Set(cfb.rootEntryNames.map { $0.lowercased() })
-            if names.contains("encryptedpackage") || names.contains("encryptioninfo") {
-                throw OfficeError.encryptedDocument("Encrypted OLE2/CFB Office document")
-            }
-            if names.contains("workbook") || names.contains("book") {
-                self = .spreadsheet(try LegacyBinaryImporter.importXLS(from: cfb, limits: limits))
-                return
-            }
-            if names.contains("worddocument") {
-                self = .word(try LegacyBinaryImporter.importDOC(from: cfb, limits: limits))
-                return
-            }
-            if names.contains("powerpoint document") {
-                self = .presentation(try LegacyBinaryImporter.importPPT(from: cfb, limits: limits))
-                return
-            }
-            throw OfficeError.legacyBinaryFormat("Unrecognized OLE2/CFB container streams: \(cfb.rootEntryNames)")
+            self = try Self.openLegacyCFB(
+                data: data,
+                password: password,
+                limits: limits,
+                allowMacros: allowMacroAndTemplateVariants
+            )
+            return
         }
 
         // 3. OASIS OpenDocument 1.2/1.3 (.odt, .ods, .odp) & [MS-XLSB] Binary Workbook (.xlsb)
-        if data.starts(with: [0x50, 0x4B]) {
-            let archive = try ZIPArchive(data: data, limits: limits)
-            if let odfFormat = OpenDocumentCodec.detect(in: archive, limits: limits) {
-                self = try OpenDocumentCodec.read(from: archive, format: odfFormat, limits: limits)
-                return
-            }
-            if let pkg = try? OPCPackage(data: data, limits: limits), pkg.hasPart("/xl/workbook.bin") {
-                self = .spreadsheet(try LegacyBinaryImporter.importXLSB(from: pkg, limits: limits))
-                return
-            }
+        if data.starts(with: [0x50, 0x4B]),
+           let special = try Self.openODFOrXLSBIfApplicable(
+               data: data,
+               limits: limits,
+               allowMacros: allowMacroAndTemplateVariants
+           ) {
+            self = special
+            return
         }
 
         // 4. Standard ECMA-376 OOXML (.docx/.docm/.dotx/.dotm, .xlsx/.xlsm/.xltx/.xltm, .pptx/.pptm/.potx/.potm/.ppsx/.ppsm)
@@ -441,69 +419,217 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
         return plain
     }
 
+    /// Writes this document's native serialized bytes atomically to a local file `url`
+    /// without performing format conversion based on `url.pathExtension`.
     public func write(to url: URL, password: String? = nil) throws {
         guard url.isFileURL else { throw OfficeError.ioError("A local file URL is required") }
-        let ext = url.pathExtension.lowercased()
-        if password == nil || (password?.isEmpty ?? true) {
-            switch ext {
-            case "odt":
-                guard case .word(let doc) = self else {
-                    throw OfficeError.ioError("Cannot write \(format.rawValue) document as .odt")
-                }
-                try OpenDocumentCodec.writeWordDocument(doc).write(to: url, options: .atomic)
-                return
-            case "ods":
-                guard case .spreadsheet(let book) = self else {
-                    throw OfficeError.ioError("Cannot write \(format.rawValue) document as .ods")
-                }
-                try OpenDocumentCodec.writeWorkbook(book).write(to: url, options: .atomic)
-                return
-            case "odp":
-                guard case .presentation(let deck) = self else {
-                    throw OfficeError.ioError("Cannot write \(format.rawValue) document as .odp")
-                }
-                try OpenDocumentCodec.writePresentation(deck).write(to: url, options: .atomic)
-                return
-            case "csv":
-                guard case .spreadsheet(let book) = self, let first = book.sheets.first else {
-                    throw OfficeError.ioError("CSV output requires a spreadsheet document")
-                }
-                try Data(first.csv(epoch1904: book.uses1904DateSystem).utf8).write(to: url, options: .atomic)
-                return
-            case "tsv":
-                guard case .spreadsheet(let book) = self, let first = book.sheets.first else {
-                    throw OfficeError.ioError("TSV output requires a spreadsheet document")
-                }
-                try Data(first.tsv(epoch1904: book.uses1904DateSystem).utf8).write(to: url, options: .atomic)
-                return
-            default:
-                break
-            }
+        let payload = try data(password: password)
+        try SharedAtomicFileWriter.write(payload, to: url)
+    }
+
+    private var model: any OfficeDocumentModel {
+        switch self {
+        case .word(let doc): doc
+        case .spreadsheet(let book): book
+        case .presentation(let deck): deck
         }
-        try data(password: password).write(to: url, options: .atomic)
+    }
+
+    public func pages() throws -> OfficePages { try model.pages() }
+    public func export(_ format: OfficeExportFormat) throws -> Data { try model.export(format) }
+}
+
+extension OfficeDocument {
+    private static func openLegacyCFB(
+        data: Data,
+        password: String?,
+        limits: SecurityLimits,
+        allowMacros: Bool
+    ) throws -> OfficeDocument {
+        let cfb: CFBContainer
+        do {
+            cfb = try CFBContainer(data: data, limits: limits)
+        } catch {
+            if case .securityLimitExceeded = error {
+                throw error
+            }
+            _ = try ZIPArchive(data: data, limits: limits)
+            throw error
+        }
+        let names = Set(cfb.rootEntryNames.map { $0.lowercased() })
+        if names.contains("encryptedpackage")
+            || names.contains("encryptioninfo")
+            || names.contains("encryptedsummary") {
+            throw OfficeError.encryptedDocument("Encrypted OLE2/CFB Office document")
+        }
+        if !allowMacros && cfbHasVBAMacros(cfb, rootLower: names) {
+            throw OfficeError.securityLimitExceeded(
+                "Macro-enabled legacy OLE2/CFB document blocked (set allowMacroAndTemplateVariants: true to allow)"
+            )
+        }
+        if names.contains("workbook") || names.contains("book") {
+            return .spreadsheet(try LegacyBinaryImporter.importXLS(
+                from: cfb,
+                password: password,
+                limits: limits,
+                allowMacros: allowMacros
+            ))
+        }
+        if names.contains("worddocument") {
+            return .word(try LegacyBinaryImporter.importDOC(
+                from: cfb,
+                limits: limits,
+                allowMacros: allowMacros
+            ))
+        }
+        if names.contains("powerpoint document") {
+            return .presentation(try LegacyBinaryImporter.importPPT(
+                from: cfb,
+                limits: limits,
+                allowMacros: allowMacros
+            ))
+        }
+        throw OfficeError.legacyBinaryFormat("Unrecognized OLE2/CFB container streams: \(cfb.rootEntryNames)")
+    }
+
+    private static func openODFOrXLSBIfApplicable(
+        data: Data,
+        limits: SecurityLimits,
+        allowMacros: Bool
+    ) throws -> OfficeDocument? {
+        let archive = try ZIPArchive(data: data, limits: limits)
+        if let odfFormat = OpenDocumentCodec.detect(in: archive, limits: limits) {
+            try ODFArchiveHelper.verifyNotEncrypted(archive: archive, limits: limits)
+            if !allowMacros && OpenDocumentCodec.containsMacrosOrTemplate(in: archive, limits: limits) {
+                throw OfficeError.securityLimitExceeded(
+                    "Macro or template OpenDocument package blocked (set allowMacroAndTemplateVariants: true to allow)"
+                )
+            }
+            return try OpenDocumentCodec.read(from: archive, format: odfFormat, limits: limits)
+        }
+        if let pkg = try? OPCPackage(data: data, limits: limits), pkg.hasPart("/xl/workbook.bin") {
+            if !allowMacros && pkg.containsMacroPayloadPartsOrRelationships() {
+                throw OfficeError.securityLimitExceeded(
+                    "Macro-enabled [MS-XLSB] workbook blocked (set allowMacroAndTemplateVariants: true to allow)"
+                )
+            }
+            return .spreadsheet(try LegacyBinaryImporter.importXLSB(
+                from: pkg,
+                limits: limits,
+                allowMacros: allowMacros
+            ))
+        }
+        return nil
+    }
+
+    static func cfbHasVBAMacros(_ cfb: CFBContainer, rootLower: Set<String>) -> Bool {
+        if rootLower.contains("vba")
+            || rootLower.contains("_vba_project_cur")
+            || rootLower.contains("macros") {
+            return true
+        }
+        if cfb.allStreamPaths.contains(where: { path in
+            let lower = path.lowercased()
+            return lower.hasPrefix("vba/")
+                || lower.contains("/vba/")
+                || lower.hasPrefix("_vba_project_cur/")
+                || lower.hasPrefix("macros/")
+                || lower.hasSuffix("_vba_project")
+        }) {
+            return true
+        }
+        return PPTBinaryImporter.streamContainsVBAMacros(cfb)
+    }
+
+    /// Serializes this document to an explicit `OfficeFormat` (`docx`, `xlsx`, or `pptx`),
+    /// optionally encrypting the output with `[MS-OFFCRYPTO]` Agile AES-256-CBC/SHA-512.
+    public func convertData(to format: OfficeFormat, password: String? = nil) throws -> Data {
+        try convertData(to: format.rawValue, password: password)
+    }
+
+    /// Converts and writes this document atomically to a local file `url`, using `targetExtension`
+    /// when provided or `url.pathExtension` otherwise.
+    public func convert(
+        to url: URL,
+        targetExtension: String? = nil,
+        password: String? = nil
+    ) throws {
+        guard url.isFileURL else { throw OfficeError.ioError("A local file URL is required") }
+        let ext = (targetExtension ?? url.pathExtension)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        guard !ext.isEmpty else {
+            throw OfficeError.ioError("Target URL must include a format extension")
+        }
+        let payload = try convertData(to: ext, password: password)
+        try SharedAtomicFileWriter.write(payload, to: url)
     }
 
     /// Serializes this document to an explicit container or interchange format
     /// (`docx`, `xlsx`, `pptx`, `odt`, `ods`, `odp`, `csv`, `tsv`, `pdf`, `html`, `md`, `txt`).
+    /// When `password` is non-empty and target format is OOXML, encrypts the output with `[MS-OFFCRYPTO]` Agile AES-256.
     public func convertData(to targetExtension: String, password: String? = nil) throws -> Data {
-        switch targetExtension.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". ")) {
+        let normalizedTarget = targetExtension.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let hasPassword = (password?.isEmpty == false)
+
+        switch normalizedTarget {
         case "docx", "docm", "dotx", "dotm":
-            guard case .word = self else { throw OfficeError.ioError("Document is not a Word document") }
-            return try data(password: password)
+            guard case .word(var doc) = self else {
+                throw OfficeError.ioError("Document is not a Word document")
+            }
+            if let requested = OfficePackageVariant(rawValue: normalizedTarget), doc.variant != requested {
+                doc.variant = requested
+            }
+            let plain = try doc.data()
+            return hasPassword ? try OOXMLCrypto.encrypt(plain, password: password ?? "") : plain
+
         case "xlsx", "xlsm", "xltx", "xltm":
-            guard case .spreadsheet = self else { throw OfficeError.ioError("Document is not a spreadsheet") }
-            return try data(password: password)
+            guard case .spreadsheet(var book) = self else {
+                throw OfficeError.ioError("Document is not a spreadsheet")
+            }
+            if let requested = OfficePackageVariant(rawValue: normalizedTarget), book.variant != requested {
+                book.variant = requested
+            }
+            let plain = try book.data()
+            return hasPassword ? try OOXMLCrypto.encrypt(plain, password: password ?? "") : plain
+
         case "pptx", "pptm", "potx", "potm", "ppsx", "ppsm":
-            guard case .presentation = self else { throw OfficeError.ioError("Document is not a presentation") }
-            return try data(password: password)
+            guard case .presentation(var deck) = self else {
+                throw OfficeError.ioError("Document is not a presentation")
+            }
+            if let requested = OfficePackageVariant(rawValue: normalizedTarget), deck.variant != requested {
+                deck.variant = requested
+            }
+            let plain = try deck.data()
+            return hasPassword ? try OOXMLCrypto.encrypt(plain, password: password ?? "") : plain
+
+        default:
+            if hasPassword {
+                throw OfficeError.encryptedDocument(
+                    "Password encryption is only supported for OOXML target formats (.docx, .xlsx, .pptx); "
+                        + "cannot encrypt '.\(normalizedTarget)'"
+                )
+            }
+            return try convertUnencryptedInterchangeData(to: normalizedTarget)
+        }
+    }
+
+    private func convertUnencryptedInterchangeData(to normalizedTarget: String) throws -> Data {
+        switch normalizedTarget {
         case "odt":
-            guard case .word(let doc) = self else { throw OfficeError.ioError("Cannot convert \(format.rawValue) to .odt") }
+            guard case .word(let doc) = self else {
+                throw OfficeError.ioError("Cannot convert \(format.rawValue) to .odt")
+            }
             return try OpenDocumentCodec.writeWordDocument(doc)
         case "ods":
-            guard case .spreadsheet(let book) = self else { throw OfficeError.ioError("Cannot convert \(format.rawValue) to .ods") }
+            guard case .spreadsheet(let book) = self else {
+                throw OfficeError.ioError("Cannot convert \(format.rawValue) to .ods")
+            }
             return try OpenDocumentCodec.writeWorkbook(book)
         case "odp":
-            guard case .presentation(let deck) = self else { throw OfficeError.ioError("Cannot convert \(format.rawValue) to .odp") }
+            guard case .presentation(let deck) = self else {
+                throw OfficeError.ioError("Cannot convert \(format.rawValue) to .odp")
+            }
             return try OpenDocumentCodec.writePresentation(deck)
         case "csv":
             guard case .spreadsheet(let book) = self, let first = book.sheets.first else {
@@ -530,18 +656,7 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
         case "txt", "text":
             return Data(plainText(includeNotes: true).utf8)
         default:
-            throw OfficeError.ioError("Unsupported conversion target '\(targetExtension)'")
+            throw OfficeError.ioError("Unsupported conversion target '\(normalizedTarget)'")
         }
     }
-
-    private var model: any OfficeDocumentModel {
-        switch self {
-        case .word(let doc): doc
-        case .spreadsheet(let book): book
-        case .presentation(let deck): deck
-        }
-    }
-
-    public func pages() throws -> OfficePages { try model.pages() }
-    public func export(_ format: OfficeExportFormat) throws -> Data { try model.export(format) }
 }

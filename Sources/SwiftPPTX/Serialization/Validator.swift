@@ -8,10 +8,9 @@ extension Presentation {
     }
 }
 
-private struct PresentationValidator {
+struct PresentationValidator {
     static let minSlideAxisEMU: Int64 = 914_400
     static let maxSlideAxisEMU: Int64 = 51_206_400
-    static let allowedURLSchemes: Set<String> = ["http", "https", "mailto", "file"]
 
     let presentation: Presentation
     let limits: SecurityLimits
@@ -23,11 +22,13 @@ private struct PresentationValidator {
         validateDocumentProperties(into: &issues)
 
         if presentation.slides.count > limits.maxSlideCount {
+            let countMsg = "Presentation contains \(presentation.slides.count) slides,"
+                + " exceeding the limit of \(limits.maxSlideCount)."
             issues.append(
                 ValidationIssue(
                     severity: .error,
                     code: "PPTX-LIMIT-SLIDE-COUNT",
-                    message: "Presentation contains \(presentation.slides.count) slides, exceeding the limit of \(limits.maxSlideCount)."
+                    message: countMsg
                 )
             )
         }
@@ -36,6 +37,7 @@ private struct PresentationValidator {
         var seenSlideIDs: Set<SlideID> = []
         for (idx, slide) in presentation.slides.enumerated() {
             allSlideIDs.insert(slide.id)
+            allSlideIDs.insert(SlideID("slide-\(256 + idx)"))
             if !seenSlideIDs.insert(slide.id).inserted {
                 issues.append(
                     ValidationIssue(
@@ -64,25 +66,29 @@ private struct PresentationValidator {
 
         return ValidationReport(issues: issues)
     }
+}
 
-    // MARK: - Presentation-Level Checks
+// MARK: - Presentation & Slide Checks
 
-    private func validateSlideSize(into issues: inout [ValidationIssue]) {
+extension PresentationValidator {
+    func validateSlideSize(into issues: inout [ValidationIssue]) {
         let w = presentation.slideSize.width.emu
         let h = presentation.slideSize.height.emu
         if w < Self.minSlideAxisEMU || w > Self.maxSlideAxisEMU
             || h < Self.minSlideAxisEMU || h > Self.maxSlideAxisEMU {
+            let boundsMsg = "Slide size (\(w) x \(h) EMU) is outside ECMA-376 bounds"
+                + " (\(Self.minSlideAxisEMU)...\(Self.maxSlideAxisEMU) EMU)."
             issues.append(
                 ValidationIssue(
                     severity: .error,
                     code: "PPTX-MODEL-SLIDE-SIZE",
-                    message: "Slide size (\(w) x \(h) EMU) is outside ECMA-376 bounds (\(Self.minSlideAxisEMU)...\(Self.maxSlideAxisEMU) EMU)."
+                    message: boundsMsg
                 )
             )
         }
     }
 
-    private func validateDocumentProperties(into issues: inout [ValidationIssue]) {
+    func validateDocumentProperties(into issues: inout [ValidationIssue]) {
         let p = presentation.properties
         checkXMLString(p.title, slideIndex: nil, elementName: nil, context: "document title", into: &issues)
         checkXMLString(p.subject, slideIndex: nil, elementName: nil, context: "document subject", into: &issues)
@@ -96,9 +102,7 @@ private struct PresentationValidator {
         }
     }
 
-    // MARK: - Slide-Level Checks
-
-    private func validateSlide(
+    func validateSlide(
         _ slide: Slide,
         at slideIdx: Int,
         allSlideIDs: Set<SlideID>,
@@ -123,7 +127,6 @@ private struct PresentationValidator {
         }
 
         let slideBaseBG = resolveSlideBackgroundRGB(slide)
-
         let totalElements = countElements(in: slide.elements)
         if totalElements > limits.maxElementsPerSlide {
             issues.append(
@@ -172,8 +175,7 @@ private struct PresentationValidator {
             switch el {
             case .textBox(let tb):
                 let isTitlePh = tb.placeholder?.type == "title" || tb.placeholder?.type == "ctrTitle"
-                if isTitlePh,
-                   !tb.text.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if isTitlePh, !tb.text.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return true
                 }
             case .shape(let sh):
@@ -200,10 +202,12 @@ private struct PresentationValidator {
         }
         return total
     }
+}
 
-    // MARK: - Element-Level Checks
+// MARK: - Element-Level Checks
 
-    private func validateElement(
+extension PresentationValidator {
+    func validateElement(
         _ element: SlideElement,
         slideIndex: Int,
         allSlideIDs: Set<SlideID>,
@@ -213,664 +217,208 @@ private struct PresentationValidator {
     ) {
         switch element {
         case .textBox(let tb):
-            let label = tb.name ?? "TextBox"
-            checkXMLString(tb.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(tb.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-            validateHyperlink(tb.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
-            validateTextBodyStringsAndLinks(tb.text, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
-
-            let defaultSize = defaultFontSize(for: tb.placeholder)
-            validateTextOverflow(
-                body: tb.text,
-                frame: tb.frame,
-                defaultFontSize: defaultSize,
-                slideIndex: slideIndex,
-                elementName: label,
-                into: &issues
-            )
-
-            let bg = resolveFillBackgroundRGB(tb.fill, over: slideBaseBG)
-            validateContrast(
-                body: tb.text,
-                backgroundRGB: bg,
-                defaultForeground: .scheme(.tx1),
-                defaultFontSize: defaultSize,
-                slideIndex: slideIndex,
-                elementName: label,
-                into: &issues
-            )
-
+            validateTextBoxElement(tb, slideIndex: slideIndex, allSlideIDs: allSlideIDs, slideBaseBG: slideBaseBG, into: &issues)
         case .shape(let sh):
-            let label = sh.name ?? "AutoShape(\(sh.geometry.ooxmlName))"
-            checkXMLString(sh.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(sh.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-            validateHyperlink(sh.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
-
-            if let body = sh.text {
-                validateTextBodyStringsAndLinks(body, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
-                let defaultSize = defaultFontSize(for: sh.placeholder)
-                validateTextOverflow(
-                    body: body,
-                    frame: sh.frame,
-                    defaultFontSize: defaultSize,
-                    slideIndex: slideIndex,
-                    elementName: label,
-                    into: &issues
-                )
-
-                let bg = resolveFillBackgroundRGB(sh.fill, over: slideBaseBG)
-                let fallbackFG: SlideColor = (sh.fill == .none) ? .scheme(.tx1) : .scheme(.lt1)
-                validateContrast(
-                    body: body,
-                    backgroundRGB: bg,
-                    defaultForeground: fallbackFG,
-                    defaultFontSize: defaultSize,
-                    slideIndex: slideIndex,
-                    elementName: label,
-                    into: &issues
-                )
-            }
-
+            validateShapeElement(sh, slideIndex: slideIndex, allSlideIDs: allSlideIDs, slideBaseBG: slideBaseBG, into: &issues)
         case .picture(let pic):
-            let label = pic.name ?? "Picture"
-            checkXMLString(pic.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(pic.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-            validateHyperlink(pic.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
-            validateImageAsset(pic.image, slideIndex: slideIndex, elementName: label, into: &issues)
-
-            if !pic.isDecorative,
-               pic.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-A11Y-MISSING-ALT-TEXT",
-                        slideIndex: slideIndex,
-                        elementName: label,
-                        message: "Non-decorative picture is missing alternative text."
-                    )
-                )
-            }
-
+            validatePictureElement(pic, slideIndex: slideIndex, allSlideIDs: allSlideIDs, into: &issues)
         case .table(let tblEl):
-            let label = tblEl.name ?? "Table"
-            checkXMLString(tblEl.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(tblEl.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-
-            if tblEl.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-A11Y-MISSING-ALT-TEXT",
-                        slideIndex: slideIndex,
-                        elementName: label,
-                        message: "Table is missing alternative text."
-                    )
-                )
-            }
-
-            validateTable(
-                tblEl.table,
-                slideIndex: slideIndex,
-                elementName: label,
-                allSlideIDs: allSlideIDs,
-                slideBaseBG: slideBaseBG,
-                into: &issues
-            )
-
+            validateTableElement(tblEl, slideIndex: slideIndex, allSlideIDs: allSlideIDs, slideBaseBG: slideBaseBG, into: &issues)
         case .chart(let chEl):
-            let label = chEl.name ?? "Chart"
-            checkXMLString(chEl.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(chEl.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-
-            if chEl.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-A11Y-MISSING-ALT-TEXT",
-                        slideIndex: slideIndex,
-                        elementName: label,
-                        message: "Chart is missing alternative text."
-                    )
-                )
-            }
-
-            validateChart(chEl.chart, slideIndex: slideIndex, elementName: label, into: &issues)
-
+            validateChartElement(chEl, slideIndex: slideIndex, into: &issues)
         case .connector(let cxn):
-            checkXMLString(cxn.name, slideIndex: slideIndex, elementName: cxn.name ?? "Connector", context: "element name", into: &issues)
-
+            checkXMLString(
+                cxn.name, slideIndex: slideIndex, elementName: cxn.name ?? "Connector",
+                context: "element name", into: &issues
+            )
         case .group(let grp):
-            let label = grp.name ?? "ShapeGroup"
-            checkXMLString(grp.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
-            checkXMLString(grp.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
-            let nextDepth = groupDepth + 1
-            if nextDepth > limits.maxXMLDepth {
-                issues.append(
-                    ValidationIssue(
-                        severity: .error,
-                        code: "PPTX-LIMIT-GROUP-DEPTH",
-                        slideIndex: slideIndex,
-                        elementName: label,
-                        message: "Nested ShapeGroup depth (\(nextDepth)) exceeds the limit of \(limits.maxXMLDepth)."
-                    )
-                )
-                return
-            }
-            for child in grp.elements {
-                validateElement(
-                    child,
-                    slideIndex: slideIndex,
-                    allSlideIDs: allSlideIDs,
-                    slideBaseBG: slideBaseBG,
-                    groupDepth: nextDepth,
-                    into: &issues
-                )
-            }
-
+            validateGroupElement(
+                grp, slideIndex: slideIndex, allSlideIDs: allSlideIDs,
+                slideBaseBG: slideBaseBG, groupDepth: groupDepth, into: &issues
+            )
         case .preserved(let pres):
-            checkXMLString(pres.name, slideIndex: slideIndex, elementName: pres.name ?? "PreservedElement", context: "element name", into: &issues)
+            checkXMLString(
+                pres.name, slideIndex: slideIndex, elementName: pres.name ?? "PreservedElement",
+                context: "element name", into: &issues
+            )
         }
     }
 
-    private func defaultFontSize(for placeholder: PlaceholderDescriptor?) -> Double {
-        switch placeholder?.type {
-        case "title", "ctrTitle": return 36.0
-        case "subTitle": return 20.0
-        default: return 18.0
-        }
-    }
-
-    // MARK: - Table, Chart, Media & Text Overflow Checks
-
-    private func validateImageAsset(
-        _ asset: ImageAsset,
+    private func validateTextBoxElement(
+        _ tb: TextBox,
         slideIndex: Int,
-        elementName: String,
-        into issues: inout [ValidationIssue]
-    ) {
-        do {
-            let meta = try asset.inspectMetadata(limits: limits)
-            if !meta.format.isNativelyEmbeddable {
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-MEDIA-UNSUPPORTED",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: "Image format \"\(meta.format.rawValue)\" is not natively embeddable in standard PowerPoint blips."
-                    )
-                )
-            }
-        } catch let error {
-            switch error {
-            case .securityLimitExceeded(let detail):
-                issues.append(
-                    ValidationIssue(
-                        severity: .error,
-                        code: "PPTX-LIMIT-IMAGE-SIZE",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: detail
-                    )
-                )
-            case .unsupportedMediaFormat(let detail):
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-MEDIA-UNSUPPORTED",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: detail
-                    )
-                )
-            default:
-                break
-            }
-        }
-    }
-
-    private func validateTable(
-        _ table: SlideTable,
-        slideIndex: Int,
-        elementName: String,
         allSlideIDs: Set<SlideID>,
         slideBaseBG: RGBColor?,
         into issues: inout [ValidationIssue]
     ) {
-        if table.rows.count > 1 && !table.hasHeaderRow {
-            issues.append(
-                ValidationIssue(
-                    severity: .warning,
-                    code: "PPTX-A11Y-TABLE-NO-HEADER",
-                    slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: "Multi-row table does not mark its first row as a header row."
-                )
-            )
-        }
+        let label = tb.name ?? "TextBox"
+        checkXMLString(tb.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(tb.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+        validateHyperlink(tb.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
+        validateTextBodyStringsAndLinks(tb.text, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
 
-        for (rIdx, row) in table.rows.enumerated() {
-            for (cIdx, cell) in row.cells.enumerated() {
-                let cellLabel = "\(elementName) [r\(rIdx + 1)c\(cIdx + 1)]"
-                validateTextBodyStringsAndLinks(
-                    cell.text,
-                    slideIndex: slideIndex,
-                    elementName: cellLabel,
-                    allSlideIDs: allSlideIDs,
-                    into: &issues
-                )
-
-                let resolvedCellFill: FillStyle
-                if let explicitFill = cell.fill {
-                    resolvedCellFill = explicitFill
-                } else if rIdx == 0 && table.hasHeaderRow, let hFill = table.headerFill {
-                    resolvedCellFill = .solid(hFill)
-                } else if table.hasBandedRows && ((table.hasHeaderRow ? rIdx : rIdx + 1) % 2 == 1),
-                          let bFill = table.bandedRowFill {
-                    resolvedCellFill = .solid(bFill)
-                } else {
-                    resolvedCellFill = .none
-                }
-
-                let cellBG = resolveFillBackgroundRGB(resolvedCellFill, over: slideBaseBG)
-                let fallbackFG: SlideColor = (rIdx == 0 && table.hasHeaderRow)
-                    ? (table.headerTextColor ?? .scheme(.tx1))
-                    : .scheme(.tx1)
-
-                validateContrast(
-                    body: cell.text,
-                    backgroundRGB: cellBG,
-                    defaultForeground: fallbackFG,
-                    defaultFontSize: 14.0,
-                    slideIndex: slideIndex,
-                    elementName: cellLabel,
-                    into: &issues
-                )
-            }
-        }
-
-        let rowCount = table.rows.count
-        let colCount = table.columnWidths.count
-        guard rowCount > 0, colCount > 0 else {
-            issues.append(
-                ValidationIssue(
-                    severity: .error,
-                    code: "PPTX-TABLE-GRID-INVALID",
-                    slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: "Table must contain at least 1 row and 1 column."
-                )
-            )
-            return
-        }
-
-        if let badColIdx = table.columnWidths.firstIndex(where: { $0 <= .zero }) {
-            issues.append(
-                ValidationIssue(
-                    severity: .error,
-                    code: "PPTX-TABLE-GRID-INVALID",
-                    slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: "Table column \(badColIdx + 1) has non-positive width (\(table.columnWidths[badColIdx].emu) EMU)."
-                )
-            )
-        }
-
-        var occupied = Array(repeating: Array(repeating: false, count: colCount), count: rowCount)
-        for r in 0..<rowCount {
-            var c = 0
-            for cell in table.rows[r].cells {
-                while c < colCount && occupied[r][c] {
-                    c += 1
-                }
-                let cSpan = cell.columnSpan
-                let rSpan = cell.rowSpan
-                if cSpan < 1 || rSpan < 1 || c >= colCount || c + cSpan > colCount || r + rSpan > rowCount {
-                    issues.append(
-                        ValidationIssue(
-                            severity: .error,
-                            code: "PPTX-TABLE-GRID-INVALID",
-                            slideIndex: slideIndex,
-                            elementName: elementName,
-                            message: "Table cell span (\(cSpan)x\(rSpan)) at row \(r + 1), column \(c + 1) exceeds \(colCount)x\(rowCount) table grid bounds."
-                        )
-                    )
-                    return
-                }
-                for dr in 0..<rSpan {
-                    for dc in 0..<cSpan {
-                        if occupied[r + dr][c + dc] {
-                            issues.append(
-                                ValidationIssue(
-                                    severity: .error,
-                                    code: "PPTX-TABLE-GRID-INVALID",
-                                    slideIndex: slideIndex,
-                                    elementName: elementName,
-                                    message: "Overlapping merged cell spans at row \(r + dr + 1), column \(c + dc + 1)."
-                                )
-                            )
-                            return
-                        }
-                        occupied[r + dr][c + dc] = true
-                    }
-                }
-                c += cSpan
-            }
-
-            if let missingCol = occupied[r].firstIndex(of: false) {
-                issues.append(
-                    ValidationIssue(
-                        severity: .error,
-                        code: "PPTX-TABLE-GRID-INVALID",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: "Table row \(r + 1) does not cover column \(missingCol + 1) of \(colCount)."
-                    )
-                )
-                return
-            }
-        }
-    }
-
-    private func validateChart(
-        _ chart: SlideChart,
-        slideIndex: Int,
-        elementName: String,
-        into issues: inout [ValidationIssue]
-    ) {
-        checkXMLString(chart.title, slideIndex: slideIndex, elementName: elementName, context: "chart title", into: &issues)
-        checkXMLString(chart.numberFormat, slideIndex: slideIndex, elementName: elementName, context: "chart number format", into: &issues)
-        for cat in chart.categories {
-            checkXMLString(cat, slideIndex: slideIndex, elementName: elementName, context: "chart category", into: &issues)
-        }
-        for ser in chart.series {
-            checkXMLString(ser.name, slideIndex: slideIndex, elementName: elementName, context: "chart series name", into: &issues)
-        }
-
-        if chart.categories.isEmpty || chart.series.isEmpty || chart.series.contains(where: { $0.values.isEmpty }) {
-            issues.append(
-                ValidationIssue(
-                    severity: .error,
-                    code: "PPTX-CHART-EMPTY",
-                    slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: "Chart must have non-empty categories and at least one series with data values."
-                )
-            )
-        }
-
-        if !chart.categories.isEmpty {
-            for (sIdx, ser) in chart.series.enumerated() where ser.values.count != chart.categories.count {
-                let sLabel = ser.name.isEmpty ? "Series \(sIdx + 1)" : "\"\(ser.name)\""
-                issues.append(
-                    ValidationIssue(
-                        severity: .warning,
-                        code: "PPTX-CHART-SERIES-LENGTH",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: "Chart series \(sLabel) has \(ser.values.count) value(s), mismatching category count (\(chart.categories.count))."
-                    )
-                )
-            }
-        }
-    }
-
-    private func validateTextOverflow(
-        body: TextBody,
-        frame: SlideFrame,
-        defaultFontSize: Double,
-        slideIndex: Int,
-        elementName: String,
-        into issues: inout [ValidationIssue]
-    ) {
-        guard body.autofit == .none,
-              frame.width > .zero,
-              frame.height > .zero,
-              !body.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-
-        let metrics = DefaultTextMeasurer.shared.measure(
-            body,
-            availableWidth: frame.width,
-            defaultFontSize: defaultFontSize
+        let defaultSize = defaultFontSize(for: tb.placeholder)
+        validateTextOverflow(
+            body: tb.text, frame: tb.frame, defaultFontSize: defaultSize,
+            slideIndex: slideIndex, elementName: label, into: &issues
         )
-        if metrics.requiredHeight > frame.height + .pt(4) {
-            let reqPt = Int(metrics.requiredHeight.points.rounded())
-            let availPt = Int(frame.height.points.rounded())
-            let scalePct = metrics.recommendedFontScalePercent
-            let msg = "Estimated text height (~\(reqPt) pt) exceeds shape frame height (\(availPt) pt)"
-                + " with autofit disabled (recommended font scale: \(scalePct)%)."
+
+        let bg = resolveFillBackgroundRGB(tb.fill, over: slideBaseBG)
+        validateContrast(
+            body: tb.text, backgroundRGB: bg, defaultForeground: .scheme(.tx1),
+            defaultFontSize: defaultSize, slideIndex: slideIndex, elementName: label, into: &issues
+        )
+    }
+
+    private func validateShapeElement(
+        _ sh: AutoShape,
+        slideIndex: Int,
+        allSlideIDs: Set<SlideID>,
+        slideBaseBG: RGBColor?,
+        into issues: inout [ValidationIssue]
+    ) {
+        let label = sh.name ?? "AutoShape(\(sh.geometry.ooxmlName))"
+        checkXMLString(sh.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(sh.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+        validateHyperlink(sh.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
+
+        if let body = sh.text {
+            validateTextBodyStringsAndLinks(body, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
+            let defaultSize = defaultFontSize(for: sh.placeholder)
+            validateTextOverflow(
+                body: body, frame: sh.frame, defaultFontSize: defaultSize,
+                slideIndex: slideIndex, elementName: label, into: &issues
+            )
+
+            let bg = resolveFillBackgroundRGB(sh.fill, over: slideBaseBG)
+            let fallbackFG: SlideColor = (sh.fill == .none) ? .scheme(.tx1) : .scheme(.lt1)
+            validateContrast(
+                body: body, backgroundRGB: bg, defaultForeground: fallbackFG,
+                defaultFontSize: defaultSize, slideIndex: slideIndex, elementName: label, into: &issues
+            )
+        }
+    }
+
+    private func validatePictureElement(
+        _ pic: Picture,
+        slideIndex: Int,
+        allSlideIDs: Set<SlideID>,
+        into issues: inout [ValidationIssue]
+    ) {
+        let label = pic.name ?? "Picture"
+        checkXMLString(pic.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(pic.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+        validateHyperlink(pic.hyperlink, slideIndex: slideIndex, elementName: label, allSlideIDs: allSlideIDs, into: &issues)
+        validateImageAsset(pic.image, slideIndex: slideIndex, elementName: label, into: &issues)
+
+        if let extTarget = pic.media?.externalTarget {
+            checkXMLString(extTarget, slideIndex: slideIndex, elementName: label, context: "media external target", into: &issues)
+        }
+
+        if !pic.isDecorative,
+           pic.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
             issues.append(
                 ValidationIssue(
                     severity: .warning,
-                    code: "PPTX-TEXT-OVERFLOW",
+                    code: "PPTX-A11Y-MISSING-ALT-TEXT",
                     slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: msg
+                    elementName: label,
+                    message: "Non-decorative picture is missing alternative text."
                 )
             )
         }
     }
 
-    // MARK: - XML Character & Hyperlink Validation
-
-    private func validateTextBodyStringsAndLinks(
-        _ body: TextBody,
+    private func validateTableElement(
+        _ tblEl: TableElement,
         slideIndex: Int,
-        elementName: String,
         allSlideIDs: Set<SlideID>,
+        slideBaseBG: RGBColor?,
         into issues: inout [ValidationIssue]
     ) {
-        for para in body.paragraphs {
-            for run in para.runs {
-                switch run.content {
-                case .text(let s):
-                    checkXMLString(s, slideIndex: slideIndex, elementName: elementName, context: "text run", into: &issues)
-                case .field(_, _, let display):
-                    checkXMLString(display, slideIndex: slideIndex, elementName: elementName, context: "text field", into: &issues)
-                case .lineBreak:
-                    break
-                }
-                validateHyperlink(
-                    run.hyperlink,
+        let label = tblEl.name ?? "Table"
+        checkXMLString(tblEl.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(tblEl.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+
+        if tblEl.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            issues.append(
+                ValidationIssue(
+                    severity: .warning,
+                    code: "PPTX-A11Y-MISSING-ALT-TEXT",
                     slideIndex: slideIndex,
-                    elementName: elementName,
-                    allSlideIDs: allSlideIDs,
-                    into: &issues
+                    elementName: label,
+                    message: "Table is missing alternative text."
                 )
-            }
+            )
         }
+
+        validateTable(
+            tblEl.table, slideIndex: slideIndex, elementName: label,
+            allSlideIDs: allSlideIDs, slideBaseBG: slideBaseBG, into: &issues
+        )
     }
 
-    private func checkXMLString(
-        _ value: String?,
-        slideIndex: Int?,
-        elementName: String?,
-        context: String,
+    private func validateChartElement(
+        _ chEl: ChartElement,
+        slideIndex: Int,
         into issues: inout [ValidationIssue]
     ) {
-        guard let value, !value.isEmpty else { return }
-        if let bad = XMLWriter.containsInvalidXMLCharacters(value) {
-            let hex = String(format: "U+%04X", bad.value)
+        let label = chEl.name ?? "Chart"
+        checkXMLString(chEl.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(chEl.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+
+        if chEl.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            issues.append(
+                ValidationIssue(
+                    severity: .warning,
+                    code: "PPTX-A11Y-MISSING-ALT-TEXT",
+                    slideIndex: slideIndex,
+                    elementName: label,
+                    message: "Chart is missing alternative text."
+                )
+            )
+        }
+
+        validateChart(chEl.chart, slideIndex: slideIndex, elementName: label, into: &issues)
+    }
+
+    private func validateGroupElement(
+        _ grp: ShapeGroup,
+        slideIndex: Int,
+        allSlideIDs: Set<SlideID>,
+        slideBaseBG: RGBColor?,
+        groupDepth: Int,
+        into issues: inout [ValidationIssue]
+    ) {
+        let label = grp.name ?? "ShapeGroup"
+        checkXMLString(grp.name, slideIndex: slideIndex, elementName: label, context: "element name", into: &issues)
+        checkXMLString(grp.altText, slideIndex: slideIndex, elementName: label, context: "alt text", into: &issues)
+        let nextDepth = groupDepth + 1
+        if nextDepth > limits.maxXMLDepth {
             issues.append(
                 ValidationIssue(
                     severity: .error,
-                    code: "PPTX-XML-INVALID-CHAR",
+                    code: "PPTX-LIMIT-GROUP-DEPTH",
                     slideIndex: slideIndex,
-                    elementName: elementName,
-                    message: "Illegal XML 1.0 character \(hex) in \(context)."
+                    elementName: label,
+                    message: "Nested ShapeGroup depth (\(nextDepth)) exceeds the limit of \(limits.maxXMLDepth)."
                 )
+            )
+            return
+        }
+        for child in grp.elements {
+            validateElement(
+                child, slideIndex: slideIndex, allSlideIDs: allSlideIDs,
+                slideBaseBG: slideBaseBG, groupDepth: nextDepth, into: &issues
             )
         }
     }
 
-    private func validateHyperlink(
-        _ link: SlideHyperlink?,
-        slideIndex: Int,
-        elementName: String,
-        allSlideIDs: Set<SlideID>,
-        into issues: inout [ValidationIssue]
-    ) {
-        guard let link else { return }
-        switch link {
-        case .slide(let targetID, let tooltip):
-            checkXMLString(tooltip, slideIndex: slideIndex, elementName: elementName, context: "hyperlink tooltip", into: &issues)
-            if !allSlideIDs.contains(targetID) {
-                issues.append(
-                    ValidationIssue(
-                        severity: .error,
-                        code: "PPTX-LINK-UNRESOLVED-SLIDE",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: "Internal hyperlink references missing slide ID \"\(targetID.rawValue)\"."
-                    )
-                )
-            }
-
-        case .url(let rawURL, let tooltip):
-            checkXMLString(tooltip, slideIndex: slideIndex, elementName: elementName, context: "hyperlink tooltip", into: &issues)
-            let cleaned = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let scheme = extractURIScheme(from: cleaned),
-                  Self.allowedURLSchemes.contains(scheme) else {
-                issues.append(
-                    ValidationIssue(
-                        severity: .error,
-                        code: "PPTX-LINK-UNSAFE-SCHEME",
-                        slideIndex: slideIndex,
-                        elementName: elementName,
-                        message: "External hyperlink \"\(rawURL)\" uses a disallowed or missing URI scheme (allowed: http, https, mailto, file)."
-                    )
-                )
-                return
-            }
-
-        case .nextSlide(let tooltip),
-             .previousSlide(let tooltip),
-             .firstSlide(let tooltip),
-             .lastSlide(let tooltip):
-            checkXMLString(tooltip, slideIndex: slideIndex, elementName: elementName, context: "hyperlink tooltip", into: &issues)
-        }
-    }
-
-    private func extractURIScheme(from uri: String) -> String? {
-        let stripped = uri.unicodeScalars.drop { $0.value <= 0x20 }
-        guard let colonIdx = stripped.firstIndex(of: ":") else {
-            return nil
-        }
-        let prefix = stripped[..<colonIdx]
-        guard let first = prefix.first,
-              (first.value >= 65 && first.value <= 90) || (first.value >= 97 && first.value <= 122) else {
-            return nil
-        }
-        for scalar in prefix.dropFirst() {
-            let v = scalar.value
-            let isAlpha = (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
-            let isDigit = (v >= 48 && v <= 57)
-            let isAllowedPunct = v == 43 || v == 45 || v == 46 // +, -, .
-            if !isAlpha && !isDigit && !isAllowedPunct {
-                return nil
-            }
-        }
-        return String(String.UnicodeScalarView(prefix)).lowercased()
-    }
-
-    // MARK: - WCAG 2.1 AA Static Color & Contrast Resolution
-
-    private func resolveSlideBackgroundRGB(_ slide: Slide) -> RGBColor? {
-        guard let bg = slide.background else {
-            return presentation.theme.resolveColor(.scheme(.bg1))
-        }
-        switch bg {
-        case .solid(let color):
-            guard let c = presentation.theme.resolveColor(color) else { return nil }
-            if c.alpha < 1.0, let master = presentation.theme.resolveColor(.scheme(.bg1)) {
-                return c.composited(over: master)
-            }
-            return c
-        case .linearGradient, .radialGradient, .picture:
-            return nil
-        }
-    }
-
-    private func resolveFillBackgroundRGB(_ fill: FillStyle, over slideBG: RGBColor?) -> RGBColor? {
-        switch fill {
-        case .none:
-            return slideBG
-        case .solid(let color):
-            guard let c = presentation.theme.resolveColor(color) else { return nil }
-            if c.alpha < 1.0 {
-                guard let slideBG else { return c.alpha >= 0.99 ? c : nil }
-                return c.composited(over: slideBG)
-            }
-            return c
-        case .linearGradient, .radialGradient, .picture:
-            return nil
-        }
-    }
-
-    private func validateContrast(
-        body: TextBody,
-        backgroundRGB: RGBColor?,
-        defaultForeground: SlideColor,
-        defaultFontSize: Double,
-        slideIndex: Int,
-        elementName: String,
-        into issues: inout [ValidationIssue]
-    ) {
-        struct ReportedKey: Hashable {
-            let fgHex: String
-            let bgHex: String
-            let isLarge: Bool
-        }
-        var reported: Set<ReportedKey> = []
-
-        for para in body.paragraphs {
-            for run in para.runs {
-                let text = run.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty { continue }
-
-                let effectiveBG: RGBColor?
-                if let highlight = run.style.highlight, let hlRGB = presentation.theme.resolveColor(highlight) {
-                    if hlRGB.alpha < 1.0, let backgroundRGB {
-                        effectiveBG = hlRGB.composited(over: backgroundRGB)
-                    } else {
-                        effectiveBG = hlRGB
-                    }
-                } else {
-                    effectiveBG = backgroundRGB
-                }
-
-                guard let bg = effectiveBG else { continue }
-                let fgSlideColor = run.style.color ?? defaultForeground
-                guard let rawFG = presentation.theme.resolveColor(fgSlideColor) else { continue }
-                let fg = rawFG.alpha < 1.0 ? rawFG.composited(over: bg) : rawFG
-
-                let size = run.style.fontSize ?? defaultFontSize
-                let isBold = run.style.isBold == true
-                let isLarge = size >= 18.0 || (size >= 14.0 && isBold)
-                let required = isLarge ? 3.0 : 4.5
-
-                let ratio = fg.contrastRatio(against: bg)
-                if ratio < required {
-                    let key = ReportedKey(fgHex: fg.hexDescription, bgHex: bg.hexDescription, isLarge: isLarge)
-                    if reported.insert(key).inserted {
-                        let ratioStr = String(format: "%.2f", ratio)
-                        let reqStr = String(format: "%.1f", required)
-                        let msg = "Text color \(fg.hexDescription) on \(bg.hexDescription) has contrast ratio \(ratioStr):1,"
-                            + " below WCAG 2.1 AA minimum \(reqStr):1."
-                        issues.append(
-                            ValidationIssue(
-                                severity: .warning,
-                                code: "PPTX-A11Y-LOW-CONTRAST",
-                                slideIndex: slideIndex,
-                                elementName: elementName,
-                                message: msg
-                            )
-                        )
-                    }
-                }
-            }
+    func defaultFontSize(for placeholder: PlaceholderDescriptor?) -> Double {
+        switch placeholder?.type {
+        case "title", "ctrTitle": return 36.0
+        case "subTitle": return 20.0
+        default: return 18.0
         }
     }
 }
