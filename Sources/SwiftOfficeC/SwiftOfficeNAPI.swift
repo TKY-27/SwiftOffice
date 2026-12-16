@@ -227,11 +227,25 @@ private enum NapiBridge {
         return kind
     }
 
+    static func errorCodeName(for status: Int32) -> String {
+        switch status {
+        case StatusCode.invalidArg: return "SWIFTOFFICE_ERR_INVALID_ARG"
+        case StatusCode.ioFailure: return "SWIFTOFFICE_ERR_IO"
+        case StatusCode.parseFailure: return "SWIFTOFFICE_ERR_PARSE"
+        case StatusCode.encryptedFailure: return "SWIFTOFFICE_ERR_ENCRYPTED"
+        case StatusCode.securityFailure: return "SWIFTOFFICE_ERR_SECURITY"
+        case StatusCode.renderFailure: return "SWIFTOFFICE_ERR_RENDER"
+        case StatusCode.validationFailure: return "SWIFTOFFICE_ERR_VALIDATION"
+        default: return "SWIFTOFFICE_ERR"
+        }
+    }
+
     static func throwJS(_ env: NapiEnv?, _ error: any Error, api: NapiTable) -> NapiValue? {
-        _ = recordFailure(error, fallback: StatusCode.parseFailure)
+        let status = recordFailure(error, fallback: StatusCode.parseFailure)
         let msg = lastErrorMessage()
+        let codeName = errorCodeName(for: status)
         msg.withCString { cMsg in
-            _ = "SWIFTOFFICE_ERR".withCString { cCode in
+            _ = codeName.withCString { cCode in
                 api.throwError(env, cCode, cMsg)
             }
         }
@@ -251,15 +265,33 @@ private enum NapiBridge {
         return nil
     }
 
-    static func readBuffer(_ env: NapiEnv?, _ val: NapiValue?, api: NapiTable) -> Data? {
-        guard let val else { return nil }
+    static func readBuffer(
+        _ env: NapiEnv?,
+        _ val: NapiValue?,
+        label: String,
+        api: NapiTable
+    ) throws(CStatusError) -> Data {
+        guard let val else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "\(label) expects a Buffer or Uint8Array")
+        }
+        let maxBytes = SecurityLimits.standard.maxArchiveSize
         var isBuf = false
         if api.isBuffer(env, val, &isBuf) == 0 && isBuf {
             var ptr: UnsafeMutableRawPointer?
             var len: Int = 0
-            guard api.getBufferInfo(env, val, &ptr, &len) == 0 else { return nil }
+            guard api.getBufferInfo(env, val, &ptr, &len) == 0, len >= 0 else {
+                throw CStatusError(code: StatusCode.invalidArg, message: "\(label) received an invalid Buffer")
+            }
             if len == 0 { return Data() }
-            guard let ptr else { return nil }
+            guard let ptr else {
+                throw CStatusError(code: StatusCode.invalidArg, message: "\(label) received a NULL Buffer pointer")
+            }
+            guard len <= maxBytes else {
+                throw CStatusError(
+                    code: StatusCode.securityFailure,
+                    message: "Input buffer (\(len) bytes) exceeds maximum archive size (\(maxBytes) bytes)."
+                )
+            }
             return Data(bytes: ptr, count: len)
         }
         var isTA = false
@@ -270,14 +302,30 @@ private enum NapiBridge {
             var dataPtr: UnsafeMutableRawPointer?
             var arrayBuf: NapiValue?
             var byteOffset: Int = 0
-            guard getTA(env, val, &taType, &length, &dataPtr, &arrayBuf, &byteOffset) == 0 else { return nil }
+            guard getTA(env, val, &taType, &length, &dataPtr, &arrayBuf, &byteOffset) == 0, length >= 0 else {
+                throw CStatusError(code: StatusCode.invalidArg, message: "\(label) received an invalid TypedArray")
+            }
             // Only 1-byte TypedArrays are valid byte buffers: Int8Array (0), Uint8Array (1), Uint8ClampedArray (2).
-            guard taType == 0 || taType == 1 || taType == 2 else { return nil }
+            // Note: In Node-API, `dataPtr` returned by `napi_get_typedarray_info` already includes `byteOffset`.
+            guard taType == 0 || taType == 1 || taType == 2 else {
+                throw CStatusError(
+                    code: StatusCode.invalidArg,
+                    message: "\(label) expects a 1-byte Buffer or Uint8Array"
+                )
+            }
             if length == 0 { return Data() }
-            guard let dataPtr else { return nil }
+            guard let dataPtr else {
+                throw CStatusError(code: StatusCode.invalidArg, message: "\(label) received a NULL TypedArray pointer")
+            }
+            guard length <= maxBytes else {
+                throw CStatusError(
+                    code: StatusCode.securityFailure,
+                    message: "Input buffer (\(length) bytes) exceeds maximum archive size (\(maxBytes) bytes)."
+                )
+            }
             return Data(bytes: dataPtr, count: length)
         }
-        return nil
+        throw CStatusError(code: StatusCode.invalidArg, message: "\(label) expects a Buffer or Uint8Array")
     }
 
     static func readOptionalBool(_ env: NapiEnv?, _ val: NapiValue?, api: NapiTable) -> Bool? {
@@ -309,19 +357,46 @@ private enum NapiBridge {
         return api.getValueBool(env, val, &flag) == 0 ? flag : fallback
     }
 
-    static func readInt32(_ env: NapiEnv?, _ val: NapiValue?, default fallback: Int32, api: NapiTable) -> Int32 {
-        guard typeOf(env, val, api: api) == .number else { return fallback }
-        var num = fallback
-        if api.getValueInt32(env, val, &num) == 0 { return num }
-        var uNum: UInt32 = 0
-        if api.getValueUint32(env, val, &uNum) == 0 { return Int32(bitPattern: uNum) }
-        return fallback
+    static func readValidatedInt32(
+        _ env: NapiEnv?,
+        _ val: NapiValue?,
+        default fallback: Int32,
+        label: String,
+        api: NapiTable
+    ) throws(CStatusError) -> Int32 {
+        let kind = typeOf(env, val, api: api)
+        if kind == .undefined || kind == .null { return fallback }
+        guard kind == .number else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "\(label) must be a finite 32-bit integer.")
+        }
+        var dbl: Double = .nan
+        guard api.getValueDouble(env, val, &dbl) == 0,
+              dbl.isFinite,
+              dbl.rounded(.towardZero) == dbl,
+              dbl >= Double(Int32.min),
+              dbl <= Double(Int32.max) else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "\(label) must be a finite 32-bit integer.")
+        }
+        return Int32(dbl)
     }
 
-    static func readDouble(_ env: NapiEnv?, _ val: NapiValue?, default fallback: Double, api: NapiTable) -> Double {
-        guard typeOf(env, val, api: api) == .number else { return fallback }
+    static func readValidatedDouble(
+        _ env: NapiEnv?,
+        _ val: NapiValue?,
+        default fallback: Double,
+        label: String,
+        api: NapiTable
+    ) throws(CStatusError) -> Double {
+        let kind = typeOf(env, val, api: api)
+        if kind == .undefined || kind == .null { return fallback }
+        guard kind == .number else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "\(label) must be a finite number.")
+        }
         var num = fallback
-        return api.getValueDouble(env, val, &num) == 0 ? num : fallback
+        guard api.getValueDouble(env, val, &num) == 0, num.isFinite else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "\(label) must be a finite number.")
+        }
+        return num
     }
 
     static func makeString(_ env: NapiEnv?, _ text: String, api: NapiTable) -> NapiValue? {
@@ -356,255 +431,274 @@ private func napiVersion(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValu
 }
 
 private func napiDetectFormat(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 2, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "detectFormat expects a Buffer or Uint8Array", api: api)
-    }
-    let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    do {
-        return NapiBridge.makeString(env, try SwiftOfficeCoreOps.detectFormat(data: data, password: pwd), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: true, api: api) : true
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "detectFormat", api: api)
+            let detected = try SwiftOfficeCoreOps.detectFormat(data: data, password: pwd, allowMacros: allowMacros)
+            return NapiBridge.makeString(env, detected, api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiInspect(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 1, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "inspect expects a Buffer or Uint8Array", api: api)
-    }
-    do {
-        let report = try OfficeDocument.inspect(data: data)
-        return NapiBridge.makeString(env, try SwiftOfficeCoreOps.encodeJSONString(report), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 2, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "inspect", api: api)
+            let report = try OfficeDocument.inspect(data: data, password: pwd)
+            return NapiBridge.makeString(env, try SwiftOfficeCoreOps.encodeJSONString(report), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiInfo(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "info expects a Buffer or Uint8Array", api: api)
-    }
-    let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
-    do {
-        let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        return NapiBridge.makeString(env, try SwiftOfficeCoreOps.summaryJSON(for: doc, byteSize: data.count), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "info", api: api)
+            let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            return NapiBridge.makeString(env, try SwiftOfficeCoreOps.summaryJSON(for: doc, byteSize: data.count), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiValidate(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "validate expects a Buffer or Uint8Array", api: api)
-    }
-    let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
-    do {
-        let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        return NapiBridge.makeString(env, try SwiftOfficeCoreOps.validateJSON(for: doc), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "validate", api: api)
+            let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            return NapiBridge.makeString(env, try SwiftOfficeCoreOps.validateJSON(for: doc), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiExtractText(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 5, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "extractText expects a Buffer or Uint8Array", api: api)
-    }
-    let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    let asMarkdown = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
-    let includeNotes = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: true, api: api) : true
-    let allowMacros = argv.count > 4 ? NapiBridge.readBool(env, argv[4], default: false, api: api) : false
-    do {
-        let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let text = asMarkdown ? doc.markdown(includeNotes: includeNotes) : doc.plainText(includeNotes: includeNotes)
-        return NapiBridge.makeString(env, text, api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 5, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let asMarkdown = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        let includeNotes = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: true, api: api) : true
+        let allowMacros = argv.count > 4 ? NapiBridge.readBool(env, argv[4], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "extractText", api: api)
+            let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let text = asMarkdown ? doc.markdown(includeNotes: includeNotes) : doc.plainText(includeNotes: includeNotes)
+            return NapiBridge.makeString(env, text, api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiExportDocument(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 6, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "exportDocument expects a Buffer or Uint8Array", api: api)
-    }
-    let fmt = (argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil) ?? "pdf"
-    let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
-    let pageIdx = argv.count > 3 ? Int(NapiBridge.readInt32(env, argv[3], default: -1, api: api)) : -1
-    let scale = argv.count > 4 ? NapiBridge.readDouble(env, argv[4], default: 2.0, api: api) : 2.0
-    let allowMacros = argv.count > 5 ? NapiBridge.readBool(env, argv[5], default: false, api: api) : false
-    do {
-        let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let exported = try SwiftOfficeCoreOps.exportDocument(doc, formatRaw: fmt, pageIndex: pageIdx, scale: scale)
-        return NapiBridge.makeBuffer(env, exported, api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 6, api: api)
+        let fmt = (argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil) ?? "pdf"
+        let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
+        let allowMacros = argv.count > 5 ? NapiBridge.readBool(env, argv[5], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "exportDocument", api: api)
+            let pageIdx = argv.count > 3
+                ? Int(try NapiBridge.readValidatedInt32(env, argv[3], default: -1, label: "page", api: api))
+                : -1
+            let scale = argv.count > 4
+                ? try NapiBridge.readValidatedDouble(env, argv[4], default: 2.0, label: "scale", api: api)
+                : 2.0
+            let doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let exported = try SwiftOfficeCoreOps.exportDocument(doc, formatRaw: fmt, pageIndex: pageIdx, scale: scale)
+            return NapiBridge.makeBuffer(env, exported, api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiConvertDocument(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 5, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api),
-          let targetFmt = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil else {
-        return NapiBridge.throwMsg(env, "convertDocument expects (Buffer, targetFormat)", api: api)
-    }
-    let inPwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
-    let outPwd = argv.count > 3 ? NapiBridge.readOptionalString(env, argv[3], api: api) : nil
-    let allowMacros = argv.count > 4 ? NapiBridge.readBool(env, argv[4], default: false, api: api) : false
-    do {
-        let doc = try OfficeDocument(data: data, password: inPwd, allowMacroAndTemplateVariants: allowMacros)
-        let converted = try doc.convertData(to: targetFmt, password: outPwd)
-        return NapiBridge.makeBuffer(env, converted, api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 5, api: api)
+        guard let targetFmt = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil else {
+            return NapiBridge.throwMsg(env, "convertDocument expects (Buffer, targetFormat)", api: api)
+        }
+        let inPwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
+        let outPwd = argv.count > 3 ? NapiBridge.readOptionalString(env, argv[3], api: api) : nil
+        let allowMacros = argv.count > 4 ? NapiBridge.readBool(env, argv[4], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "convertDocument", api: api)
+            let doc = try OfficeDocument(data: data, password: inPwd, allowMacroAndTemplateVariants: allowMacros)
+            let converted = try doc.convertData(to: targetFmt, password: outPwd)
+            return NapiBridge.makeBuffer(env, converted, api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiSanitizeDocument(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "sanitizeDocument expects a Buffer or Uint8Array", api: api)
-    }
-    let profile = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
-    do {
-        let opts = try SwiftOfficeCoreOps.parseSanitizeOptions(profile)
-        let explicitAllow: Bool? = argv.count > 3 ? NapiBridge.readOptionalBool(env, argv[3], api: api) : nil
-        let allowMacros = explicitAllow ?? opts.cleanRoomRebuild
-        var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let report = doc.sanitize(options: opts)
-        let cleanBytes = try doc.data()
-        let reportJSON = try SwiftOfficeCoreOps.encodeJSONString(report)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
+        let profile = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "sanitizeDocument", api: api)
+            let opts = try SwiftOfficeCoreOps.parseSanitizeOptions(profile)
+            let explicitAllow: Bool? = argv.count > 3 ? NapiBridge.readOptionalBool(env, argv[3], api: api) : nil
+            let allowMacros = explicitAllow ?? opts.cleanRoomRebuild
+            var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let report = doc.sanitize(options: opts)
+            let cleanBytes = try doc.data()
+            let reportJSON = try SwiftOfficeCoreOps.encodeJSONString(report)
 
-        var obj: NapiValue?
-        guard api.createObject(env, &obj) == 0,
-              let bufVal = NapiBridge.makeBuffer(env, cleanBytes, api: api),
-              let repVal = NapiBridge.makeString(env, reportJSON, api: api) else {
-            return nil
+            var obj: NapiValue?
+            guard api.createObject(env, &obj) == 0,
+                  let bufVal = NapiBridge.makeBuffer(env, cleanBytes, api: api),
+                  let repVal = NapiBridge.makeString(env, reportJSON, api: api) else {
+                return nil
+            }
+            _ = "data".withCString { api.setNamedProperty(env, obj, $0, bufVal) }
+            _ = "reportJson".withCString { api.setNamedProperty(env, obj, $0, repVal) }
+            return obj
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
         }
-        _ = "data".withCString { api.setNamedProperty(env, obj, $0, bufVal) }
-        _ = "reportJson".withCString { api.setNamedProperty(env, obj, $0, repVal) }
-        return obj
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
     }
 }
 
 private func napiDiffDocuments(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
-    guard argv.count >= 2,
-          let lhsData = NapiBridge.readBuffer(env, argv[0], api: api),
-          let rhsData = NapiBridge.readBuffer(env, argv[1], api: api) else {
-        return NapiBridge.throwMsg(env, "diffDocuments expects (lhsBuffer, rhsBuffer)", api: api)
-    }
-    let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
-    let allowMacros = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: false, api: api) : false
-    do {
-        let lhsDoc = try OfficeDocument(data: lhsData, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let rhsDoc = try OfficeDocument(data: rhsData, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let diff = lhsDoc.diff(against: rhsDoc)
-        return NapiBridge.makeString(env, try SwiftOfficeCoreOps.encodeJSONString(diff), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
+        guard argv.count >= 2 else {
+            return NapiBridge.throwMsg(env, "diffDocuments expects (lhsBuffer, rhsBuffer)", api: api)
+        }
+        let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
+        let allowMacros = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: false, api: api) : false
+        do {
+            let lhsData = try NapiBridge.readBuffer(env, argv[0], label: "diffDocuments", api: api)
+            let rhsData = try NapiBridge.readBuffer(env, argv[1], label: "diffDocuments", api: api)
+            let lhsDoc = try OfficeDocument(data: lhsData, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let rhsDoc = try OfficeDocument(data: rhsData, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let diff = lhsDoc.diff(against: rhsDoc)
+            return NapiBridge.makeString(env, try SwiftOfficeCoreOps.encodeJSONString(diff), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiRecalculateWorkbook(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
-    guard let data = NapiBridge.readBuffer(env, argv.first ?? nil, api: api) else {
-        return NapiBridge.throwMsg(env, "recalculateWorkbook expects a Buffer or Uint8Array", api: api)
-    }
-    let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
-    let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
-    do {
-        var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        guard case .spreadsheet = doc else {
-            throw CStatusError(code: StatusCode.invalidArg, message: "Document is not an XLSX spreadsheet.")
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        let pwd = argv.count > 1 ? NapiBridge.readOptionalString(env, argv[1], api: api) : nil
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv.first ?? nil, label: "recalculateWorkbook", api: api)
+            var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            guard case .spreadsheet = doc else {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Document is not an XLSX spreadsheet.")
+            }
+            doc.recalculate()
+            return NapiBridge.makeBuffer(env, try doc.data(), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
         }
-        doc.recalculate()
-        return NapiBridge.makeBuffer(env, try doc.data(), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
     }
 }
 
 private func napiReplaceText(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
-    guard argv.count >= 2,
-          let data = NapiBridge.readBuffer(env, argv[0], api: api),
-          let jsonText = NapiBridge.readOptionalString(env, argv[1], api: api) else {
-        return NapiBridge.throwMsg(env, "replaceText expects (Buffer, replacementsJson)", api: api)
-    }
-    let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
-    let allowMacros = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: false, api: api) : false
-    do {
-        let map = try SwiftOfficeCoreOps.parseReplacementsJSON(jsonText)
-        var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
-        let count = doc.replaceText(map)
-        doc.recalculate()
-        let saved = try doc.data()
-
-        var obj: NapiValue?
-        guard api.createObject(env, &obj) == 0,
-              let bufVal = NapiBridge.makeBuffer(env, saved, api: api),
-              let countVal = NapiBridge.makeInt32(env, Int32(clamping: count), api: api) else {
-            return nil
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 4, api: api)
+        guard argv.count >= 2,
+              let jsonText = NapiBridge.readOptionalString(env, argv[1], api: api) else {
+            return NapiBridge.throwMsg(env, "replaceText expects (Buffer, replacementsJson)", api: api)
         }
-        _ = "data".withCString { api.setNamedProperty(env, obj, $0, bufVal) }
-        _ = "count".withCString { api.setNamedProperty(env, obj, $0, countVal) }
-        return obj
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+        let pwd = argv.count > 2 ? NapiBridge.readOptionalString(env, argv[2], api: api) : nil
+        let allowMacros = argv.count > 3 ? NapiBridge.readBool(env, argv[3], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv[0], label: "replaceText", api: api)
+            let map = try SwiftOfficeCoreOps.parseReplacementsJSON(jsonText)
+            var doc = try OfficeDocument(data: data, password: pwd, allowMacroAndTemplateVariants: allowMacros)
+            let count = doc.replaceText(map)
+            doc.recalculate()
+            let saved = try doc.data()
+
+            var obj: NapiValue?
+            guard api.createObject(env, &obj) == 0,
+                  let bufVal = NapiBridge.makeBuffer(env, saved, api: api),
+                  let countVal = NapiBridge.makeInt32(env, Int32(clamping: count), api: api) else {
+                return nil
+            }
+            _ = "data".withCString { api.setNamedProperty(env, obj, $0, bufVal) }
+            _ = "count".withCString { api.setNamedProperty(env, obj, $0, countVal) }
+            return obj
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiEncryptDocument(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 2, api: api)
-    guard argv.count >= 2,
-          let data = NapiBridge.readBuffer(env, argv[0], api: api),
-          let pwd = NapiBridge.readOptionalString(env, argv[1], api: api), !pwd.isEmpty else {
-        return NapiBridge.throwMsg(env, "encryptDocument expects (Buffer, nonEmptyPassword)", api: api)
-    }
-    do {
-        let doc = try OfficeDocument(data: data)
-        return NapiBridge.makeBuffer(env, try doc.data(password: pwd), api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        guard argv.count >= 2,
+              let pwd = NapiBridge.readOptionalString(env, argv[1], api: api), !pwd.isEmpty else {
+            return NapiBridge.throwMsg(env, "encryptDocument expects (Buffer, nonEmptyPassword)", api: api)
+        }
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv[0], label: "encryptDocument", api: api)
+            let doc = try OfficeDocument(data: data, allowMacroAndTemplateVariants: allowMacros)
+            return NapiBridge.makeBuffer(env, try doc.data(password: pwd), api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 
 private func napiDecryptDocument(_ env: NapiEnv?, _ info: NapiCallbackInfo?) -> NapiValue? {
-    guard let api = NapiSymbolCache.shared.table() else { return nil }
-    let argv = NapiBridge.args(env, info, maxCount: 2, api: api)
-    guard argv.count >= 2,
-          let data = NapiBridge.readBuffer(env, argv[0], api: api),
-          let pwd = NapiBridge.readOptionalString(env, argv[1], api: api) else {
-        return NapiBridge.throwMsg(env, "decryptDocument expects (Buffer, password)", api: api)
-    }
-    do {
-        let decrypted = try OOXMLCrypto.decrypt(data, password: pwd)
-        _ = try OfficeDocument(data: decrypted)
-        return NapiBridge.makeBuffer(env, decrypted, api: api)
-    } catch {
-        return NapiBridge.throwJS(env, error, api: api)
+    withCEntryPoint {
+        guard let api = NapiSymbolCache.shared.table() else { return nil }
+        let argv = NapiBridge.args(env, info, maxCount: 3, api: api)
+        guard argv.count >= 2,
+              let pwd = NapiBridge.readOptionalString(env, argv[1], api: api) else {
+            return NapiBridge.throwMsg(env, "decryptDocument expects (Buffer, password)", api: api)
+        }
+        let allowMacros = argv.count > 2 ? NapiBridge.readBool(env, argv[2], default: false, api: api) : false
+        do {
+            let data = try NapiBridge.readBuffer(env, argv[0], label: "decryptDocument", api: api)
+            let decrypted = try OOXMLCrypto.decrypt(data, password: pwd)
+            _ = try OfficeDocument(data: decrypted, allowMacroAndTemplateVariants: allowMacros)
+            return NapiBridge.makeBuffer(env, decrypted, api: api)
+        } catch {
+            return NapiBridge.throwJS(env, error, api: api)
+        }
     }
 }
 

@@ -97,11 +97,11 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> (fDIM: Double, fA: Double, fDSM: Double) {
         switch basis {
         case 0:
-            let dim = Double(try FixedIncomeDayCount.days360(
-                startSerial: issue, endSerial: maturity, european: false, uses1904: uses1904, preserveEndFebRule: false
+            let dim = Double(try FixedIncomeDayCount.days360NASD(
+                startSerial: issue, endSerial: maturity, uses1904: uses1904
             ))
-            let acc = Double(try FixedIncomeDayCount.days360(
-                startSerial: issue, endSerial: settlement, european: false, uses1904: uses1904, preserveEndFebRule: false
+            let acc = Double(try FixedIncomeDayCount.days360NASD(
+                startSerial: issue, endSerial: settlement, uses1904: uses1904
             ))
             return (dim / 360.0, acc / 360.0, (dim - acc) / 360.0)
         case 1:
@@ -375,14 +375,14 @@ extension FormulaEvaluationEngine {
         switch basis {
         case 0:
             e = 360.0 / Double(frequency)
-            dfc = Double(try FixedIncomeDayCount.days360(
-                startSerial: issue, endSerial: firstCoupon, european: false, uses1904: uses1904, preserveEndFebRule: false
+            dfc = Double(try FixedIncomeDayCount.days360NASD(
+                startSerial: issue, endSerial: firstCoupon, uses1904: uses1904
             ))
-            a = Double(try FixedIncomeDayCount.days360(
-                startSerial: issue, endSerial: settlement, european: false, uses1904: uses1904, preserveEndFebRule: false
+            a = Double(try FixedIncomeDayCount.days360NASD(
+                startSerial: issue, endSerial: settlement, uses1904: uses1904
             ))
-            dsc = Double(try FixedIncomeDayCount.days360(
-                startSerial: settlement, endSerial: firstCoupon, european: false, uses1904: uses1904, preserveEndFebRule: false
+            dsc = Double(try FixedIncomeDayCount.days360NASD(
+                startSerial: settlement, endSerial: firstCoupon, uses1904: uses1904
             ))
         case 1:
             e = Double(firstCoupon - qPrev1)

@@ -57,8 +57,8 @@ public struct CustomPath: Sendable, Hashable, Codable {
         stroke: Bool = true,
         commands: [PathCommand] = []
     ) {
-        self.width = width
-        self.height = height
+        self.width = width.map { max(0, $0) }
+        self.height = height.map { max(0, $0) }
         self.fillMode = fillMode
         self.extrusionOk = extrusionOk
         self.stroke = stroke
@@ -85,10 +85,18 @@ public struct CustomTextRect: Sendable, Hashable, Codable {
     }
 }
 
-public enum CustomGeometryXMLParseError: Error, Sendable, Equatable {
+public enum CustomGeometryXMLParseError: Error, LocalizedError, Sendable, Equatable {
     case invalidRootElement(String)
     case missingRequiredAttribute(element: String, attribute: String)
     case invalidPointCount(command: String, expected: Int, actual: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRootElement(let el): return "Invalid custom geometry root element: \(el)"
+        case let .missingRequiredAttribute(el, attr): return "Missing required attribute \(attr) on <\(el)>"
+        case let .invalidPointCount(cmd, exp, act): return "<\(cmd)> expected \(exp) point(s), got \(act)"
+        }
+    }
 }
 
 public struct CustomGeometry: Sendable, Hashable, Codable {
@@ -467,8 +475,8 @@ extension CustomGeometry {
         qName: (String) -> String
     ) -> SwiftOfficeCore.XMLElement {
         var attrs: [(String, String)] = []
-        if let w = path.width { attrs.append(("w", String(w))) }
-        if let h = path.height { attrs.append(("h", String(h))) }
+        if let w = path.width { attrs.append(("w", String(max(0, w)))) }
+        if let h = path.height { attrs.append(("h", String(max(0, h)))) }
         if path.fillMode != .norm { attrs.append(("fill", path.fillMode.rawValue)) }
         if !path.stroke { attrs.append(("stroke", "0")) }
         if !path.extrusionOk { attrs.append(("extrusionOk", "0")) }

@@ -113,10 +113,11 @@ package enum XMLCanonicalizer {
     package static func canonicalizeDocument(
         _ data: Data,
         exclusive: Bool = false,
+        inclusivePrefixes: Set<String> = [],
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Data {
         let doc = try XMLTreeParser.parse(data, partName: "c14n", limits: limits)
-        return canonicalize(doc.root, exclusive: exclusive)
+        return canonicalize(doc.root, exclusive: exclusive, inclusivePrefixes: inclusivePrefixes)
     }
 
     package static func collectNamespaceBindings(
@@ -481,6 +482,21 @@ enum PackageInspector {
                 required.insert(candidate)
             }
         }
+        for part in package.partPaths {
+            let lower = OPCPackage.normalizePartPath(part).lowercased()
+            let isSheet = (lower.hasPrefix("/xl/worksheets/")
+                || lower.hasPrefix("/xl/macrosheets/")
+                || lower.hasPrefix("/xl/dialogsheets/"))
+                && (lower.hasSuffix(".xml") || lower.hasSuffix(".bin"))
+            let isSlide = lower.hasPrefix("/ppt/slides/") && lower.hasSuffix(".xml")
+            let isWordSubpart = lower == "/word/footnotes.xml"
+                || lower == "/word/endnotes.xml"
+                || (lower.hasPrefix("/word/header") && lower.hasSuffix(".xml"))
+                || (lower.hasPrefix("/word/footer") && lower.hasSuffix(".xml"))
+            if isSheet || isSlide || isWordSubpart || hasMacroIndicator(part, in: package) {
+                required.insert(lower)
+            }
+        }
         return required
     }
 }
@@ -573,6 +589,7 @@ extension PackageInspector {
         var localFailed = 0
         var coveredParts = Set<String>()
         var visitedFragments = Set<String>()
+        var authenticatedObjects: [XMLElement] = []
 
         if directRefs.isEmpty {
             localFailed += 1
@@ -586,6 +603,7 @@ extension PackageInspector {
                     limits: limits,
                     visitedFragments: &visitedFragments,
                     coveredParts: &coveredParts,
+                    authenticatedObjects: &authenticatedObjects,
                     verifiedCount: &localVerified,
                     failedCount: &localFailed
                 )
@@ -599,6 +617,7 @@ extension PackageInspector {
             sigElement: sigElement,
             signedInfo: signedInfo,
             sigNS: sigNS,
+            authenticatedObjects: authenticatedObjects,
             localFailed: localFailed,
             coversMainDocument: coversMain,
             outcome: &outcome
@@ -609,6 +628,7 @@ extension PackageInspector {
         sigElement: XMLElement,
         signedInfo: XMLElement,
         sigNS: [String: String],
+        authenticatedObjects: [XMLElement],
         localFailed: Int,
         coversMainDocument: Bool,
         outcome: inout SignatureVerificationOutcome
@@ -629,7 +649,7 @@ extension PackageInspector {
                   base64Encoded: sigText.filter { !$0.isWhitespace },
                   options: .ignoreUnknownCharacters
               ),
-              let cert = extractCertificate(from: sigElement) else {
+              let cert = extractCertificate(from: sigElement, authenticatedObjects: authenticatedObjects) else {
             outcome.failedSignatures += 1
             return
         }
@@ -666,6 +686,7 @@ extension PackageInspector {
         limits: SecurityLimits,
         visitedFragments: inout Set<String>,
         coveredParts: inout Set<String>,
+        authenticatedObjects: inout [XMLElement],
         verifiedCount: inout Int,
         failedCount: inout Int
     ) throws(OfficeError) {
@@ -694,6 +715,7 @@ extension PackageInspector {
                 return
             }
             verifiedCount += 1
+            authenticatedObjects.append(targetObj.element)
 
             var manifestRefs: [XMLElement] = []
             collectManifestReferences(in: targetObj.element, into: &manifestRefs)
@@ -706,6 +728,7 @@ extension PackageInspector {
                     limits: limits,
                     visitedFragments: &visitedFragments,
                     coveredParts: &coveredParts,
+                    authenticatedObjects: &authenticatedObjects,
                     verifiedCount: &verifiedCount,
                     failedCount: &failedCount
                 )
@@ -797,9 +820,11 @@ extension PackageInspector {
                 ) else { return nil }
                 payload = relC14n
             } else if let isExc = XMLCanonicalizer.supportedExclusiveFlag(for: alg) {
+                let incPrefixes = isExc ? extractInclusivePrefixes(from: tr) : []
                 guard let xmlC14n = try? XMLCanonicalizer.canonicalizeDocument(
                     payload,
                     exclusive: isExc,
+                    inclusivePrefixes: incPrefixes,
                     limits: limits
                 ) else { return nil }
                 payload = xmlC14n
@@ -855,7 +880,10 @@ extension PackageInspector {
         }
     }
 
-    private static func extractCertificate(from sigElement: XMLElement) -> X509ParsedCertificate? {
+    private static func extractCertificate(
+        from sigElement: XMLElement,
+        authenticatedObjects: [XMLElement]
+    ) -> X509ParsedCertificate? {
         guard let keyInfo = sigElement.firstChild(localName: "KeyInfo") else { return nil }
         var certTexts: [String] = []
         collectX509CertTexts(in: keyInfo, into: &certTexts)
@@ -869,7 +897,40 @@ extension PackageInspector {
             }
             derCerts.append(Array(der))
         }
-        return X509CertificateParser.parseVerifiedLeaf(from: derCerts)
+        let expectedKey = X509CertificateParser.extractKeyValuePublicKey(from: keyInfo)
+        let refDate = extractAuthenticatedSigningTime(from: authenticatedObjects) ?? Date()
+        return X509CertificateParser.parseVerifiedLeaf(
+            from: derCerts,
+            expectedKeyValue: expectedKey,
+            referenceDate: refDate
+        )
+    }
+
+    private static func extractAuthenticatedSigningTime(from objects: [XMLElement]) -> Date? {
+        for obj in objects {
+            if let found = findSigningTimeInSubtree(obj) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func findSigningTimeInSubtree(_ elem: XMLElement) -> Date? {
+        if elem.localName == "SignatureTime",
+           let valText = elem.firstChild(localName: "Value")?.textContent,
+           let parsed = X509CertificateParser.parseISO8601Timestamp(valText) {
+            return parsed
+        }
+        if elem.localName == "SigningTime",
+           let parsed = X509CertificateParser.parseISO8601Timestamp(elem.textContent) {
+            return parsed
+        }
+        for child in elem.elementChildren {
+            if let found = findSigningTimeInSubtree(child) {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func collectX509CertTexts(in element: XMLElement, into out: inout [String]) {
@@ -916,11 +977,18 @@ extension PackageInspector {
     }
 
     private static func computeDigest(_ data: Data, algorithm: String) -> [UInt8]? {
-        let lower = algorithm.lowercased()
-        if lower.contains("sha256") || lower.contains("sha-256") { return OfficeCryptoPrimitives.hash(.sha256, data) }
-        if lower.contains("sha384") || lower.contains("sha-384") { return OfficeCryptoPrimitives.hash(.sha384, data) }
-        if lower.contains("sha512") || lower.contains("sha-512") { return OfficeCryptoPrimitives.hash(.sha512, data) }
-        if lower.contains("sha1") || lower.contains("sha-1") { return OfficeCryptoPrimitives.hash(.sha1, data) }
-        return nil
+        switch algorithm.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "http://www.w3.org/2000/09/xmldsig#sha1":
+            return OfficeCryptoPrimitives.hash(.sha1, data)
+        case "http://www.w3.org/2001/04/xmlenc#sha256":
+            return OfficeCryptoPrimitives.hash(.sha256, data)
+        case "http://www.w3.org/2001/04/xmldsig-more#sha384",
+             "http://www.w3.org/2001/04/xmlenc#sha384":
+            return OfficeCryptoPrimitives.hash(.sha384, data)
+        case "http://www.w3.org/2001/04/xmlenc#sha512":
+            return OfficeCryptoPrimitives.hash(.sha512, data)
+        default:
+            return nil
+        }
     }
 }

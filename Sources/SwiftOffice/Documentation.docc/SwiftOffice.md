@@ -8,7 +8,7 @@ Read, author, encrypt, recalculate, sanitize, diff, inspect, validate, and rende
 
 ## Overview
 
-`SwiftOffice` inspects container signatures (`[MS-OFFCRYPTO]` OLE2/CFB, legacy binary `[MS-DOC]`/`[MS-XLS]`/`[MS-PPT]`, OASIS OpenDocument 1.2/1.3, `[MS-XLSB]`, and ECMA-376 OPC root relationships) rather than filename extensions. It unifies metadata, simultaneous placeholder substitution, Excel 365 + Fixed-Income formula recalculation, `.government` clean-room Content Disarm & Reconstruction (CDR), Myers O(ND) LCS structural diffing, cryptographic RSA/ECDSA XML-DSig inspection, validation, cross-format conversion, and vector/raster rendering under ``OfficeDocument``, while re-exporting `SwiftDOCX`, `SwiftXLSX`, `SwiftPPTX`, `SwiftOfficeRender`, and `SwiftOfficeCore`.
+`SwiftOffice` inspects container signatures (`[MS-OFFCRYPTO]` OLE2/CFB, legacy binary `[MS-DOC]`/`[MS-XLS]`/`[MS-PPT]`, OASIS OpenDocument 1.0–1.3 with ODF 1.3 default output, `[MS-XLSB]`, and ECMA-376 OPC root relationships) rather than filename extensions. It unifies metadata, simultaneous placeholder substitution, 456-function Excel 365 + Fixed-Income formula recalculation, `.government` clean-room Content Disarm & Reconstruction (CDR), Myers O(ND) LCS structural diffing, cryptographic RSA/ECDSA XML-DSig inspection, validation, cross-format conversion, and vector/raster rendering under ``OfficeDocument``, while re-exporting `SwiftDOCX`, `SwiftXLSX`, `SwiftPPTX`, `SwiftOfficeRender`, and `SwiftOfficeCore`.
 
 ```swift
 import Foundation

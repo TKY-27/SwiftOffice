@@ -26,7 +26,7 @@ extension Workbook {
 
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
-        let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]")
+        let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")
         let parser = FormulaParser()
         var formulaParseErrors: [String: String?] = [:]
 
@@ -101,6 +101,15 @@ extension Workbook {
             ))
         }
         let lowerName = trimmed.lowercased()
+        if lowerName == "history" {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_INVALID_SHEET_NAME",
+                location: sheetLoc,
+                elementName: trimmed,
+                message: "Worksheet name '\(trimmed)' is reserved by Excel."
+            ))
+        }
         if !seenSheetNames.insert(lowerName).inserted {
             issues.append(ValidationIssue(
                 severity: .error,
@@ -131,6 +140,25 @@ extension Workbook {
                         location: sheetLoc,
                         elementName: sheet.name,
                         message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
+                    ))
+                }
+            }
+        }
+        for idxA in sheet.tables.indices {
+            let a = sheet.tables[idxA].range.normalized
+            for idxB in (idxA + 1)..<sheet.tables.count {
+                let b = sheet.tables[idxB].range.normalized
+                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
+                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
+                if rowsOverlap && colsOverlap {
+                    let msg = "Tables '\(sheet.tables[idxA].name)' (\(a)) and "
+                        + "'\(sheet.tables[idxB].name)' (\(b)) overlap on worksheet '\(sheet.name)'."
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "XLSX_OVERLAPPING_TABLES",
+                        location: sheetLoc,
+                        elementName: sheet.tables[idxB].name,
+                        message: msg
                     ))
                 }
             }
@@ -294,6 +322,40 @@ extension Workbook {
         return issues
     }
 
+    private func expandDefinedNameIfPresent(_ expr: String, on sheet: Worksheet) -> String {
+        var current = expr
+        for _ in 0..<4 {
+            if let localVal = sheet.definedNames.first(where: {
+                $0.key.caseInsensitiveCompare(current) == .orderedSame
+            })?.value {
+                current = localVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if current.hasPrefix("=") { current.removeFirst() }
+                continue
+            }
+            if let globalVal = definedNames.first(where: {
+                $0.key.caseInsensitiveCompare(current) == .orderedSame
+            })?.value {
+                current = globalVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if current.hasPrefix("=") { current.removeFirst() }
+                continue
+            }
+            break
+        }
+        return current
+    }
+
+    private func resolveTargetSheetAndRef(_ raw: String, defaultSheet: Worksheet) -> (Worksheet, String)? {
+        if let bang = raw.lastIndex(of: "!") {
+            var sName = String(raw[..<bang])
+            if sName.hasPrefix("'") && sName.hasSuffix("'") && sName.count >= 2 {
+                sName = String(sName.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            guard let found = self[sheet: sName] else { return nil }
+            return (found, String(raw[raw.index(after: bang)...]))
+        }
+        return (defaultSheet, raw)
+    }
+
     private func resolveValidationList(_ formula1: String?, on sheet: Worksheet) -> [String]? {
         guard var raw = formula1?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         if raw.hasPrefix("=") { raw.removeFirst() }
@@ -303,19 +365,15 @@ extension Workbook {
                 $0.trimmingCharacters(in: .whitespaces)
             }
         }
-        let targetSheet: Worksheet
-        let refPart: String
-        if let bang = raw.lastIndex(of: "!") {
-            var sName = String(raw[..<bang])
-            if sName.hasPrefix("'") && sName.hasSuffix("'") && sName.count >= 2 {
-                sName = String(sName.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+        raw = expandDefinedNameIfPresent(raw, on: sheet)
+        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+            let inner = String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+            return inner.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
             }
-            guard let found = self[sheet: sName] else { return nil }
-            targetSheet = found
-            refPart = String(raw[raw.index(after: bang)...])
-        } else {
-            targetSheet = sheet
-            refPart = raw
+        }
+        guard let (targetSheet, refPart) = resolveTargetSheetAndRef(raw, defaultSheet: sheet) else {
+            return nil
         }
         let cleanRef = refPart.replacingOccurrences(of: "$", with: "")
         if let range = try? CellRange(cleanRef), range.rowCount * range.columnCount <= 4_096 {
@@ -334,9 +392,21 @@ extension Workbook {
     private func resolveValidationBound(_ expr: String?, on sheet: Worksheet) -> Double? {
         guard var raw = expr?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         if raw.hasPrefix("=") { raw.removeFirst() }
+        raw = expandDefinedNameIfPresent(raw, on: sheet)
         if let d = Double(raw), d.isFinite { return d }
-        let clean = raw.replacingOccurrences(of: "$", with: "")
-        if let addr = try? CellAddress(clean), let cell = sheet.cells[addr] {
+        guard let (targetSheet, refPart) = resolveTargetSheetAndRef(raw, defaultSheet: sheet) else {
+            return nil
+        }
+        let clean = refPart.replacingOccurrences(of: "$", with: "")
+        let addr: CellAddress?
+        if let single = try? CellAddress(clean) {
+            addr = single
+        } else if let rng = try? CellRange(clean), rng.start == rng.end {
+            addr = rng.start
+        } else {
+            addr = nil
+        }
+        if let addr, let cell = targetSheet.cells[addr] {
             switch cell.value {
             case .number(let n): return n
             case .date(let d): return SpreadsheetFormat.serial(d, epoch1904: uses1904DateSystem)

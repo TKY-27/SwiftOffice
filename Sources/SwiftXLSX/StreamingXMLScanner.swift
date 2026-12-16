@@ -313,18 +313,22 @@ enum IncrementalSharedStringsScanner {
 final class IncrementalWorksheetRowScanner {
     private let stream: ChunkedXMLStreamBuffer
     private let context: StreamingSheetContext
+    private let reopenPuller: (() throws(OfficeError) -> (() throws(OfficeError) -> Data?))?
     private var enteredSheetData = false
     private var finishedSheetData = false
+    private var didPreScanSharedMasters = false
     private var lastRowIndex = 0
     private var sharedFormulas: [Int: (base: CellAddress, formula: String)] = [:]
 
     init(
         context: StreamingSheetContext,
         limits: SecurityLimits,
-        nextChunk: @escaping () throws(OfficeError) -> Data?
+        nextChunk: @escaping () throws(OfficeError) -> Data?,
+        reopenPuller: (() throws(OfficeError) -> (() throws(OfficeError) -> Data?))? = nil
     ) {
         self.context = context
         self.stream = ChunkedXMLStreamBuffer(limits: limits, nextChunk: nextChunk)
+        self.reopenPuller = reopenPuller
     }
 
     func nextRow() throws(OfficeError) -> StreamingRow? {
@@ -390,7 +394,8 @@ final class IncrementalWorksheetRowScanner {
                     }
                 }
 
-                let parsedRow = stream.buffer.withUnsafeBufferPointer { ptr in
+                var unresolved = false
+                var parsedRow = stream.buffer.withUnsafeBufferPointer { ptr in
                     WorksheetByteScannerPrimitives.parseRowSlice(
                         ptr,
                         attrStart: attrStartRel,
@@ -398,8 +403,25 @@ final class IncrementalWorksheetRowScanner {
                         limit: rowEnd,
                         fallbackRowIndex: lastRowIndex + 1,
                         context: context,
-                        sharedFormulas: &sharedFormulas
+                        sharedFormulas: &sharedFormulas,
+                        hadUnresolvedShared: &unresolved
                     )
+                }
+                if unresolved {
+                    try preScanAllSharedMastersIfNeeded()
+                    var retryUnresolved = false
+                    parsedRow = stream.buffer.withUnsafeBufferPointer { ptr in
+                        WorksheetByteScannerPrimitives.parseRowSlice(
+                            ptr,
+                            attrStart: attrStartRel,
+                            bodyStart: afterGt,
+                            limit: rowEnd,
+                            fallbackRowIndex: lastRowIndex + 1,
+                            context: context,
+                            sharedFormulas: &sharedFormulas,
+                            hadUnresolvedShared: &retryUnresolved
+                        )
+                    }
                 }
                 lastRowIndex = parsedRow.rowIndex
                 stream.cursor = rowEnd
@@ -407,6 +429,22 @@ final class IncrementalWorksheetRowScanner {
             }
         }
         return nil
+    }
+
+    private func preScanAllSharedMastersIfNeeded() throws(OfficeError) {
+        guard !didPreScanSharedMasters, let reopen = reopenPuller else { return }
+        didPreScanSharedMasters = true
+        let secondPuller = try reopen()
+        let masterScanner = IncrementalWorksheetRowScanner(
+            context: context,
+            limits: stream.limits,
+            nextChunk: secondPuller,
+            reopenPuller: nil
+        )
+        while try masterScanner.nextRow() != nil {}
+        for (si, master) in masterScanner.sharedFormulas {
+            sharedFormulas[si] = master
+        }
     }
 
     private func advanceToSheetDataBody() throws(OfficeError) -> Bool {
@@ -472,7 +510,8 @@ enum WorksheetByteScannerPrimitives {
         limit: Int,
         fallbackRowIndex: Int,
         context: StreamingSheetContext,
-        sharedFormulas: inout [Int: (base: CellAddress, formula: String)]
+        sharedFormulas: inout [Int: (base: CellAddress, formula: String)],
+        hadUnresolvedShared: inout Bool
     ) -> StreamingRow {
         var rowIndex = fallbackRowIndex
         var rawRowStyle: Int?
@@ -519,7 +558,8 @@ enum WorksheetByteScannerPrimitives {
                     fallbackColumn: lastColumn + 1,
                     inheritedRowStyle: inheritedRowStyle,
                     context: context,
-                    sharedFormulas: &sharedFormulas
+                    sharedFormulas: &sharedFormulas,
+                    hadUnresolvedShared: &hadUnresolvedShared
                 )
                 lastColumn = outcome.resolvedColumn
                 cursor = outcome.nextCursor
@@ -541,7 +581,8 @@ enum WorksheetByteScannerPrimitives {
         fallbackColumn: Int,
         inheritedRowStyle: Int?,
         context: StreamingSheetContext,
-        sharedFormulas: inout [Int: (base: CellAddress, formula: String)]
+        sharedFormulas: inout [Int: (base: CellAddress, formula: String)],
+        hadUnresolvedShared: inout Bool
     ) -> (resolvedColumn: Int, entry: (column: Int, value: CellValue, formula: String?)?, nextCursor: Int) {
         var header = ParsedCellHeader(
             row: rowIndex,
@@ -583,11 +624,14 @@ enum WorksheetByteScannerPrimitives {
             }
         } else if children.isSharedFormula,
                   let si = children.sharedFormulaIndex,
-                  let master = sharedFormulas[si],
                   (1...CellAddress.maxRow).contains(header.row),
                   (1...CellAddress.maxColumn).contains(header.column) {
-            let targetAddr = CellAddress(uncheckedRow: header.row, column: header.column)
-            children.formula = SpreadsheetXML.shiftSharedFormula(master.formula, from: master.base, to: targetAddr)
+            if let master = sharedFormulas[si] {
+                let targetAddr = CellAddress(uncheckedRow: header.row, column: header.column)
+                children.formula = SpreadsheetXML.shiftSharedFormula(master.formula, from: master.base, to: targetAddr)
+            } else {
+                hadUnresolvedShared = true
+            }
         }
 
         let materialized = materializeCellEntry(header: header, children: children, context: context)

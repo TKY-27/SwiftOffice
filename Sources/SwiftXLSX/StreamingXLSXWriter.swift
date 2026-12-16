@@ -240,7 +240,7 @@ struct IncrementalRawDeflater {
 
 /// Incremental `.xlsx` package writer capable of streaming millions of rows to disk or a byte sink
 /// in O(1) row memory using `inlineStr` cells, `_xlfn.` formula qualification, and ZIP64 framing.
-public final class StreamingXLSXWriter {
+public final class StreamingXLSXWriter: @unchecked Sendable {
     fileprivate struct ZipCentralEntry {
         let name: String
         let gpbf: UInt16
@@ -264,7 +264,10 @@ public final class StreamingXLSXWriter {
         var xmlBuffer: [UInt8]
     }
 
+    private let lock = NSLock()
+    #if !os(WASI)
     private let fileHandle: FileHandle?
+    #endif
     private let sink: ((Data) throws -> Void)?
     public let uses1904DateSystem: Bool
     private let defaultSheetName: String
@@ -274,38 +277,72 @@ public final class StreamingXLSXWriter {
     fileprivate var activeSheet: ActiveSheetState?
     private var isFinished = false
 
+    #if !os(WASI)
     public init(url: URL, sheetName: String = "Sheet1", uses1904DateSystem: Bool = false) throws {
+        try Self.validateSheetNameSyntax(sheetName)
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw OfficeError.ioError("Failed to create file at '\(url.path)'")
         }
         self.fileHandle = try FileHandle(forWritingTo: url)
         self.sink = nil
         self.uses1904DateSystem = uses1904DateSystem
-        self.defaultSheetName = sheetName.isEmpty ? "Sheet1" : sheetName
+        self.defaultSheetName = sheetName
     }
+    #endif
 
     public init(
         sheetName: String = "Sheet1",
         uses1904DateSystem: Bool = false,
         sink: @escaping (Data) throws -> Void
     ) {
+        #if !os(WASI)
         self.fileHandle = nil
+        #endif
         self.sink = sink
         self.uses1904DateSystem = uses1904DateSystem
-        self.defaultSheetName = sheetName.isEmpty ? "Sheet1" : sheetName
+        self.defaultSheetName = sheetName
+    }
+
+    private var hasSeekableFileHandle: Bool {
+        #if !os(WASI)
+        return fileHandle != nil
+        #else
+        return false
+        #endif
+    }
+
+    private static func validateSheetNameSyntax(_ name: String) throws {
+        guard !name.isEmpty,
+              name.utf16.count <= 31,
+              !name.hasPrefix("'"),
+              !name.hasSuffix("'"),
+              name.lowercased() != "history",
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "[]:*?/\\\r\n")) == nil else {
+            throw SpreadsheetError.invalidSheetName(name)
+        }
     }
 
     /// Closes any currently open worksheet and begins streaming a new worksheet.
     public func startSheet(named name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try startSheetUnlocked(named: name)
+    }
+
+    private func startSheetUnlocked(named name: String) throws {
         guard !isFinished else {
             throw OfficeError.ioError("Cannot start a worksheet after finish() has been called")
         }
+        try Self.validateSheetNameSyntax(name)
+        if sheetNames.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            throw SpreadsheetError.invalidSheetName(name)
+        }
         try closeActiveSheetIfNeeded()
         let nextNumber = sheetNames.count + 1
-        let cleanName = name.isEmpty ? "Sheet\(nextNumber)" : name
+        let cleanName = name
         let entryPath = "xl/worksheets/sheet\(nextNumber).xml"
         let headerOffset = currentOffset
-        let useDescriptor = (fileHandle == nil)
+        let useDescriptor = !hasSeekableFileHandle
 
         if useDescriptor {
             try writeLocalFileHeader(
@@ -351,18 +388,26 @@ public final class StreamingXLSXWriter {
 
     /// Appends a dense row of cell values starting at column A (`1`).
     public func writeRow(_ values: [CellValue]) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard !isFinished else {
             throw OfficeError.ioError("Cannot write row after finish() has been called")
         }
         if activeSheet == nil {
-            try startSheet(named: defaultSheetName)
+            try startSheetUnlocked(named: defaultSheetName)
         }
         guard var sheet = activeSheet else { return }
         let rowIdx = sheet.nextRowIndex
+        guard (1...CellAddress.maxRow).contains(rowIdx) else {
+            throw SpreadsheetError.invalidAddress(String(rowIdx))
+        }
+        guard values.count <= CellAddress.maxColumn else {
+            throw SpreadsheetError.invalidAddress("Column \(values.count)")
+        }
         sheet.nextRowIndex = rowIdx + 1
         appendRowOpenTag(rowIndex: rowIdx, into: &sheet.xmlBuffer)
         for (offset, value) in values.enumerated() {
-            appendCellXML(row: rowIdx, column: offset + 1, value: value, formula: nil, into: &sheet.xmlBuffer)
+            try appendCellXML(row: rowIdx, column: offset + 1, value: value, formula: nil, into: &sheet.xmlBuffer)
         }
         sheet.xmlBuffer.append(contentsOf: "</row>".utf8)
         try flushSheetXMLIfThresholdReached(&sheet)
@@ -374,18 +419,36 @@ public final class StreamingXLSXWriter {
         _ cells: [(column: Int, value: CellValue, formula: String?)],
         rowIndex: Int? = nil
     ) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard !isFinished else {
             throw OfficeError.ioError("Cannot write row after finish() has been called")
         }
         if activeSheet == nil {
-            try startSheet(named: defaultSheetName)
+            try startSheetUnlocked(named: defaultSheetName)
         }
         guard var sheet = activeSheet else { return }
-        let resolvedRow = max(rowIndex ?? sheet.nextRowIndex, sheet.nextRowIndex)
+        let resolvedRow = rowIndex ?? sheet.nextRowIndex
+        guard resolvedRow >= sheet.nextRowIndex, resolvedRow <= CellAddress.maxRow else {
+            throw SpreadsheetError.invalidAddress(String(resolvedRow))
+        }
+        var prevCol = 0
+        for cell in cells {
+            guard (1...CellAddress.maxColumn).contains(cell.column) else {
+                throw SpreadsheetError.invalidAddress("Column \(cell.column)")
+            }
+            guard cell.column > prevCol else {
+                throw SpreadsheetError.invalidCell("Columns must be strictly increasing without duplicates")
+            }
+            if case .error(let errCode) = cell.value, ExcelError(code: errCode) == nil {
+                throw SpreadsheetError.invalidCell("Invalid Excel error '\(errCode)'")
+            }
+            prevCol = cell.column
+        }
         sheet.nextRowIndex = resolvedRow + 1
         appendRowOpenTag(rowIndex: resolvedRow, into: &sheet.xmlBuffer)
-        for cell in cells where cell.column >= 1 {
-            appendCellXML(
+        for cell in cells {
+            try appendCellXML(
                 row: resolvedRow,
                 column: cell.column,
                 value: cell.value,
@@ -405,16 +468,20 @@ public final class StreamingXLSXWriter {
 
     /// Finalizes all worksheets, emits OPC metadata parts and ZIP/ZIP64 Central Directory, and closes the output stream.
     public func finish() throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard !isFinished else { return }
         if activeSheet == nil, sheetNames.isEmpty {
-            try startSheet(named: defaultSheetName)
+            try startSheetUnlocked(named: defaultSheetName)
         }
         try closeActiveSheetIfNeeded()
         try emitOPCPackageMetadataParts()
         try emitCentralDirectoryAndEndRecord()
+        #if !os(WASI)
         if let handle = fileHandle {
             try handle.close()
         }
+        #endif
         isFinished = true
     }
 }
@@ -434,7 +501,7 @@ private extension StreamingXLSXWriter {
         value: CellValue,
         formula: String? = nil,
         into buffer: inout [UInt8]
-    ) {
+    ) throws {
         let cleanedFormula = normalizeFormula(formula)
         if case .blank = value, cleanedFormula == nil { return }
         let cellRef = "\(CellAddress.columnName(for: column))\(row)"
@@ -466,11 +533,12 @@ private extension StreamingXLSXWriter {
             appendFormulaElement(cleanedFormula, into: &buffer)
             buffer.append(contentsOf: "<v>\(formatNumericLiteral(serial))</v></c>".utf8)
         case .error(let errCode):
+            guard let validErr = ExcelError(code: errCode) else {
+                throw SpreadsheetError.invalidCell("Invalid Excel error '\(errCode)'")
+            }
             buffer.append(contentsOf: "<c r=\"\(cellRef)\" t=\"e\">".utf8)
             appendFormulaElement(cleanedFormula, into: &buffer)
-            buffer.append(contentsOf: "<v>".utf8)
-            OOXMLXStringCodec.appendEscapedXMLText(errCode, into: &buffer)
-            buffer.append(contentsOf: "</v></c>".utf8)
+            buffer.append(contentsOf: "<v>\(validErr.rawValue)</v></c>".utf8)
         }
     }
 
@@ -510,7 +578,7 @@ private extension StreamingXLSXWriter {
     func appendFormulaElement(_ formula: String?, into buffer: inout [UInt8]) {
         guard let formula else { return }
         buffer.append(contentsOf: "<f>".utf8)
-        OOXMLXStringCodec.appendEscapedXMLText(formula, into: &buffer)
+        OOXMLXStringCodec.appendEscapedXMLText(formula, escapeXString: false, into: &buffer)
         buffer.append(contentsOf: "</f>".utf8)
     }
 
@@ -748,6 +816,7 @@ private extension StreamingXLSXWriter {
     }
 
     func patchSeekableLocalHeader(sheet: ActiveSheetState, crc32: UInt32) throws {
+        #if !os(WASI)
         guard let handle = fileHandle else { return }
         let endPosition = currentOffset
         let needsZip64 = sheet.uncompressedBytes >= 0xFFFF_FFFF || sheet.compressedBytes >= 0xFFFF_FFFF
@@ -781,6 +850,9 @@ private extension StreamingXLSXWriter {
             try handle.write(contentsOf: patch)
         }
         try handle.seek(toOffset: endPosition)
+        #else
+        _ = (sheet, crc32)
+        #endif
     }
 
     /// Writes a 24-byte ZIP64 Data Descriptor (`0x08074B50` + 4-byte CRC32 + 8-byte `compressedSize` + 8-byte `uncompressedSize`).
@@ -883,9 +955,14 @@ private extension StreamingXLSXWriter {
 
     func writeRawBytes(_ data: Data) throws {
         guard !data.isEmpty else { return }
+        #if !os(WASI)
         if let handle = fileHandle {
             try handle.write(contentsOf: data)
-        } else if let outputSink = sink {
+            currentOffset += UInt64(data.count)
+            return
+        }
+        #endif
+        if let outputSink = sink {
             try outputSink(data)
         }
         currentOffset += UInt64(data.count)

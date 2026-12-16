@@ -459,16 +459,21 @@ struct AppleText {
         let fallback: String
         if eastAsian {
             let script = Self.scriptTag(for: style.language)
-            let overrides = major ? theme.fonts.majorScriptOverrides : theme.fonts.minorScriptOverrides
-            rawCandidates = [style.fonts.eastAsian, themeSet.eastAsian, overrides[script]]
-            fallback = script == "Hans" ? "PingFang SC" : (script == "Hang" ? "Apple SD Gothic Neo" : "Hiragino Sans")
+            let resolvedEA = theme.fonts.resolvedEastAsian(major: major, language: style.language)
+            rawCandidates = [style.fonts.eastAsian, themeSet.eastAsian, resolvedEA]
+            fallback = switch script {
+            case "Hans": "PingFang SC"
+            case "Hant": "PingFang TC"
+            case "Hang": "Apple SD Gothic Neo"
+            default: "Hiragino Sans"
+            }
         } else {
             rawCandidates = [style.fonts.latin, themeSet.latin]
             fallback = "Helvetica Neue"
         }
 
         let resolvedCandidates = rawCandidates.map { candidate in
-            candidate.map { resolveThemeReference($0, eastAsian: eastAsian) }
+            candidate.map { resolveThemeReference($0, eastAsian: eastAsian, language: style.language) }
         }
         return CoreTextFontCache.resolve(
             candidates: resolvedCandidates,
@@ -479,15 +484,19 @@ struct AppleText {
         )
     }
 
-    private func resolveThemeReference(_ name: String, eastAsian: Bool) -> String {
+    private func resolveThemeReference(_ name: String, eastAsian: Bool, language: String?) -> String {
         guard name.hasPrefix("+mj") || name.hasPrefix("+mn") else { return name }
-        let set = name.hasPrefix("+mj") ? theme.fonts.major : theme.fonts.minor
-        let pick = name.hasSuffix("-ea") ? set.eastAsian : (name.hasSuffix("-cs") ? set.complexScript : set.latin)
-        return pick ?? (eastAsian ? "Hiragino Sans" : "Helvetica Neue")
+        if let resolved = theme.fonts.resolveTypefaceToken(name, language: language), !resolved.isEmpty {
+            return resolved
+        }
+        return eastAsian ? "Hiragino Sans" : "Helvetica Neue"
     }
 
     private static func scriptTag(for language: String?) -> String {
         guard let language = language?.lowercased() else { return "Jpan" }
+        if language.contains("hant") || language.contains("tw") || language.contains("hk") || language.contains("mo") {
+            return "Hant"
+        }
         if language.hasPrefix("zh") { return "Hans" }
         if language.hasPrefix("ko") { return "Hang" }
         return "Jpan"

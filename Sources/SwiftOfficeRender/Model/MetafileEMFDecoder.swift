@@ -1,4 +1,17 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
+#elseif canImport(ucrt)
+import ucrt
+#elseif canImport(WASILibc)
+import WASILibc
+#endif
 import SwiftOfficeCore
 
 @inline(__always)
@@ -65,8 +78,8 @@ extension MetafileBinary {
 
         var masks: (UInt32, UInt32, UInt32) = hdr.bpp == 16
             ? (0x7C00, 0x03E0, 0x001F) : (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
-        if hdr.compression == 3 && hdr.headerSize + 12 <= bmiLength {
-            let mOff = bmiStart + hdr.headerSize
+        if hdr.compression == 3 && 52 <= bmiLength {
+            let mOff = bmiStart + 40
             masks = (u32(bytes, mOff), u32(bytes, mOff + 4), u32(bytes, mOff + 8))
         }
         let palette = readDIBPalette(
@@ -447,7 +460,7 @@ extension EMFEngine {
     private mutating func processPathBracketRecord(type: UInt32, start: Int, len: Int) -> Bool {
         switch type {
         case 27 where len >= 16: handleMoveTo(lx: Double(i32W(bytes, start + 8)), ly: Double(i32W(bytes, start + 12)))
-        case 54 where len >= 16: handleLineTo(lx: Double(i32W(bytes, start + 12)), ly: Double(i32W(bytes, start + 12)))
+        case 54 where len >= 16: handleLineTo(lx: Double(i32W(bytes, start + 8)), ly: Double(i32W(bytes, start + 12)))
         case 59:
             inPathBracket = true
             bracketSubpaths.removeAll(keepingCapacity: true)

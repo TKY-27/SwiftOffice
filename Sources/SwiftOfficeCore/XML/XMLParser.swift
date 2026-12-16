@@ -1,15 +1,57 @@
 import Foundation
 
 public enum XMLTreeParser {
+    enum SourceEncoding {
+        case utf8
+        case utf16LE
+        case utf16BE
+    }
+
     public static func parse(
         _ data: Data,
         partName: String = "xml",
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> XMLDocument {
+        try parseData(data, partName: partName, limits: limits, allowInertPublicDoctype: false)
+    }
+
+    package static func parseODF(
+        _ data: Data,
+        partName: String = "xml",
+        limits: SecurityLimits = .standard
+    ) throws(OfficeError) -> XMLDocument {
+        try parseData(data, partName: partName, limits: limits, allowInertPublicDoctype: true)
+    }
+
+    private static func parseData(
+        _ data: Data,
+        partName: String,
+        limits: SecurityLimits,
+        allowInertPublicDoctype: Bool
+    ) throws(OfficeError) -> XMLDocument {
         try data.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
             let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
             let buf = UnsafeBufferPointer(start: ptr, count: raw.count)
-            var scanner = Scanner(buf: buf, partName: partName, limits: limits)
+            if let utf16Kind = try detectUTF16OrRejectUTF32(buf, partName: partName) {
+                var transcoded = try transcodeUTF16ToUTF8String(buf, kind: utf16Kind, partName: partName)
+                return try transcoded.withTypedUTF8 { (u8: UnsafeBufferPointer<UInt8>) throws(OfficeError) in
+                    var scanner = Scanner(
+                        buf: u8,
+                        partName: partName,
+                        limits: limits,
+                        sourceEncoding: utf16Kind,
+                        allowInertPublicDoctype: allowInertPublicDoctype
+                    )
+                    return try scanner.parseDocument()
+                }
+            }
+            var scanner = Scanner(
+                buf: buf,
+                partName: partName,
+                limits: limits,
+                sourceEncoding: .utf8,
+                allowInertPublicDoctype: allowInertPublicDoctype
+            )
             return try scanner.parseDocument()
         }
     }
@@ -21,9 +63,97 @@ public enum XMLTreeParser {
     ) throws(OfficeError) -> XMLDocument {
         var copy = string
         return try copy.withTypedUTF8 { (buf: UnsafeBufferPointer<UInt8>) throws(OfficeError) in
-            var scanner = Scanner(buf: buf, partName: partName, limits: limits)
+            var scanner = Scanner(
+                buf: buf,
+                partName: partName,
+                limits: limits,
+                sourceEncoding: nil,
+                allowInertPublicDoctype: false
+            )
             return try scanner.parseDocument()
         }
+    }
+
+    private static func detectUTF16OrRejectUTF32(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        partName: String
+    ) throws(OfficeError) -> SourceEncoding? {
+        if buf.count >= 4 {
+            let b0 = buf[0], b1 = buf[1], b2 = buf[2], b3 = buf[3]
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF)
+                || (b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00) {
+                throw .malformedXML(part: partName, reason: "Unsupported UTF-32 XML encoding")
+            }
+        }
+        if buf.count >= 2 {
+            if buf[0] == 0xFF && buf[1] == 0xFE {
+                return .utf16LE
+            }
+            if buf[0] == 0xFE && buf[1] == 0xFF {
+                return .utf16BE
+            }
+        }
+        if buf.count >= 4 {
+            if buf[0] == 0x3C && buf[1] == 0x00 && buf[3] == 0x00 && buf[2] != 0x00 {
+                return .utf16LE
+            }
+            if buf[0] == 0x00 && buf[1] == 0x3C && buf[2] == 0x00 && buf[3] != 0x00 {
+                return .utf16BE
+            }
+        }
+        return nil
+    }
+
+    private static func transcodeUTF16ToUTF8String(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        kind: SourceEncoding,
+        partName: String
+    ) throws(OfficeError) -> String {
+        let hasBOM = buf.count >= 2
+            && ((kind == .utf16LE && buf[0] == 0xFF && buf[1] == 0xFE)
+                || (kind == .utf16BE && buf[0] == 0xFE && buf[1] == 0xFF))
+        let startOffset = hasBOM ? 2 : 0
+        let remaining = buf.count - startOffset
+        guard remaining % 2 == 0 else {
+            throw .malformedXML(part: partName, reason: "Truncated UTF-16 byte sequence")
+        }
+        let unitCount = remaining / 2
+        var result = ""
+        result.reserveCapacity(unitCount)
+        var idx = 0
+        while idx < unitCount {
+            let bytePos = startOffset + idx * 2
+            let u16: UInt16 = kind == .utf16LE
+                ? (UInt16(buf[bytePos]) | (UInt16(buf[bytePos + 1]) << 8))
+                : ((UInt16(buf[bytePos]) << 8) | UInt16(buf[bytePos + 1]))
+            idx += 1
+            if (0xD800...0xDBFF).contains(u16) {
+                guard idx < unitCount else {
+                    throw .malformedXML(part: partName, reason: "Unpaired high surrogate in UTF-16 XML")
+                }
+                let lowPos = startOffset + idx * 2
+                let low: UInt16 = kind == .utf16LE
+                    ? (UInt16(buf[lowPos]) | (UInt16(buf[lowPos + 1]) << 8))
+                    : ((UInt16(buf[lowPos]) << 8) | UInt16(buf[lowPos + 1]))
+                guard (0xDC00...0xDFFF).contains(low) else {
+                    throw .malformedXML(part: partName, reason: "Unpaired high surrogate in UTF-16 XML")
+                }
+                idx += 1
+                let codePoint = 0x10000 + ((UInt32(u16 - 0xD800) << 10) | UInt32(low - 0xDC00))
+                guard let scalar = UnicodeScalar(codePoint) else {
+                    throw .malformedXML(part: partName, reason: "Invalid Unicode scalar in UTF-16 XML")
+                }
+                result.unicodeScalars.append(scalar)
+            } else if (0xDC00...0xDFFF).contains(u16) {
+                throw .malformedXML(part: partName, reason: "Unpaired low surrogate in UTF-16 XML")
+            } else {
+                guard let scalar = UnicodeScalar(UInt32(u16)) else {
+                    throw .malformedXML(part: partName, reason: "Invalid Unicode scalar in UTF-16 XML")
+                }
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
     static func isAllXMLWhitespace(_ text: String) -> Bool {
@@ -107,13 +237,16 @@ extension XMLTreeParser {
                     }
                     return true
                 }
+                if !hasEdgeOrMultilineIndent {
+                    return XMLElement(name, attributes: attributes, children: children)
+                }
                 var filtered: [XMLChild] = []
                 filtered.reserveCapacity(children.count)
                 var dropPos = 0
                 for idx in children.indices {
                     if dropPos < ignorableTextIndices.count && ignorableTextIndices[dropPos] == idx {
                         dropPos += 1
-                        if !hasEdgeOrMultilineIndent {
+                        if isInlineInterSpanSpace(at: idx) {
                             filtered.append(children[idx])
                         }
                     } else {
@@ -123,6 +256,23 @@ extension XMLTreeParser {
                 return XMLElement(name, attributes: attributes, children: filtered)
             }
             return XMLElement(name, attributes: attributes, children: children)
+        }
+
+        private func isInlineInterSpanSpace(at idx: Int) -> Bool {
+            guard !hasExplicitDefaultSpace,
+                idx > 0,
+                idx < children.count - 1,
+                case .text(let str) = children[idx],
+                str == " " || str == "\t"
+            else {
+                return false
+            }
+            guard case .element(let lhs) = children[idx - 1],
+                case .element(let rhs) = children[idx + 1]
+            else {
+                return false
+            }
+            return !lhs.textContent.isEmpty && !rhs.textContent.isEmpty
         }
     }
 
@@ -237,6 +387,8 @@ extension XMLTreeParser {
         let buf: UnsafeBufferPointer<UInt8>
         let partName: String
         let limits: SecurityLimits
+        let sourceEncoding: SourceEncoding?
+        let allowInertPublicDoctype: Bool
         var pos: Int = 0
         var nodeCount: Int = 0
         var attributeCount: Int = 0
@@ -251,7 +403,8 @@ extension XMLTreeParser {
 
             var standalone = true
             if matchesASCII("<?xml")
-                && (pos + 5 < buf.count && XMLTreeParser.isXMLWhitespaceByte(buf[pos + 5])) {
+                && (pos + 5 < buf.count
+                    && (XMLTreeParser.isXMLWhitespaceByte(buf[pos + 5]) || buf[pos + 5] == 0x3F)) {
                 standalone = try parseXMLDeclaration()
             }
 
@@ -277,21 +430,66 @@ extension XMLTreeParser {
                     try skipProcessingInstruction()
                 } else if matchesASCIICaseInsensitive("<!ENTITY") {
                     throw .securityLimitExceeded("XML entity declarations are prohibited")
-                } else if matchesASCII("<!DOCTYPE")
+                } else if allowInertPublicDoctype && matchesASCII("<!DOCTYPE")
                     && (pos + 9 < buf.count && XMLTreeParser.isXMLWhitespaceByte(buf[pos + 9])) {
                     if seenDoctype {
                         throw .malformedXML(part: partName, reason: "Duplicate DOCTYPE declaration")
                     }
                     seenDoctype = true
-                    try skipDoctype()
+                    try skipInertPublicDoctype()
                 } else if matchesASCIICaseInsensitive("<!DOCTYPE") {
-                    throw .malformedXML(part: partName, reason: "DOCTYPE keyword must be uppercase")
+                    throw .securityLimitExceeded("DOCTYPE and ENTITY declarations are forbidden in Office XML")
                 } else if buf[pos] == 0x3C {
                     break
                 } else {
                     throw .malformedXML(part: partName, reason: "Unexpected characters before root element")
                 }
             }
+        }
+
+        private mutating func skipInertPublicDoctype() throws(OfficeError) {
+            pos += 9 // skip "<!DOCTYPE"
+            guard skipWhitespace() else {
+                throw .malformedXML(part: partName, reason: "Expected whitespace after DOCTYPE")
+            }
+            _ = try readNameRange()
+            guard skipWhitespace() else {
+                throw .securityLimitExceeded("DOCTYPE declarations without PUBLIC catalog ID are prohibited")
+            }
+            guard matchesASCII("PUBLIC")
+                && pos + 6 < buf.count
+                && XMLTreeParser.isXMLWhitespaceByte(buf[pos + 6]) else {
+                throw .securityLimitExceeded("External SYSTEM or subset DOCTYPE declarations are prohibited")
+            }
+            pos += 6
+            guard skipWhitespace() else {
+                throw .malformedXML(part: partName, reason: "Expected PUBLIC literal in DOCTYPE")
+            }
+            try skipQuotedDoctypeString()
+            guard skipWhitespace() else {
+                throw .malformedXML(part: partName, reason: "Expected catalog literal in DOCTYPE")
+            }
+            try skipQuotedDoctypeString()
+            skipWhitespace()
+            guard !isEOF, buf[pos] == 0x3E else {
+                throw .securityLimitExceeded("DOCTYPE internal subsets are prohibited")
+            }
+            pos += 1
+        }
+
+        private mutating func skipQuotedDoctypeString() throws(OfficeError) {
+            guard !isEOF, buf[pos] == 0x22 || buf[pos] == 0x27 else {
+                throw .malformedXML(part: partName, reason: "Expected quoted string in DOCTYPE")
+            }
+            let quote = buf[pos]
+            pos += 1
+            while !isEOF && buf[pos] != quote {
+                try validateAndAdvanceScalar()
+            }
+            guard !isEOF else {
+                throw .malformedXML(part: partName, reason: "Unterminated string literal in DOCTYPE")
+            }
+            pos += 1
         }
 
         private mutating func scanEpilog() throws(OfficeError) {
@@ -310,52 +508,114 @@ extension XMLTreeParser {
 
         private mutating func parseXMLDeclaration() throws(OfficeError) -> Bool {
             pos += 5 // skip "<?xml"
+            var stage = 0 // 0: start, 1: saw version, 2: saw encoding, 3: saw standalone
             var standalone = true
 
             while !isEOF {
-                skipWhitespace()
+                let hadWS = skipWhitespace()
                 if matchesASCII("?>") {
+                    guard stage >= 1 else {
+                        throw .malformedXML(part: partName, reason: "Missing required version in XML declaration")
+                    }
                     pos += 2
                     return standalone
                 }
+                guard hadWS else {
+                    throw .malformedXML(part: partName, reason: "Expected whitespace in XML declaration")
+                }
 
-                let nameRange = try readNameRange()
-                let name = decodeSlice(nameRange)
-                skipWhitespace()
-                guard !isEOF, buf[pos] == 0x3D else {
-                    throw .malformedXML(part: partName, reason: "Expected '=' in XML declaration")
-                }
-                pos += 1
-                skipWhitespace()
-                guard !isEOF, buf[pos] == 0x22 || buf[pos] == 0x27 else {
-                    throw .malformedXML(part: partName, reason: "Expected quoted value in XML declaration")
-                }
-                let quote = buf[pos]
-                pos += 1
-                let start = pos
-                while !isEOF && buf[pos] != quote {
-                    try validateAndAdvanceScalar()
-                }
-                guard !isEOF else {
-                    throw .malformedXML(part: partName, reason: "Unterminated XML declaration")
-                }
-                let value = decodeSlice(start..<pos)
-                pos += 1
-
-                if name == "standalone" {
-                    switch value {
-                    case "yes":
-                        standalone = true
-                    case "no":
-                        standalone = false
-                    default:
-                        let msg = "Invalid standalone value '\(value)' in XML declaration"
-                        throw .malformedXML(part: partName, reason: msg)
+                let (name, value) = try readXMLDeclAttribute()
+                switch name {
+                case "version":
+                    guard stage == 0 else {
+                        throw .malformedXML(part: partName, reason: "Unexpected version attribute in XML declaration")
                     }
+                    guard value == "1.0" else {
+                        throw .malformedXML(part: partName, reason: "Unsupported XML version '\(value)'")
+                    }
+                    stage = 1
+                case "encoding":
+                    guard stage == 1 else {
+                        throw .malformedXML(part: partName, reason: "Out-of-order encoding attribute in XML declaration")
+                    }
+                    try validateDeclaredEncoding(value)
+                    stage = 2
+                case "standalone":
+                    guard stage == 1 || stage == 2 else {
+                        throw .malformedXML(part: partName, reason: "Out-of-order standalone in XML declaration")
+                    }
+                    standalone = try parseStandaloneValue(value)
+                    stage = 3
+                default:
+                    throw .malformedXML(part: partName, reason: "Unknown attribute '\(name)' in XML declaration")
                 }
             }
 
             throw .malformedXML(part: partName, reason: "Unterminated XML declaration")
+        }
+
+        private mutating func readXMLDeclAttribute() throws(OfficeError) -> (String, String) {
+            let nameRange = try readNameRange()
+            let name = decodeSlice(nameRange)
+            skipWhitespace()
+            guard !isEOF, buf[pos] == 0x3D else {
+                throw .malformedXML(part: partName, reason: "Expected '=' in XML declaration")
+            }
+            pos += 1
+            skipWhitespace()
+            guard !isEOF, buf[pos] == 0x22 || buf[pos] == 0x27 else {
+                throw .malformedXML(part: partName, reason: "Expected quoted value in XML declaration")
+            }
+            let quote = buf[pos]
+            pos += 1
+            let start = pos
+            while !isEOF && buf[pos] != quote {
+                try validateAndAdvanceScalar()
+            }
+            guard !isEOF else {
+                throw .malformedXML(part: partName, reason: "Unterminated XML declaration")
+            }
+            let value = decodeSlice(start..<pos)
+            pos += 1
+            return (name, value)
+        }
+
+        private func validateDeclaredEncoding(_ encoding: String) throws(OfficeError) {
+            guard !encoding.isEmpty else {
+                throw .malformedXML(part: partName, reason: "Empty encoding in XML declaration")
+            }
+            let upper = encoding.uppercased()
+            switch sourceEncoding {
+            case .utf8:
+                guard upper == "UTF-8" || upper == "US-ASCII" || upper == "ASCII" else {
+                    throw .malformedXML(part: partName, reason: "Unsupported XML encoding '\(encoding)'")
+                }
+            case .utf16LE:
+                guard upper == "UTF-16" || upper == "UTF-16LE" else {
+                    throw .malformedXML(part: partName, reason: "Declared XML encoding '\(encoding)' mismatches UTF-16LE")
+                }
+            case .utf16BE:
+                guard upper == "UTF-16" || upper == "UTF-16BE" else {
+                    throw .malformedXML(part: partName, reason: "Declared XML encoding '\(encoding)' mismatches UTF-16BE")
+                }
+            case nil:
+                guard upper == "UTF-8" || upper == "US-ASCII" || upper == "ASCII"
+                    || upper == "UTF-16" || upper == "UTF-16LE" || upper == "UTF-16BE" else {
+                    throw .malformedXML(part: partName, reason: "Unsupported XML encoding '\(encoding)'")
+                }
+            }
+        }
+
+        private func parseStandaloneValue(_ value: String) throws(OfficeError) -> Bool {
+            switch value {
+            case "yes":
+                return true
+            case "no":
+                return false
+            default:
+                let msg = "Invalid standalone value '\(value)' in XML declaration"
+                throw .malformedXML(part: partName, reason: msg)
+            }
         }
 
         mutating func skipComment() throws(OfficeError) {
@@ -395,92 +655,6 @@ extension XMLTreeParser {
                 try validateAndAdvanceScalar()
             }
             throw .malformedXML(part: partName, reason: "Unterminated processing instruction")
-        }
-
-        private mutating func skipDoctype() throws(OfficeError) {
-            pos += 9 // skip "<!DOCTYPE"
-            var bracketDepth = 0
-
-            while !isEOF {
-                if matchesASCII("<!--") {
-                    try skipComment()
-                    continue
-                }
-                if matchesASCII("<?") {
-                    try skipProcessingInstruction()
-                    continue
-                }
-                if matchesASCIICaseInsensitive("<!ENTITY") {
-                    throw .securityLimitExceeded("XML entity declarations are prohibited")
-                }
-
-                let byte = buf[pos]
-                if byte == 0x22 || byte == 0x27 {
-                    try skipQuotedDoctypeLiteral(quote: byte)
-                } else if byte == 0x5B {
-                    guard bracketDepth == 0 else {
-                        throw .malformedXML(part: partName, reason: "Nested '[' in DOCTYPE internal subset")
-                    }
-                    bracketDepth = 1
-                    pos += 1
-                } else if byte == 0x5D {
-                    guard bracketDepth == 1 else {
-                        throw .malformedXML(part: partName, reason: "Unmatched ']' in DOCTYPE")
-                    }
-                    bracketDepth = 0
-                    pos += 1
-                } else if byte == 0x3E && bracketDepth == 0 {
-                    pos += 1
-                    return
-                } else if matchesASCII("<!") && bracketDepth == 1 {
-                    try skipDoctypeSubsetDeclaration()
-                } else {
-                    try validateAndAdvanceScalar()
-                }
-            }
-
-            throw .malformedXML(part: partName, reason: "Unterminated DOCTYPE declaration")
-        }
-
-        private mutating func skipQuotedDoctypeLiteral(quote: UInt8) throws(OfficeError) {
-            pos += 1
-            while !isEOF && buf[pos] != quote {
-                try validateAndAdvanceScalar()
-            }
-            guard !isEOF else {
-                throw .malformedXML(part: partName, reason: "Unterminated string literal in DOCTYPE")
-            }
-            pos += 1
-        }
-
-        private mutating func skipDoctypeSubsetDeclaration() throws(OfficeError) {
-            pos += 2
-            while !isEOF && buf[pos] != 0x3E {
-                if matchesASCII("<!--") {
-                    try skipComment()
-                    continue
-                }
-                if matchesASCIICaseInsensitive("<!ENTITY") {
-                    throw .securityLimitExceeded("XML entity declarations are prohibited")
-                }
-                if buf[pos] == 0x22 || buf[pos] == 0x27 {
-                    let quote = buf[pos]
-                    pos += 1
-                    while !isEOF && buf[pos] != quote {
-                        try validateAndAdvanceScalar()
-                    }
-                    guard !isEOF else {
-                        throw .malformedXML(part: partName, reason: "Unterminated declaration inside DOCTYPE")
-                    }
-                    pos += 1
-                    continue
-                }
-                try validateAndAdvanceScalar()
-            }
-            guard !isEOF else {
-                throw .malformedXML(part: partName, reason: "Unterminated declaration inside DOCTYPE")
-            }
-            pos += 1
         }
     }
 }

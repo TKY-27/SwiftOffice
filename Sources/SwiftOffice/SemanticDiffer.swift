@@ -109,6 +109,7 @@ enum SemanticDiffer {
         into entries: inout [DocumentDiff.Entry]
     ) {
         let steps = MyersLCS.align(lhs, rhs)
+        var usedLocations = Set<String>()
         var stepIdx = 0
         while stepIdx < steps.count {
             switch steps[stepIdx] {
@@ -129,27 +130,32 @@ enum SemanticDiffer {
                         break
                     }
                 }
-                if delIndices.count == insIndices.count {
-                    for pairIdx in 0 ..< delIndices.count {
-                        let li = delIndices[pairIdx]
-                        let ri = insIndices[pairIdx]
-                        let displayIdx = oneBased ? (ri + 1) : ri
-                        recordChange(
-                            into: &entries,
-                            location: "\(prefix)[\(displayIdx)]",
-                            before: lhs[li],
-                            after: rhs[ri]
-                        )
-                    }
-                } else {
-                    for li in delIndices {
-                        let displayIdx = oneBased ? (li + 1) : li
-                        recordChange(into: &entries, location: "\(prefix)[\(displayIdx)]", before: lhs[li], after: nil)
-                    }
-                    for ri in insIndices {
-                        let displayIdx = oneBased ? (ri + 1) : ri
-                        recordChange(into: &entries, location: "\(prefix)[\(displayIdx)]", before: nil, after: rhs[ri])
-                    }
+                let paired = min(delIndices.count, insIndices.count)
+                for pairIdx in 0 ..< paired {
+                    let li = delIndices[pairIdx]
+                    let ri = insIndices[pairIdx]
+                    let lDisp = oneBased ? (li + 1) : li
+                    let rDisp = oneBased ? (ri + 1) : ri
+                    let baseLoc = "\(prefix)[\(rDisp)]"
+                    let loc = usedLocations.contains(baseLoc) ? "\(prefix)[\(lDisp)->\(rDisp)]" : baseLoc
+                    usedLocations.insert(loc)
+                    recordChange(into: &entries, location: loc, before: lhs[li], after: rhs[ri])
+                }
+                for idx in paired ..< delIndices.count {
+                    let li = delIndices[idx]
+                    let lDisp = oneBased ? (li + 1) : li
+                    let baseLoc = "\(prefix)[\(lDisp)]"
+                    let loc = usedLocations.contains(baseLoc) ? "\(prefix)[-\(lDisp)]" : baseLoc
+                    usedLocations.insert(loc)
+                    recordChange(into: &entries, location: loc, before: lhs[li], after: nil)
+                }
+                for idx in paired ..< insIndices.count {
+                    let ri = insIndices[idx]
+                    let rDisp = oneBased ? (ri + 1) : ri
+                    let baseLoc = "\(prefix)[\(rDisp)]"
+                    let loc = usedLocations.contains(baseLoc) ? "\(prefix)[+\(rDisp)]" : baseLoc
+                    usedLocations.insert(loc)
+                    recordChange(into: &entries, location: loc, before: nil, after: rhs[ri])
                 }
             }
         }
@@ -487,12 +493,15 @@ extension SemanticDiffer {
     ) -> [DocumentDiff.Entry] {
         var entries: [DocumentDiff.Entry] = []
         let steps = MyersLCS.align(lhs.slides, rhs.slides, equals: slidesMatchForAlignment)
+        var usedSlideLocations = Set<String>()
         var stepIdx = 0
 
         while stepIdx < steps.count {
             switch steps[stepIdx] {
             case let .equal(li, ri):
-                diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: "slide[\(ri + 1)]", into: &entries)
+                let loc = "slide[\(ri + 1)]"
+                usedSlideLocations.insert(loc)
+                diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: loc, into: &entries)
                 stepIdx += 1
 
             case .delete, .insert:
@@ -509,29 +518,28 @@ extension SemanticDiffer {
                         break
                     }
                 }
-                if delSlides.count == insSlides.count {
-                    for idx in 0 ..< delSlides.count {
-                        let li = delSlides[idx]
-                        let ri = insSlides[idx]
-                        diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: "slide[\(ri + 1)]", into: &entries)
-                    }
-                } else {
-                    for li in delSlides {
-                        recordChange(
-                            into: &entries,
-                            location: "slide[\(li + 1)]",
-                            before: describeSlideSummary(lhs.slides[li]),
-                            after: nil
-                        )
-                    }
-                    for ri in insSlides {
-                        recordChange(
-                            into: &entries,
-                            location: "slide[\(ri + 1)]",
-                            before: nil,
-                            after: describeSlideSummary(rhs.slides[ri])
-                        )
-                    }
+                let paired = min(delSlides.count, insSlides.count)
+                for idx in 0 ..< paired {
+                    let li = delSlides[idx]
+                    let ri = insSlides[idx]
+                    let baseLoc = "slide[\(ri + 1)]"
+                    let loc = usedSlideLocations.contains(baseLoc) ? "slide[\(li + 1)->\(ri + 1)]" : baseLoc
+                    usedSlideLocations.insert(loc)
+                    diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: loc, into: &entries)
+                }
+                for idx in paired ..< delSlides.count {
+                    let li = delSlides[idx]
+                    let baseLoc = "slide[\(li + 1)]"
+                    let loc = usedSlideLocations.contains(baseLoc) ? "slide[-\(li + 1)]" : baseLoc
+                    usedSlideLocations.insert(loc)
+                    recordChange(into: &entries, location: loc, before: describeSlideSummary(lhs.slides[li]), after: nil)
+                }
+                for idx in paired ..< insSlides.count {
+                    let ri = insSlides[idx]
+                    let baseLoc = "slide[\(ri + 1)]"
+                    let loc = usedSlideLocations.contains(baseLoc) ? "slide[+\(ri + 1)]" : baseLoc
+                    usedSlideLocations.insert(loc)
+                    recordChange(into: &entries, location: loc, before: nil, after: describeSlideSummary(rhs.slides[ri]))
                 }
             }
         }

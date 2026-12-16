@@ -47,6 +47,8 @@ public enum MarkupCompatibility {
         "wps": "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
         "wpg": "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
         "wpc": "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+        "x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
         "dsp": "http://schemas.microsoft.com/office/drawing/2008/diagram",
         "asvg": "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
     ]
@@ -66,60 +68,39 @@ public enum MarkupCompatibility {
         return map
     }
 
-    /// Iteratively unwraps an `<mc:AlternateContent>` element to the children of the first matching
-    /// `<mc:Choice>`, or `<mc:Fallback>` if no choice's `Requires` prefixes are all supported.
-    /// Non-`AlternateContent` elements are returned as a single-element array.
+    /// Iteratively unwraps `<mc:AlternateContent>` elements (including nested descendants) to the children
+    /// of the first matching `<mc:Choice>`, or `<mc:Fallback>` if no choice's `Requires` prefixes are all supported.
+    /// Non-`AlternateContent` elements are returned as a single-element array with any descendant
+    /// `<mc:AlternateContent>` blocks recursively unwrapped.
     public static func unwrap(
         _ element: XMLElement,
         inScopeNamespaces: [String: String] = [:],
         supportedNamespaces: Set<String> = defaultSupportedNamespaces
     ) -> [XMLElement] {
-        guard element.hasLocalName("AlternateContent") else { return [element] }
+        guard containsAlternateContent(element) else { return [element] }
 
         var output: [XMLElement] = []
-        // Process queue iteratively in document order using a reversed work stack
         var stack: [(el: XMLElement, scope: [String: String])] = [(element, inScopeNamespaces)]
 
         while let (current, parentScope) = stack.popLast() {
             let localScope = collectNamespaces(on: current, inheriting: parentScope)
             guard isMarkupCompatibilityElement(current, in: localScope, expectedLocalName: "AlternateContent") else {
-                output.append(current)
+                output.append(
+                    unwrapDescendants(
+                        of: current,
+                        inScopeNamespaces: localScope,
+                        supportedNamespaces: supportedNamespaces
+                    )
+                )
                 continue
             }
 
-            var matchedChildren: [(XMLElement, [String: String])]?
-            for child in current.children {
-                guard case .element(let choice) = child,
-                      isMarkupCompatibilityElement(choice, in: localScope, expectedLocalName: "Choice") else {
-                    continue
-                }
-                let choiceScope = collectNamespaces(on: choice, inheriting: localScope)
-                guard let requires = choice.attribute(localName: "Requires") else { continue }
-                let prefixes = requires.split(whereSeparator: \.isWhitespace)
-                guard !prefixes.isEmpty else { continue }
-                let allSupported = prefixes.allSatisfy { prefixSub in
-                    let prefix = String(prefixSub)
-                    if let uri = choiceScope[prefix] ?? fallbackPrefixNamespaces[prefix] {
-                        return supportedNamespaces.contains(uri)
-                    }
-                    return false
-                }
-                if allSupported {
-                    matchedChildren = choice.elementChildren.map { ($0, choiceScope) }
-                    break
-                }
-            }
-
-            if matchedChildren == nil {
-                for case .element(let fallback) in current.children
-                where isMarkupCompatibilityElement(fallback, in: localScope, expectedLocalName: "Fallback") {
-                    let fbScope = collectNamespaces(on: fallback, inheriting: localScope)
-                    matchedChildren = fallback.elementChildren.map { ($0, fbScope) }
-                    break
-                }
-            }
-
-            if let selected = matchedChildren, !selected.isEmpty {
+            let selected = selectAlternateBranch(
+                of: current,
+                localScope: localScope,
+                supportedNamespaces: supportedNamespaces
+            )
+            if !selected.isEmpty {
                 for idx in stride(from: selected.count - 1, through: 0, by: -1) {
                     stack.append((selected[idx].0, selected[idx].1))
                 }
@@ -127,6 +108,80 @@ public enum MarkupCompatibility {
         }
 
         return output
+    }
+
+    private static func containsAlternateContent(_ element: XMLElement) -> Bool {
+        var stack: [XMLElement] = [element]
+        while let current = stack.popLast() {
+            if current.hasLocalName("AlternateContent") {
+                return true
+            }
+            for case .element(let child) in current.children {
+                stack.append(child)
+            }
+        }
+        return false
+    }
+
+    private static func unwrapDescendants(
+        of element: XMLElement,
+        inScopeNamespaces: [String: String],
+        supportedNamespaces: Set<String>
+    ) -> XMLElement {
+        guard containsAlternateContent(element) else { return element }
+        var rewrittenChildren: [XMLChild] = []
+        rewrittenChildren.reserveCapacity(element.children.count)
+        for child in element.children {
+            switch child {
+            case .text:
+                rewrittenChildren.append(child)
+            case .element(let childEl):
+                let unwrapped = unwrap(
+                    childEl,
+                    inScopeNamespaces: inScopeNamespaces,
+                    supportedNamespaces: supportedNamespaces
+                )
+                for item in unwrapped {
+                    rewrittenChildren.append(.element(item))
+                }
+            }
+        }
+        return XMLElement(element.name, attributes: element.attributes, children: rewrittenChildren)
+    }
+
+    private static func selectAlternateBranch(
+        of current: XMLElement,
+        localScope: [String: String],
+        supportedNamespaces: Set<String>
+    ) -> [(XMLElement, [String: String])] {
+        for child in current.children {
+            guard case .element(let choice) = child,
+                isMarkupCompatibilityElement(choice, in: localScope, expectedLocalName: "Choice")
+            else {
+                continue
+            }
+            let choiceScope = collectNamespaces(on: choice, inheriting: localScope)
+            guard let requires = choice.attribute(localName: "Requires") else { continue }
+            let prefixes = requires.split(whereSeparator: \.isWhitespace)
+            guard !prefixes.isEmpty else { continue }
+            let allSupported = prefixes.allSatisfy { prefixSub in
+                let prefix = String(prefixSub)
+                if let uri = choiceScope[prefix] ?? fallbackPrefixNamespaces[prefix] {
+                    return supportedNamespaces.contains(uri)
+                }
+                return false
+            }
+            if allSupported {
+                return choice.elementChildren.map { ($0, choiceScope) }
+            }
+        }
+
+        for case .element(let fallback) in current.children
+        where isMarkupCompatibilityElement(fallback, in: localScope, expectedLocalName: "Fallback") {
+            let fbScope = collectNamespaces(on: fallback, inheriting: localScope)
+            return fallback.elementChildren.map { ($0, fbScope) }
+        }
+        return []
     }
 
     private static func isMarkupCompatibilityElement(
@@ -144,6 +199,6 @@ public enum MarkupCompatibility {
         if let defaultURI = scope[""], !defaultURI.isEmpty {
             return defaultURI == OPCNamespaces.markupCompatibility
         }
-        return true
+        return false
     }
 }

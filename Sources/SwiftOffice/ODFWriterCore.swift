@@ -225,6 +225,23 @@ struct ODFWriterRegistry {
         return name
     }
 
+    mutating func internTableStyle(display: Bool) -> String {
+        let key = "TA|\(display)"
+        if let existing = styleKeys[key] { return existing }
+        let name = "ta\(styleKeys.count + 1)"
+        styleKeys[key] = name
+        autoStyles.append(XMLElement(
+            odfName: "style:style",
+            ["style:name": name, "style:family": "table"],
+            elements: [XMLElement(
+                odfName: "style:table-properties",
+                ["table:display": display ? "true" : "false"],
+                elements: []
+            )]
+        ))
+        return name
+    }
+
     mutating func internRowStyle(heightPt: Double) -> String {
         let formatted = ODFXML.formatPoints(heightPt)
         let key = "RO|\(formatted)"
@@ -363,7 +380,7 @@ struct ODFWriterRegistry {
     private func buildManifest(format: OpenDocumentCodec.ODFFormat) -> XMLDocument {
         let rootAttrs = [
             "manifest:full-path": "/",
-            "manifest:version": "1.2",
+            "manifest:version": "1.3",
             "manifest:media-type": format.mimeType
         ]
         var entries: [XMLElement] = [
@@ -393,7 +410,7 @@ struct ODFWriterRegistry {
         }
         return XMLDocument(root: XMLElement(
             odfName: "manifest:manifest",
-            ["xmlns:manifest": ODFNamespaces.manifest, "manifest:version": "1.2"],
+            ["xmlns:manifest": ODFNamespaces.manifest, "manifest:version": "1.3"],
             elements: entries
         ))
     }

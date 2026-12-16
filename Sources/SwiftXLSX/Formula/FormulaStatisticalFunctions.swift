@@ -147,9 +147,12 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> FormulaValue {
         guard !arguments.isEmpty else { throw .value }
         var cnt = 0
-        for arg in arguments where arg != .omitted {
+        for arg in arguments {
+            if arg == .omitted { cnt += 1; continue }
             switch evaluateAST(arg, context: context) {
-            case .omitted, .lambda:
+            case .omitted:
+                cnt += 1
+            case .lambda:
                 break
             case .scalar(let s):
                 if s != .blank, case .success = coerceToNumber(s) { cnt += 1 }
@@ -170,6 +173,7 @@ extension FormulaEvaluationEngine {
         var cnt = 0
         for arg in arguments {
             if arg == .omitted { cnt += 1; continue }
+            if case .omitted = evaluateAST(arg, context: context) { cnt += 1; continue }
             let scalars = collectAllScalars(arguments: [arg], context: context, clampToUsedBounds: true)
             for s in scalars where s != .blank { cnt += 1 }
         }
@@ -257,13 +261,22 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> FormulaValue {
         let withRep = (name == "PERMUTATIONA")
         return try liftBinaryNumber(arguments, context: context) { nRaw, kRaw throws(ExcelError) in
-            guard nRaw >= 0 && kRaw >= 0 else { throw .num }
+            guard nRaw >= 0, kRaw >= 0,
+                  nRaw < Double(Int32.max / 2), kRaw < Double(Int32.max / 2) else { throw .num }
             let n = Int(trunc(nRaw)), k = Int(trunc(kRaw))
             if withRep {
-                return (n == 0 && k == 0) ? 1.0 : pow(Double(n), Double(k))
+                let p = (n == 0 && k == 0) ? 1.0 : pow(Double(n), Double(k))
+                guard p.isFinite else { throw .num }
+                return p
             }
             guard k <= n else { throw .num }
-            return k == 0 ? 1.0 : (0..<k).reduce(1.0) { $0 * Double(n - $1) }
+            if k == 0 { return 1.0 }
+            var prod = 1.0
+            for idx in 0..<k {
+                prod *= Double(n - idx)
+                guard prod.isFinite else { throw .num }
+            }
+            return prod
         }
     }
 

@@ -52,6 +52,38 @@ package struct RGBColor: Hashable, Sendable {
     }
 }
 
+extension ThemePalette {
+    package func resolveSlideColor(
+        _ color: SlideColor,
+        isDarkMaster: Bool,
+        allowPhClr: Bool,
+        depth: Int = 0
+    ) -> RGBColor? {
+        guard depth < 8 else { return nil }
+        switch color {
+        case .rgb(let r, let g, let b):
+            return RGBColor(r: Double(r) / 255.0, g: Double(g) / 255.0, b: Double(b) / 255.0, alpha: 1.0)
+        case .scheme(let sc):
+            if sc == .phClr && !allowPhClr { return nil }
+            let target = rawEntry(for: sc, isDarkMaster: isDarkMaster)
+            return resolveSlideColor(target, isDarkMaster: isDarkMaster, allowPhClr: true, depth: depth + 1)
+        case .system(_, let lastRGB):
+            return Theme.parseHexRGB(lastRGB)
+        case .preset(let name):
+            guard let hex = Theme.lookupPresetColorHex(name) else { return nil }
+            return Theme.parseHexRGB(hex)
+        case .modified(let base, let transforms):
+            guard var rgb = resolveSlideColor(
+                base, isDarkMaster: isDarkMaster, allowPhClr: allowPhClr, depth: depth + 1
+            ) else { return nil }
+            for transform in transforms {
+                rgb = Theme.applyTransform(transform, to: rgb)
+            }
+            return rgb
+        }
+    }
+}
+
 extension Theme {
     func resolveRGBA(_ color: SlideColor) -> (red: Double, green: Double, blue: Double, alpha: Double) {
         guard let rgb = resolveColor(color) else { return (0, 0, 0, 1) }
@@ -59,37 +91,10 @@ extension Theme {
     }
 
     package func resolveColor(_ color: SlideColor) -> RGBColor? {
-        switch color {
-        case .rgb(let r, let g, let b):
-            return RGBColor(r: Double(r) / 255.0, g: Double(g) / 255.0, b: Double(b) / 255.0, alpha: 1.0)
-
-        case .scheme(let sc):
-            if sc == .phClr { return nil }
-            guard let (r, g, b) = palette.resolve(
-                sc,
-                isDarkMaster: usesDarkMasterBackground
-            ) else {
-                return nil
-            }
-            return RGBColor(r: Double(r) / 255.0, g: Double(g) / 255.0, b: Double(b) / 255.0, alpha: 1.0)
-
-        case .system(_, let lastRGB):
-            return parseHexRGB(lastRGB)
-
-        case .preset(let name):
-            guard let hex = Self.lookupPresetColorHex(name) else { return nil }
-            return parseHexRGB(hex)
-
-        case .modified(let base, let transforms):
-            guard var rgb = resolveColor(base) else { return nil }
-            for transform in transforms {
-                rgb = applyTransform(transform, to: rgb)
-            }
-            return rgb
-        }
+        palette.resolveSlideColor(color, isDarkMaster: usesDarkMasterBackground, allowPhClr: false)
     }
 
-    private func parseHexRGB(_ hex: String) -> RGBColor? {
+    fileprivate static func parseHexRGB(_ hex: String) -> RGBColor? {
         let raw = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
         guard raw.count == 6, let val = UInt32(raw, radix: 16) else { return nil }
         return RGBColor(
@@ -100,7 +105,7 @@ extension Theme {
         )
     }
 
-    private func applyTransform(_ transform: ColorTransform, to color: RGBColor) -> RGBColor {
+    fileprivate static func applyTransform(_ transform: ColorTransform, to color: RGBColor) -> RGBColor {
         var out = color
         switch transform {
         case .alpha(let pct):
@@ -134,7 +139,7 @@ extension Theme {
         return out
     }
 
-    private func rgbToHSL(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+    private static func rgbToHSL(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
         let l = (maxC + minC) / 2.0
@@ -155,7 +160,7 @@ extension Theme {
         return (h, s, l)
     }
 
-    private func hslToRGB(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
+    private static func hslToRGB(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
         guard s > 1e-9 else { return (l, l, l) }
         func hueToRGB(_ p: Double, _ q: Double, _ tIn: Double) -> Double {
             var t = tIn

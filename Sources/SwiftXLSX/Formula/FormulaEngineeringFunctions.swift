@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(WASILibc)
+import WASILibc
+#elseif canImport(WinSDK)
+import ucrt
+#endif
 
 // MARK: - Engineering, Bessel, Radix, Bitwise, Roman & Complete Complex Number Suite
 
@@ -36,12 +41,12 @@ extension FormulaEvaluationEngine {
         case "ERF":
             try requireArgs(arguments, 1...2)
             if arguments.count == 1 || arguments[1] == .omitted {
-                return try liftUnaryNumber([arguments[0]], context: context) { Foundation.erf($0) }
+                return try liftUnaryNumber([arguments[0]], context: context) { SpecialMath.erf($0) }
             }
-            return try liftBinaryNumber(arguments, context: context) { Foundation.erf($1) - Foundation.erf($0) }
+            return try liftBinaryNumber(arguments, context: context) { SpecialMath.erf($1) - SpecialMath.erf($0) }
         case "BESSELJ", "BESSELI", "BESSELY", "BESSELK":
             return try liftBinaryNumber(arguments, context: context) { x, nRaw throws(ExcelError) in
-                guard nRaw >= 0 else { throw .num }
+                guard nRaw.isFinite && nRaw >= 0 && nRaw <= 100_000.0 else { throw .num }
                 let n = Int(trunc(nRaw))
                 return switch name {
                 case "BESSELJ": try SpecialMath.besselJ(n: n, x: x)
@@ -495,13 +500,20 @@ extension FormulaEvaluationEngine {
             let (radix, bits) = Self.radixSpec(dst)
             let half = Int64(1) << (bits - 1)
             guard signed >= -half && signed < half else { throw .num }
+            let places: Int?
+            if arguments.count == 2 && arguments[1] != .omitted {
+                let p = try a.int(1)
+                guard p >= 1 && p <= 10 else { throw .num }
+                places = p
+            } else {
+                places = nil
+            }
             if signed < 0 {
                 return .text(String(UInt64(Int64(UInt64(1) << bits) + signed), radix: radix, uppercase: true))
             }
             let raw = String(signed, radix: radix, uppercase: true)
-            if arguments.count == 2 && arguments[1] != .omitted {
-                let p = try a.int(1)
-                guard p >= 1 && p <= 10 && raw.count <= p else { throw .num }
+            if let p = places {
+                guard raw.count <= p else { throw .num }
                 return .text(String(repeating: "0", count: p - raw.count) + raw)
             }
             return .text(raw)

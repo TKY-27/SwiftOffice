@@ -63,8 +63,8 @@ struct WordResolvedTableStyle: Sendable, Hashable {
     var borders: WordBorders?
     var cellPadding: WordCellPadding?
     var shadingColor: String?
-    var rowBandSize: Int = 1
-    var colBandSize: Int = 1
+    var rowBandSize: Int?
+    var colBandSize: Int?
     var baseCondition = WordResolvedTableCondition()
     var conditions: [WordTableStyleConditionType: WordResolvedTableCondition] = [:]
 
@@ -173,8 +173,8 @@ struct WordResolvedStyleSheet: Sendable, Hashable {
             if let n = def.name { merged.name = n }
             if let p = def.cellPadding { merged.cellPadding = p }
             if let s = def.shadingColor { merged.shadingColor = s }
-            merged.rowBandSize = max(1, def.rowBandSize)
-            merged.colBandSize = max(1, def.colBandSize)
+            if let rBand = def.rowBandSize { merged.rowBandSize = max(1, rBand) }
+            if let cBand = def.colBandSize { merged.colBandSize = max(1, cBand) }
             if let overB = def.borders {
                 var cur = merged.borders ?? WordBorders()
                 if let b = overB.top { cur.top = b }
@@ -235,6 +235,8 @@ enum WordRevisionCollector {
                     paragraphIndex: paragraphIndex
                 ))
                 collectInlines(rev.content, sectionIndex: sectionIndex, paragraphIndex: paragraphIndex, into: &list)
+            } else if case .shape(let shape) = item {
+                collect(in: shape.textBlocks, sectionIndex: sectionIndex, into: &list)
             }
         }
     }
@@ -269,6 +271,13 @@ enum WordContentControlCollector {
                         idx = next
                     } else {
                         idx += 1
+                    }
+                }
+                for inline in para.content {
+                    if case .shape(let shape) = inline {
+                        collect(in: shape.textBlocks, into: &list)
+                    } else if case .revision(let rev) = inline {
+                        collect(in: [.paragraph(WordParagraph(content: rev.content))], into: &list)
                     }
                 }
             case .table(let tbl):

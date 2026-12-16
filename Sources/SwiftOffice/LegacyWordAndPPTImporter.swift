@@ -17,6 +17,14 @@ struct DOCBinaryImporter {
         var lcbClx: Int
         var fcCmds: UInt32
         var lcbCmds: UInt32
+        var fcPlcfBtePapx: UInt32
+        var lcbPlcfBtePapx: UInt32
+    }
+
+    private struct ExtractedPieceStream {
+        var text: String
+        var hasPapxTableFlags: Bool
+        var scalarInTable: [Bool]
     }
 
     private struct FieldFrame {
@@ -80,12 +88,6 @@ struct DOCBinaryImporter {
 
         let lidCodePage = LegacyTextCodec.codePageForLCID(fibLid)
         let summaryAndCP = LegacyCFBHelper.readSummaryAndCodePage(from: cfb, fallbackCodePage: lidCodePage)
-        let effectiveCodePage: UInt16 = {
-            if let cp = summaryAndCP.codePage, cp != 0, cp != 1200 {
-                return cp
-            }
-            return lidCodePage
-        }()
 
         let fibInfo = try parseDynamicFIBOffsets(wordStream, tableCount: tableStream.count)
         if !allowMacros && hasWordBasicMacroTable(in: tableStream, fcCmds: fibInfo.fcCmds, lcbCmds: fibInfo.lcbCmds) {
@@ -93,14 +95,13 @@ struct DOCBinaryImporter {
                 "Macro-enabled legacy [MS-DOC] WordBasic command table blocked"
             )
         }
-        let rawText = try extractPieceTableText(
+        let extracted = try extractPieceTableText(
             wordStream: wordStream,
             tableStream: tableStream,
-            fibInfo: fibInfo,
-            codePage: effectiveCodePage
+            fibInfo: fibInfo
         )
         return WordDocument(
-            blocks: buildWordBlocks(from: rawText),
+            blocks: buildWordBlocks(from: extracted),
             properties: summaryAndCP.properties
         )
     }
@@ -129,6 +130,10 @@ struct DOCBinaryImporter {
         let cbRgFcLcbOffset = lwStart + 4 * cslw
         let pairCount = Int(try BinaryCursor.uint16LE(wordStream, at: cbRgFcLcbOffset))
         guard pairCount > 33 else { throw .invalidArchive("Word FIB FibRgFcLcb array too short for fcClx") }
+        let papxEntryOffset = cbRgFcLcbOffset + 2 + 13 * 8
+        let fcPapx = try BinaryCursor.uint32LE(wordStream, at: papxEntryOffset)
+        let lcbPapx = try BinaryCursor.uint32LE(wordStream, at: papxEntryOffset + 4)
+
         let cmdsEntryOffset = cbRgFcLcbOffset + 2 + 24 * 8
         let fcCmds = try BinaryCursor.uint32LE(wordStream, at: cmdsEntryOffset)
         let lcbCmds = try BinaryCursor.uint32LE(wordStream, at: cmdsEntryOffset + 4)
@@ -141,20 +146,31 @@ struct DOCBinaryImporter {
               let lcbClx = Int(exactly: rawLcbClx) else {
             throw .invalidArchive("Out-of-bounds Clx offset in Word FIB")
         }
-        return FIBInfo(ccpText: ccpText, fcClx: fcClx, lcbClx: lcbClx, fcCmds: fcCmds, lcbCmds: lcbCmds)
+        return FIBInfo(
+            ccpText: ccpText,
+            fcClx: fcClx,
+            lcbClx: lcbClx,
+            fcCmds: fcCmds,
+            lcbCmds: lcbCmds,
+            fcPlcfBtePapx: fcPapx,
+            lcbPlcfBtePapx: lcbPapx
+        )
     }
 
     private func extractPieceTableText(
         wordStream: Data,
         tableStream: Data,
-        fibInfo: FIBInfo,
-        codePage: UInt16
-    ) throws(OfficeError) -> String {
-        guard fibInfo.lcbClx > 0 else { return "" }
+        fibInfo: FIBInfo
+    ) throws(OfficeError) -> ExtractedPieceStream {
+        guard fibInfo.lcbClx > 0 else {
+            return ExtractedPieceStream(text: "", hasPapxTableFlags: false, scalarInTable: [])
+        }
+        let tableIntervals = parseTableFCIntervals(wordStream: wordStream, tableStream: tableStream, fibInfo: fibInfo)
         let plcData = try locatePlcPcd(in: tableStream, fcClx: fibInfo.fcClx, lcbClx: fibInfo.lcbClx)
         let pieceCount = (plcData.count - 4) / 12
         let pcdArrayBase = (pieceCount + 1) * 4
-        var assembled = ""
+        var utf16Units: [UInt16] = []
+        var unitFCs: [Int] = []
         var accumulatedCP = 0
         let targetCP = fibInfo.ccpText > 0 ? fibInfo.ccpText : Int.max
 
@@ -173,15 +189,148 @@ struct DOCBinaryImporter {
             let fcCompressed = try BinaryCursor.uint32LE(plcData, at: pcdArrayBase + idx * 8 + 2)
             let rawFC = Int(fcCompressed & 0x3FFF_FFFF)
             if (fcCompressed & 0x4000_0000) != 0 {
-                let slice = try BinaryCursor.slice(wordStream, at: rawFC / 2, length: takeChars)
-                assembled += LegacyTextCodec.decode(slice, codePage: codePage)
+                let byteStart = rawFC / 2
+                let slice = try BinaryCursor.slice(wordStream, at: byteStart, length: takeChars)
+                let decoded = LegacyTextCodec.decodeCP1252(slice)
+                var charOff = 0
+                for unit in decoded.utf16 {
+                    utf16Units.append(unit)
+                    unitFCs.append(byteStart + min(charOff, takeChars - 1))
+                    charOff += 1
+                }
             } else {
                 let slice = try BinaryCursor.slice(wordStream, at: rawFC, length: takeChars * 2)
-                assembled += LegacyTextCodec.decodeUTF16LE(slice)
+                var pos = slice.startIndex
+                for unitIdx in 0 ..< takeChars {
+                    let low = UInt16(slice[pos])
+                    let high = UInt16(slice[slice.index(after: pos)]) << 8
+                    utf16Units.append(low | high)
+                    unitFCs.append(rawFC + unitIdx * 2)
+                    pos = slice.index(pos, offsetBy: 2)
+                }
             }
             accumulatedCP += takeChars
         }
-        return assembled
+        return assembleExtractedStream(utf16Units: utf16Units, unitFCs: unitFCs, tableIntervals: tableIntervals)
+    }
+
+    private func assembleExtractedStream(
+        utf16Units: [UInt16],
+        unitFCs: [Int],
+        tableIntervals: (hasPapx: Bool, ranges: [(start: Int, end: Int)])
+    ) -> ExtractedPieceStream {
+        let assembled = String(decoding: utf16Units, as: UTF16.self)
+        guard tableIntervals.hasPapx else {
+            return ExtractedPieceStream(text: assembled, hasPapxTableFlags: false, scalarInTable: [])
+        }
+        var scalarFlags: [Bool] = []
+        scalarFlags.reserveCapacity(utf16Units.count)
+        var uIdx = 0
+        while uIdx < utf16Units.count {
+            let unit = utf16Units[uIdx]
+            let fc = unitFCs[uIdx]
+            let inTbl = tableIntervals.ranges.contains { fc >= $0.start && fc < $0.end }
+            scalarFlags.append(inTbl)
+            if (0xD800 ... 0xDBFF).contains(unit),
+               uIdx + 1 < utf16Units.count,
+               (0xDC00 ... 0xDFFF).contains(utf16Units[uIdx + 1]) {
+                uIdx += 2
+            } else {
+                uIdx += 1
+            }
+        }
+        return ExtractedPieceStream(
+            text: assembled,
+            hasPapxTableFlags: scalarFlags.count == assembled.unicodeScalars.count,
+            scalarInTable: scalarFlags
+        )
+    }
+
+    private func parseTableFCIntervals(
+        wordStream: Data,
+        tableStream: Data,
+        fibInfo: FIBInfo
+    ) -> (hasPapx: Bool, ranges: [(start: Int, end: Int)]) {
+        guard fibInfo.lcbPlcfBtePapx >= 12,
+              UInt64(fibInfo.fcPlcfBtePapx) + UInt64(fibInfo.lcbPlcfBtePapx) <= UInt64(tableStream.count),
+              let fcPapx = Int(exactly: fibInfo.fcPlcfBtePapx),
+              let lcbPapx = Int(exactly: fibInfo.lcbPlcfBtePapx),
+              (lcbPapx - 4).isMultiple(of: 8),
+              let plc = try? BinaryCursor.slice(tableStream, at: fcPapx, length: lcbPapx) else {
+            return (false, [])
+        }
+        let plcData = Data(plc)
+        let entryCount = (lcbPapx - 4) / 8
+        let pnBase = (entryCount + 1) * 4
+        var ranges: [(start: Int, end: Int)] = []
+
+        for idx in 0 ..< entryCount {
+            guard let rawPn = try? BinaryCursor.uint32LE(plcData, at: pnBase + idx * 4) else { continue }
+            let pageOffset = Int(rawPn & 0x003F_FFFF) * 512
+            guard BinaryCursor.canRead(wordStream, at: pageOffset, length: 512),
+                  let pageSlice = try? BinaryCursor.slice(wordStream, at: pageOffset, length: 512) else {
+                continue
+            }
+            let page = Data(pageSlice)
+            let cpara = Int(page[511])
+            guard cpara >= 1, (cpara + 1) * 4 + cpara * 13 <= 511 else { continue }
+            let bxBase = (cpara + 1) * 4
+            for pIdx in 0 ..< cpara {
+                guard let fc0 = try? BinaryCursor.uint32LE(page, at: pIdx * 4),
+                      let fc1 = try? BinaryCursor.uint32LE(page, at: (pIdx + 1) * 4),
+                      fc1 > fc0 else { continue }
+                let wordOff = Int(page[bxBase + pIdx * 13]) * 2
+                if wordOff > 0, wordOff < 511, papxInFkpIndicatesTable(page: page, offset: wordOff) {
+                    ranges.append((Int(fc0), Int(fc1)))
+                }
+            }
+        }
+        return (true, ranges)
+    }
+
+    private func papxInFkpIndicatesTable(page: Data, offset: Int) -> Bool {
+        let cb = Int(page[offset])
+        let grpStart: Int
+        let grpLen: Int
+        if cb == 0 {
+            guard offset + 2 <= 511 else { return false }
+            grpStart = offset + 2
+            grpLen = Int(page[offset + 1]) * 2
+        } else {
+            grpStart = offset + 1
+            grpLen = cb * 2 - 1
+        }
+        guard grpLen >= 2, grpStart + grpLen <= 511 else { return false }
+        var pos = grpStart + 2
+        let end = grpStart + grpLen
+        while pos + 2 <= end {
+            let sprm = UInt16(page[pos]) | (UInt16(page[pos + 1]) << 8)
+            pos += 2
+            let operandLen: Int
+            switch sprm >> 13 {
+            case 0, 1: operandLen = 1
+            case 2, 4, 5: operandLen = 2
+            case 3: operandLen = 4
+            case 7: operandLen = 3
+            case 6:
+                if sprm == 0xD608 || sprm == 0xD609 {
+                    guard pos + 2 <= end else { return false }
+                    operandLen = Int(UInt16(page[pos]) | (UInt16(page[pos + 1]) << 8)) + 1
+                } else {
+                    guard pos < end else { return false }
+                    operandLen = Int(page[pos]) + 1
+                }
+            default: return false
+            }
+            guard pos + operandLen <= end else { return false }
+            if sprm == 0x2416 && page[pos] != 0 { return true }
+            if sprm == 0x6649, operandLen == 4 {
+                let itap = Int32(bitPattern: (try? BinaryCursor.uint32LE(page, at: pos)) ?? 0)
+                if itap > 0 { return true }
+            }
+            pos += operandLen
+        }
+        return false
     }
 
     private func locatePlcPcd(in tableStream: Data, fcClx: Int, lcbClx: Int) throws(OfficeError) -> Data {
@@ -211,15 +360,17 @@ struct DOCBinaryImporter {
         return Data(plcPcd)
     }
 
-    private func buildWordBlocks(from rawText: String) -> [WordBlock] {
-        let chars = Array(rawText.unicodeScalars)
+    private func buildWordBlocks(from extracted: ExtractedPieceStream) -> [WordBlock] {
+        let chars = Array(extracted.text.unicodeScalars)
         var state = BlockBuilderState()
         var idx = 0
         while idx < chars.count {
+            let curPos = idx
             let scalar = chars[idx]
             idx += 1
             if !handleFieldScalar(scalar, state: &state) {
-                processContentScalar(scalar, chars: chars, idx: &idx, state: &state)
+                let papxInTable: Bool? = extracted.hasPapxTableFlags ? extracted.scalarInTable[curPos] : nil
+                processContentScalar(scalar, chars: chars, idx: &idx, papxInTable: papxInTable, state: &state)
             }
         }
         state.flushRunBuffer()
@@ -267,6 +418,7 @@ struct DOCBinaryImporter {
         _ scalar: Unicode.Scalar,
         chars: [Unicode.Scalar],
         idx: inout Int,
+        papxInTable: Bool?,
         state: inout BlockBuilderState
     ) {
         switch scalar.value {
@@ -274,7 +426,12 @@ struct DOCBinaryImporter {
             handleTableBell(chars: chars, idx: &idx, state: &state)
         case 0x0D:
             state.flushRunBuffer()
-            if !state.rowCells.isEmpty || !state.cellParagraphs.isEmpty || peekBelongsToCell(chars: chars, from: idx) {
+            let belongsToCell: Bool = if let explicitTableFlag = papxInTable {
+                explicitTableFlag
+            } else {
+                !state.rowCells.isEmpty || !state.cellParagraphs.isEmpty || peekBelongsToCell(chars: chars, from: idx)
+            }
+            if belongsToCell {
                 state.cellParagraphs.append(.paragraph(WordParagraph(content: state.currentInlines)))
             } else {
                 state.flushTableIfNeeded()
@@ -588,9 +745,7 @@ struct PPTBinaryImporter {
                     collector: &collector
                 )
             case 0x0FA8:
-                let decoded = collector.codePage == 1252
-                    ? LegacyTextCodec.decodeLatin1(header.body)
-                    : LegacyTextCodec.decode(header.body, codePage: collector.codePage)
+                let decoded = LegacyTextCodec.decodeCP1252(header.body)
                 recordListText(decoded, type: activeType, instance: instance, current: &current, collector: &collector)
             default:
                 break
@@ -671,9 +826,7 @@ struct PPTBinaryImporter {
                     output.append(TextBlock(textType: activeType, text: text, frame: localFrame))
                 }
             case 0x0FA8:
-                let text = codePage == 1252
-                    ? LegacyTextCodec.decodeLatin1(header.body)
-                    : LegacyTextCodec.decode(header.body, codePage: codePage)
+                let text = LegacyTextCodec.decodeCP1252(header.body)
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     output.append(TextBlock(textType: activeType, text: text, frame: localFrame))
                 }
@@ -723,11 +876,24 @@ struct PPTBinaryImporter {
         return (0 ..< count).map { idx in
             let listPart = idx < collector.listSlides.count ? collector.listSlides[idx] : nil
             let contPart = idx < collector.containerSlides.count ? collector.containerSlides[idx] : nil
-            var blocks = listPart?.texts ?? []
-            var seen = Set(blocks.map { cleanPPTText($0.text) })
-            for item in contPart?.texts ?? [] {
-                let norm = cleanPPTText(item.text)
-                if seen.insert(norm).inserted { blocks.append(item) }
+            let drawingBlocks = contPart?.texts ?? []
+            var blocks: [TextBlock] = []
+            if drawingBlocks.isEmpty {
+                blocks = listPart?.texts ?? []
+            } else {
+                var remainingInDrawing: [String: Int] = [:]
+                for item in drawingBlocks {
+                    remainingInDrawing[cleanPPTText(item.text), default: 0] += 1
+                }
+                for listItem in listPart?.texts ?? [] {
+                    let norm = cleanPPTText(listItem.text)
+                    if let count = remainingInDrawing[norm], count > 0 {
+                        remainingInDrawing[norm] = count - 1
+                    } else {
+                        blocks.append(listItem)
+                    }
+                }
+                blocks.append(contentsOf: drawingBlocks)
             }
             let slideID = listPart?.slideID ?? 0
             let notesID = contPart?.notesID ?? 0

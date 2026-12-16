@@ -40,16 +40,23 @@ def rasterize(src: Path, work: Path, tag: str) -> list[Path]:
         pages = sorted(img_dir.glob("page-*.png"), key=lambda p: int(p.stem.split("-")[-1]))
         if pages:
             return pages
-    sips = shutil.which("sips") or "/usr/bin/sips"
+        raise RuntimeError(f"pdftoppm produced 0 rasterized pages for {pdf_path}")
+    sips = shutil.which("sips")
+    if not sips:
+        raise RuntimeError("Neither 'pdftoppm' (poppler-utils) nor macOS 'sips' is installed for PDF rasterization")
     out_png = img_dir / "page-1.png"
     subprocess.run([sips, "-s", "format", "png", str(pdf_path), "--out", str(out_png)], check=True, capture_output=True)
+    if not out_png.exists():
+        raise RuntimeError(f"sips produced 0 rasterized pages for {pdf_path}")
     return [out_png]
 
 
 def decode_png_rgb_over_white(path: Path) -> tuple[int, int, bytes]:
     raw = path.read_bytes()
     if raw[:8] != b"\x89PNG\r\n\x1a\n":
-        sips = shutil.which("sips") or "/usr/bin/sips"
+        sips = shutil.which("sips")
+        if not sips:
+            raise RuntimeError(f"Non-PNG image requires macOS 'sips' conversion: {path}")
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             tmp_png = Path(tf.name)
         try:
@@ -74,7 +81,9 @@ def decode_png_rgb_over_white(path: Path) -> tuple[int, int, bytes]:
         elif ctype == b"IEND":
             break
     if bit_depth != 8 or color_type not in (0, 2, 3, 4, 6):
-        sips = shutil.which("sips") or "/usr/bin/sips"
+        sips = shutil.which("sips")
+        if not sips:
+            raise RuntimeError(f"Unsupported PNG bit_depth={bit_depth} color_type={color_type} without macOS 'sips': {path}")
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             tmp_png = Path(tf.name)
         try:
@@ -211,9 +220,18 @@ def main() -> int:
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        c_pages = rasterize(Path(args.candidate), work, "cand")
-        r_pages = rasterize(Path(args.reference), work, "ref")
+        try:
+            c_pages = rasterize(Path(args.candidate), work, "cand")
+            r_pages = rasterize(Path(args.reference), work, "ref")
+        except Exception as exc:
+            err = {"passed": False, "error": str(exc)}
+            print(json.dumps(err, indent=2) if args.json else f"passed=False error={exc}", file=sys.stderr if not args.json else sys.stdout)
+            return 1
         n = min(len(c_pages), len(r_pages))
+        if n == 0:
+            err = {"passed": False, "pages_candidate": len(c_pages), "pages_reference": len(r_pages), "error": "0 rasterized pages"}
+            print(json.dumps(err, indent=2) if args.json else "passed=False error=0 rasterized pages", file=sys.stderr if not args.json else sys.stdout)
+            return 1
         rmses, ssims, c_inks, r_inks, blank_fail = [], [], [], [], False
         for i in range(n):
             rw, rh, r_rgb = decode_png_rgb_over_white(r_pages[i])

@@ -143,10 +143,35 @@ enum WordSchema {
         let targetRank = settingsOrder[targetName] ?? 105
         let insertIndex = root.children.firstIndex { child in
             guard case .element(let existing) = child else { return false }
-            let existingRank = settingsOrder[existing.localName] ?? 105
+            let existingRank = settingsRank(for: existing)
             return existingRank > targetRank
         } ?? root.children.count
         root.children.insert(.element(element), at: insertIndex)
+    }
+
+    private static func settingsRank(for element: SwiftOfficeCore.XMLElement) -> Int {
+        if let prefix = element.prefix, prefix != "w" && prefix != "m" {
+            return 300
+        }
+        return settingsOrder[element.localName] ?? 290
+    }
+
+    static func normalizeSettingsRoot(_ root: inout SwiftOfficeCore.XMLElement) {
+        let elements = root.elementChildren.map { child -> SwiftOfficeCore.XMLElement in
+            var el = child
+            let isWordPrefix = el.prefix == nil || el.prefix == "w"
+            if isWordPrefix, el.localName == "zoom", el.attribute(localName: "percent") == nil {
+                el.attributes.append(SwiftOfficeCore.XMLAttribute("w:percent", "100"))
+            }
+            return el
+        }
+        root.children = elements.enumerated()
+            .sorted { lhs, rhs in
+                let lRank = settingsRank(for: lhs.element)
+                let rRank = settingsRank(for: rhs.element)
+                return lRank != rRank ? lRank < rRank : lhs.offset < rhs.offset
+            }
+            .map { .element($0.element) }
     }
 
     static func insertNumberingElements(
@@ -273,7 +298,7 @@ extension WordMath {
            WordMathCodec.extractText(from: preserved.xml) == text {
             return WordMathCodec.toLaTeX(from: preserved.xml)
         }
-        if !nodes.isEmpty && (OMMLMathRenderer.hasStructuredConstructs(nodes) || nodes != [.run(text)]) {
+        if !nodes.isEmpty {
             return OMMLFormatter.toLaTeX(nodes)
         }
         return text

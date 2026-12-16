@@ -51,6 +51,19 @@ package enum SharedAtomicFileWriter {
     }
 
     private static func writeAtomicWindows(_ data: Data, to destinationURL: URL) throws(OfficeError) {
+        let dstWide = windowsWidePath(for: destinationURL)
+        let existingAttrs = dstWide.withUnsafeBufferPointer { dstBuf in
+            GetFileAttributesW(dstBuf.baseAddress)
+        }
+        if existingAttrs != INVALID_FILE_ATTRIBUTES {
+            if (existingAttrs & DWORD(FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+                throw .ioError("Refusing to overwrite symbolic link or reparse point '\(destinationURL.path)'")
+            }
+            if (existingAttrs & DWORD(FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+                throw .ioError("Destination '\(destinationURL.path)' is a directory")
+            }
+        }
+
         let dirURL = destinationURL.deletingLastPathComponent()
         let tempName = ".\(destinationURL.lastPathComponent).swiftoffice-\(UUID().uuidString).tmp"
         let tempURL = dirURL.appendingPathComponent(tempName)
@@ -63,7 +76,6 @@ package enum SharedAtomicFileWriter {
         }
 
         let srcWide = windowsWidePath(for: tempURL)
-        let dstWide = windowsWidePath(for: destinationURL)
         let flags = DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH)
         let ok = srcWide.withUnsafeBufferPointer { srcBuf in
             dstWide.withUnsafeBufferPointer { dstBuf in
@@ -79,25 +91,39 @@ package enum SharedAtomicFileWriter {
     #endif
 
     #if !os(WASI) && !canImport(WinSDK) && (canImport(Darwin) || canImport(Glibc) || canImport(Musl))
+    private static func inspectExistingPOSIXTarget(at dstPath: String) throws(OfficeError) -> mode_t? {
+        var dstStat = stat()
+        if lstat(dstPath, &dstStat) == 0 {
+            let fileType = dstStat.st_mode & S_IFMT
+            if fileType == S_IFLNK {
+                throw .ioError("Refusing to overwrite symbolic link '\(dstPath)'")
+            }
+            if fileType == S_IFDIR {
+                throw .ioError("Destination '\(dstPath)' is a directory")
+            }
+            if fileType != S_IFREG {
+                throw .ioError("Destination '\(dstPath)' is not a regular file")
+            }
+            return dstStat.st_mode & mode_t(0o0777)
+        }
+        let err = errno
+        if err != ENOENT {
+            let msg = String(cString: strerror(err))
+            throw .ioError("Cannot inspect destination '\(dstPath)': \(msg)")
+        }
+        return nil
+    }
+
     private static func writeAtomicPOSIX(_ data: Data, to destinationURL: URL) throws(OfficeError) {
         let dstPath = destinationURL.path
         let dirURL = destinationURL.deletingLastPathComponent()
         let dirPath = dirURL.path
-
-        var dstStat = stat()
-        let targetMode: mode_t
-        if stat(dstPath, &dstStat) == 0 {
-            if (dstStat.st_mode & S_IFMT) == S_IFDIR {
-                throw .ioError("Destination '\(dstPath)' is a directory")
-            }
-            targetMode = dstStat.st_mode & mode_t(0o7777)
-        } else {
-            targetMode = mode_t(0o644)
-        }
+        let preservedMode = try inspectExistingPOSIXTarget(at: dstPath)
 
         let tempName = ".\(destinationURL.lastPathComponent).swiftoffice-\(UUID().uuidString).tmp"
         let tempPath = dirURL.appendingPathComponent(tempName).path
-        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+        let createMode = preservedMode == nil ? mode_t(0o666) : mode_t(0o600)
+        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, createMode)
         guard fd >= 0 else {
             let msg = String(cString: strerror(errno))
             throw .ioError("Failed to create temporary file in '\(dirPath)': \(msg)")
@@ -105,7 +131,7 @@ package enum SharedAtomicFileWriter {
 
         do throws(OfficeError) {
             try writeAllBytes(data, toFD: fd, path: tempPath)
-            if fchmod(fd, targetMode) != 0 {
+            if let preservedMode, fchmod(fd, preservedMode) != 0 {
                 let msg = String(cString: strerror(errno))
                 throw .ioError("Failed to apply file permissions on '\(tempPath)': \(msg)")
             }

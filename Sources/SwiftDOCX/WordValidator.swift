@@ -127,12 +127,23 @@ extension WordDocument {
             ))
         }
 
-        var bookmarks = Set<String>()
-        for sec in allSections {
-            Self.collectBookmarks(in: sec.blocks, into: &bookmarks)
-        }
+        let bookmarks = Self.collectAllBookmarks(
+            sections: allSections,
+            footnotes: footnotes,
+            endnotes: endnotes,
+            comments: comments,
+            into: &issues
+        )
+        let context = ValidationContext(
+            bookmarks: bookmarks,
+            footnoteIDs: footnoteIDs,
+            endnoteIDs: endnoteIDs,
+            commentIDs: commentIDs,
+            limits: limits
+        )
 
         for (secIdx, section) in allSections.enumerated() {
+            let loc = ValidationLocation.section(secIdx)
             let setup = section.pageSetup
             let m = setup.margins
             if !setup.width.isFinite || !setup.height.isFinite || setup.textWidth < 1
@@ -140,68 +151,176 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_INVALID_PAGE_SETUP",
-                    location: .section(secIdx),
+                    location: loc,
                     message: "Section \(secIdx + 1) has invalid page dimensions or margins leaving no printable body area."
                 ))
             }
-            Self.validateBlocks(
-                section.blocks,
-                sectionIndex: secIdx,
-                bookmarks: bookmarks,
-                footnoteIDs: footnoteIDs,
-                endnoteIDs: endnoteIDs,
-                commentIDs: commentIDs,
-                limits: limits,
-                into: &issues
-            )
+            Self.validateBlocks(section.blocks, location: loc, context: context, into: &issues)
             for hf in [section.header, section.footer, section.firstPageHeader,
                        section.firstPageFooter, section.evenPageHeader, section.evenPageFooter].compactMap({ $0 }) {
-                Self.validateBlocks(
-                    hf,
-                    sectionIndex: secIdx,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
+                Self.validateBlocks(hf, location: loc, context: context, into: &issues)
             }
+        }
+
+        for note in footnotes {
+            Self.validateBlocks(
+                note.blocks, location: .part("/word/footnotes.xml"), context: context, into: &issues
+            )
+        }
+        for note in endnotes {
+            Self.validateBlocks(
+                note.blocks, location: .part("/word/endnotes.xml"), context: context, into: &issues
+            )
+        }
+        for comment in comments {
+            Self.validateBlocks(
+                comment.blocks, location: .part("/word/comments.xml"), context: context, into: &issues
+            )
         }
 
         return ValidationReport(issues: issues)
     }
 
-    private static func collectBookmarks(in blocks: [WordBlock], into set: inout Set<String>) {
+    private struct ValidationContext {
+        let bookmarks: Set<String>
+        let footnoteIDs: Set<Int>
+        let endnoteIDs: Set<Int>
+        let commentIDs: Set<Int>
+        let limits: SecurityLimits
+    }
+
+    private struct BookmarkCollector {
+        var names: Set<String> = []
+        var reportedDuplicateNames: Set<String> = []
+        var preservedIDs: Set<String> = []
+        var reportedDuplicateIDs: Set<String> = []
+    }
+
+    private static func collectAllBookmarks(
+        sections: [WordSection],
+        footnotes: [WordNote],
+        endnotes: [WordNote],
+        comments: [WordComment],
+        into issues: inout [ValidationIssue]
+    ) -> Set<String> {
+        var collector = BookmarkCollector()
+        var scannedPreservedHFPaths = Set<String>()
+        for (secIdx, sec) in sections.enumerated() {
+            let loc = ValidationLocation.section(secIdx)
+            collectBookmarks(in: sec.blocks, location: loc, collector: &collector, into: &issues)
+            let slots: [(String, [WordBlock]?)] = [
+                ("header:default", sec.header), ("footer:default", sec.footer),
+                ("header:first", sec.firstPageHeader), ("footer:first", sec.firstPageFooter),
+                ("header:even", sec.evenPageHeader), ("footer:even", sec.evenPageFooter)
+            ]
+            for (slotKey, hfBlocks) in slots {
+                guard let hfBlocks else { continue }
+                if let snap = sec.preservedHeaderFooters[slotKey],
+                   snap.blocks == hfBlocks,
+                   !scannedPreservedHFPaths.insert(snap.partPath).inserted {
+                    continue
+                }
+                collectBookmarks(in: hfBlocks, location: loc, collector: &collector, into: &issues)
+            }
+        }
+        for note in footnotes {
+            collectBookmarks(
+                in: note.blocks, location: .part("/word/footnotes.xml"), collector: &collector, into: &issues
+            )
+        }
+        for note in endnotes {
+            collectBookmarks(
+                in: note.blocks, location: .part("/word/endnotes.xml"), collector: &collector, into: &issues
+            )
+        }
+        for comment in comments {
+            collectBookmarks(
+                in: comment.blocks, location: .part("/word/comments.xml"), collector: &collector, into: &issues
+            )
+        }
+        return collector.names
+    }
+
+    private static func collectBookmarks(
+        in blocks: [WordBlock],
+        location: ValidationLocation,
+        collector: inout BookmarkCollector,
+        into issues: inout [ValidationIssue]
+    ) {
         for block in blocks {
             switch block {
-            case .pageBreak, .preserved:
+            case .pageBreak:
                 break
+            case .preserved(let node):
+                collectPreservedBookmarks(in: node.xml, location: location, collector: &collector, into: &issues)
             case .paragraph(let p):
-                for bm in p.bookmarks where !bm.isEmpty {
-                    set.insert(bm)
+                for bm in p.bookmarks where !bm.isEmpty && bm != "_GoBack" {
+                    if !collector.names.insert(bm).inserted
+                        && collector.reportedDuplicateNames.insert(bm).inserted {
+                        issues.append(ValidationIssue(
+                            severity: .error,
+                            code: "DOCX_DUPLICATE_BOOKMARK",
+                            location: location,
+                            message: "Duplicate bookmark anchor '\(bm)' found in document."
+                        ))
+                    }
                 }
                 for inline in p.content {
                     if case .shape(let shape) = inline {
-                        collectBookmarks(in: shape.textBlocks, into: &set)
+                        collectBookmarks(in: shape.textBlocks, location: location, collector: &collector, into: &issues)
+                    } else if case .preserved(let node) = inline {
+                        collectPreservedBookmarks(in: node.xml, location: location, collector: &collector, into: &issues)
                     }
                 }
             case .table(let t):
                 for row in t.rows {
-                    for cell in row.cells { collectBookmarks(in: cell.blocks, into: &set) }
+                    for cell in row.cells {
+                        collectBookmarks(in: cell.blocks, location: location, collector: &collector, into: &issues)
+                    }
                 }
             }
         }
     }
 
+    private static func collectPreservedBookmarks(
+        in element: SwiftOfficeCore.XMLElement,
+        location: ValidationLocation,
+        collector: inout BookmarkCollector,
+        into issues: inout [ValidationIssue]
+    ) {
+        if element.localName == "bookmarkStart" {
+            if let name = element.attribute(localName: "name"), !name.isEmpty, name != "_GoBack" {
+                if !collector.names.insert(name).inserted
+                    && collector.reportedDuplicateNames.insert(name).inserted {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "DOCX_DUPLICATE_BOOKMARK",
+                        location: location,
+                        message: "Duplicate bookmark anchor '\(name)' found in document."
+                    ))
+                }
+            }
+            if let id = element.attribute(localName: "id"), !id.isEmpty {
+                if !collector.preservedIDs.insert(id).inserted
+                    && collector.reportedDuplicateIDs.insert(id).inserted {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "DOCX_DUPLICATE_BOOKMARK_ID",
+                        location: location,
+                        message: "Duplicate bookmark ID '\(id)' found in document."
+                    ))
+                }
+            }
+        }
+        for child in element.elementChildren {
+            collectPreservedBookmarks(in: child, location: location, collector: &collector, into: &issues)
+        }
+    }
+
     private static func validateBlocks(
         _ blocks: [WordBlock],
-        sectionIndex: Int,
-        bookmarks: Set<String>,
-        footnoteIDs: Set<Int>,
-        endnoteIDs: Set<Int>,
-        commentIDs: Set<Int>,
-        limits: SecurityLimits,
+        location: ValidationLocation,
+        context: ValidationContext,
         into issues: inout [ValidationIssue]
     ) {
         for block in blocks {
@@ -209,39 +328,17 @@ extension WordDocument {
             case .pageBreak, .preserved:
                 break
             case .paragraph(let para):
-                validateInlines(
-                    para.content,
-                    sectionIndex: sectionIndex,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
+                validateInlines(para.content, location: location, context: context, into: &issues)
             case .table(let tbl):
-                validateTable(
-                    tbl,
-                    sectionIndex: sectionIndex,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
+                validateTable(tbl, location: location, context: context, into: &issues)
             }
         }
     }
 
     private static func validateInlines(
         _ inlines: [WordInline],
-        sectionIndex: Int,
-        bookmarks: Set<String>,
-        footnoteIDs: Set<Int>,
-        endnoteIDs: Set<Int>,
-        commentIDs: Set<Int>,
-        limits: SecurityLimits,
+        location: ValidationLocation,
+        context: ValidationContext,
         into issues: inout [ValidationIssue]
     ) {
         for inline in inlines {
@@ -251,52 +348,27 @@ extension WordDocument {
                     issues.append(ValidationIssue(
                         severity: .error,
                         code: "DOCX_INVALID_XML_CHAR",
-                        location: .section(sectionIndex),
+                        location: location,
                         message: "Run text contains control characters forbidden in XML 1.0."
                     ))
                 }
                 if let link = run.link {
-                    validateLink(link, sectionIndex: sectionIndex, bookmarks: bookmarks, into: &issues)
+                    validateLink(link, location: location, bookmarks: context.bookmarks, into: &issues)
+                }
+            case .field(let field):
+                if case .custom(let instr) = field.kind,
+                   let hlink = WordPartReader.parseHyperlinkFieldTarget(instr) {
+                    validateLink(hlink, location: location, bookmarks: context.bookmarks, into: &issues)
                 }
             case .footnoteReference, .endnoteReference, .commentReference:
-                validateReferenceInline(
-                    inline,
-                    sectionIndex: sectionIndex,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    into: &issues
-                )
+                validateReferenceInline(inline, location: location, context: context, into: &issues)
             case .revision(let rev):
-                validateInlines(
-                    rev.content,
-                    sectionIndex: sectionIndex,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
+                validateInlines(rev.content, location: location, context: context, into: &issues)
             case .shape(let shape):
-                validateBlocks(
-                    shape.textBlocks,
-                    sectionIndex: sectionIndex,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
+                validateBlocks(shape.textBlocks, location: location, context: context, into: &issues)
             case .image, .chart, .math, .ruby:
-                validateMediaAndMathInline(
-                    inline,
-                    sectionIndex: sectionIndex,
-                    limits: limits,
-                    into: &issues
-                )
-            case .tab, .lineBreak, .pageBreak, .columnBreak, .field, .preserved:
+                validateMediaAndMathInline(inline, location: location, limits: context.limits, into: &issues)
+            case .tab, .lineBreak, .pageBreak, .columnBreak, .preserved:
                 break
             }
         }
@@ -304,37 +376,35 @@ extension WordDocument {
 
     private static func validateReferenceInline(
         _ inline: WordInline,
-        sectionIndex: Int,
-        footnoteIDs: Set<Int>,
-        endnoteIDs: Set<Int>,
-        commentIDs: Set<Int>,
+        location: ValidationLocation,
+        context: ValidationContext,
         into issues: inout [ValidationIssue]
     ) {
         switch inline {
         case .footnoteReference(let id):
-            if !footnoteIDs.contains(id) {
+            if !context.footnoteIDs.contains(id) {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_UNRESOLVED_FOOTNOTE",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Footnote reference \(id) has no matching entry in footnotes."
                 ))
             }
         case .endnoteReference(let id):
-            if !endnoteIDs.contains(id) {
+            if !context.endnoteIDs.contains(id) {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_UNRESOLVED_ENDNOTE",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Endnote reference \(id) has no matching entry in endnotes."
                 ))
             }
         case .commentReference(let id):
-            if !commentIDs.contains(id) {
+            if !context.commentIDs.contains(id) {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_UNRESOLVED_COMMENT",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Comment reference \(id) has no matching entry in comments."
                 ))
             }
@@ -345,7 +415,7 @@ extension WordDocument {
 
     private static func validateMediaAndMathInline(
         _ inline: WordInline,
-        sectionIndex: Int,
+        location: ValidationLocation,
         limits: SecurityLimits,
         into issues: inout [ValidationIssue]
     ) {
@@ -355,7 +425,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_MISSING_ALT_TEXT",
-                    location: .section(sectionIndex),
+                    location: location,
                     elementName: img.asset.suggestedFileName ?? "WordImage",
                     message: "Image has no alternative text description."
                 ))
@@ -364,7 +434,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_INVALID_IMAGE",
-                    location: .section(sectionIndex),
+                    location: location,
                     elementName: img.asset.suggestedFileName ?? "WordImage",
                     message: "Image payload is malformed or exceeds configured security limits."
                 ))
@@ -374,7 +444,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_EMPTY_CHART",
-                    location: .section(sectionIndex),
+                    location: location,
                     elementName: wordChart.chart.title ?? "Chart",
                     message: "Chart contains no data series."
                 ))
@@ -384,7 +454,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_INVALID_XML_CHAR",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Math text contains control characters forbidden in XML 1.0."
                 ))
             }
@@ -394,7 +464,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .error,
                     code: "DOCX_INVALID_XML_CHAR",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Ruby annotation contains control characters forbidden in XML 1.0."
                 ))
             }
@@ -405,16 +475,12 @@ extension WordDocument {
 
     private static func validateTable(
         _ table: WordTable,
-        sectionIndex: Int,
-        bookmarks: Set<String>,
-        footnoteIDs: Set<Int>,
-        endnoteIDs: Set<Int>,
-        commentIDs: Set<Int>,
-        limits: SecurityLimits,
+        location: ValidationLocation,
+        context: ValidationContext,
         into issues: inout [ValidationIssue]
     ) {
         let expectedCols = table.columnCount
-        var activeVerticalMerges = Set<Int>()
+        var activeMergeRanges = Set<Range<Int>>()
 
         for (rIdx, row) in table.rows.enumerated() {
             let rowCols = row.cells.reduce(0) { $0 + max(1, $1.columnSpan) }
@@ -422,45 +488,55 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_RAGGED_TABLE_ROW",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Table row \(rIdx + 1) spans \(rowCols) columns, expected \(expectedCols)."
                 ))
             }
+            var rowContinueCols = Set<Int>()
+            var probeCursor = 0
+            for cell in row.cells {
+                let span = max(1, cell.columnSpan)
+                if cell.verticalMerge == .continue {
+                    for c in probeCursor..<(probeCursor + span) { rowContinueCols.insert(c) }
+                }
+                probeCursor += span
+            }
+            let continuedActiveRanges = activeMergeRanges.filter { range in
+                range.allSatisfy { rowContinueCols.contains($0) }
+            }
+
+            var nextActiveRanges = continuedActiveRanges
             var colCursor = 0
             for cell in row.cells {
-                if cell.verticalMerge == .continue && !activeVerticalMerges.contains(colCursor) {
-                    let mergeMsg = "Table row \(rIdx + 1), column \(colCursor + 1) continues a vertical merge"
-                        + " without a preceding restart cell."
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "DOCX_ORPHAN_VERTICAL_MERGE",
-                        location: .section(sectionIndex),
-                        message: mergeMsg
-                    ))
+                let span = max(1, cell.columnSpan)
+                let cellRange = colCursor..<(colCursor + span)
+                if cell.verticalMerge == .continue {
+                    let isCovered = continuedActiveRanges.contains { active in
+                        cellRange.lowerBound >= active.lowerBound && cellRange.upperBound <= active.upperBound
+                    }
+                    if !isCovered {
+                        let mergeMsg = "Table row \(rIdx + 1), column \(colCursor + 1) continues a vertical merge"
+                            + " without a matching preceding restart cell."
+                        issues.append(ValidationIssue(
+                            severity: .error,
+                            code: "DOCX_ORPHAN_VERTICAL_MERGE",
+                            location: location,
+                            message: mergeMsg
+                        ))
+                    }
+                } else if cell.verticalMerge == .restart {
+                    nextActiveRanges.insert(cellRange)
                 }
-                if cell.verticalMerge == .restart {
-                    activeVerticalMerges.insert(colCursor)
-                } else if cell.verticalMerge == nil {
-                    activeVerticalMerges.remove(colCursor)
-                }
-                validateBlocks(
-                    cell.blocks,
-                    sectionIndex: sectionIndex,
-                    bookmarks: bookmarks,
-                    footnoteIDs: footnoteIDs,
-                    endnoteIDs: endnoteIDs,
-                    commentIDs: commentIDs,
-                    limits: limits,
-                    into: &issues
-                )
-                colCursor += max(1, cell.columnSpan)
+                validateBlocks(cell.blocks, location: location, context: context, into: &issues)
+                colCursor += span
             }
+            activeMergeRanges = nextActiveRanges
         }
     }
 
     private static func validateLink(
         _ link: String,
-        sectionIndex: Int,
+        location: ValidationLocation,
         bookmarks: Set<String>,
         into issues: inout [ValidationIssue]
     ) {
@@ -470,7 +546,7 @@ extension WordDocument {
                 issues.append(ValidationIssue(
                     severity: .warning,
                     code: "DOCX_UNRESOLVED_BOOKMARK",
-                    location: .section(sectionIndex),
+                    location: location,
                     message: "Internal hyperlink '#\(target)' does not match any bookmark in the document."
                 ))
             }
@@ -480,7 +556,7 @@ extension WordDocument {
             issues.append(ValidationIssue(
                 severity: .error,
                 code: "DOCX_UNSAFE_HYPERLINK",
-                location: .section(sectionIndex),
+                location: location,
                 message: "Hyperlink uses disallowed URI scheme or UNC path: \(link)"
             ))
         }

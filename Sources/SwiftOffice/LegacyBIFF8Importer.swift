@@ -491,7 +491,7 @@ struct BIFF8WorksheetParser {
             }
             try applyRecord(recType: recType, payload: payload, state: &state)
         }
-        BIFFSpec.applyHyperlinks(state.hyperlinkPatches, to: &state.sheet)
+        try BIFFSpec.applyHyperlinks(state.hyperlinkPatches, to: &state.sheet)
         state.sheet.visibility = initialVisibility
         return state.sheet
     }
@@ -500,7 +500,7 @@ struct BIFF8WorksheetParser {
         var reader = BinaryCursor(payload)
         switch recType {
         case 0x0208 where reader.remaining >= 14:
-            let rowIdx = Int(try reader.readUInt16LE()) + 1
+            let rowIdx = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 ROW")
             try reader.skip(4)
             let miyRw = try reader.readUInt16LE()
             try reader.skip(4)
@@ -513,7 +513,11 @@ struct BIFF8WorksheetParser {
             }
         case 0x007D where reader.remaining >= 10:
             let firstCol = Int(try reader.readUInt16LE())
-            let lastCol = min(Int(try reader.readUInt16LE()), 255)
+            let rawLastCol = Int(try reader.readUInt16LE())
+            guard firstCol < CellAddress.maxColumn, rawLastCol <= CellAddress.maxColumn else {
+                throw .invalidArchive("Out-of-bounds BIFF8 COLINFO column index")
+            }
+            let lastCol = min(rawLastCol, 255)
             let coldx = try reader.readUInt16LE()
             _ = try reader.readUInt16LE()
             let grbit = try reader.readUInt16LE()
@@ -527,19 +531,22 @@ struct BIFF8WorksheetParser {
         case 0x00E5 where reader.remaining >= 2:
             let mergeCount = min(Int(try reader.readUInt16LE()), reader.remaining / 8)
             for _ in 0 ..< mergeCount {
-                let rFirst = Int(try reader.readUInt16LE()) + 1
-                let rLast = Int(try reader.readUInt16LE()) + 1
-                let cFirst = Int(try reader.readUInt16LE()) + 1
-                let cLast = Int(try reader.readUInt16LE()) + 1
+                let rFirst = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 MERGE")
+                let rLast = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 MERGE")
+                let cFirst = try BIFFSpec.validatedColumn(Int(try reader.readUInt16LE()), label: "BIFF8 MERGE")
+                let cLast = try BIFFSpec.validatedColumn(Int(try reader.readUInt16LE()), label: "BIFF8 MERGE")
+                guard rFirst <= rLast, cFirst <= cLast else {
+                    throw .invalidArchive("Reversed BIFF8 MERGECELLS coordinates")
+                }
                 if let range = try? CellRange(
                     start: CellAddress(row: rFirst, column: cFirst),
-                    end: CellAddress(row: max(rFirst, rLast), column: max(cFirst, cLast))
+                    end: CellAddress(row: rLast, column: cLast)
                 ) {
                     state.sheet.mergedRanges.append(range)
                 }
             }
         case 0x01B8:
-            if let patch = parseBIFFHyperlink(payload: payload) { state.hyperlinkPatches.append(patch) }
+            if let patch = try parseBIFFHyperlink(payload: payload) { state.hyperlinkPatches.append(patch) }
         default:
             try applyCellRecord(recType: recType, payload: payload, state: &state)
         }
@@ -559,14 +566,15 @@ struct BIFF8WorksheetParser {
                 setCell(on: &state.sheet, coord: coord, value: .blank)
             }
         case 0x00BE where reader.remaining >= 6:
-            let row = Int(try reader.readUInt16LE()) + 1
+            let row = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 MULBLANK")
             let colFirst = Int(try reader.readUInt16LE())
             for idx in 0 ..< ((reader.remaining - 2) / 2) {
+                let col = try BIFFSpec.validatedColumn(colFirst + idx, label: "BIFF8 MULBLANK")
                 let xfIdx = Int(try reader.readUInt16LE())
                 if xfIdx < styles.count, styles[xfIdx] != nil {
                     setCell(
                         on: &state.sheet,
-                        coord: BIFFCellCoord(row: row, col: colFirst + idx + 1, xfIndex: xfIdx),
+                        coord: BIFFCellCoord(row: row, col: col, xfIndex: xfIdx),
                         value: .blank
                     )
                 }
@@ -582,12 +590,13 @@ struct BIFF8WorksheetParser {
                 value: BIFFSpec.cellValue(forNumber: BIFFSpec.decodeRK(try reader.readUInt32LE()))
             )
         case 0x00BD where reader.remaining >= 10:
-            let row = Int(try reader.readUInt16LE()) + 1
+            let row = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 MULRK")
             let colFirst = Int(try reader.readUInt16LE())
             for idx in 0 ..< ((reader.remaining - 2) / 6) {
+                let col = try BIFFSpec.validatedColumn(colFirst + idx, label: "BIFF8 MULRK")
                 let xfIdx = Int(try reader.readUInt16LE())
                 let rkVal = BIFFSpec.decodeRK(try reader.readUInt32LE())
-                let coord = BIFFCellCoord(row: row, col: colFirst + idx + 1, xfIndex: xfIdx)
+                let coord = BIFFCellCoord(row: row, col: col, xfIndex: xfIdx)
                 setCell(on: &state.sheet, coord: coord, value: BIFFSpec.cellValue(forNumber: rkVal))
             }
         case 0x00FD where reader.remaining >= 10:
@@ -614,8 +623,8 @@ struct BIFF8WorksheetParser {
 
     private func readCellCoord(_ reader: inout BinaryCursor) throws(OfficeError) -> BIFFCellCoord {
         BIFFCellCoord(
-            row: Int(try reader.readUInt16LE()) + 1,
-            col: Int(try reader.readUInt16LE()) + 1,
+            row: try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 cell"),
+            col: try BIFFSpec.validatedColumn(Int(try reader.readUInt16LE()), label: "BIFF8 cell"),
             xfIndex: Int(try reader.readUInt16LE())
         )
     }
@@ -669,7 +678,8 @@ struct BIFF8WorksheetParser {
     }
 
     private func setCell(on sheet: inout Worksheet, coord: BIFFCellCoord, value: CellValue) {
-        guard coord.row >= 1, coord.col >= 1 else { return }
+        guard (1 ... CellAddress.maxRow).contains(coord.row),
+              (1 ... CellAddress.maxColumn).contains(coord.col) else { return }
         let styles = globals.resolvedStyles
         if coord.xfIndex >= 0, coord.xfIndex < styles.count, let resolved = styles[coord.xfIndex] {
             sheet[coord.row, coord.col] = Cell(value, style: resolved, formula: nil, hyperlink: nil)
@@ -678,17 +688,18 @@ struct BIFF8WorksheetParser {
         }
     }
 
-    private func parseBIFFHyperlink(payload: Data.SubSequence) -> BIFFHyperlinkPatch? {
+    private func parseBIFFHyperlink(payload: Data.SubSequence) throws(OfficeError) -> BIFFHyperlinkPatch? {
         var reader = BinaryCursor(payload)
-        guard reader.remaining >= 32,
-              let rFirst = try? reader.readUInt16LE(),
-              let rLast = try? reader.readUInt16LE(),
-              let cFirst = try? reader.readUInt16LE(),
-              let cLast = try? reader.readUInt16LE() else {
-            return nil
+        guard reader.remaining >= 32 else { return nil }
+        let startRow = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 HLINK")
+        let endRow = try BIFFSpec.validatedRow(Int(try reader.readUInt16LE()), label: "BIFF8 HLINK")
+        let startCol = try BIFFSpec.validatedColumn(Int(try reader.readUInt16LE()), label: "BIFF8 HLINK")
+        let endCol = try BIFFSpec.validatedColumn(Int(try reader.readUInt16LE()), label: "BIFF8 HLINK")
+        guard startRow <= endRow, startCol <= endCol else {
+            throw .invalidArchive("Reversed BIFF8 HLINK coordinates")
         }
-        try? reader.skip(20)
-        guard let flags = try? reader.readUInt32LE() else { return nil }
+        try reader.skip(20)
+        let flags = try reader.readUInt32LE()
         if (flags & 0x0010) != 0 { _ = readNullUTF16(&reader) }
         if (flags & 0x0080) != 0 { _ = readNullUTF16(&reader) }
 
@@ -705,10 +716,10 @@ struct BIFF8WorksheetParser {
         }
         guard let resolved = targetURL, !resolved.isEmpty else { return nil }
         return BIFFHyperlinkPatch(
-            startRow: Int(rFirst) + 1,
-            endRow: max(Int(rFirst), Int(rLast)) + 1,
-            startCol: Int(cFirst) + 1,
-            endCol: max(Int(cFirst), Int(cLast)) + 1,
+            startRow: startRow,
+            endRow: endRow,
+            startCol: startCol,
+            endCol: endCol,
             target: resolved
         )
     }

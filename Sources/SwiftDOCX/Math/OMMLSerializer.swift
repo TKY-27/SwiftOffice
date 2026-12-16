@@ -313,11 +313,47 @@ public enum OMMLSerializer {
         }
     }
 
+    static func normalizeSTChar(_ raw: String) -> String {
+        if raw.unicodeScalars.count <= 1 { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.unicodeScalars.count <= 1 { return trimmed }
+        if trimmed == "||" { return "\u{2016}" }
+        let key = trimmed.hasPrefix("\\") ? String(trimmed.dropFirst()) : trimmed
+        if key.unicodeScalars.count == 1 {
+            return key == "|" ? "\u{2016}" : key
+        }
+        if let acc = OMMLLaTeXParser.accentChars[key], acc.unicodeScalars.count == 1 {
+            return acc
+        }
+        let multiMap: [String: String] = [
+            "Vert": "\u{2016}", "vert": "|",
+            "lbrace": "{", "rbrace": "}",
+            "lbrack": "[", "rbrack": "]",
+            "langle": "⟨", "rangle": "⟩",
+            "lfloor": "⌊", "rfloor": "⌋",
+            "lceil": "⌈", "rceil": "⌉",
+            "Uparrow": "⇑", "Downarrow": "⇓",
+            "updownarrow": "↕", "Updownarrow": "⇕",
+            "backslash": "\\", "slash": "/",
+            "overbrace": "\u{23DE}", "underbrace": "\u{23DF}"
+        ]
+        if let mapped = multiMap[key] { return mapped }
+        if let sym = OMMLLaTeXParser.symbolCommands[key], sym.unicodeScalars.count == 1 {
+            return sym
+        }
+        return key.unicodeScalars.first.map(String.init) ?? ""
+    }
+
+    private static func charValEl(_ tag: String, _ value: String) -> SwiftOfficeCore.XMLElement {
+        valEl(tag, normalizeSTChar(value))
+    }
+
     private static func serializeStructureNode(_ node: OMMLNode) -> SwiftOfficeCore.XMLElement {
         switch node {
         case .nary(let sym, let sub, let sup, let body, let loc):
+            let chr = normalizeSTChar(sym)
             var pr: [SwiftOfficeCore.XMLElement] = [
-                valEl("m:chr", sym),
+                valEl("m:chr", chr.isEmpty ? "∫" : chr),
                 valEl("m:limLoc", loc.rawValue)
             ]
             if sub == nil || sub?.isEmpty == true { pr.append(valEl("m:subHide", "1")) }
@@ -329,22 +365,25 @@ public enum OMMLSerializer {
                 wrap("m:e", body)
             ])
         case .delimiter(let open, let close, let sep, let elems):
-            var dPr: [SwiftOfficeCore.XMLElement] = [valEl("m:begChr", open)]
-            if elems.count > 1 || sep != "|" {
-                dPr.append(valEl("m:sepChr", sep))
+            let safeElems = elems.isEmpty ? [[]] : elems
+            var dPr: [SwiftOfficeCore.XMLElement] = [charValEl("m:begChr", open)]
+            if safeElems.count > 1 || sep != "|" {
+                dPr.append(charValEl("m:sepChr", sep))
             }
-            dPr.append(valEl("m:endChr", close))
+            dPr.append(charValEl("m:endChr", close))
             return SwiftOfficeCore.XMLElement(
                 "m:d",
-                elements: [SwiftOfficeCore.XMLElement("m:dPr", elements: dPr)] + elems.map { wrap("m:e", $0) }
+                elements: [SwiftOfficeCore.XMLElement("m:dPr", elements: dPr)] + safeElems.map { wrap("m:e", $0) }
             )
         case .matrix(let rows):
-            let mrs = rows.map { row in
+            let safeRows = rows.isEmpty ? [[[]]] : rows.map { $0.isEmpty ? [[]] : $0 }
+            let mrs = safeRows.map { row in
                 SwiftOfficeCore.XMLElement("m:mr", elements: row.map { wrap("m:e", $0) })
             }
             return SwiftOfficeCore.XMLElement("m:m", elements: mrs)
         case .equationArray(let eqs):
-            return SwiftOfficeCore.XMLElement("m:eqArr", elements: eqs.map { wrap("m:e", $0) })
+            let safeEqs = eqs.isEmpty ? [[]] : eqs
+            return SwiftOfficeCore.XMLElement("m:eqArr", elements: safeEqs.map { wrap("m:e", $0) })
         case .functionApply(let name, let arg):
             return SwiftOfficeCore.XMLElement("m:func", elements: [wrap("m:fName", name), wrap("m:e", arg)])
         case .limitLower(let base, let lim):
@@ -359,8 +398,9 @@ public enum OMMLSerializer {
     private static func serializeDecoratorNode(_ node: OMMLNode) -> SwiftOfficeCore.XMLElement {
         switch node {
         case .accent(let chr, let base):
+            let normChr = normalizeSTChar(chr)
             return SwiftOfficeCore.XMLElement("m:acc", elements: [
-                SwiftOfficeCore.XMLElement("m:accPr", elements: [valEl("m:chr", chr)]),
+                SwiftOfficeCore.XMLElement("m:accPr", elements: [valEl("m:chr", normChr.isEmpty ? "\u{0302}" : normChr)]),
                 wrap("m:e", base)
             ])
         case .bar(let pos, let base):
@@ -384,8 +424,9 @@ public enum OMMLSerializer {
             let head = pr.isEmpty ? [] : [SwiftOfficeCore.XMLElement("m:borderBoxPr", elements: pr)]
             return SwiftOfficeCore.XMLElement("m:borderBox", elements: head + [wrap("m:e", base)])
         case .groupChar(let chr, let pos, let vert, let base):
+            let normChr = normalizeSTChar(chr)
             var pr: [SwiftOfficeCore.XMLElement] = [
-                valEl("m:chr", chr),
+                valEl("m:chr", normChr.isEmpty ? "\u{23DF}" : normChr),
                 valEl("m:pos", pos.rawValue)
             ]
             if let vert { pr.append(valEl("m:vertJc", vert.rawValue)) }
@@ -462,7 +503,13 @@ public enum OMMLSerializer {
         case .equationArray(let eqs):
             return eqs.map(plainText).joined(separator: "\n")
         case .functionApply(let fn, let arg):
-            return "\(plainText(fn))(\(plainText(arg)))"
+            let fnText = plainText(fn)
+            let argText = plainText(arg)
+            if argText.isEmpty { return fnText }
+            if arg.count == 1, case .delimiter(let o, let c, _, _) = arg[0], o == "(", c == ")" {
+                return "\(fnText)\(argText)"
+            }
+            return "\(fnText)(\(argText))"
         case .limitLower(let base, let lim):
             let l = plainText(lim)
             return l.isEmpty ? plainText(base) : "\(plainText(base))_(\(l))"

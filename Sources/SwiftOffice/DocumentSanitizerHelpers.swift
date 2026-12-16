@@ -20,7 +20,7 @@ extension DocumentSanitizer {
             return true
         }
         for segment in extractQuotedOrBracketedSegments(from: trimmed)
-        where UnsafeLinkDetector.isUnsafeOrExternal(segment) {
+        where UnsafeLinkDetector.isUnsafeFormulaLiteral(segment) {
             return true
         }
         return containsExternalFunctionCall(trimmed)
@@ -84,12 +84,24 @@ extension DocumentSanitizer {
         if workbookExts.contains(where: { inner.hasSuffix($0) }) {
             return true
         }
+        let precededByTableIdent: Bool = {
+            guard openIndex > 0 else { return false }
+            let prev = chars[openIndex - 1]
+            return isFormulaIdentChar(prev) || prev == "]"
+        }()
+        if !precededByTableIdent, closeIndex + 1 < chars.count {
+            let next = chars[closeIndex + 1]
+            if next == "!" || next == "'" || next.isLetter || next == "_" {
+                return true
+            }
+        }
         var cursor = closeIndex + 1
         while cursor < chars.count {
             let ch = chars[cursor]
             if ch == "!" { return true }
-            if ch == "," || ch == ")" || ch == "(" || ch == "+" || ch == "-"
-                || ch == "*" || ch == "/" || ch == "=" || ch == "[" {
+            if ch == "," || ch == ";" || ch == ")" || ch == "(" || ch == "+" || ch == "-"
+                || ch == "*" || ch == "/" || ch == "=" || ch == "<" || ch == ">"
+                || ch == "&" || ch == "^" || ch == ":" || ch == "[" {
                 return false
             }
             cursor += 1
@@ -148,7 +160,7 @@ extension DocumentSanitizer {
                     var fnName = String(chars[start ..< idx]).uppercased()
                     if fnName.hasPrefix("_XLFN.") { fnName.removeFirst(6) }
                     if fnName.hasPrefix("_XLWS.") { fnName.removeFirst(6) }
-                    if externalSpreadsheetFunctions.contains(fnName) {
+                    if externalSpreadsheetFunctions.contains(fnName) || fnName.hasPrefix("CUBE") {
                         return true
                     }
                     if fnName == "HYPERLINK" && hyperlinkCallIsUnsafe(chars, openParen: lookahead) {
@@ -292,6 +304,27 @@ extension DocumentSanitizer {
         for addr in Array(sheet.comments.keys)
         where hiddenRows.contains(addr.row) || hiddenCols.contains(addr.column) {
             sheet.comments.removeValue(forKey: addr)
+        }
+        if !sheet.tables.isEmpty {
+            var keptTables: [SpreadsheetTable] = []
+            for var table in sheet.tables {
+                let norm = table.range.normalized
+                if table.hasHeaderRow && hiddenRows.contains(norm.start.row) {
+                    removed += 1
+                    continue
+                }
+                let colCount = norm.columnCount
+                if !hiddenCols.isEmpty {
+                    while table.columnNames.count < colCount {
+                        table.columnNames.append("Column\(table.columnNames.count + 1)")
+                    }
+                    for offset in 0..<colCount where hiddenCols.contains(norm.start.column + offset) {
+                        table.columnNames[offset] = "Column\(offset + 1)"
+                    }
+                }
+                keptTables.append(table)
+            }
+            sheet.tables = keptTables
         }
         return removed
     }

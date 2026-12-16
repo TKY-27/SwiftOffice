@@ -289,27 +289,15 @@ package enum OpenFormulaConverter {
         }
         guard closed, pos < chars.count, chars[pos] == "!", !rawInside.isEmpty else { return nil }
         let cellStart = pos + 1
-        guard let firstEnd = scanValidA1Cell(chars, at: cellStart) else { return nil }
-        let cell1 = String(chars[cellStart ..< firstEnd])
-
         let sheetPair = split3DSheetSpec(rawInside)
         let quotedStart = formatODFSheetName(sheetPair.start, forceQuote: true)
-        if firstEnd < chars.count, chars[firstEnd] == ":",
-           let secondEnd = scanValidA1Cell(chars, at: firstEnd + 1),
-           isValidRefFollower(chars, at: secondEnd) {
-            let cell2 = String(chars[(firstEnd + 1) ..< secondEnd])
-            if let s2 = sheetPair.end {
-                let quotedEnd = formatODFSheetName(s2, forceQuote: true)
-                return ("[\(quotedStart).\(cell1):\(quotedEnd).\(cell2)]", secondEnd)
-            }
-            return ("[\(quotedStart).\(cell1):.\(cell2)]", secondEnd)
-        }
-        guard isValidRefFollower(chars, at: firstEnd) else { return nil }
-        if let s2 = sheetPair.end {
-            let quotedEnd = formatODFSheetName(s2, forceQuote: true)
-            return ("[\(quotedStart).\(cell1):\(quotedEnd).\(cell1)]", firstEnd)
-        }
-        return ("[\(quotedStart).\(cell1)]", firstEnd)
+        let quotedEnd = sheetPair.end.map { formatODFSheetName($0, forceQuote: true) }
+        return matchSheetTargetAfterBang(
+            chars,
+            at: cellStart,
+            formattedStartSheet: quotedStart,
+            formattedEndSheet: quotedEnd
+        )
     }
 
     private static func split3DSheetSpec(_ raw: String) -> (start: String, end: String?) {
@@ -337,24 +325,44 @@ package enum OpenFormulaConverter {
             pos = s2End
         }
         guard pos < chars.count, chars[pos] == "!" else { return nil }
-        let cellStart = pos + 1
-        guard let firstEnd = scanValidA1Cell(chars, at: cellStart) else { return nil }
-        let cell1 = String(chars[cellStart ..< firstEnd])
+        return matchSheetTargetAfterBang(
+            chars,
+            at: pos + 1,
+            formattedStartSheet: formatODFSheetName(sheet1),
+            formattedEndSheet: sheet2.map { formatODFSheetName($0) }
+        )
+    }
 
-        if firstEnd < chars.count, chars[firstEnd] == ":",
-           let secondEnd = scanValidA1Cell(chars, at: firstEnd + 1),
-           isValidRefFollower(chars, at: secondEnd) {
-            let cell2 = String(chars[(firstEnd + 1) ..< secondEnd])
-            if let endSheet = sheet2 {
-                return ("[\(formatODFSheetName(sheet1)).\(cell1):\(formatODFSheetName(endSheet)).\(cell2)]", secondEnd)
+    private static func matchSheetTargetAfterBang(
+        _ chars: [Character],
+        at cellStart: Int,
+        formattedStartSheet: String,
+        formattedEndSheet: String?
+    ) -> (openFormula: String, nextIndex: Int)? {
+        if let firstEnd = scanValidA1Cell(chars, at: cellStart) {
+            let cell1 = String(chars[cellStart ..< firstEnd])
+            if firstEnd < chars.count, chars[firstEnd] == ":",
+               let secondEnd = scanValidA1Cell(chars, at: firstEnd + 1),
+               isValidRefFollower(chars, at: secondEnd) {
+                let cell2 = String(chars[(firstEnd + 1) ..< secondEnd])
+                if let endSheet = formattedEndSheet {
+                    return ("[\(formattedStartSheet).\(cell1):\(endSheet).\(cell2)]", secondEnd)
+                }
+                return ("[\(formattedStartSheet).\(cell1):.\(cell2)]", secondEnd)
             }
-            return ("[\(formatODFSheetName(sheet1)).\(cell1):.\(cell2)]", secondEnd)
+            guard isValidRefFollower(chars, at: firstEnd) else { return nil }
+            if let endSheet = formattedEndSheet {
+                return ("[\(formattedStartSheet).\(cell1):\(endSheet).\(cell1)]", firstEnd)
+            }
+            return ("[\(formattedStartSheet).\(cell1)]", firstEnd)
         }
-        guard isValidRefFollower(chars, at: firstEnd) else { return nil }
-        if let endSheet = sheet2 {
-            return ("[\(formatODFSheetName(sheet1)).\(cell1):\(formatODFSheetName(endSheet)).\(cell1)]", firstEnd)
+        if let range = scanColOrRowRange(chars, at: cellStart) {
+            if let endSheet = formattedEndSheet {
+                return ("[\(formattedStartSheet).\(range.lhs):\(endSheet).\(range.rhs)]", range.nextIndex)
+            }
+            return ("[\(formattedStartSheet).\(range.lhs):.\(range.rhs)]", range.nextIndex)
         }
-        return ("[\(formatODFSheetName(sheet1)).\(cell1)]", firstEnd)
+        return nil
     }
 
     private static func scanUnquotedSheetIdent(_ chars: [Character], at start: Int) -> Int? {
@@ -378,25 +386,84 @@ package enum OpenFormulaConverter {
         at start: Int,
         upperDefinedNames: Set<String>
     ) -> (openFormula: String, nextIndex: Int)? {
-        guard isTokenBoundary(chars, before: start),
-              let firstEnd = scanValidA1Cell(chars, at: start) else {
-            return nil
-        }
-        let token1 = String(chars[start ..< firstEnd])
-        if upperDefinedNames.contains(token1.uppercased()) {
-            return nil
-        }
-        if firstEnd < chars.count, chars[firstEnd] == ":",
-           let secondEnd = scanValidA1Cell(chars, at: firstEnd + 1),
-           isValidRefFollower(chars, at: secondEnd) {
-            let token2 = String(chars[(firstEnd + 1) ..< secondEnd])
-            if upperDefinedNames.contains(token2.uppercased()) {
+        guard isTokenBoundary(chars, before: start) else { return nil }
+        if let firstEnd = scanValidA1Cell(chars, at: start) {
+            let token1 = String(chars[start ..< firstEnd])
+            if upperDefinedNames.contains(token1.uppercased()) {
                 return nil
             }
-            return ("[.\(token1):.\(token2)]", secondEnd)
+            if firstEnd < chars.count, chars[firstEnd] == ":",
+               let secondEnd = scanValidA1Cell(chars, at: firstEnd + 1),
+               isValidRefFollower(chars, at: secondEnd) {
+                let token2 = String(chars[(firstEnd + 1) ..< secondEnd])
+                if upperDefinedNames.contains(token2.uppercased()) {
+                    return nil
+                }
+                return ("[.\(token1):.\(token2)]", secondEnd)
+            }
+            guard isValidRefFollower(chars, at: firstEnd) else { return nil }
+            return ("[.\(token1)]", firstEnd)
         }
-        guard isValidRefFollower(chars, at: firstEnd) else { return nil }
-        return ("[.\(token1)]", firstEnd)
+        if let range = scanColOrRowRange(chars, at: start),
+           !upperDefinedNames.contains(range.lhs.uppercased()),
+           !upperDefinedNames.contains(range.rhs.uppercased()) {
+            return ("[.\(range.lhs):.\(range.rhs)]", range.nextIndex)
+        }
+        return nil
+    }
+
+    private static func scanColOrRowRange(
+        _ chars: [Character],
+        at start: Int
+    ) -> (lhs: String, rhs: String, nextIndex: Int)? {
+        if let col1End = scanValidColOnly(chars, at: start),
+           col1End < chars.count, chars[col1End] == ":",
+           let col2End = scanValidColOnly(chars, at: col1End + 1),
+           isValidRefFollower(chars, at: col2End) {
+            return (String(chars[start ..< col1End]), String(chars[(col1End + 1) ..< col2End]), col2End)
+        }
+        if let row1End = scanValidRowOnly(chars, at: start),
+           row1End < chars.count, chars[row1End] == ":",
+           let row2End = scanValidRowOnly(chars, at: row1End + 1),
+           isValidRefFollower(chars, at: row2End) {
+            return (String(chars[start ..< row1End]), String(chars[(row1End + 1) ..< row2End]), row2End)
+        }
+        return nil
+    }
+
+    private static func scanValidColOnly(_ chars: [Character], at start: Int) -> Int? {
+        var pos = start
+        if pos < chars.count, chars[pos] == "$" { pos += 1 }
+        let colStart = pos
+        while pos < chars.count, chars[pos].isASCII && chars[pos].isLetter { pos += 1 }
+        let colLen = pos - colStart
+        guard (1 ... 3).contains(colLen),
+              let colIndex = CellAddress.columnIndex(from: Substring(String(chars[colStart ..< pos]))),
+              (1 ... CellAddress.maxColumn).contains(colIndex) else {
+            return nil
+        }
+        if pos < chars.count && (chars[pos].isNumber || chars[pos] == "$" || chars[pos] == "_") {
+            return nil
+        }
+        return pos
+    }
+
+    private static func scanValidRowOnly(_ chars: [Character], at start: Int) -> Int? {
+        var pos = start
+        if pos < chars.count, chars[pos] == "$" { pos += 1 }
+        guard pos < chars.count, chars[pos].isASCII, chars[pos] >= "1", chars[pos] <= "9" else { return nil }
+        var rowValue = 0
+        while pos < chars.count, chars[pos].isASCII && chars[pos].isNumber {
+            guard let digit = chars[pos].wholeNumberValue else { return nil }
+            rowValue = rowValue * 10 + digit
+            if rowValue > CellAddress.maxRow { return nil }
+            pos += 1
+        }
+        if pos < chars.count && (chars[pos].isLetter || chars[pos] == "$" || chars[pos] == "_" || chars[pos] == ".") {
+            return nil
+        }
+        guard (1 ... CellAddress.maxRow).contains(rowValue) else { return nil }
+        return pos
     }
 
     private static func scanValidA1Cell(_ chars: [Character], at start: Int) -> Int? {
@@ -453,6 +520,7 @@ struct ODFStyleDefinition: Sendable {
     var backgroundColor: String?
     var columnWidthPoints: Double?
     var rowHeightPoints: Double?
+    var tableDisplay: Bool?
 }
 
 struct ODFResolvedStyle: Sendable {
@@ -462,12 +530,16 @@ struct ODFResolvedStyle: Sendable {
     var isBold = false
     var isItalic = false
     var isUnderline = false
+    var explicitBold: Bool?
+    var explicitItalic: Bool?
+    var explicitUnderline: Bool?
     var alignment: WordAlignment?
     var outlineLevel: Int?
     var isTitle = false
     var backgroundColor: String?
     var columnWidthPoints: Double?
     var rowHeightPoints: Double?
+    var tableDisplay: Bool?
     var numberFormat: String?
 }
 
@@ -558,12 +630,18 @@ struct ODFStyleCatalog: Sendable {
                 def.columnWidthPoints = ODFXML.parseLengthPoints(ODFXML.attr(prop, "style:column-width", local: "column-width"))
             case "table-row-properties":
                 def.rowHeightPoints = ODFXML.parseLengthPoints(ODFXML.attr(prop, "style:row-height", local: "row-height"))
+            case "table-properties":
+                if let disp = ODFXML.attr(prop, "table:display", local: "display")?.lowercased() {
+                    def.tableDisplay = disp != "false"
+                }
             default:
                 break
             }
         }
         stylesByKey["\(family)|\(name)"] = def
-        stylesByName[name] = def
+        if !isDefault {
+            stylesByName[name] = def
+        }
     }
 
     private func applyTextProps(_ prop: SwiftOfficeCore.XMLElement, into def: inout ODFStyleDefinition) {
@@ -612,6 +690,9 @@ struct ODFStyleCatalog: Sendable {
 
     func resolve(styleName: String?, family: String) -> ODFResolvedStyle {
         var resolved = ODFResolvedStyle()
+        if family != "text", let defStyle = stylesByKey["\(family)|__default_\(family)"] {
+            applyDefinition(defStyle, into: &resolved, recordExplicitFlags: false)
+        }
         guard let initial = styleName, !initial.isEmpty else { return resolved }
         var chain: [ODFStyleDefinition] = []
         var visited: Set<String> = []
@@ -628,24 +709,38 @@ struct ODFStyleCatalog: Sendable {
             }
         }
         for item in chain.reversed() {
-            applyDefinition(item, into: &resolved)
+            applyDefinition(item, into: &resolved, recordExplicitFlags: true)
         }
         return resolved
     }
 
-    private func applyDefinition(_ item: ODFStyleDefinition, into resolved: inout ODFResolvedStyle) {
+    private func applyDefinition(
+        _ item: ODFStyleDefinition,
+        into resolved: inout ODFResolvedStyle,
+        recordExplicitFlags: Bool
+    ) {
         applyBuiltInStyleName(item.name, into: &resolved)
         if let lvl = item.defaultOutlineLevel { resolved.outlineLevel = lvl }
         if let font = item.fontName { resolved.fontName = font }
         if let size = item.fontSize { resolved.fontSize = size }
         if let color = item.fontColor { resolved.fontColor = color }
-        if let bold = item.isBold { resolved.isBold = bold }
-        if let italic = item.isItalic { resolved.isItalic = italic }
-        if let uline = item.isUnderline { resolved.isUnderline = uline }
+        if let bold = item.isBold {
+            resolved.isBold = bold
+            if recordExplicitFlags { resolved.explicitBold = bold }
+        }
+        if let italic = item.isItalic {
+            resolved.isItalic = italic
+            if recordExplicitFlags { resolved.explicitItalic = italic }
+        }
+        if let uline = item.isUnderline {
+            resolved.isUnderline = uline
+            if recordExplicitFlags { resolved.explicitUnderline = uline }
+        }
         if let align = item.alignment { resolved.alignment = align }
         if let bgVal = item.backgroundColor { resolved.backgroundColor = bgVal }
         if let colW = item.columnWidthPoints { resolved.columnWidthPoints = colW }
         if let rowH = item.rowHeightPoints { resolved.rowHeightPoints = rowH }
+        if let disp = item.tableDisplay { resolved.tableDisplay = disp }
         if let dataName = item.dataStyleName, let fmt = dataFormats[dataName] { resolved.numberFormat = fmt }
     }
 

@@ -43,7 +43,7 @@ package final class StreamingZIPEntryStream {
         self.limits = limits
 
         #if canImport(Darwin) || canImport(CZLib)
-        if meta.method == ZIPArchive.methodDeflate && meta.uncompressedSize > 0 {
+        if meta.method == ZIPArchive.methodDeflate && (meta.uncompressedSize > 0 || meta.compressedSize > 0) {
             let st = inflateInit2_(
                 &zStream,
                 -MAX_WBITS,

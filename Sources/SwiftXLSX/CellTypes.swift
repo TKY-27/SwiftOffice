@@ -402,11 +402,17 @@ public enum CellBorderLineStyle: String, Sendable, Hashable, Codable, CaseIterab
     case none
     case thin
     case medium
-    case thick
-    case double
     case dashed
     case dotted
+    case thick
+    case double
     case hair
+    case mediumDashed
+    case dashDot
+    case mediumDashDot
+    case dashDotDot
+    case mediumDashDotDot
+    case slantDashDot
 }
 
 public struct CellBorderEdge: Sendable, Hashable, Codable {
@@ -424,17 +430,26 @@ public struct CellBorders: Sendable, Hashable, Codable {
     public var bottom: CellBorderEdge?
     public var left: CellBorderEdge?
     public var right: CellBorderEdge?
+    public var diagonal: CellBorderEdge?
+    public var diagonalUp: Bool
+    public var diagonalDown: Bool
 
     public init(
         top: CellBorderEdge? = nil,
         bottom: CellBorderEdge? = nil,
         left: CellBorderEdge? = nil,
-        right: CellBorderEdge? = nil
+        right: CellBorderEdge? = nil,
+        diagonal: CellBorderEdge? = nil,
+        diagonalUp: Bool = false,
+        diagonalDown: Bool = false
     ) {
         self.top = top
         self.bottom = bottom
         self.left = left
         self.right = right
+        self.diagonal = diagonal
+        self.diagonalUp = diagonalUp
+        self.diagonalDown = diagonalDown
     }
 
     public static func all(_ style: CellBorderLineStyle = .thin, color: String? = nil) -> CellBorders {
@@ -444,17 +459,78 @@ public struct CellBorders: Sendable, Hashable, Codable {
 
     public var isEmpty: Bool {
         top == nil && bottom == nil && left == nil && right == nil
+            && diagonal == nil && !diagonalUp && !diagonalDown
     }
+}
+
+/// Unambiguous alias for `SwiftXLSX.CellBorders` when both `SwiftOfficeRender` and `SwiftXLSX` are imported.
+public typealias ExcelCellBorders = CellBorders
+
+/// ECMA-376 cell protection settings (`<protection locked="..." hidden="..."/>`).
+public struct CellProtection: Sendable, Hashable, Codable {
+    public var isLocked: Bool
+    public var isHidden: Bool
+
+    public init(isLocked: Bool = true, isHidden: Bool = false) {
+        self.isLocked = isLocked
+        self.isHidden = isHidden
+    }
+}
+
+struct CellStyleFontSnapshot: Hashable, Sendable {
+    let fontName: String?
+    let fontSize: Double?
+    let fontColor: String?
+    let isBold: Bool
+    let isItalic: Bool
+    let isUnderlined: Bool
+    let isStrikethrough: Bool
+}
+
+struct CellStyleAlignmentSnapshot: Hashable, Sendable {
+    let alignment: CellStyle.Alignment?
+    let verticalAlignment: CellStyle.VerticalAlignment?
+    let wrapsText: Bool
+    let shrinkToFit: Bool
+    let indent: Int?
+    let textRotation: Int?
+}
+
+struct CellStyleSnapshot: Hashable, Sendable {
+    let font: CellStyleFontSnapshot
+    let backgroundColor: String?
+    let borders: CellBorders?
+    let alignment: CellStyleAlignmentSnapshot
+    let protection: CellProtection?
+    let numberFormat: String?
+}
+
+struct StyleProvenance: Sendable {
+    let xfIndex: Int
+    let xfElement: SwiftOfficeCore.XMLElement
+    let fontElement: SwiftOfficeCore.XMLElement?
+    let fillElement: SwiftOfficeCore.XMLElement?
+    let borderElement: SwiftOfficeCore.XMLElement?
+    let baseline: CellStyleSnapshot
 }
 
 /// Font and background colors are RGB hex strings, optionally prefixed with #.
 public struct CellStyle: Hashable, Sendable, Codable {
+    public typealias Borders = CellBorders
+
     public enum Alignment: String, Sendable, Codable {
         case left, center, right, justify, fill, centerContinuous, distributed
     }
 
     public enum VerticalAlignment: String, Sendable, Codable {
         case top, center, bottom, justify, distributed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case fontName, fontSize, fontColor, backgroundColor
+        case isBold, isItalic, isUnderlined, isStrikethrough
+        case wrapsText, shrinkToFit, alignment, verticalAlignment
+        case indent, textRotation, borders, protection, numberFormat
     }
 
     public var fontName: String?
@@ -472,7 +548,9 @@ public struct CellStyle: Hashable, Sendable, Codable {
     public var indent: Int?
     public var textRotation: Int?
     public var borders: CellBorders?
+    public var protection: CellProtection?
     public var numberFormat: String?
+    var sourceProvenance: StyleProvenance?
 
     public init(
         fontName: String? = nil,
@@ -490,6 +568,7 @@ public struct CellStyle: Hashable, Sendable, Codable {
         indent: Int? = nil,
         textRotation: Int? = nil,
         borders: CellBorders? = nil,
+        protection: CellProtection? = nil,
         numberFormat: String? = nil
     ) {
         self.fontName = fontName
@@ -507,7 +586,44 @@ public struct CellStyle: Hashable, Sendable, Codable {
         self.indent = indent
         self.textRotation = textRotation
         self.borders = (borders?.isEmpty == true) ? nil : borders
+        self.protection = protection
         self.numberFormat = numberFormat
+        self.sourceProvenance = nil
+    }
+
+    var fontSnapshot: CellStyleFontSnapshot {
+        CellStyleFontSnapshot(
+            fontName: fontName, fontSize: fontSize, fontColor: fontColor,
+            isBold: isBold, isItalic: isItalic,
+            isUnderlined: isUnderlined, isStrikethrough: isStrikethrough
+        )
+    }
+
+    var alignmentSnapshot: CellStyleAlignmentSnapshot {
+        CellStyleAlignmentSnapshot(
+            alignment: alignment, verticalAlignment: verticalAlignment,
+            wrapsText: wrapsText, shrinkToFit: shrinkToFit,
+            indent: indent, textRotation: textRotation
+        )
+    }
+
+    var snapshot: CellStyleSnapshot {
+        CellStyleSnapshot(
+            font: fontSnapshot,
+            backgroundColor: backgroundColor,
+            borders: (borders?.isEmpty == true) ? nil : borders,
+            alignment: alignmentSnapshot,
+            protection: protection,
+            numberFormat: numberFormat
+        )
+    }
+
+    public static func == (lhs: CellStyle, rhs: CellStyle) -> Bool {
+        lhs.snapshot == rhs.snapshot
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(snapshot)
     }
 }
 

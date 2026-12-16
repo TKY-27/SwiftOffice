@@ -352,18 +352,20 @@ extension Worksheet {
                    old == cell,
                    old?.isSpilledValue == cell.isSpilledValue,
                    old?.spillTargetRange == cell.spillTargetRange,
+                   old?.legacyArrayRange == cell.legacyArrayRange,
+                   old?.richTextSI == cell.richTextSI,
                    state.sameEpoch,
-                   node.firstChild(localName: "f")?[attribute: "t"] != "shared" {
+                   node.firstChild(localName: "f")?[attribute: "t"] != "shared",
+                   Self.retainAndRemapSharedStringIndexIfNeeded(&node, sst: &sst) {
                     node[attribute: "r"] = address.description
-                    if node[attribute: "t"] == "s" {
-                        sst.retainExistingReference()
-                    }
-                    if node[attribute: "cm"] == state.cmTargetString || cell.spillTargetRange != nil {
+                    if cell.spillTargetRange != nil {
                         hasDynamicArray = true
                     }
                     row.append(node)
                 } else {
-                    let oldStyle = old?.style == cell.style ? oldCells[address]?[attribute: "s"] : nil
+                    let oldStyle = old?.style == cell.style && old?.style.sourceProvenance?.xfIndex == cell.style.sourceProvenance?.xfIndex
+                        ? oldCells[address]?[attribute: "s"]
+                        : nil
                     let cellNode = try cell.xml(
                         address,
                         styles: &styles,
@@ -379,6 +381,29 @@ extension Worksheet {
         }
         for node in extra { row.append(node) }
         return row
+    }
+
+    private static func retainAndRemapSharedStringIndexIfNeeded(
+        _ cellNode: inout SwiftOfficeCore.XMLElement,
+        sst: inout SharedStringTable
+    ) -> Bool {
+        guard cellNode[attribute: "t"] == "s" else { return true }
+        let rawText = cellNode.firstChild(localName: "v")?.textContent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let oldIndex = rawText.flatMap(Int.init),
+              let newIndex = sst.retainExistingReference(at: oldIndex) else {
+            return false
+        }
+        if newIndex != oldIndex {
+            for idx in cellNode.children.indices {
+                if case .element(var child) = cellNode.children[idx], child.localName == "v" {
+                    child.children = [.text(String(newIndex))]
+                    cellNode.children[idx] = .element(child)
+                    break
+                }
+            }
+        }
+        return true
     }
 }
 
@@ -407,7 +432,7 @@ private extension Cell {
         }
         if let prev = needsDateStyle ? nil : previousStyle {
             if prev != "0" { attrs.append(XMLAttribute("s", prev)) }
-        } else if needsDateStyle || style != Self.defaultEmptyStyle {
+        } else if needsDateStyle || style.sourceProvenance != nil || style != Self.defaultEmptyStyle {
             let numericID = try styles.id(for: self)
             if numericID != 0 {
                 attrs.append(XMLAttribute("s", String(numericID)))
@@ -446,15 +471,25 @@ private extension Cell {
             guard !expression.isEmpty, expression.utf16.count <= 8192 else {
                 throw SpreadsheetError.invalidCell("Invalid formula at \(addrString)")
             }
+            let qualified = ExcelNameNormalizer.qualifyFormulaForXML(expression)
+            let isDynamicFn = ExcelNameNormalizer.containsDynamicArrayFunction(expression)
+            if let legacyRange = legacyArrayRange, spillTargetRange == nil, !isDynamicFn {
+                let norm = legacyRange.normalized
+                let refStr = norm.start == norm.end ? norm.start.description : "\(norm.start):\(norm.end)"
+                let fAttrs = [XMLAttribute("t", "array"), XMLAttribute("ref", refStr)]
+                children.append(.element(SwiftOfficeCore.XMLElement(
+                    "f", attributes: fAttrs, children: [.text(qualified)]
+                )))
+                return
+            }
             let effectiveSpillRange: CellRange?
-            if let spillRange = spillTargetRange, spillRange.rowCount > 1 || spillRange.columnCount > 1 {
+            if let spillRange = spillTargetRange {
                 effectiveSpillRange = spillRange
-            } else if ExcelNameNormalizer.containsDynamicArrayFunction(expression) {
-                effectiveSpillRange = spillTargetRange ?? CellRange(uncheckedStart: address, end: address)
+            } else if isDynamicFn {
+                effectiveSpillRange = CellRange(uncheckedStart: address, end: address)
             } else {
                 effectiveSpillRange = nil
             }
-            let qualified = ExcelNameNormalizer.qualifyFormulaForXML(expression)
             if let spillRange = effectiveSpillRange {
                 hasDynamicArray = true
                 attrs.append(XMLAttribute("cm", cmString))
@@ -489,21 +524,23 @@ private extension Cell {
             let escaped = SpreadsheetXML.escape(text)
             let preserve = SpreadsheetXML.needsPreserveSpace(text)
             if formula == nil && !isSpilledValue {
-                let escapedPh = phoneticText.map(SpreadsheetXML.escape)
-                let sIdx = sst.intern(
-                    escapedText: escaped,
-                    preserveSpace: preserve,
-                    escapedPhonetic: escapedPh,
-                    baseUTF16Count: text.utf16.count
-                )
+                let sIdx: Int
+                if let richSI = richTextSI, SpreadsheetXML.richString(richSI) == text {
+                    sIdx = sst.internRichSI(richSI)
+                } else {
+                    let escapedPh = phoneticText.map(SpreadsheetXML.escape)
+                    sIdx = sst.intern(
+                        escapedText: escaped,
+                        preserveSpace: preserve,
+                        escapedPhonetic: escapedPh,
+                        baseUTF16Count: text.utf16.count
+                    )
+                }
                 attrs.append(XMLAttribute("t", "s"))
                 children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(String(sIdx))])))
             } else {
                 attrs.append(XMLAttribute("t", "str"))
-                let vAttrs: [XMLAttribute] = preserve ? [XMLAttribute("xml:space", "preserve")] : []
-                children.append(.element(SwiftOfficeCore.XMLElement(
-                    "v", attributes: vAttrs, children: [.text(escaped)]
-                )))
+                children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(escaped)])))
             }
         case .number(let number):
             guard number.isFinite else { throw SpreadsheetError.invalidCell(addrString) }

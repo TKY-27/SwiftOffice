@@ -452,8 +452,7 @@ extension PivotTableEngine {
 
         let allRecords = try extractSourceRecords(
             from: sourceSheet,
-            dataRows: (minRow + 1)...max(minRow, maxRow),
-            hasDataRows: maxRow > minRow,
+            dataRows: (minRow + 1)..<(maxRow + 1),
             columns: minCol...maxCol,
             uses1904: uses1904
         )
@@ -484,7 +483,7 @@ extension PivotTableEngine {
         )
     }
 
-    private static func extractHeaderNames(
+    static func extractHeaderNames(
         from sheet: Worksheet,
         row: Int,
         minCol: Int,
@@ -540,12 +539,11 @@ extension PivotTableEngine {
 
     private static func extractSourceRecords(
         from sheet: Worksheet,
-        dataRows: ClosedRange<Int>,
-        hasDataRows: Bool,
+        dataRows: Range<Int>,
         columns: ClosedRange<Int>,
         uses1904: Bool
     ) throws(OfficeError) -> [[PivotBucketKey]] {
-        guard hasDataRows else { return [] }
+        guard !dataRows.isEmpty else { return [] }
         var records: [[PivotBucketKey]] = []
         let width = columns.count
         for row in dataRows {
@@ -760,7 +758,7 @@ extension PivotTableEngine {
         let fullRange = try makeCellRange(start: pivot.targetOrigin, end: endAddr)
         return PivotMaterializedGrid(
             range: fullRange,
-            firstHeaderRowOffset: 1,
+            firstHeaderRowOffset: pivot.columnFields.isEmpty ? 0 : 1,
             firstDataRowOffset: headerRows,
             firstDataColOffset: labelColCount
         )
@@ -875,7 +873,13 @@ extension PivotTableEngine {
             let fieldIdx = valueFieldIndices[valOffset]
             let computed = evaluateAggregation(valField.aggregation, records: records, fieldIndex: fieldIdx)
             let addr = try makeCellAddress(row: origin.row, column: origin.col + valOffset)
-            sheet.cells[addr] = Cell(computed)
+            let cellStyle: CellStyle
+            if let numFmt = valField.numberFormat, !numFmt.isEmpty {
+                cellStyle = CellStyle(numberFormat: numFmt)
+            } else {
+                cellStyle = CellStyle()
+            }
+            sheet.cells[addr] = Cell(computed, style: cellStyle)
         }
     }
 
@@ -971,7 +975,7 @@ extension PivotTableEngine {
         let fullRange = try makeCellRange(start: pivot.targetOrigin, end: endAddr)
         return PivotMaterializedGrid(
             range: fullRange,
-            firstHeaderRowOffset: 1,
+            firstHeaderRowOffset: pivot.columnFields.isEmpty ? 0 : 1,
             firstDataRowOffset: headerRows,
             firstDataColOffset: labelColCount
         )

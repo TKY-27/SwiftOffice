@@ -439,7 +439,7 @@ extension WordWriter {
         case .revision(let rev):
             let idVal = rev.id > 0 ? rev.id : { defer { revisionID += 1 }; return revisionID }()
             var attrs = [("w:id", String(idVal)), ("w:author", rev.author.isEmpty ? "Author" : rev.author)]
-            if let date = rev.date { attrs.append(("w:date", date)) }
+            if let date = WordXML.normalizedXSDateTime(rev.date) { attrs.append(("w:date", date)) }
             let tag = rev.type == .insertion ? "w:ins" : "w:del"
             let inner = try serializeInlines(
                 rev.content,

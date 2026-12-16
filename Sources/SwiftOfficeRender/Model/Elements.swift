@@ -640,6 +640,11 @@ public struct ChartElement: Sendable, Hashable, Codable {
     public var frame: SlideFrame
     public var chart: SlideChart
     public var altText: String?
+    package var preservedChartRelationships: [PreservedRelationship]
+
+    private enum CodingKeys: String, CodingKey {
+        case shapeID, name, frame, chart, altText
+    }
 
     public init(
         _ chart: SlideChart,
@@ -653,6 +658,42 @@ public struct ChartElement: Sendable, Hashable, Codable {
         self.frame = frame
         self.chart = chart
         self.altText = altText
+        self.preservedChartRelationships = []
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shapeID = try container.decodeIfPresent(UInt32.self, forKey: .shapeID)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.frame = try container.decode(SlideFrame.self, forKey: .frame)
+        self.chart = try container.decode(SlideChart.self, forKey: .chart)
+        self.altText = try container.decodeIfPresent(String.self, forKey: .altText)
+        self.preservedChartRelationships = []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(shapeID, forKey: .shapeID)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encode(frame, forKey: .frame)
+        try container.encode(chart, forKey: .chart)
+        try container.encodeIfPresent(altText, forKey: .altText)
+    }
+
+    public static func == (lhs: ChartElement, rhs: ChartElement) -> Bool {
+        lhs.shapeID == rhs.shapeID
+            && lhs.name == rhs.name
+            && lhs.frame == rhs.frame
+            && lhs.chart == rhs.chart
+            && lhs.altText == rhs.altText
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(shapeID)
+        hasher.combine(name)
+        hasher.combine(frame)
+        hasher.combine(chart)
+        hasher.combine(altText)
     }
 }
 

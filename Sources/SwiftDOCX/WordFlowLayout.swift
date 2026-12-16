@@ -90,11 +90,14 @@ struct WordFlow {
     }
 
     var reservedFootnoteHeight: Double {
-        let pageIDs = currentPageFootnoteIDs
-        guard !pageIDs.isEmpty else { return 0 }
+        footnoteHeight(for: currentPageFootnoteIDs)
+    }
+
+    func footnoteHeight(for noteIDs: [Int]) -> Double {
+        guard depth == 0, !footnotesByID.isEmpty, !noteIDs.isEmpty else { return 0 }
         let noteWidth = fullPageTextWidth > 0 ? fullPageTextWidth : width
         var est = 10.0
-        for id in pageIDs {
+        for id in noteIDs {
             if let note = footnotesByID[id] {
                 let chars = max(20, WordPlainText.blocks(note.blocks).count)
                 let lines = max(1, Int(ceil(Double(chars) / max(15.0, noteWidth / 5.5))))
@@ -102,6 +105,29 @@ struct WordFlow {
             }
         }
         return min(activeColumnMaxHeight * 0.45, est)
+    }
+
+    func effectiveColumnLimit(adding extraFootnoteIDs: [Int]) -> Double {
+        var combined = currentPageFootnoteIDs
+        for id in extraFootnoteIDs where !combined.contains(id) {
+            combined.append(id)
+        }
+        return max(16, activeColumnMaxHeight - footnoteHeight(for: combined))
+    }
+
+    mutating func placeDirectly(_ column: WordColumn) throws {
+        for fnID in column.footnoteIDs where currentFootnoteSet.insert(fnID).inserted {
+            current.footnoteIDs.append(fnID)
+        }
+        let yOffset = current.height + spacing
+        current.backgroundElements += column.backgroundTranslated(x: 0, y: yOffset)
+        current.elements += column.translated(x: 0, y: yOffset)
+        current.height += column.height + spacing
+        spacing = 0
+        let totalNodes = current.elements.count + current.backgroundElements.count + completedElementCount
+        guard totalNodes <= SecurityLimits.standard.maxXMLNodeCount else {
+            throw OfficeExportError.sceneTooComplex
+        }
     }
 
     mutating func place(_ column: WordColumn) throws {

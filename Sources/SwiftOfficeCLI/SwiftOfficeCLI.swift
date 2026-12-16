@@ -1,5 +1,6 @@
 import Foundation
 import SwiftOffice
+import SwiftOfficeCore
 
 enum SwiftOfficeVersion {
     static let current = "1.0.0"
@@ -129,7 +130,7 @@ enum SwiftOfficeCLI {
           Forensic package & cryptographic XML-DSig signature inspection.
       recalc [--allow-macros] [--password <pw>] [--password-stdin] <input.xlsx|-> [-o <output.xlsx|->]
           Evaluate all formulas and dynamic arrays in a workbook.
-      replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> --set KEY=VALUE ...
+      replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> (--map-json <json> | --set KEY=VALUE ...)
           Simultaneously substitute placeholder tokens while preserving document formatting.
       text [--markdown] [--notes] [--password <pw>] [--password-stdin] [--allow-macros] <file|->
           Extract UTF-8 plain text or GitHub-flavored Markdown to stdout.
@@ -251,7 +252,8 @@ enum SwiftOfficeCLI {
         let url = URL(fileURLWithPath: path)
         let raw = try SecurityLimits.standard.readLocalFile(url)
         let doc = try OfficeDocument(
-            contentsOf: url,
+            data: raw,
+            sourceURL: url,
             password: password,
             allowMacroAndTemplateVariants: allowMacros
         )
@@ -260,7 +262,7 @@ enum SwiftOfficeCLI {
 
     static func writeOutput(_ data: Data, to outputPath: String?, binary: Bool) throws {
         if let path = outputPath, path != "-" {
-            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try SharedAtomicFileWriter.write(data, to: URL(fileURLWithPath: path))
         } else {
             writeStdoutData(data)
             if !binary && data.last != 0x0A {
@@ -486,7 +488,7 @@ extension SwiftOfficeCLI {
                 if outURL.pathExtension.isEmpty {
                     try pages.exportPages(format, to: outURL)
                 } else {
-                    try pages.page(at: 0).export(format).write(to: outURL, options: .atomic)
+                    try SharedAtomicFileWriter.write(try pages.page(at: 0).export(format), to: outURL)
                 }
             }
         } else {
@@ -528,37 +530,54 @@ extension SwiftOfficeCLI {
     static func runReplace(_ args: ArraySlice<String>) throws -> Int32 {
         let parsed = try CLIParser.parse(args, specs: [
             OptionSpec("output", short: "o", arity: .single),
-            OptionSpec("set", short: "s", arity: .repeating)
+            OptionSpec("set", short: "s", arity: .repeating),
+            OptionSpec("map-json", arity: .single),
+            OptionSpec("replacements-json", arity: .single)
         ] + commonSecuritySpecs)
         if parsed.has("help") {
             writeStdoutLine(
                 "Usage: swiftoffice replace [--allow-macros] [--password <pw>]"
-                    + " [--password-stdin] <input|-> -o <output|-> --set KEY=VALUE ..."
+                    + " [--password-stdin] <input|-> -o <output|-> (--map-json <json> | --set KEY=VALUE ...)"
             )
             return 0
         }
-        guard parsed.positionals.count == 1 else {
+        guard let inputPath = parsed.positionals.first else {
             throw CLIUsageError(message: "replace expects 1 input file (or '-')")
         }
         guard let outPath = parsed.value("output") else {
             throw CLIUsageError(message: "replace requires -o / --output <path|->")
         }
-        let pairs = parsed.allValues("set")
-        guard !pairs.isEmpty else {
-            throw CLIUsageError(message: "replace requires at least one --set KEY=VALUE")
+        if parsed.has("map-json") && parsed.has("replacements-json") {
+            throw CLIUsageError(message: "Specify either --map-json or --replacements-json, not both")
         }
         var map: [String: String] = [:]
+        var hasReplacementSource = false
+        if let rawJSON = parsed.value("map-json") ?? parsed.value("replacements-json") {
+            guard let jsonData = rawJSON.data(using: .utf8) else {
+                throw CLIUsageError(message: "Invalid UTF-8 in --map-json")
+            }
+            do {
+                map = try JSONDecoder().decode([String: String].self, from: jsonData)
+            } catch {
+                throw CLIUsageError(message: "Invalid JSON replacement object: \(error.localizedDescription)")
+            }
+            hasReplacementSource = true
+        }
+        let pairs = parsed.allValues("set") + Array(parsed.positionals.dropFirst())
         for item in pairs {
             let split = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard split.count == 2, !split[0].isEmpty else {
-                throw CLIUsageError(message: "Invalid --set pair '\(item)' (expected KEY=VALUE)")
+                throw CLIUsageError(message: "Invalid replacement pair '\(item)' (expected KEY=VALUE)")
             }
             map[String(split[0])] = String(split[1])
+            hasReplacementSource = true
         }
-        let inputPath = parsed.positionals[0]
+        guard hasReplacementSource else {
+            throw CLIUsageError(message: "replace requires --map-json <json> or at least one --set KEY=VALUE")
+        }
         let pwd = try resolvePassword(parsed, inputPaths: [inputPath])
         var doc = try openInputDocument(inputPath, password: pwd, allowMacros: parsed.has("allow-macros")).document
-        let count = doc.replaceText(map)
+        let count = map.isEmpty ? 0 : doc.replaceText(map)
         doc.recalculate()
         if outPath == "-" {
             try writeOutput(try doc.data(), to: "-", binary: true)

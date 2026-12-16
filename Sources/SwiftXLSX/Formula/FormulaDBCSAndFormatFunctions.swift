@@ -459,7 +459,12 @@ extension FormulaEvaluationEngine {
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in
                 if case .error(let e) = a.values[0] { throw e }
                 let fmt = try a.str(1)
-                if let formatted = formatter?(a.values[0], fmt, uses1904) { return .text(formatted) }
+                var valToFormat = a.values[0]
+                if case .text = valToFormat, !SpreadsheetFormat.isPureTextFormat(fmt),
+                   case .success(let n) = Self.staticCoerceNumber(valToFormat, uses1904: uses1904) {
+                    valToFormat = .number(n)
+                }
+                if let formatted = formatter?(valToFormat, fmt, uses1904) { return .text(formatted) }
                 return .text(try a.str(0))
             }
         case "VALUETOTEXT":

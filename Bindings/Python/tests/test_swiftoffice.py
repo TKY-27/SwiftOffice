@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
+from pathlib import Path
+import tempfile
 import unittest
 import zipfile
 
@@ -14,6 +17,7 @@ from swiftoffice import (
     export_bytes,
     extract_text_bytes,
     inspect_bytes,
+    inspect_file,
     recalculate_bytes,
     replace_text_bytes,
     sanitize_bytes,
@@ -142,11 +146,13 @@ class SwiftOfficeTests(unittest.TestCase):
         self.assertFalse(diff["isIdentical"])
         self.assertGreaterEqual(len(diff["entries"]), 1)
 
-        # Handle-based API
+        # Handle-based API & accurate byteSize
         with Document.from_bytes(raw) as doc:
             self.assertEqual(doc.format, "xlsx")
             self.assertGreaterEqual(doc.page_count, 1)
-            self.assertIsInstance(doc.summary(), dict)
+            summary = doc.summary()
+            self.assertIsInstance(summary, dict)
+            self.assertEqual(summary["byteSize"], len(raw))
             self.assertIsInstance(doc.validate(), dict)
             doc.set_cell_formula("A4", "=SUM(A1:A3)")
             doc.set_cell_text("B1", "Total")
@@ -160,6 +166,102 @@ class SwiftOfficeTests(unittest.TestCase):
             self.assertIn(b"<svg", doc.export_svg(page=0))
             self.assertTrue(doc.convert("pdf").startswith(b"%PDF-"))
             self.assertIsInstance(doc.sanitize("government"), dict)
+
+    def test_wave6a_allow_macros_bytesize_negative_page_and_zero_byte(self) -> None:
+        base = make_xlsx((12, 18, 30), "Macro {{DEPT}}")
+        macro_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base), "r") as zin, zipfile.ZipFile(
+            macro_buf, "w", zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("xl/vbaProject.bin", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        xlsm = macro_buf.getvalue()
+
+        # 1. Zero-byte buffers acrossbytes/bytearray/memoryview return ERR_PARSE, never crash or ERR_INVALID_ARG
+        for empty in (b"", bytearray(), memoryview(b"")):
+            with self.assertRaises(SwiftOfficeError) as ctx:
+                extract_text_bytes(empty)
+            self.assertEqual(ctx.exception.status_code, StatusCode.ERR_PARSE)
+
+        # 2. Negative page_index rejected with ERR_INVALID_ARG instead of clamping to 0
+        for neg_call in (
+            lambda: export_bytes(base, "svg", page=-1),
+            lambda: export_bytes(base, "png", page=-99),
+            lambda: export_bytes(base, "csv", page=-2),
+            lambda: export_bytes(base, "pdf", page=-2),
+        ):
+            with self.assertRaises(SwiftOfficeError) as ctx:
+                neg_call()
+            self.assertEqual(ctx.exception.status_code, StatusCode.ERR_INVALID_ARG)
+
+        with Document.from_bytes(base) as doc:
+            for handle_neg in (
+                lambda: doc.export_svg(page=-1),
+                lambda: doc.export_png(page=-1),
+                lambda: doc.export("svg", page=-5),
+                lambda: doc.export("csv", page=-1),
+            ):
+                with self.assertRaises(SwiftOfficeError) as ctx:
+                    handle_neg()
+                self.assertEqual(ctx.exception.status_code, StatusCode.ERR_INVALID_ARG)
+
+        # 3. allow_macros across all stateless functions & Document.from_file + accurate file byteSize
+        with self.assertRaises(SwiftOfficeError) as ctx:
+            validate_bytes(xlsm, allow_macros=False)
+        self.assertEqual(ctx.exception.status_code, StatusCode.ERR_SECURITY)
+        self.assertTrue(validate_bytes(xlsm, allow_macros=True)["valid"])
+        self.assertIn("Macro", extract_text_bytes(xlsm, allow_macros=True))
+        recalced = recalculate_bytes(xlsm, allow_macros=True)
+        self.assertIn("60", extract_text_bytes(recalced, allow_macros=True))
+        rep_bytes, rep_cnt = replace_text_bytes(recalced, {"{{DEPT}}": "Legal"}, allow_macros=True)
+        self.assertEqual(rep_cnt, 1)
+        self.assertIn(b"Legal", export_bytes(rep_bytes, "csv", allow_macros=True))
+        self.assertGreater(len(convert_bytes(rep_bytes, "xlsx", allow_macros=True)), 0)
+        std_clean, _ = sanitize_bytes(rep_bytes, profile="standard", allow_macros=True)
+        self.assertGreater(len(std_clean), 0)
+        self.assertFalse(diff_bytes(xlsm, rep_bytes, allow_macros=True)["isIdentical"])
+
+        with self.assertRaises(SwiftOfficeError) as ctx:
+            encrypt_bytes(xlsm, "pw!", allow_macros=False)
+        self.assertEqual(ctx.exception.status_code, StatusCode.ERR_SECURITY)
+        enc_xlsm = encrypt_bytes(xlsm, "pw!", allow_macros=True)
+        self.assertTrue(inspect_bytes(enc_xlsm, password="pw!")["hasVBAMacros"])
+        with self.assertRaises(SwiftOfficeError) as ctx:
+            decrypt_bytes(enc_xlsm, "pw!", allow_macros=False)
+        self.assertEqual(ctx.exception.status_code, StatusCode.ERR_SECURITY)
+        dec_xlsm = decrypt_bytes(enc_xlsm, "pw!", allow_macros=True)
+        self.assertIn(detect_format(dec_xlsm, allow_macros=True), ("xlsx", "xlsm"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "macro.xlsm"
+            p.write_bytes(xlsm)
+            self.assertTrue(inspect_file(p)["hasVBAMacros"])
+            with self.assertRaises(SwiftOfficeError):
+                Document.from_file(p, allow_macros=False)
+            with Document.from_file(p, allow_macros=True) as fdoc:
+                self.assertEqual(fdoc.summary()["byteSize"], len(xlsm))
+
+    def test_multithreaded_tls_concurrency(self) -> None:
+        valid = make_xlsx((5, 10, 15), "ThreadTest")
+
+        def worker(idx: int) -> None:
+            if idx % 3 == 0:
+                with self.assertRaises(SwiftOfficeError) as ctx:
+                    Document.from_bytes(b"")
+                self.assertEqual(ctx.exception.status_code, StatusCode.ERR_PARSE)
+                self.assertGreater(len(str(ctx.exception)), 0)
+            elif idx % 3 == 1:
+                with self.assertRaises(SwiftOfficeError) as ctx:
+                    export_bytes(valid, "svg", page=-7)
+                self.assertEqual(ctx.exception.status_code, StatusCode.ERR_INVALID_ARG)
+                self.assertIn("non-negative", str(ctx.exception))
+            else:
+                recalced = recalculate_bytes(valid)
+                self.assertIn("30", extract_text_bytes(recalced))
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            list(pool.map(worker, range(64)))
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ public struct StreamingRow: Sendable, Equatable {
 
 /// Pull-based incremental worksheet `<row>` stream backed by 64 KB `StreamingZIPEntryStream` chunks.
 /// Supports both synchronous `while let row = try stream.nextRow()` and `for try await row in stream`.
-public final class StreamingRowStream: AsyncSequence, AsyncIteratorProtocol {
+public final class StreamingRowStream: AsyncSequence, AsyncIteratorProtocol, @unchecked Sendable {
     public typealias Element = StreamingRow
 
     private let lock = NSLock()
@@ -136,7 +136,14 @@ public struct StreamingXLSXReader: Sendable {
             sharedStrings: sharedStrings,
             dateStyleFlags: dateStyleFlags
         )
-        let scanner = IncrementalWorksheetRowScanner(context: context, limits: limits, nextChunk: puller)
+        let scanner = IncrementalWorksheetRowScanner(
+            context: context,
+            limits: limits,
+            nextChunk: puller,
+            reopenPuller: { [archive] () throws(OfficeError) in
+                try archive.openChunkPuller(path: partPath)
+            }
+        )
         return StreamingRowStream(scanner: scanner, archive: archive)
     }
 

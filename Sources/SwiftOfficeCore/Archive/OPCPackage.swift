@@ -14,7 +14,7 @@ public struct OPCRelationship: Sendable, Hashable, Codable {
     }
 }
 
-public enum OPCNamespaces {
+public enum OPCNamespaces: Sendable {
     public static let presentationML = "http://schemas.openxmlformats.org/presentationml/2006/main"
     public static let drawingML = "http://schemas.openxmlformats.org/drawingml/2006/main"
     public static let chartML = "http://schemas.openxmlformats.org/drawingml/2006/chart"
@@ -35,7 +35,7 @@ public enum OPCNamespaces {
     public static let xsi = "http://www.w3.org/2001/XMLSchema-instance"
 }
 
-public enum OPCRelationshipTypes {
+public enum OPCRelationshipTypes: Sendable {
     public static let officeDocument = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
     public static let coreProperties = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
     public static let extendedProperties = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
@@ -55,7 +55,7 @@ public enum OPCRelationshipTypes {
     public static let hyperlink = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
 }
 
-public enum OPCContentTypes {
+public enum OPCContentTypes: Sendable {
     public static let presentation = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
     public static let slideMaster = "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"
     public static let slideLayout = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
@@ -249,7 +249,7 @@ public struct OPCPackage: Sendable, Equatable {
                     limits: limits
                 )
             } else {
-                let norm = Self.normalizePartPath(trimmedPath)
+                let norm = Self.normalizePartPath(Self.percentDecodePath(trimmedPath))
                 guard norm != "/" else { continue }
                 let canon = Self.canonicalKey(norm)
                 if parsedRecords[canon] != nil {
@@ -337,7 +337,7 @@ extension OPCPackage {
     }
 
     public static func resolveTarget(_ target: String, relativeTo sourcePart: String) -> String {
-        if hasURIScheme(target) {
+        if hasURIScheme(target) || target.hasPrefix("//") || target.hasPrefix("\\\\") {
             return "/"
         }
 
@@ -353,6 +353,9 @@ extension OPCPackage {
         }
 
         let decodedTarget = percentDecodePath(withoutFragment)
+        if decodedTarget.hasPrefix("//") || decodedTarget.hasPrefix("\\\\") {
+            return "/"
+        }
         if decodedTarget.hasPrefix("/") || decodedTarget.hasPrefix("\\") {
             return normalizePartPath(decodedTarget)
         }
@@ -368,6 +371,15 @@ extension OPCPackage {
             sourceDir = ""
         }
         return normalizePartPath(sourceDir + "/" + decodedTarget)
+    }
+
+    public static func resolveInternalTarget(
+        of relationship: OPCRelationship,
+        relativeTo sourcePart: String
+    ) -> String? {
+        guard !relationship.isExternal else { return nil }
+        let resolved = resolveTarget(relationship.target, relativeTo: sourcePart)
+        return resolved == "/" ? nil : resolved
     }
 
     public static func relativeTarget(to destinationPart: String, from sourcePart: String) -> String {

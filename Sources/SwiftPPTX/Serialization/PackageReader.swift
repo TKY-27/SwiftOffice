@@ -157,6 +157,7 @@ enum PackageReader {
     ) throws(OfficeError) -> Presentation {
         let slideSize = parseSlideSize(presRoot.firstChild(localName: "sldSz"))
         let defaultLanguage = parseDefaultLanguage(presRoot.firstChild(localName: "defaultTextStyle")) ?? "en-US"
+        let preservedNotesMasterIdLst = presRoot.firstChild(localName: "notesMasterIdLst")
         let preservedHandoutMasterIdLst = presRoot.firstChild(localName: "handoutMasterIdLst")
         let handledPresChildren: Set<String> = [
             "sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst", "sldIdLst", "sldSz", "notesSz"
@@ -199,6 +200,7 @@ enum PackageReader {
             consumedDocPropParts: consumedDocPropParts, consumedSlideParts: consumedSlideParts,
             consumedNotesParts: consumedNotesParts, consumedChartParts: consumedChartParts,
             consumedCommentParts: consumedCommentParts, slideExtraRelationships: slideExtraRelationships,
+            preservedNotesMasterIdLst: preservedNotesMasterIdLst,
             preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
             preservedPresentationNodes: preservedPresentationNodes, customTableStyles: customTableStyles
         )
@@ -566,6 +568,7 @@ extension PackageReader {
         )
         slide.customLayoutPartPath = customLayoutPath
         slide.sourcePartPath = entry.partPath
+        slide.preservedNumericSlideID = entry.xmlNumericID.flatMap(UInt32.init)
 
         try populateSlideBodyNodes(&slide, from: sldRoot, context: &context)
         let (notesPartPath, commentsPartPath, extraRels) = try readSlideAncillaryPartsAndRels(

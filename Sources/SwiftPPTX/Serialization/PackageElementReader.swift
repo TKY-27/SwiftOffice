@@ -511,13 +511,27 @@ extension PackageReader {
         }
         var workbookLookup: (@Sendable (String) -> [String])?
         var workbookParts: [String] = []
-        for chartRel in context.package.relationships(for: chartPath)
-        where !chartRel.isExternal && isRelType(chartRel.type, matching: OPCRelationshipTypes.package, suffix: "/package") {
-            let targetPart = OPCPackage.resolveTarget(chartRel.target, relativeTo: chartPath)
-            workbookParts.append(targetPart)
-            if workbookLookup == nil,
-               let wbData = try? context.package.partData(targetPart, limits: context.limits) {
-                workbookLookup = DrawingMLChartWorkbookCodec.makeLookup(workbookData: wbData, limits: context.limits)
+        var extraChartRels: [PreservedRelationship] = []
+        for chartRel in context.package.relationships(for: chartPath) {
+            if !chartRel.isExternal,
+               isRelType(chartRel.type, matching: OPCRelationshipTypes.package, suffix: "/package") {
+                let targetPart = OPCPackage.resolveTarget(chartRel.target, relativeTo: chartPath)
+                workbookParts.append(targetPart)
+                if workbookLookup == nil,
+                   let wbData = try? context.package.partData(targetPart, limits: context.limits) {
+                    workbookLookup = DrawingMLChartWorkbookCodec.makeLookup(
+                        workbookData: wbData, limits: context.limits
+                    )
+                }
+            } else if chartRel.isExternal {
+                extraChartRels.append(PreservedRelationship(
+                    oldId: chartRel.id, type: chartRel.type, target: chartRel.target, isExternal: true
+                ))
+            } else {
+                let absTarget = OPCPackage.resolveTarget(chartRel.target, relativeTo: chartPath)
+                extraChartRels.append(PreservedRelationship(
+                    oldId: chartRel.id, type: chartRel.type, target: absTarget, isExternal: false
+                ))
             }
         }
         guard let parsedChart = DrawingMLChartReader.read(
@@ -528,7 +542,9 @@ extension PackageReader {
         context.consumedRelIds.insert(rId)
         context.consumedChartParts.insert(chartPath)
         for wbPart in workbookParts { context.consumedChartParts.insert(wbPart) }
-        return .chart(ChartElement(parsedChart, frame: frame, name: name, altText: altText, shapeID: shapeID))
+        var chartElement = ChartElement(parsedChart, frame: frame, name: name, altText: altText, shapeID: shapeID)
+        chartElement.preservedChartRelationships = extraChartRels
+        return .chart(chartElement)
     }
 
     private static func extractSmartArtFallbacks(

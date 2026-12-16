@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Excel Error & Parse Error
 
-public enum ExcelError: String, Error, Equatable, Hashable, Sendable, CaseIterable {
+public enum ExcelError: String, Error, LocalizedError, Equatable, Hashable, Sendable, CaseIterable {
     case null = "#NULL!"
     case div0 = "#DIV/0!"
     case value = "#VALUE!"
@@ -18,6 +18,10 @@ public enum ExcelError: String, Error, Equatable, Hashable, Sendable, CaseIterab
     case unknown = "#UNKNOWN!"
     case field = "#FIELD!"
     case python = "#PYTHON!"
+
+    public var errorDescription: String? {
+        "Excel formula error: \(rawValue)"
+    }
 
     public init?(code: String) {
         let upper = code.trimmingCharacters(in: .whitespaces).uppercased()
@@ -192,10 +196,10 @@ public enum ExcelNameNormalizer {
 
     private static let dynamicArrayProducerFunctions: Set<String> = [
         "BYCOL", "BYROW", "CHOOSECOLS", "CHOOSEROWS", "DROP", "EXPAND", "FILTER", "FREQUENCY",
-        "GROUPBY", "HSTACK", "LINEST", "MAKEARRAY", "MAP", "MINVERSE", "MMULT", "MODE.MULT",
-        "MUNIT", "PIVOTBY", "RANDARRAY", "REGEXEXTRACT", "SCAN", "SEQUENCE", "SORT", "SORTBY",
-        "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE", "TREND", "UNIQUE", "VSTACK",
-        "WRAPCOLS", "WRAPROWS", "XLOOKUP"
+        "GROUPBY", "GROWTH", "HSTACK", "LINEST", "LOGEST", "MAKEARRAY", "MAP", "MINVERSE",
+        "MMULT", "MODE.MULT", "MUNIT", "PIVOTBY", "RANDARRAY", "REGEXEXTRACT", "SCAN",
+        "SEQUENCE", "SORT", "SORTBY", "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE",
+        "TREND", "UNIQUE", "VSTACK", "WRAPCOLS", "WRAPROWS", "XLOOKUP"
     ]
 
     public static func containsDynamicArrayFunction(_ raw: String) -> Bool {
@@ -232,8 +236,10 @@ public enum ExcelNameNormalizer {
                 ) {
                     i += 1
                 }
+                let wordEnd = i
+                while i < chars.count && (chars[i] == " " || chars[i] == "\t") { i += 1 }
                 if i < chars.count && chars[i] == "(" {
-                    let norm = normalizeFunctionName(String(chars[start..<i]))
+                    let norm = normalizeFunctionName(String(chars[start..<wordEnd]))
                     if dynamicArrayProducerFunctions.contains(norm) { return true }
                 }
                 continue
@@ -409,6 +415,7 @@ public enum ExcelNameNormalizer {
                     i += 1
                 }
                 let token = String(chars[start..<i]).uppercased()
+                while i < chars.count && (chars[i] == " " || chars[i] == "\t") { i += 1 }
                 if i < chars.count && chars[i] == "(" {
                     if !token.hasPrefix("_XLFN.") &&
                        (xlfnXlwsFunctions.contains(token) || xlfnFunctions.contains(token)) {

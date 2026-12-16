@@ -182,7 +182,8 @@ extension SpreadsheetFormat {
                     dt: dt,
                     eraInfo: eraInfo,
                     useGannen: useGannen,
-                    hasFullEraName: hasFullEraName
+                    hasFullEraName: hasFullEraName,
+                    transliteration: transliteration
                 ) {
                     out.append(text)
                 } else if let text = formatClockTimeToken(
@@ -205,14 +206,22 @@ extension SpreadsheetFormat {
         dt: ExcelCalendarDate,
         eraInfo: (era: JapaneseEra, eraYear: Int)?,
         useGannen: Bool,
-        hasFullEraName: Bool
+        hasFullEraName: Bool,
+        transliteration: NumeralTransliteration?
     ) -> String? {
+        let positionalKanji = (transliteration == .dbNum1 || transliteration == .dbNum2)
         switch token {
         case .year(let count):
             return count <= 2 ? zeroPad(dt.year % 100, minDigits: 2) : zeroPad(dt.year, minDigits: 4)
         case .month(let count):
+            if positionalKanji, count <= 2, let tr = transliteration {
+                return tr.formatPositionalInteger(Int64(dt.month))
+            }
             return formatMonthToken(count: count, month: dt.month)
         case .day(let count):
+            if positionalKanji, count <= 2, let tr = transliteration {
+                return tr.formatPositionalInteger(Int64(dt.day))
+            }
             return formatDayToken(count: count, day: dt.day, weekdayIndex: dt.weekdayIndex)
         case .japaneseWeekday(let count):
             return count <= 3 ? shortJapaneseWeekdays[dt.weekdayIndex] : fullJapaneseWeekdays[dt.weekdayIndex]
@@ -224,7 +233,8 @@ extension SpreadsheetFormat {
                 year: dt.year,
                 eraInfo: eraInfo,
                 useGannen: useGannen,
-                hasFullEraName: hasFullEraName
+                hasFullEraName: hasFullEraName,
+                transliteration: positionalKanji ? transliteration : nil
             )
         default:
             return nil
@@ -265,13 +275,17 @@ extension SpreadsheetFormat {
         year: Int,
         eraInfo: (era: JapaneseEra, eraYear: Int)?,
         useGannen: Bool,
-        hasFullEraName: Bool
+        hasFullEraName: Bool,
+        transliteration: NumeralTransliteration?
     ) -> String {
         guard let (_, eraYear) = eraInfo else {
             return count == 1 ? String(year) : zeroPad(year, minDigits: 4)
         }
         if (useGannen || (hasFullEraName && count == 1)) && eraYear == 1 {
             return "元"
+        }
+        if let tr = transliteration {
+            return tr.formatPositionalInteger(Int64(eraYear))
         }
         return count == 1 ? String(eraYear) : zeroPad(eraYear, minDigits: 2)
     }
@@ -334,6 +348,22 @@ public enum ExcelDateEngine {
         public let hour: Int
         public let minute: Int
         public let second: Int
+
+        public init(
+            year: Int,
+            month: Int,
+            day: Int,
+            hour: Int = 0,
+            minute: Int = 0,
+            second: Int = 0
+        ) {
+            self.year = year
+            self.month = month
+            self.day = day
+            self.hour = hour
+            self.minute = minute
+            self.second = second
+        }
     }
 
     private static let secondsPerDay: Double = 86_400.0

@@ -6,6 +6,15 @@ build-backend = "setuptools.build_meta"
 name = "swiftoffice"
 version = "1.0.0"
 description = "Zero-dependency Python ctypes SDK for SwiftOffice"
-readme = "../../README.md"
-license = { text = "MIT" }
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.9"
+
+[project.urls]
+Repository = "https://github.com/TKY-27/SwiftOffice"
+
+[tool.setuptools]
+packages = ["swiftoffice"]
+
+[tool.setuptools.package-data]
+swiftoffice = ["py.typed"]

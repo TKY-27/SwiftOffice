@@ -426,6 +426,7 @@ enum TypedPropertiesInspector {
         switch val {
         case .string(let s): return s.isEmpty ? nil : s
         case .integer(let i): return String(i)
+        case .unsignedInteger(let u): return String(u)
         case .double(let d): return String(d)
         case .boolean(let b): return b ? "true" : "false"
         case .date(let date): return OPCPackage.formatW3CDTF(date)

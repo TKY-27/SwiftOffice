@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Universal macOS Artifacts
         run: |
-          swift build -c release --arch arm64 --arch x86_64
+          swift build -c release --arch arm64 --arch x86_64 -Xswiftc -warnings-as-errors
           BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
           lipo -archs "$BIN_DIR/swiftoffice" | grep -q "arm64" && lipo -archs "$BIN_DIR/swiftoffice" | grep -q "x86_64"
           mkdir -p stage/bin stage/lib stage/include dist
@@ -50,9 +50,25 @@ jobs:
           else
             echo "APPLE_CERTIFICATE_BASE64 not configured; skipping codesign and notarization."
           fi
-      - name: Package macOS Tarball
+      - name: Package Deterministic macOS Tarball
         run: |
-          tar -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME#v}-macos-universal.tar.gz" bin lib include
+          EPOCH="$(git log -1 --format=%ct)"
+          python3 - "$EPOCH" "dist/swiftoffice-${GITHUB_REF_NAME#v}-macos-universal.tar.gz" << 'PY'
+          import gzip, os, stat, sys, tarfile
+          from pathlib import Path
+          epoch, out_path = int(sys.argv[1]), Path(sys.argv[2])
+          with open(out_path, "wb") as raw_f, gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+              with tarfile.open(mode="w", fileobj=gz, format=tarfile.PAX_FORMAT) as tf:
+                  for p in sorted(Path("stage").rglob("*")):
+                      rel = p.relative_to("stage").as_posix()
+                      ti = tf.gettarinfo(str(p), arcname=rel)
+                      ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mtime = epoch
+                      if p.is_file():
+                          ti.mode = 0o755 if (os.access(p, os.X_OK) or p.suffix in (".dylib", ".so", ".dll", ".exe")) else 0o644
+                          with open(p, "rb") as fh: tf.addfile(ti, fh)
+                      elif p.is_dir():
+                          ti.mode = 0o755; tf.addfile(ti)
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos
@@ -68,26 +84,94 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     container:
-      image: swift:6.0
+      image: swift:6.0-noble
     steps:
       - uses: actions/checkout@v4
-      - name: Build & Package Linux Tarball
+      - name: Build & Package Deterministic Linux Tarball
         run: |
-          apt-get update -qq && apt-get install -y -qq zlib1g-dev
+          apt-get update -qq && apt-get install -y -qq zlib1g-dev python3
           mkdir -p stage/bin stage/lib stage/include dist
-          swift build -c release --product SwiftOfficeC
+          swift build -c release --product SwiftOfficeC -Xswiftc -warnings-as-errors
           cp .build/release/libSwiftOfficeC.so stage/lib/
-          swift build -c release --product swiftoffice --static-swift-stdlib
+          swift build -c release --product swiftoffice --static-swift-stdlib -Xswiftc -warnings-as-errors
           cp .build/release/swiftoffice stage/bin/
           cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
-          tar -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}.tar.gz" bin lib include
+          EPOCH="$(git log -1 --format=%ct)"
+          GZIP=-n tar --sort=name --mtime="@${EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}.tar.gz" bin lib include
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
 
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0.3"
+      - name: Build & Package Deterministic Windows Tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build -c release --product swiftoffice -Xswiftc -warnings-as-errors
+          swift build -c release --product SwiftOfficeC -Xswiftc -warnings-as-errors
+          BIN_DIR="$(swift build -c release --show-bin-path)"
+          mkdir -p stage/bin stage/lib stage/include dist
+          cp "${BIN_DIR}/swiftoffice.exe" stage/bin/
+          cp "${BIN_DIR}/SwiftOfficeC.dll" stage/lib/
+          if [ -f "${BIN_DIR}/SwiftOfficeC.lib" ]; then cp "${BIN_DIR}/SwiftOfficeC.lib" stage/lib/; fi
+          cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
+          EPOCH="$(git log -1 --format=%ct)"
+          python - "$EPOCH" "dist/swiftoffice-${GITHUB_REF_NAME#v}-windows-x86_64.tar.gz" << 'PY'
+          import gzip, sys, tarfile
+          from pathlib import Path
+          epoch, out_path = int(sys.argv[1]), Path(sys.argv[2])
+          with open(out_path, "wb") as raw_f, gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+              with tarfile.open(mode="w", fileobj=gz, format=tarfile.PAX_FORMAT) as tf:
+                  for p in sorted(Path("stage").rglob("*")):
+                      rel = p.relative_to("stage").as_posix()
+                      ti = tf.gettarinfo(str(p), arcname=rel)
+                      ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mtime = epoch
+                      if p.is_file():
+                          ti.mode = 0o755 if p.suffix in (".exe", ".dll") else 0o644
+                          with open(p, "rb") as fh: tf.addfile(ti, fh)
+                      elif p.is_dir():
+                          ti.mode = 0o755; tf.addfile(ti)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist/*.tar.gz
+
+  build-sdks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build Python Wheel & Node.js Tarball
+        run: |
+          mkdir -p dist
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          python -m pip install --quiet --upgrade pip wheel
+          python -m pip wheel --no-deps Bindings/Python -w dist
+          npm pack ./Bindings/Node --pack-destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdks
+          path: |
+            dist/*.whl
+            dist/*.tgz
+
   publish:
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-windows, build-sdks]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +187,7 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           mkdir -p dist/sbom
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
-            --version "$VER" --out-dir dist/sbom --binary dist/*.tar.gz
+            --version "$VER" --out-dir dist/sbom --binary dist/*.tar.gz dist/*.whl dist/*.tgz
 
           if SRC_SHA="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" | sha256sum | awk '{print $1}')" && [ -n "$SRC_SHA" ]; then
             true
@@ -111,12 +195,14 @@ jobs:
             SRC_SHA="$(git archive --format=tar.gz --prefix="SwiftOffice-${VER}/" HEAD | sha256sum | awk '{print $1}')"
           fi
           sed -e "s|/refs/tags/v[0-9A-Za-z._-]*\.tar\.gz|/refs/tags/v${VER}.tar.gz|g" \
-              -e "s|sha256 \"[0-9a-fA-F]*\"|sha256 \"${SRC_SHA}\"|g" \
+              -e "s|RELEASE_SHA256 = \"[0-9a-fA-F]*\"|RELEASE_SHA256 = \"${SRC_SHA}\"|g" \
               Formula/swiftoffice.rb > dist/swiftoffice.rb
+          grep -q "RELEASE_SHA256 = \"${SRC_SHA}\"" dist/swiftoffice.rb
+          ruby -c dist/swiftoffice.rb
 
           (
             cd dist
-            sha256sum *.tar.gz swiftoffice.rb sbom/*.json > SHA256SUMS.txt
+            sha256sum *.tar.gz *.whl *.tgz swiftoffice.rb sbom/*.json > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
@@ -140,6 +226,8 @@ jobs:
           body_path: dist/RELEASE_NOTES.md
           files: |
             dist/*.tar.gz
+            dist/*.whl
+            dist/*.tgz
             dist/SHA256SUMS.txt
             dist/swiftoffice.rb
             dist/sbom/*.json

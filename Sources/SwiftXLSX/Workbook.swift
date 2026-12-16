@@ -17,6 +17,10 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
     public internal(set) var isSpilledValue: Bool = false
     /// Multi-cell target range when this cell is the anchor of an evaluated dynamic-array spill.
     package var spillTargetRange: CellRange?
+    /// Target range when this cell was read from a legacy CSE `<f t="array" ref="..."/>` without `XLDAPR` metadata.
+    package var legacyArrayRange: CellRange?
+    /// Original rich-text `<si>` element (`<r><rPr>...`) preserved across round-trips and `Workbook.replaceText`.
+    package var richTextSI: SwiftOfficeCore.XMLElement?
 
     enum CodingKeys: String, CodingKey {
         case value, style, formula, hyperlink, phoneticText
@@ -82,6 +86,18 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
     }
 }
 
+struct PreservedPartRelationship: Sendable {
+    let oldId: String
+    let type: String
+    let resolvedTarget: String
+    let isExternal: Bool
+}
+
+struct PreservedDrawingAnchor: Sendable {
+    let element: SwiftOfficeCore.XMLElement
+    let relationships: [PreservedPartRelationship]
+}
+
 public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     public var name: String
     public var cells: [CellAddress: Cell]
@@ -134,6 +150,9 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     /// In-cell sparkline groups (`<x14:sparklineGroups>`) on this worksheet.
     public var sparklineGroups: [SparklineGroup] = []
     var sourcePath: String?
+    var preservedDrawingAnchors: [PreservedDrawingAnchor] = []
+    var preservedNonNoteVMLFragments: [String] = []
+    var preservedVMLRelationships: [PreservedPartRelationship] = []
 
     enum CodingKeys: String, CodingKey {
         case name, cells, mergedRanges, columnWidths, rowHeights, hiddenRows, hiddenColumns, isHidden
@@ -425,6 +444,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     public var variant: OfficePackageVariant
     public var pivotTables: [PivotTable]
     var source: SpreadsheetSource?
+    package var forcePivotPartRebuild: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case sheets, uses1904DateSystem, definedNames, properties, variant, pivotTables
@@ -488,7 +508,8 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
 
     public func write(to url: URL) throws {
         guard url.isFileURL else { throw OfficeError.ioError("Expected a local workbook URL") }
-        try data().write(to: url, options: .atomic)
+        let payload = try data()
+        try SharedAtomicFileWriter.write(payload, to: url)
     }
 
     public var description: String {
@@ -563,6 +584,9 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
                     if applied.count > 0 {
                         count += applied.count
                         cell.value = .text(applied.result)
+                        if let richSI = cell.richTextSI {
+                            cell.richTextSI = Self.replaceInRichTextSI(richSI, replacements: replacements)
+                        }
                         sheets[sIdx].cells[addr] = cell
                     }
                 }
@@ -577,5 +601,331 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
             }
         }
         return count
+    }
+}
+
+private extension Workbook {
+    struct RichRunSlot {
+        let childIndex: Int
+        let isRun: Bool
+        let start: Int
+        let end: Int
+        let units: [UInt16]
+    }
+
+    static func extractRichRunSlots(
+        from si: SwiftOfficeCore.XMLElement
+    ) -> (slots: [RichRunSlot], full: [UInt16]) {
+        var slots: [RichRunSlot] = []
+        var full: [UInt16] = []
+        for (idx, child) in si.children.enumerated() {
+            guard case .element(let el) = child else { continue }
+            if el.localName == "r" {
+                let raw = el.firstChild(localName: "t")?.textContent ?? ""
+                let units = Array(SpreadsheetXML.unescape(raw).utf16)
+                slots.append(RichRunSlot(
+                    childIndex: idx, isRun: true, start: full.count, end: full.count + units.count, units: units
+                ))
+                full.append(contentsOf: units)
+            } else if el.localName == "t" {
+                let units = Array(SpreadsheetXML.unescape(el.textContent).utf16)
+                slots.append(RichRunSlot(
+                    childIndex: idx, isRun: false, start: full.count, end: full.count + units.count, units: units
+                ))
+                full.append(contentsOf: units)
+            }
+        }
+        return (slots, full)
+    }
+
+    static func replaceInRichTextSI(
+        _ si: SwiftOfficeCore.XMLElement,
+        replacements: [String: String]
+    ) -> SwiftOfficeCore.XMLElement? {
+        let pairs: [(key: [UInt16], val: [UInt16])] = replacements
+            .filter { !$0.key.isEmpty }
+            .sorted {
+                $0.key.utf16.count != $1.key.utf16.count
+                    ? ($0.key.utf16.count > $1.key.utf16.count)
+                    : ($0.key < $1.key)
+            }
+            .map { (Array($0.key.utf16), Array($0.value.utf16)) }
+        guard !pairs.isEmpty else { return si }
+
+        let (slots, full) = extractRichRunSlots(from: si)
+        guard !slots.isEmpty else { return nil }
+
+        var matches: [(start: Int, end: Int, rep: [UInt16])] = []
+        var pos = 0
+        while pos < full.count {
+            var hit: (len: Int, rep: [UInt16])?
+            for pair in pairs where pos + pair.key.count <= full.count {
+                if full[pos..<(pos + pair.key.count)].elementsEqual(pair.key) {
+                    hit = (pair.key.count, pair.val)
+                    break
+                }
+            }
+            if let hit {
+                matches.append((pos, pos + hit.len, hit.rep))
+                pos += hit.len
+            } else {
+                pos += 1
+            }
+        }
+        guard !matches.isEmpty else { return si }
+
+        var rebuilt = Array(repeating: [UInt16](), count: slots.count)
+        func slotIndex(for offset: Int) -> Int {
+            for (sIdx, slot) in slots.enumerated() where offset < slot.end {
+                return sIdx
+            }
+            return slots.count - 1
+        }
+        var mIdx = 0
+        var cur = 0
+        while cur < full.count {
+            if mIdx < matches.count && cur == matches[mIdx].start {
+                let targetSlot = slotIndex(for: cur)
+                rebuilt[targetSlot].append(contentsOf: matches[mIdx].rep)
+                cur = matches[mIdx].end
+                mIdx += 1
+            } else {
+                let targetSlot = slotIndex(for: cur)
+                rebuilt[targetSlot].append(full[cur])
+                cur += 1
+            }
+        }
+
+        var updated = si
+        updated.name = "si"
+        for (sIdx, slot) in slots.enumerated() {
+            let newStr = String(decoding: rebuilt[sIdx], as: UTF16.self)
+            let escaped = SpreadsheetXML.escape(newStr)
+            let tAttrs: [(String, String)] = SpreadsheetXML.needsPreserveSpace(newStr)
+                ? [("xml:space", "preserve")]
+                : []
+            let newT = SwiftOfficeCore.XMLElement("t", tAttrs, text: escaped)
+            if slot.isRun, case .element(var runEl) = updated.children[slot.childIndex] {
+                if let tPos = runEl.children.firstIndex(where: {
+                    if case .element(let e) = $0 { return e.localName == "t" }
+                    return false
+                }) {
+                    runEl.children[tPos] = .element(newT)
+                } else {
+                    runEl.append(newT)
+                }
+                updated.children[slot.childIndex] = .element(runEl)
+            } else {
+                updated.children[slot.childIndex] = .element(newT)
+            }
+        }
+        updated.children.removeAll {
+            if case .element(let e) = $0 { return e.localName == "rPh" || e.localName == "phoneticPr" }
+            return false
+        }
+        return updated
+    }
+}
+
+// MARK: - PivotTable CDR Pre-Capture & Post-Sanitization Reconciliation
+
+package struct PreSanitizePivotFootprint: Sendable {
+    package let targetSheetName: String
+    package let range: CellRange
+}
+
+package struct PreSanitizePivotMetadata: Sendable {
+    package let headerRowHidden: Bool
+    package let hiddenFieldNamesLower: Set<String>
+    package let hadMaterializedCells: Bool
+}
+
+package struct PreSanitizePivotState: Sendable {
+    package let footprints: [PreSanitizePivotFootprint]
+    package let metadataByIndex: [Int: PreSanitizePivotMetadata]
+}
+
+extension PivotTableEngine {
+    package static func capturePreSanitizeState(in workbook: Workbook) -> PreSanitizePivotState {
+        var footprints = capturePackagePivotFootprints(in: workbook)
+        var metadataByIndex: [Int: PreSanitizePivotMetadata] = [:]
+
+        for (idx, pivot) in workbook.pivotTables.enumerated() {
+            let computed = (try? buildSnapshot(for: pivot, in: workbook)).flatMap {
+                try? computeLayoutBounds(for: pivot, snapshot: $0).range
+            }
+            if let computed {
+                footprints.append(PreSanitizePivotFootprint(targetSheetName: pivot.targetSheetName, range: computed))
+            }
+            let targetSheet = workbook.sheets.first {
+                $0.name.caseInsensitiveCompare(pivot.targetSheetName) == .orderedSame
+            }
+            let candidateRanges: [CellRange] = (computed.map { [$0] } ?? []) + footprints.compactMap { fp in
+                guard fp.targetSheetName.caseInsensitiveCompare(pivot.targetSheetName) == .orderedSame,
+                      rangeContains(fp.range, pivot.targetOrigin) else { return nil }
+                return fp.range
+            }
+            let hadCells: Bool = {
+                guard let targetSheet else { return false }
+                if targetSheet.cells[pivot.targetOrigin] != nil { return true }
+                return candidateRanges.contains { rng in
+                    targetSheet.cells.keys.contains { rangeContains(rng, $0) }
+                }
+            }()
+            metadataByIndex[idx] = buildPreSanitizeMetadata(
+                for: pivot,
+                in: workbook,
+                hadMaterializedCells: hadCells
+            )
+        }
+        return PreSanitizePivotState(footprints: footprints, metadataByIndex: metadataByIndex)
+    }
+
+    package static func reconcileAfterSanitize(
+        in workbook: inout Workbook,
+        preState: PreSanitizePivotState,
+        stripHidden: Bool
+    ) -> Int {
+        let validSheets = Set(workbook.sheets.map { $0.name.lowercased() })
+        var survivingPivots: [PivotTable] = []
+        var materializeFlags: [Bool] = []
+        var removedCount = 0
+
+        for (idx, var pivot) in workbook.pivotTables.enumerated() {
+            let meta = preState.metadataByIndex[idx]
+            guard validSheets.contains(pivot.sourceSheetName.lowercased()),
+                  validSheets.contains(pivot.targetSheetName.lowercased()) else {
+                removedCount += 1
+                continue
+            }
+            if stripHidden, let meta {
+                if meta.headerRowHidden {
+                    removedCount += 1
+                    continue
+                }
+                if !meta.hiddenFieldNamesLower.isEmpty {
+                    let hidden = meta.hiddenFieldNamesLower
+                    pivot.rowFields.removeAll { hidden.contains($0.lowercased()) }
+                    pivot.columnFields.removeAll { hidden.contains($0.lowercased()) }
+                    pivot.filterFields.removeAll { hidden.contains($0.sourceColumn.lowercased()) }
+                    pivot.valueFields.removeAll { hidden.contains($0.sourceColumn.lowercased()) }
+                }
+            }
+            guard !pivot.valueFields.isEmpty,
+                  (try? buildSnapshot(for: pivot, in: workbook)) != nil else {
+                removedCount += 1
+                continue
+            }
+            survivingPivots.append(pivot)
+            materializeFlags.append(meta?.hadMaterializedCells ?? false)
+        }
+        workbook.pivotTables = survivingPivots
+
+        wipeMaterializedPivotFootprints(preState.footprints, in: &workbook)
+        for (idx, pivot) in workbook.pivotTables.enumerated() where materializeFlags[idx] {
+            try? refresh(pivot, in: &workbook)
+        }
+        workbook.forcePivotPartRebuild = true
+        return removedCount
+    }
+
+    private static func wipeMaterializedPivotFootprints(
+        _ footprints: [PreSanitizePivotFootprint],
+        in workbook: inout Workbook
+    ) {
+        for fp in footprints {
+            guard let sIdx = workbook.sheets.firstIndex(where: {
+                $0.name.caseInsensitiveCompare(fp.targetSheetName) == .orderedSame
+            }) else { continue }
+            let protectedRanges = workbook.pivotTables.compactMap { pivot -> CellRange? in
+                guard pivot.sourceSheetName.caseInsensitiveCompare(fp.targetSheetName) == .orderedSame else {
+                    return nil
+                }
+                return pivot.sourceRange.normalized
+            }
+            for addr in Array(workbook.sheets[sIdx].cells.keys) where rangeContains(fp.range, addr) {
+                if protectedRanges.contains(where: { rangeContains($0, addr) }) { continue }
+                workbook.sheets[sIdx].cells.removeValue(forKey: addr)
+            }
+        }
+    }
+
+    private static func buildPreSanitizeMetadata(
+        for pivot: PivotTable,
+        in workbook: Workbook,
+        hadMaterializedCells: Bool
+    ) -> PreSanitizePivotMetadata {
+        guard let sourceSheet = workbook.sheets.first(where: {
+            $0.name.caseInsensitiveCompare(pivot.sourceSheetName) == .orderedSame
+        }) else {
+            return PreSanitizePivotMetadata(
+                headerRowHidden: false,
+                hiddenFieldNamesLower: [],
+                hadMaterializedCells: hadMaterializedCells
+            )
+        }
+        let hiddenRows = sourceSheet.hiddenRows.union(sourceSheet.rowHeights.filter { $0.value <= 0 }.map(\.key))
+        let hiddenCols = sourceSheet.hiddenColumns.union(sourceSheet.columnWidths.filter { $0.value <= 0 }.map(\.key))
+        let normSrc = pivot.sourceRange.normalized
+        let headerRowHidden = hiddenRows.contains(normSrc.start.row)
+        let headers = (try? extractHeaderNames(
+            from: sourceSheet,
+            row: normSrc.start.row,
+            minCol: normSrc.start.column,
+            maxCol: normSrc.end.column,
+            uses1904: workbook.uses1904DateSystem
+        )) ?? []
+        var firstColByLower: [String: Int] = [:]
+        for (offset, title) in headers.enumerated() {
+            let lower = title.lowercased()
+            if firstColByLower[lower] == nil {
+                firstColByLower[lower] = normSrc.start.column + offset
+            }
+        }
+        var hiddenFields = Set<String>()
+        for (lower, col) in firstColByLower where hiddenCols.contains(col) {
+            hiddenFields.insert(lower)
+        }
+        return PreSanitizePivotMetadata(
+            headerRowHidden: headerRowHidden,
+            hiddenFieldNamesLower: hiddenFields,
+            hadMaterializedCells: hadMaterializedCells
+        )
+    }
+
+    private static func capturePackagePivotFootprints(in workbook: Workbook) -> [PreSanitizePivotFootprint] {
+        guard let src = workbook.source else { return [] }
+        var results: [PreSanitizePivotFootprint] = []
+        for (partPath, origSheet) in src.originals {
+            let sheetName = workbook.sheets.first(where: { $0.sourcePath == partPath })?.name ?? origSheet.name
+            for rel in src.package.relationships(for: partPath)
+            where !rel.isExternal && rel.type.hasSuffix("/pivotTable") {
+                let pivotPart = OPCPackage.resolveTarget(rel.target, relativeTo: partPath)
+                guard let root = try? src.package.xmlPart(pivotPart, limits: src.limits)?.root else { continue }
+                var locRange: CellRange?
+                var pageCount = 0
+                for child in root.elementChildren {
+                    if child.localName == "location", let ref = child[attribute: "ref"] {
+                        locRange = (try? CellRange(ref))
+                            ?? (try? CellAddress(ref)).map { CellRange(uncheckedStart: $0, end: $0) }
+                    } else if child.localName == "pageFields" {
+                        pageCount = child[attribute: "count"].flatMap(Int.init) ?? child.elementChildren.count
+                    }
+                }
+                if let loc = locRange?.normalized {
+                    let topRow = pageCount > 0 ? max(1, loc.start.row - pageCount - 1) : loc.start.row
+                    let startAddr = CellAddress(uncheckedRow: topRow, column: loc.start.column)
+                    let expanded = CellRange(uncheckedStart: startAddr, end: loc.end)
+                    results.append(PreSanitizePivotFootprint(targetSheetName: sheetName, range: expanded))
+                }
+            }
+        }
+        return results
+    }
+
+    private static func rangeContains(_ range: CellRange, _ addr: CellAddress) -> Bool {
+        let norm = range.normalized
+        return addr.row >= norm.start.row && addr.row <= norm.end.row
+            && addr.column >= norm.start.column && addr.column <= norm.end.column
     }
 }

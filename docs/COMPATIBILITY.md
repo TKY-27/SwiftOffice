@@ -1,26 +1,26 @@
 # Compatibility Matrix
 
-SwiftOffice processes OOXML, OASIS OpenDocument 1.2/1.3, legacy binary Office 97–2003 / `.xlsb`, and RFC 4180 CSV/TSV documents locally across Apple platforms, Linux, Windows, and WebAssembly (`wasm32-unknown-wasi`) without an installed Office suite.
+SwiftOffice processes OOXML, OASIS OpenDocument 1.0–1.3 (ODF 1.3 default output), legacy binary Office 97–2003 / `.xlsb`, and RFC 4180 CSV/TSV documents locally across Apple platforms, Linux, Windows, and WebAssembly (`wasm32-unknown-wasi`) without an installed Office suite.
 
 ## Host Platforms
 
-| Capability | macOS 14+ / iOS 17+ / visionOS 1+ / tvOS 17+ / watchOS 10+ | Linux (`x86_64`, `aarch64`) | Windows & `wasm32-unknown-wasi` |
-| --- | --- | --- | --- |
-| Read, Write & Round-Trip `.docx`, `.xlsx`, `.pptx` | Full | Full | Full (`PureDeflateCodec`) |
-| Macro-Free Templates (`.dotx`, `.xltx`, `.potx`, `.ppsx`) | Full | Full | Full |
-| Macro-Enabled Packages (`.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm`, `.ppsm`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) |
-| OASIS OpenDocument 1.2 / 1.3 (`.odt`, `.ods`, `.odp`) | Full (read & write, sparse `XFD1048576` + 3D OpenFormula) | Full | Full |
-| Legacy Binary Office (`.doc`, `.xls` BIFF8 + `FILEPASS`, `.ppt`, `.xlsb`) | Full (import & convert) | Full | Full |
-| `[MS-OFFCRYPTO]` Agile v4.4 Encrypt/Decrypt & Standard v2.2–4.2 Decrypt | Full | Full | Full |
-| Excel Formula Recalculation (325+ Excel 365 + 26 Fixed-Income Bond functions) | Full | Full | Full |
-| O(1) 64 KB `StreamingXLSXReader` & ZIP64 `StreamingXLSXWriter` | Full | Full | Full |
-| `.government` Clean-Room CDR, Myers LCS `diff` & RSA/ECDSA XML-DSig `inspect` | Full | Full | Full |
-| Export: Vector PDF 1.4 (`PDFDrawing` + OpenType CFF `'OTTO'` / TrueType fonts) | Full (CoreGraphics/CoreText or `PDFDrawing`) | Full (`PDFDrawing`) | Full (`PDFDrawing`) |
-| Export: SVG, HTML5, Markdown, Plain Text, JSON, CSV, TSV | Full | Full | Full |
-| Export: Headless PNG & JPEG (`SoftwareCanvas`, `PNGCodec`, `JPEGCodec`) | Full (CoreGraphics/ImageIO + `SoftwareCanvas`) | Full (`SoftwareCanvas`) | Full (`SoftwareCanvas`) |
-| `[MS-EMF]` & `[MS-WMF]` Vector Metafiles (`MetafileDecoder`) | Full | Full | Full |
-| C99 (`libSwiftOfficeC`), Node.js In-Process N-API (`process.dlopen`), Python (`ctypes`) | Full | Full | Full (C99 / Node.js / Python on Windows) |
-| `swiftoffice` CLI | Full | Full | Full (Windows) |
+| Capability | macOS 14+ / iOS 17+ / visionOS 1+ / tvOS 17+ / watchOS 10+ | Linux (`x86_64`, `aarch64`) | Windows | WebAssembly (`wasm32-unknown-wasi`, 6 library modules) |
+| --- | --- | --- | --- | --- |
+| Read, Write & Round-Trip `.docx`, `.xlsx`, `.pptx` | Full | Full | Full (`PureDeflateCodec`) | Full (`PureDeflateCodec`) |
+| Macro-Free Templates (`.dotx`, `.xltx`, `.potx`, `.ppsx`) | Full | Full | Full | Full |
+| Macro-Enabled Packages (`.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm`, `.ppsm`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) | Opt-in (`allowMacroAndTemplateVariants: true`) |
+| OASIS OpenDocument 1.0–1.3 (`.odt`, `.ods`, `.odp`) | Full (1.0–1.3 read, ODF 1.3 default write, sparse `XFD1048576` + 3D OpenFormula) | Full | Full | Full |
+| Legacy Binary Office (`.doc`, `.xls` BIFF8 + `FILEPASS`, `.ppt`, `.xlsb`) | Full (import & convert) | Full | Full | Full |
+| `[MS-OFFCRYPTO]` Agile v4.4 Encrypt/Decrypt & Standard v2.2–4.2 Decrypt | Full | Full | Full | Full |
+| Excel Formula Recalculation (456 Excel functions incl. 26 Fixed-Income Bond functions) | Full | Full | Full | Full |
+| O(1) 64 KB `StreamingXLSXReader` & ZIP64 `StreamingXLSXWriter` | Full | Full | Full | Full |
+| `.government` Clean-Room CDR, Myers LCS `diff` & RSA/ECDSA XML-DSig `inspect` | Full | Full | Full | Full |
+| Export: Vector PDF 1.4 (`PDFDrawing` + OpenType CFF `'OTTO'` / TrueType fonts) | Full (CoreGraphics/CoreText or `PDFDrawing`) | Full (`PDFDrawing`) | Full (`PDFDrawing`) | Full (`PDFDrawing`) |
+| Export: SVG, HTML5, Markdown, Plain Text, JSON, CSV, TSV | Full | Full | Full | Full |
+| Export: Headless PNG & JPEG (`SoftwareCanvas`, `PNGCodec`, `JPEGCodec`) | Full (CoreGraphics/ImageIO + `SoftwareCanvas`) | Full (`SoftwareCanvas`) | Full (`SoftwareCanvas`) | Full (`SoftwareCanvas`) |
+| `[MS-EMF]` & `[MS-WMF]` Vector Metafiles (`MetafileDecoder`) | Full | Full | Full | Full |
+| C99 (`libSwiftOfficeC`), Node.js In-Process N-API (`process.dlopen`), Python (`ctypes`) | Full | Full | Full (C99 / Node.js / Python) | Library targets via Swift/Wasm (`SwiftOffice`) |
+| `swiftoffice` CLI | Full | Full | Full (Windows) | Library targets only (no WASI CLI binary) |
 
 ## Application Interoperability
 

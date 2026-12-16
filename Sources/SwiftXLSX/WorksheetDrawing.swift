@@ -22,6 +22,7 @@ public struct WorksheetDrawing: Sendable, Hashable, Codable {
     public let content: Content
     var chartXML: SwiftOfficeCore.XMLElement?
     var isAuthored: Bool = false
+    var isAbsoluteAnchor: Bool = false
 
     public init(
         from: CellAddress,
@@ -34,7 +35,8 @@ public struct WorksheetDrawing: Sendable, Hashable, Codable {
         crop: ImageCrop = .none,
         content: Content,
         chartXML: SwiftOfficeCore.XMLElement? = nil,
-        isAuthored: Bool = false
+        isAuthored: Bool = false,
+        isAbsoluteAnchor: Bool = false
     ) {
         self.from = from
         self.fromOffset = fromOffset
@@ -47,6 +49,7 @@ public struct WorksheetDrawing: Sendable, Hashable, Codable {
         self.content = content
         self.chartXML = chartXML
         self.isAuthored = isAuthored
+        self.isAbsoluteAnchor = isAbsoluteAnchor
     }
 
     enum CodingKeys: CodingKey {
@@ -161,21 +164,23 @@ extension Worksheet {
             remaining -= bytes.count
             return (part, bytes)
         }
-        for anchor in root.elementChildren where ["oneCellAnchor", "twoCellAnchor"].contains(anchor.localName) {
+        for anchor in root.elementChildren
+        where ["oneCellAnchor", "twoCellAnchor", "absoluteAnchor"].contains(anchor.localName) {
+            let hasPicOrChart = anchor.firstChild(localName: "pic") != nil
+                || (anchor.firstChild(localName: "graphicFrame")?
+                    .firstChild(localName: "graphic")?
+                    .firstChild(localName: "graphicData")?
+                    .firstChild(localName: "chart") != nil)
+            guard hasPicOrChart else {
+                preservedDrawingAnchors.append(
+                    Self.collectPreservedDrawingAnchor(anchor, links: links, basePath: path)
+                )
+                continue
+            }
             guard drawings.count < limits.maxElementsPerSlide else {
                 throw OfficeError.securityLimitExceeded("Too many worksheet drawings")
             }
-            let start = try Self.marker(anchor.firstChild(localName: "from"))
-            var end: (CellAddress, SlidePoint)?
-            var size: SlideSize?
-            if anchor.localName == "twoCellAnchor" {
-                end = try Self.marker(anchor.firstChild(localName: "to"))
-            } else if let extent = anchor.firstChild(localName: "ext"),
-                      let width = extent[attribute: "cx"].flatMap(Int64.init),
-                      let height = extent[attribute: "cy"].flatMap(Int64.init), width > 0, height > 0 {
-                size = SlideSize(width: .emu(width), height: .emu(height))
-            } else { continue }
-
+            guard let placement = try Self.parseAnchorPlacement(anchor) else { continue }
             var metadata: SwiftOfficeCore.XMLElement?
             var chartXML: SwiftOfficeCore.XMLElement?
             var crop = ImageCrop.none
@@ -212,11 +217,69 @@ extension Worksheet {
             } else { continue }
             if SpreadsheetXML.flag(metadata?[attribute: "hidden"]) { continue }
             drawings.append(WorksheetDrawing(
-                from: start.0, fromOffset: start.1, to: end?.0, toOffset: end?.1 ?? .zero, size: size,
-                name: metadata?[attribute: "name"], altText: metadata?[attribute: "descr"],
-                crop: crop, content: content, chartXML: chartXML
+                from: placement.start.0, fromOffset: placement.start.1,
+                to: placement.end?.0, toOffset: placement.end?.1 ?? .zero,
+                size: placement.size, name: metadata?[attribute: "name"],
+                altText: metadata?[attribute: "descr"], crop: crop,
+                content: content, chartXML: chartXML, isAbsoluteAnchor: placement.isAbsolute
             ))
         }
+    }
+
+    private static func parseAnchorPlacement(
+        _ anchor: SwiftOfficeCore.XMLElement
+    ) throws -> (
+        start: (CellAddress, SlidePoint),
+        end: (CellAddress, SlidePoint)?,
+        size: SlideSize?,
+        isAbsolute: Bool
+    )? {
+        if anchor.localName == "absoluteAnchor" {
+            let pos = anchor.firstChild(localName: "pos")
+            let posX = pos?[attribute: "x"].flatMap(Int64.init) ?? 0
+            let posY = pos?[attribute: "y"].flatMap(Int64.init) ?? 0
+            let start = (CellAddress(uncheckedRow: 1, column: 1), SlidePoint(x: .emu(posX), y: .emu(posY)))
+            guard let extent = anchor.firstChild(localName: "ext"),
+                  let width = extent[attribute: "cx"].flatMap(Int64.init),
+                  let height = extent[attribute: "cy"].flatMap(Int64.init), width > 0, height > 0 else {
+                return nil
+            }
+            return (start, nil, SlideSize(width: .emu(width), height: .emu(height)), true)
+        }
+        let start = try marker(anchor.firstChild(localName: "from"))
+        if anchor.localName == "twoCellAnchor" {
+            return (start, try marker(anchor.firstChild(localName: "to")), nil, false)
+        }
+        guard let extent = anchor.firstChild(localName: "ext"),
+              let width = extent[attribute: "cx"].flatMap(Int64.init),
+              let height = extent[attribute: "cy"].flatMap(Int64.init), width > 0, height > 0 else {
+            return nil
+        }
+        return (start, nil, SlideSize(width: .emu(width), height: .emu(height)), false)
+    }
+
+    private static func collectPreservedDrawingAnchor(
+        _ anchor: SwiftOfficeCore.XMLElement,
+        links: [String: OPCRelationship],
+        basePath: String
+    ) -> PreservedDrawingAnchor {
+        var seen = Set<String>()
+        var rels: [PreservedPartRelationship] = []
+        func visit(_ el: SwiftOfficeCore.XMLElement) {
+            for attr in el.attributes where attr.name.hasPrefix("r:") {
+                if seen.insert(attr.value).inserted, let rel = links[attr.value] {
+                    let resolved = rel.isExternal
+                        ? rel.target
+                        : OPCPackage.resolveTarget(rel.target, relativeTo: basePath)
+                    rels.append(PreservedPartRelationship(
+                        oldId: rel.id, type: rel.type, resolvedTarget: resolved, isExternal: rel.isExternal
+                    ))
+                }
+            }
+            for child in el.elementChildren { visit(child) }
+        }
+        visit(anchor)
+        return PreservedDrawingAnchor(element: anchor, relationships: rels)
     }
 
     private static func marker(_ node: SwiftOfficeCore.XMLElement?) throws -> (CellAddress, SlidePoint) {

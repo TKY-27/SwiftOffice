@@ -38,8 +38,13 @@ enum PreservedPackageMerger {
                     remap: &slideIDRemap, nextNum: &nextNum
                 )
                 incomingSlides[idx].id = assigned
+                incomingSlides[idx].preservedNumericSlideID = nil
             } else {
                 usedSlideIDs.insert(origID)
+                if let pNum = incomingSlides[idx].preservedNumericSlideID,
+                   existingSlides.contains(where: { Presentation.preferredNumericSlideID(for: $0) == pNum }) {
+                    incomingSlides[idx].preservedNumericSlideID = nil
+                }
             }
             let origPositional = SlideID("slide-\(256 + idx)")
             if !otherExplicitIDs.contains(origPositional), slideIDRemap[origPositional] == nil {
@@ -342,6 +347,51 @@ extension PreservedPackageMerger {
         if !fontRelIDRemap.isEmpty {
             mergeEmbeddedFontLists(from: otherStore, relRemap: fontRelIDRemap, into: &baseStore)
         }
+        mergeSingletonMasterRelationship(
+            type: OPCRelationshipTypes.notesMaster, suffix: "/notesMaster",
+            from: otherStore, partRemap: partRemap, into: &baseStore, gen: gen
+        )
+        if baseStore.preservedNotesMasterIdLst == nil {
+            baseStore.preservedNotesMasterIdLst = otherStore.preservedNotesMasterIdLst
+        }
+        mergeSingletonMasterRelationship(
+            type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/handoutMaster",
+            suffix: "/handoutMaster",
+            from: otherStore, partRemap: partRemap, into: &baseStore, gen: gen
+        )
+        if baseStore.preservedHandoutMasterIdLst == nil {
+            baseStore.preservedHandoutMasterIdLst = otherStore.preservedHandoutMasterIdLst
+        }
+    }
+
+    private static func mergeSingletonMasterRelationship(
+        type: String,
+        suffix: String,
+        from otherStore: PreservedPackageStore,
+        partRemap: [String: String],
+        into baseStore: inout PreservedPackageStore,
+        gen: Int
+    ) {
+        let hasExisting = baseStore.presentationRelationships.contains {
+            !$0.isExternal && ($0.type == type || $0.type.hasSuffix(suffix))
+        }
+        guard !hasExisting,
+              let incoming = otherStore.presentationRelationships.first(where: {
+                  !$0.isExternal && ($0.type == type || $0.type.hasSuffix(suffix))
+              }) else {
+            return
+        }
+        let presPart = "/ppt/presentation.xml"
+        let absOld = OPCPackage.resolveTarget(incoming.target, relativeTo: presPart)
+        let absNew = partRemap[absOld] ?? absOld
+        baseStore.presentationRelationships.append(
+            PreservedRelationship(
+                oldId: "rId_m\(gen)_\(incoming.oldId)",
+                type: incoming.type,
+                target: OPCPackage.relativeTarget(to: absNew, from: presPart),
+                isExternal: false
+            )
+        )
     }
 
     private static func mergeEmbeddedFontLists(
@@ -562,6 +612,16 @@ extension PreservedPackageMerger {
                     )
                 }
                 elements[idx] = .preserved(p)
+            case .chart(var c):
+                c.preservedChartRelationships = c.preservedChartRelationships.map { rel in
+                    guard !rel.isExternal else { return rel }
+                    let absOld = OPCPackage.normalizePartPath(rel.target)
+                    let absNew = partRemap[absOld] ?? absOld
+                    return PreservedRelationship(
+                        oldId: rel.oldId, type: rel.type, target: absNew, isExternal: false
+                    )
+                }
+                elements[idx] = .chart(c)
             case .group(var g):
                 remapPreservedElementTargets(
                     in: &g.elements, oldSlideSrc: oldSlideSrc, namespacedSrc: namespacedSrc, partRemap: partRemap
@@ -576,6 +636,9 @@ extension PreservedPackageMerger {
     static func maxNumericSlideSuffix(in slides: [Slide]) -> Int {
         var highest = 255
         for slide in slides {
+            if let pNum = slide.preservedNumericSlideID {
+                highest = max(highest, Int(pNum))
+            }
             let raw = slide.id.rawValue
             if let direct = Int(raw) {
                 highest = max(highest, direct)

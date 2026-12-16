@@ -29,7 +29,7 @@ extension OPCPackage {
         for record in partRecords.values {
             let norm = Self.normalizePartPath(record.originalPath)
             guard norm != "/" else { continue }
-            let zipPath = ZIPArchive.stripLeadingSlashes(norm)
+            let zipPath = Self.encodePercentEscapesForZIP(ZIPArchive.stripLeadingSlashes(norm))
             let compress: Bool
             switch record.payload {
             case .compressed(let slice):
@@ -51,7 +51,9 @@ extension OPCPackage {
         }
 
         for item in mergedRelsByCanon.values {
-            let relsZipPath = Self.relsZipEntryPath(forSourcePart: item.sourcePath)
+            let relsZipPath = Self.encodePercentEscapesForZIP(
+                Self.relsZipEntryPath(forSourcePart: item.sourcePath)
+            )
             let relsData = try Self.serializeRelationships(item.rels)
             bodyEntries.append(ZIPEntry(path: relsZipPath, data: relsData, compress: true))
         }
@@ -244,7 +246,8 @@ extension OPCPackage {
             children.append(XMLElement("Default", [("Extension", ext), ("ContentType", mime)]))
         }
         for item in mergedOverrides.values.sorted(by: { $0.partName < $1.partName }) {
-            children.append(XMLElement("Override", [("PartName", item.partName), ("ContentType", item.mime)]))
+            let encodedPartName = percentEncodePartURI(item.partName)
+            children.append(XMLElement("Override", [("PartName", encodedPartName), ("ContentType", item.mime)]))
         }
 
         let root = XMLElement(
@@ -312,12 +315,51 @@ extension OPCPackage {
               ZIPArchive.asciiEqualsIgnoreCase(String(fileName.suffix(5)), ".rels") else {
             return nil
         }
-        let baseFile = String(fileName.dropLast(5))
+        let baseFile = percentDecodePath(String(fileName.dropLast(5)))
         if segments.count == 2 {
             return normalizePartPath("/" + baseFile)
         }
-        let dirPrefix = segments.dropLast(2).joined(separator: "/")
+        let dirPrefix = percentDecodePath(segments.dropLast(2).joined(separator: "/"))
         return normalizePartPath("/" + dirPrefix + "/" + baseFile)
+    }
+
+    static func percentEncodePartURI(_ normalizedPartPath: String) -> String {
+        if normalizedPartPath == "/" || normalizedPartPath.isEmpty {
+            return "/"
+        }
+        let encodedSegments = normalizedPartPath.split(separator: "/").map { percentEncodeTargetSegment($0) }
+        return "/" + encodedSegments.joined(separator: "/")
+    }
+
+    static func encodePercentEscapesForZIP(_ rawZipPath: String) -> String {
+        guard rawZipPath.utf8.contains(0x25) else { return rawZipPath }
+        let bytes = Array(rawZipPath.utf8)
+        var needsEscape = false
+        var idx = 0
+        while idx < bytes.count {
+            if bytes[idx] == 0x25, idx + 2 < bytes.count,
+               hexVal(bytes[idx + 1]) != nil,
+               hexVal(bytes[idx + 2]) != nil {
+                needsEscape = true
+                break
+            }
+            idx += 1
+        }
+        guard needsEscape else { return rawZipPath }
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count + 4)
+        idx = 0
+        while idx < bytes.count {
+            if bytes[idx] == 0x25, idx + 2 < bytes.count,
+               hexVal(bytes[idx + 1]) != nil,
+               hexVal(bytes[idx + 2]) != nil {
+                out.append(contentsOf: [0x25, 0x32, 0x35])
+            } else {
+                out.append(bytes[idx])
+            }
+            idx += 1
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     package static func percentDecodePath(_ raw: String) -> String {

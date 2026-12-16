@@ -1,8 +1,15 @@
 import Foundation
-#if canImport(Glibc)
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(WASILibc)
+import WASILibc
 #elseif os(Windows)
 import WinSDK
+import ucrt
 #endif
 import SwiftOfficeCore
 

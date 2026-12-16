@@ -216,6 +216,7 @@ extension ZIPArchive {
 
     private struct ArchiveParseState {
         var seenLocalOffsets = Set<Int>()
+        var seenNormalizedPaths = Set<String>()
         var localRanges: [(start: Int, end: Int)] = []
         var totalUncompressed = 0
         var totalDeflateCompressed = 0
@@ -387,6 +388,7 @@ extension ZIPArchive {
     private static func readCentralHeader(
         _ raw: UnsafeRawBufferPointer,
         cursor: Int,
+        cdOffset: Int,
         cdEnd: Int
     ) throws(OfficeError) -> RawCentralHeader {
         guard cursor + 46 <= cdEnd else {
@@ -410,13 +412,15 @@ extension ZIPArchive {
         let diskStart16 = readUInt16LE(raw, at: cursor + 34)
         let localOffset32 = readUInt32LE(raw, at: cursor + 42)
 
-        let cdRecordEnd = cursor + 46 + nameLen + extraLen + commentLen
-        guard cdRecordEnd <= cdEnd else {
+        let (cdNameEnd, cdOv1) = (cursor + 46).addingReportingOverflow(nameLen)
+        let (cdExtraEnd, cdOv2) = cdNameEnd.addingReportingOverflow(extraLen)
+        let (cdRecordEnd, cdOv3) = cdExtraEnd.addingReportingOverflow(commentLen)
+        guard !cdOv1, !cdOv2, !cdOv3, cdRecordEnd <= cdEnd else {
             throw .invalidArchive("Central directory entry extends past central directory bounds")
         }
 
         let nameStart = cursor + 46
-        let extraStart = nameStart + nameLen
+        let extraStart = cdNameEnd
         let resolved64 = try resolveZIP64ExtraField(
             raw,
             offset: extraStart,
@@ -424,7 +428,12 @@ extension ZIPArchive {
             uncompSize32: uncompSize32,
             compSize32: compSize32,
             localOffset32: localOffset32,
-            diskStart16: diskStart16
+            diskStart16: diskStart16,
+            cdOffset: UInt64(cdOffset),
+            isValidLocalHeaderOffset: { loc in
+                guard let idx = Int(exactly: loc), idx >= 0, idx + 30 <= cdOffset else { return false }
+                return readUInt32LE(raw, at: idx) == localHeaderSignature
+            }
         )
         if resolved64.diskStart != 0 {
             throw .invalidArchive("Multi-disk ZIP entries are not supported")
@@ -453,7 +462,12 @@ extension ZIPArchive {
         limits: SecurityLimits,
         state: inout ArchiveParseState
     ) throws(OfficeError) -> (entry: ZIPEntry, nextCursor: Int) {
-        let hdr = try readCentralHeader(raw, cursor: cursor, cdEnd: cdInfo.cdOffset + cdInfo.cdSize)
+        let hdr = try readCentralHeader(
+            raw,
+            cursor: cursor,
+            cdOffset: cdInfo.cdOffset,
+            cdEnd: cdInfo.cdOffset + cdInfo.cdSize
+        )
         let flags = hdr.flags
         let method = hdr.method
         let expectedCRC = hdr.expectedCRC
@@ -486,6 +500,15 @@ extension ZIPArchive {
               let localOffset = Int(exactly: resolved64.localOffset),
               compSize >= 0, uncompSize >= 0 else {
             throw .invalidArchive("ZIP entry size or offset exceeds platform address space")
+        }
+
+        let trimmed = stripLeadingSlashes(path)
+        let isDirectoryEntry = (trimmed.hasSuffix("/") || trimmed.hasSuffix("\\")) && uncompSize == 0
+        if !isDirectoryEntry {
+            let normKey = OPCPackage.canonicalKey(OPCPackage.normalizePartPath(trimmed))
+            if !state.seenNormalizedPaths.insert(normKey).inserted {
+                throw .invalidArchive("Duplicate normalized entry '\(path)' in ZIP archive")
+            }
         }
 
         try validateEntryLimitsAndRatio(
@@ -600,7 +623,8 @@ extension ZIPArchive {
         compSize: Int,
         cdOffset: Int
     ) throws(OfficeError) -> (start: Int, end: Int) {
-        guard localOffset >= 0, localOffset + 30 <= cdOffset else {
+        let (localHeaderEnd, hdrOv) = localOffset.addingReportingOverflow(30)
+        guard localOffset >= 0, !hdrOv, localHeaderEnd <= cdOffset else {
             throw .invalidArchive("Local file header offset out of bounds for '\(path)'")
         }
         guard readUInt32LE(raw, at: localOffset) == localHeaderSignature else {
@@ -619,10 +643,11 @@ extension ZIPArchive {
 
         let localNameLen = Int(readUInt16LE(raw, at: localOffset + 26))
         let localExtraLen = Int(readUInt16LE(raw, at: localOffset + 28))
-        let localNameEnd = localOffset + 30 + localNameLen
-        let dataStart = localNameEnd + localExtraLen
+        let (localNameEnd, nameOv) = localHeaderEnd.addingReportingOverflow(localNameLen)
+        let (dataStart, extraOv) = localNameEnd.addingReportingOverflow(localExtraLen)
         let (dataEnd, endOverflow) = dataStart.addingReportingOverflow(compSize)
-        guard !endOverflow, dataStart >= 0, localNameEnd <= cdOffset, dataEnd <= cdOffset else {
+        guard !nameOv, !extraOv, !endOverflow,
+              dataStart >= 0, localNameEnd <= cdOffset, dataEnd <= cdOffset else {
             throw .invalidArchive("Compressed data range out of bounds for '\(path)'")
         }
         if localNameLen > 0 {

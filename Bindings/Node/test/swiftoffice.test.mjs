@@ -257,12 +257,58 @@ test("SwiftOffice Node SDK native N-API & CLI parity, macro CDR, and schema cont
   assert.equal(d.isIdentical, false);
   assert.ok(Array.isArray(d.entries) && d.entries.length >= 1);
   assert.equal(diff(a, a).isIdentical, true);
+
+  // 8. Wave 6A: Subarray / non-zero byteOffset Buffer & Uint8Array views
+  const paddedBuf = Buffer.from([0xff, 0xff, ...a, 0xff]);
+  const subBuf = paddedBuf.subarray(2, 2 + a.length);
+  assert.equal(detectFormat(subBuf), "xlsx");
+  assert.match(extractText(subBuf), /Quarterly \{\{DEPT\}\}/);
+
+  const rawAb = new ArrayBuffer(a.length + 3);
+  const abView = new Uint8Array(rawAb);
+  abView.set([0xff, 0xff], 0);
+  abView.set(a, 2);
+  abView[2 + a.length] = 0xff;
+  const subUint8 = new Uint8Array(rawAb, 2, a.length);
+  assert.equal(detectFormat(subUint8), "xlsx");
+  assert.match(extractText(subUint8), /Quarterly \{\{DEPT\}\}/);
+
+  // 9. Wave 6A: Empty `{}` and `"A=B"` replacement keys, info/extractText exact parity & Int32 validation
+  const eqDoc = makeXlsx("Token A=B here", 10, 5);
+  const noopRep = replaceText(eqDoc, {});
+  assert.equal(noopRep.count, 0);
+  const eqRep = replaceText(eqDoc, { "A=B": "C=D" });
+  assert.equal(eqRep.count, 1);
+  assert.equal(extractText(eqRep.data), "Sheet1\nToken C=D here\t10\t5");
+
+  const infoObj = info(a);
+  assert.equal(infoObj.byteSize, a.length);
+  assert.equal("path" in infoObj, false);
+  assert.deepEqual(Object.keys(infoObj).sort(), ["byteSize", "pageCount", "properties", "summary"]);
+
+  assert.throws(() => exportDocument(a, { format: "svg", page: -1 }), SwiftOfficeError);
+  assert.throws(() => exportDocument(a, { format: "png", page: 1.5 }), SwiftOfficeError);
+  assert.throws(() => exportDocument(a, { format: "pdf", page: Number.NaN }), SwiftOfficeError);
+  assert.throws(() => exportDocument(a, { format: "pdf", page: 5_000_000_000 }), SwiftOfficeError);
+  assert.throws(() => exportDocument(a, { format: "png", scale: -1 }), SwiftOfficeError);
+
+  // 10. Wave 6A: Macro-enabled encryptDocument, decryptDocument & password-authenticated inspect
+  assert.throws(() => encryptDocument(xlsmA, "macro-lock!"), SwiftOfficeError);
+  const encXlsm = encryptDocument(xlsmA, "macro-lock!", { allowMacros: true });
+  assert.equal(inspect(encXlsm).isEncryptedOOXML, true);
+  const decInspected = inspect(encXlsm, { password: "macro-lock!" });
+  assert.equal(decInspected.isEncryptedOOXML, false);
+  assert.equal(decInspected.hasVBAMacros, true);
+  assert.throws(() => decryptDocument(encXlsm, "macro-lock!"), SwiftOfficeError);
+  const decXlsm = decryptDocument(encXlsm, "macro-lock!", { allowMacros: true });
+  assert.match(extractText(decXlsm, { allowMacros: true }), /MacroBook/);
 });
 
-if (process.env.SWIFTOFFICE_FORCE_CLI !== "1") {
+if (process.env.SWIFTOFFICE_FORCE_CLI !== "1" && process.env.SWIFTOFFICE_DISABLE_NAPI !== "1") {
   test("SwiftOffice Node SDK explicit CLI fallback & SWIFTOFFICE_REQUIRE_NAPI guard", () => {
     const testFile = fileURLToPath(import.meta.url);
-    const cliEnv = { ...process.env, SWIFTOFFICE_FORCE_CLI: "1", SWIFTOFFICE_REQUIRE_NAPI: "0" };
+    const cliEnv = { ...process.env, SWIFTOFFICE_FORCE_CLI: "1", SWIFTOFFICE_DISABLE_NAPI: "1" };
+    delete cliEnv.SWIFTOFFICE_REQUIRE_NAPI;
     delete cliEnv.NODE_TEST_CONTEXT;
     execFileSync(process.execPath, ["--test", testFile], {
       env: cliEnv,

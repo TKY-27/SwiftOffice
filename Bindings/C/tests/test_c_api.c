@@ -229,9 +229,69 @@ int main(void) {
     assert(diff_json != NULL && strstr(diff_json, "\"isIdentical\":false") != NULL);
     swiftoffice_string_free(diff_json);
 
-    /* 6. Handle-based Document API */
+    /* 6. Handle-based Document API & Wave 6A guarantees */
+    uint8_t dummy_byte = 0;
+    assert(swiftoffice_doc_open_bytes(&dummy_byte, (size_t)-1, NULL, &doc) == SWIFTOFFICE_ERR_INVALID_ARG);
+    assert(doc == NULL);
+    assert(swiftoffice_doc_open_bytes(&dummy_byte, ((size_t)2048 * (size_t)1024 * (size_t)1024), NULL, &doc) == SWIFTOFFICE_ERR_SECURITY);
+    assert(doc == NULL);
+
     assert(swiftoffice_doc_open_bytes(dec_xlsx, dec_len, NULL, &doc) == SWIFTOFFICE_OK);
     assert(strcmp(swiftoffice_doc_format(doc), "xlsx") == 0);
+
+    char *sum_json = NULL;
+    assert(swiftoffice_doc_summary_json(doc, &sum_json) == SWIFTOFFICE_OK);
+    assert(sum_json != NULL && strstr(sum_json, "\"byteSize\":0") == NULL);
+    char expected_size[64];
+    snprintf(expected_size, sizeof(expected_size), "\"byteSize\":%lu", (unsigned long)dec_len);
+    assert(strstr(sum_json, expected_size) != NULL);
+    swiftoffice_string_free(sum_json);
+
+    /* Invalid UTF-8 password in save_bytes must update swiftoffice_last_error() */
+    assert(swiftoffice_doc_open_bytes(NULL, 0, NULL, NULL) == SWIFTOFFICE_ERR_INVALID_ARG);
+    assert(strstr(swiftoffice_last_error(), "out_doc") != NULL);
+    {
+        const char bad_utf8[3] = { (char)0xFF, (char)0xFE, '\0' };
+        uint8_t *bad_out = NULL;
+        size_t bad_len = 0;
+        assert(swiftoffice_doc_save_bytes(doc, bad_utf8, &bad_out, &bad_len) == SWIFTOFFICE_ERR_INVALID_ARG);
+        assert(strstr(swiftoffice_last_error(), "UTF-8") != NULL);
+    }
+
+    /* Negative page_index rejected in single-page/sheet exports */
+    {
+        uint8_t *neg_out = NULL;
+        size_t neg_len = 0;
+        assert(swiftoffice_doc_export(doc, "svg", -99, 1.0, &neg_out, &neg_len) == SWIFTOFFICE_ERR_INVALID_ARG);
+        assert(swiftoffice_doc_export(doc, "png", -1, 1.0, &neg_out, &neg_len) == SWIFTOFFICE_ERR_INVALID_ARG);
+        assert(swiftoffice_doc_export(doc, "csv", -1, 1.0, &neg_out, &neg_len) == SWIFTOFFICE_ERR_INVALID_ARG);
+        assert(swiftoffice_export_bytes_ex(dec_xlsx, dec_len, NULL, "svg", -1, 1.0, 0, &neg_out, &neg_len) == SWIFTOFFICE_ERR_INVALID_ARG);
+    }
+
+    /* Exercise _ex stateless entry points */
+    {
+        char *ex_json = NULL;
+        uint8_t *ex_buf = NULL;
+        size_t ex_len = 0;
+        uint8_t *ex_enc = NULL;
+        size_t ex_enc_len = 0;
+        assert(swiftoffice_validate_bytes_json_ex(dec_xlsx, dec_len, NULL, 1, &ex_json) == SWIFTOFFICE_OK);
+        swiftoffice_string_free(ex_json);
+        assert(swiftoffice_extract_text_bytes_ex(dec_xlsx, dec_len, NULL, 1, 1, 1, &ex_json) == SWIFTOFFICE_OK);
+        swiftoffice_string_free(ex_json);
+        assert(swiftoffice_recalculate_bytes_ex(dec_xlsx, dec_len, NULL, 1, &ex_buf, &ex_len) == SWIFTOFFICE_OK);
+        swiftoffice_buffer_free(ex_buf);
+        assert(swiftoffice_encrypt_bytes_ex(dec_xlsx, dec_len, "ex-pw!", 1, &ex_enc, &ex_enc_len) == SWIFTOFFICE_OK);
+        assert(swiftoffice_inspect_bytes_json_ex(ex_enc, ex_enc_len, "ex-pw!", 1, &ex_json) == SWIFTOFFICE_OK);
+        assert(ex_json != NULL && strstr(ex_json, "\"isEncryptedOOXML\":false") != NULL);
+        swiftoffice_string_free(ex_json);
+        assert(swiftoffice_decrypt_bytes_ex(ex_enc, ex_enc_len, "ex-pw!", 1, &ex_buf, &ex_len) == SWIFTOFFICE_OK);
+        swiftoffice_buffer_free(ex_enc);
+        swiftoffice_buffer_free(ex_buf);
+        assert(swiftoffice_diff_bytes_json_ex(xlsx_a, len_a, xlsx_b, len_b, NULL, 1, &ex_json) == SWIFTOFFICE_OK);
+        swiftoffice_string_free(ex_json);
+    }
+
     assert(swiftoffice_xlsx_set_cell_formula(doc, 0, "E1", "=B1*2") == SWIFTOFFICE_OK);
     assert(swiftoffice_xlsx_recalculate(doc) == SWIFTOFFICE_OK);
     char *cell_val = NULL;

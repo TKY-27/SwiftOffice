@@ -535,10 +535,11 @@ extension FormulaEvaluationEngine {
                         if nb == 0.0 { return .error(.div0) }
                         result = na / nb
                     case .power:
-                        if na == 0.0 && nb == 0.0 { return .error(.num) }
-                        if na == 0.0 && nb < 0.0 { return .error(.div0) }
-                        if na < 0.0 && floor(nb) != nb { return .error(.num) }
-                        result = pow(na, nb)
+                        do throws(ExcelError) {
+                            result = try SpecialMath.excelPower(na, nb)
+                        } catch {
+                            return .error(error)
+                        }
                     default: result = 0.0
                     }
                     return result.isFinite ? .number(result) : .error(.num)
@@ -680,7 +681,8 @@ extension FormulaEvaluationEngine {
     }
 
     static func compareDoublesExcel(_ a: Double, _ b: Double) -> ComparisonResult {
-        if abs(a - b) <= 1e-14 * max(1.0, max(abs(a), abs(b))) {
+        if a == b { return .orderedSame }
+        if ((a > 0 && b > 0) || (a < 0 && b < 0)) && abs(a - b) <= 1e-14 * max(abs(a), abs(b)) {
             return .orderedSame
         }
         return a < b ? .orderedAscending : .orderedDescending

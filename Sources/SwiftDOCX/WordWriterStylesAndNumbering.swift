@@ -297,6 +297,9 @@ struct WordNumberingBuilder {
                         abstractNumByNumID[nid] = aid
                     }
                 }
+                if let cleanupID = existing.firstChild(localName: "numIdMacAtCleanup")?.intValue {
+                    nextNumID = max(nextNumID, cleanupID + 1)
+                }
             }
         } else {
             path = nil
@@ -397,11 +400,10 @@ struct WordNumberingBuilder {
             [("w:abstractNumId", String(absID))],
             elements: [SwiftOfficeCore.XMLElement("w:multiLevelType", [("w:val", "hybridMultilevel")])] + levels
         )
-        let insertIndex = root?.children.firstIndex(where: {
-            if case .element(let el) = $0 { return el.localName == "num" }
-            return false
-        }) ?? (root?.children.count ?? 0)
-        root?.children.insert(.element(absEl), at: insertIndex)
+        if var updatedRoot = root {
+            WordSchema.insertNumberingElements(abstractNums: [absEl], nums: [], into: &updatedRoot)
+            root = updatedRoot
+        }
         didMutate = true
         return absID
     }
@@ -417,7 +419,10 @@ struct WordNumberingBuilder {
             [("w:numId", String(nid))],
             elements: [SwiftOfficeCore.XMLElement("w:abstractNumId", [("w:val", String(abstractID))])] + overrides
         )
-        root?.append(numEl)
+        if var updatedRoot = root {
+            WordSchema.insertNumberingElements(abstractNums: [], nums: [numEl], into: &updatedRoot)
+            root = updatedRoot
+        }
         existingNumIDs.insert(nid)
         abstractNumByNumID[nid] = abstractID
         didMutate = true

@@ -8,10 +8,14 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "Convert",
-            dependencies: [.product(name: "SwiftOffice", package: "SwiftOffice")],
-            path: ".",
-            exclude: ["SlidePreview.swift"],
-            sources: ["Convert.swift"]
+            dependencies: [.product(name: "SwiftOffice", package: "SwiftOffice")]
+        ),
+        .executableTarget(
+            name: "SlidePreview",
+            dependencies: [
+                .product(name: "SwiftPPTX", package: "SwiftOffice"),
+                .product(name: "SwiftOfficeRender", package: "SwiftOffice")
+            ]
         )
     ]
 )

@@ -397,12 +397,19 @@ public struct WordDocument: Sendable, Hashable, Codable, CustomStringConvertible
         return assets
     }
 
-    /// Summary of all tracked revisions present in the document sections.
+    /// Summary of all tracked revisions present in the document sections, headers, footers, notes, and comments.
     public var revisions: [WordRevisionSummary] {
         var list: [WordRevisionSummary] = []
         for (secIdx, section) in sections.enumerated() {
             WordRevisionCollector.collect(in: section.blocks, sectionIndex: secIdx, into: &list)
+            for hf in [section.header, section.footer, section.firstPageHeader,
+                       section.firstPageFooter, section.evenPageHeader, section.evenPageFooter].compactMap({ $0 }) {
+                WordRevisionCollector.collect(in: hf, sectionIndex: secIdx, into: &list)
+            }
         }
+        for note in footnotes { WordRevisionCollector.collect(in: note.blocks, sectionIndex: 0, into: &list) }
+        for note in endnotes { WordRevisionCollector.collect(in: note.blocks, sectionIndex: 0, into: &list) }
+        for comment in comments { WordRevisionCollector.collect(in: comment.blocks, sectionIndex: 0, into: &list) }
         return list
     }
 
@@ -411,7 +418,14 @@ public struct WordDocument: Sendable, Hashable, Codable, CustomStringConvertible
         var list: [WordContentControlSummary] = []
         for section in sections {
             WordContentControlCollector.collect(in: section.blocks, into: &list)
+            for hf in [section.header, section.footer, section.firstPageHeader,
+                       section.firstPageFooter, section.evenPageHeader, section.evenPageFooter].compactMap({ $0 }) {
+                WordContentControlCollector.collect(in: hf, into: &list)
+            }
         }
+        for note in footnotes { WordContentControlCollector.collect(in: note.blocks, into: &list) }
+        for note in endnotes { WordContentControlCollector.collect(in: note.blocks, into: &list) }
+        for comment in comments { WordContentControlCollector.collect(in: comment.blocks, into: &list) }
         return list
     }
 

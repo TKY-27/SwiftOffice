@@ -49,7 +49,7 @@ internal protocol FixedWidthProviding {
 // MARK: - Result Builders
 
 @resultBuilder
-public struct SlideBuilder {
+public struct SlideBuilder: Sendable {
     public static func buildExpression(_ expression: any SlideContent) -> [any SlideContent] {
         [expression]
     }
@@ -93,7 +93,7 @@ public struct SlideBuilder {
 }
 
 @resultBuilder
-public struct PresentationBuilder {
+public struct PresentationBuilder: Sendable {
     public static func buildExpression(_ expression: Slide) -> [Slide] {
         [expression]
     }

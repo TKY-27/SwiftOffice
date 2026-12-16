@@ -1,6 +1,11 @@
 import Foundation
 import SwiftOfficeCore
 
+struct DefinedNameKey: Hashable, Sendable {
+    let sheetNameLower: String?
+    let nameLower: String
+}
+
 struct SpreadsheetSource: Sendable {
     let package: OPCPackage
     let workbookPath: String
@@ -10,6 +15,7 @@ struct SpreadsheetSource: Sendable {
     let originals: [String: Worksheet]
     let originalPivotTables: [PivotTable]
     let hiddenDefinedNames: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)]
+    let preservedDefinedNameElements: [DefinedNameKey: SwiftOfficeCore.XMLElement]
     let epoch1904: Bool
     let limits: SecurityLimits
 }
@@ -422,6 +428,8 @@ extension Workbook {
         let dxfStyles: [CellStyle]
         let strings: [String]
         let phonetics: [String?]
+        let richSIs: [SwiftOfficeCore.XMLElement?]
+        let dynamicArrayCMIndices: Set<Int>
         let relsByID: [String: OPCRelationship]
     }
 
@@ -469,7 +477,7 @@ extension Workbook {
             limits: limits,
             remaining: &remaining
         )
-        let hiddenDefinedNames = Self.parseDefinedNames(
+        let parsedNames = Self.parseDefinedNames(
             from: root, sheets: &loadedSheets, workbookDefinedNames: &definedNames
         )
         if !drawingIDs.isEmpty {
@@ -495,7 +503,8 @@ extension Workbook {
             themePalette: resources.themePalette,
             originals: originals,
             originalPivotTables: readPivots,
-            hiddenDefinedNames: hiddenDefinedNames,
+            hiddenDefinedNames: parsedNames.hidden,
+            preservedDefinedNameElements: parsedNames.preservedVisible,
             epoch1904: epoch1904,
             limits: limits
         )
@@ -535,6 +544,8 @@ extension Workbook {
                 themePalette: resources.themePalette,
                 strings: resources.strings,
                 phonetics: resources.phonetics,
+                richSIs: resources.richSIs,
+                dynamicArrayCMIndices: resources.dynamicArrayCMIndices,
                 epoch1904: epoch1904,
                 limits: limits,
                 remaining: &remaining
@@ -579,17 +590,22 @@ extension Workbook {
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
         var phonetics = [String?]()
+        var richSIs = [SwiftOfficeCore.XMLElement?]()
         if let stringPath = sharedStringsPath {
             let sst = try SpreadsheetXML.part(package, stringPath, limits)
             let siNodes = sst.children(localName: "si")
             strings.reserveCapacity(siNodes.count)
             phonetics.reserveCapacity(siNodes.count)
+            richSIs.reserveCapacity(siNodes.count)
             for si in siNodes {
                 let parsed = SpreadsheetXML.richStringWithPhonetic(si)
                 strings.append(parsed.text)
                 phonetics.append(parsed.phonetic)
+                richSIs.append(si.firstChild(localName: "r") != nil ? si : nil)
             }
         }
+        let metaRoot = try target("sheetMetadata").flatMap { try? SpreadsheetXML.part(package, $0, limits) }
+        let dynamicArrayCMIndices = parseDynamicArrayCMIndices(metaRoot)
         var relsByID = [String: OPCRelationship]()
         for rel in relationships {
             guard relsByID.updateValue(rel, forKey: rel.id) == nil else {
@@ -605,17 +621,41 @@ extension Workbook {
             dxfStyles: dxfStyles,
             strings: strings,
             phonetics: phonetics,
+            richSIs: richSIs,
+            dynamicArrayCMIndices: dynamicArrayCMIndices,
             relsByID: relsByID
         )
+    }
+
+    private static func parseDynamicArrayCMIndices(_ metaRoot: SwiftOfficeCore.XMLElement?) -> Set<Int> {
+        guard let metaRoot,
+              let types = metaRoot.firstChild(localName: "metadataTypes")?.children(localName: "metadataType"),
+              let xldaprIdx = types.firstIndex(where: { $0[attribute: "name"] == "XLDAPR" }) else {
+            return []
+        }
+        let targetTypeStr = String(xldaprIdx + 1)
+        let bks = metaRoot.firstChild(localName: "cellMetadata")?.children(localName: "bk") ?? []
+        var indices = Set<Int>()
+        for (idx, bk) in bks.enumerated()
+        where bk.children(localName: "rc").contains(where: { $0[attribute: "t"] == targetTypeStr }) {
+            indices.insert(idx + 1)
+        }
+        return indices
     }
 
     private static func parseDefinedNames(
         from root: SwiftOfficeCore.XMLElement,
         sheets: inout [Worksheet],
         workbookDefinedNames: inout [String: String]
-    ) -> [(sheetName: String?, element: SwiftOfficeCore.XMLElement)] {
+    ) -> (
+        hidden: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)],
+        preservedVisible: [DefinedNameKey: SwiftOfficeCore.XMLElement]
+    ) {
         var hiddenDefinedNames: [(sheetName: String?, element: SwiftOfficeCore.XMLElement)] = []
-        guard let namesContainer = root.firstChild(localName: "definedNames") else { return [] }
+        var preservedVisible: [DefinedNameKey: SwiftOfficeCore.XMLElement] = [:]
+        guard let namesContainer = root.firstChild(localName: "definedNames") else {
+            return ([], [:])
+        }
         for item in namesContainer.children(localName: "definedName") {
             guard let rawName = item[attribute: "name"], !rawName.isEmpty else { continue }
             let localID = item[attribute: "localSheetId"].flatMap(Int.init)
@@ -629,10 +669,14 @@ extension Workbook {
             guard !expr.isEmpty else { continue }
             if let localID, sheets.indices.contains(localID) {
                 sheets[localID].definedNames[rawName] = expr
+                let key = DefinedNameKey(sheetNameLower: sheets[localID].name.lowercased(), nameLower: rawName.lowercased())
+                preservedVisible[key] = item
             } else {
                 workbookDefinedNames[rawName] = expr
+                let key = DefinedNameKey(sheetNameLower: nil, nameLower: rawName.lowercased())
+                preservedVisible[key] = item
             }
         }
-        return hiddenDefinedNames
+        return (hiddenDefinedNames, preservedVisible)
     }
 }

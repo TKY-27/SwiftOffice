@@ -232,7 +232,7 @@ package enum DrawingMLChartReader {
                 parseOptionalBool(dLbls.firstChild(localName: $0)?.attribute(localName: "val")) == true
             }
             if showVal || showPct || showOther { showsDataLabels = true }
-            if showPct && !showVal { showsPercentLabels = true }
+            if showPct { showsPercentLabels = true }
         }
         return (showsDataLabels, showsPercentLabels)
     }

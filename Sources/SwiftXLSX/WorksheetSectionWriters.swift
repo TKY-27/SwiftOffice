@@ -53,13 +53,13 @@ extension Worksheet {
                 ?? SwiftOfficeCore.XMLElement("sheetView", [("workbookViewId", "0")])
             if view[attribute: "workbookViewId"] == nil { view[attribute: "workbookViewId"] = "0" }
             view.replaceOrderedChild("pane", with: SwiftOfficeCore.XMLElement("pane", paneAttrs), order: svOrder)
-            view.replaceOrderedChild(
+            view.replaceAllOrderedChildren(
                 "selection",
-                with: SwiftOfficeCore.XMLElement("selection", [
+                with: [SwiftOfficeCore.XMLElement("selection", [
                     ("pane", activePane),
                     ("activeCell", topLeft.description),
                     ("sqref", topLeft.description)
-                ]),
+                ])],
                 order: svOrder
             )
             views.replaceOrderedChild("sheetView", with: view, order: ["sheetView": 10])
@@ -67,6 +67,11 @@ extension Worksheet {
         } else if var views = root.firstChild(localName: "sheetViews"),
                   var view = views.firstChild(localName: "sheetView") {
             view.replaceOrderedChild("pane", with: nil, order: svOrder)
+            view.replaceAllOrderedChildren(
+                "selection",
+                with: [SwiftOfficeCore.XMLElement("selection", [("activeCell", "A1"), ("sqref", "A1")])],
+                order: svOrder
+            )
             views.replaceOrderedChild("sheetView", with: view, order: ["sheetView": 10])
             root.replaceOrderedChild("sheetViews", with: views, order: wsOrder)
         }
@@ -296,7 +301,7 @@ extension Worksheet {
         for oldDP in oldDrawingParts {
             Workbook.purgePart(oldDP, from: &package)
         }
-        guard !drawings.isEmpty else {
+        guard !drawings.isEmpty || !preservedDrawingAnchors.isEmpty else {
             root.replaceOrderedChild("drawing", with: nil, order: wsOrder)
             return
         }
@@ -348,31 +353,48 @@ extension Worksheet {
         for oldCP in oldCommentParts {
             Workbook.purgePart(oldCP, from: &package)
         }
-        guard !comments.isEmpty else {
+        guard !comments.isEmpty || !preservedNonNoteVMLFragments.isEmpty else {
             root.replaceOrderedChild("legacyDrawing", with: nil, order: wsOrder)
             return
         }
-        while package.hasPart("/xl/comments\(nextCommentsID).xml") { nextCommentsID += 1 }
+        while package.hasPart("/xl/comments\(nextCommentsID).xml")
+            || package.hasPart("/xl/drawings/vmlDrawing\(nextCommentsID).vml") {
+            nextCommentsID += 1
+        }
         let cID = nextCommentsID
         nextCommentsID += 1
-        let commentsPart = "/xl/comments\(cID).xml"
+        if !comments.isEmpty {
+            let commentsPart = "/xl/comments\(cID).xml"
+            try package.setXMLPart(
+                commentsPart,
+                contentType: SpreadsheetXML.content + "comments+xml",
+                document: buildCommentsXML()
+            )
+            _ = package.addRelationship(
+                from: part,
+                type: OPCNamespaces.relationships + "/comments",
+                target: OPCPackage.relativeTarget(to: commentsPart, from: part)
+            )
+        }
         let vmlPart = "/xl/drawings/vmlDrawing\(cID).vml"
-        try package.setXMLPart(
-            commentsPart,
-            contentType: SpreadsheetXML.content + "comments+xml",
-            document: buildCommentsXML()
-        )
-        _ = package.addRelationship(
-            from: part,
-            type: OPCNamespaces.relationships + "/comments",
-            target: OPCPackage.relativeTarget(to: commentsPart, from: part)
-        )
         let vmlMime = "application/vnd.openxmlformats-officedocument.vmlDrawing"
         package.setBinaryPart(
             vmlPart,
             defaultExtensionType: ("vml", vmlMime),
             data: Data(buildCommentsVML().utf8)
         )
+        for vRel in preservedVMLRelationships {
+            let relTarget = vRel.isExternal
+                ? vRel.resolvedTarget
+                : OPCPackage.relativeTarget(to: vRel.resolvedTarget, from: vmlPart)
+            _ = package.addRelationship(
+                from: vmlPart,
+                type: vRel.type,
+                target: relTarget,
+                isExternal: vRel.isExternal,
+                preferredId: vRel.oldId
+            )
+        }
         let vmlRid = package.addRelationship(
             from: part,
             type: OPCNamespaces.relationships + "/vmlDrawing",
@@ -465,10 +487,56 @@ extension Worksheet {
         colNames: [String]
     ) -> SwiftOfficeCore.XMLDocument {
         let normRange = table.range.normalized
+        let existingCols = table.sourceTableElement?
+            .firstChild(localName: "tableColumns")?
+            .children(localName: "tableColumn") ?? []
         let colElements: [SwiftOfficeCore.XMLElement] = (0..<normRange.columnCount).map { cIdx in
             let colName = cIdx < colNames.count ? colNames[cIdx] : "Column\(cIdx + 1)"
+            if var baseCol = existingCols.indices.contains(cIdx)
+                ? existingCols[cIdx]
+                : existingCols.first(where: { $0[attribute: "name"]?.caseInsensitiveCompare(colName) == .orderedSame }) {
+                baseCol[attribute: "id"] = String(cIdx + 1)
+                baseCol[attribute: "name"] = colName
+                return baseCol
+            }
             return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(cIdx + 1)), ("name", colName)])
         }
+
+        let autoFilterEl: SwiftOfficeCore.XMLElement?
+        if table.hasHeaderRow {
+            let filterEndRow = table.hasTotalsRow
+                ? max(normRange.start.row, normRange.end.row - 1)
+                : normRange.end.row
+            let filterRange = CellRange(
+                uncheckedStart: normRange.start,
+                end: CellAddress(uncheckedRow: filterEndRow, column: normRange.end.column)
+            )
+            var af = table.sourceTableElement?.firstChild(localName: "autoFilter")
+                ?? SwiftOfficeCore.XMLElement("autoFilter")
+            af[attribute: "ref"] = filterRange.description
+            autoFilterEl = af
+        } else {
+            autoFilterEl = nil
+        }
+
+        let colsEl = SwiftOfficeCore.XMLElement(
+            "tableColumns", [("count", String(colElements.count))], elements: colElements
+        )
+        let tableOrder = ["autoFilter": 10, "sortState": 20, "tableColumns": 30, "tableStyleInfo": 40, "extLst": 50]
+        if var preserved = table.sourceTableElement {
+            if preserved[attribute: "xmlns"] == nil { preserved[attribute: "xmlns"] = SpreadsheetXML.namespace }
+            preserved[attribute: "id"] = String(uniqueAttrID)
+            preserved[attribute: "name"] = finalTableName
+            preserved[attribute: "displayName"] = finalTableName
+            preserved[attribute: "ref"] = normRange.description
+            preserved[attribute: "headerRowCount"] = table.hasHeaderRow ? "1" : "0"
+            preserved[attribute: "totalsRowCount"] = table.hasTotalsRow ? "1" : "0"
+            if !table.hasTotalsRow { preserved[attribute: "totalsRowShown"] = "0" }
+            preserved.replaceOrderedChild("autoFilter", with: autoFilterEl, order: tableOrder)
+            preserved.replaceOrderedChild("tableColumns", with: colsEl, order: tableOrder)
+            return SwiftOfficeCore.XMLDocument(root: preserved)
+        }
+
         var tableAttrs: [(String, String)] = [
             ("xmlns", SpreadsheetXML.namespace),
             ("id", String(uniqueAttrID)),
@@ -478,27 +546,10 @@ extension Worksheet {
             ("headerRowCount", table.hasHeaderRow ? "1" : "0"),
             ("totalsRowCount", table.hasTotalsRow ? "1" : "0")
         ]
-        if !table.hasTotalsRow {
-            tableAttrs.append(("totalsRowShown", "0"))
-        }
+        if !table.hasTotalsRow { tableAttrs.append(("totalsRowShown", "0")) }
         var tableChildren: [SwiftOfficeCore.XMLElement] = []
-        if table.hasHeaderRow {
-            let filterEndRow = table.hasTotalsRow
-                ? max(normRange.start.row, normRange.end.row - 1)
-                : normRange.end.row
-            let filterRange = CellRange(
-                uncheckedStart: normRange.start,
-                end: CellAddress(uncheckedRow: filterEndRow, column: normRange.end.column)
-            )
-            tableChildren.append(SwiftOfficeCore.XMLElement("autoFilter", [("ref", filterRange.description)]))
-        }
-        tableChildren.append(
-            SwiftOfficeCore.XMLElement(
-                "tableColumns",
-                [("count", String(colElements.count))],
-                elements: colElements
-            )
-        )
+        if let autoFilterEl { tableChildren.append(autoFilterEl) }
+        tableChildren.append(colsEl)
         tableChildren.append(SwiftOfficeCore.XMLElement("tableStyleInfo", [
             ("name", "TableStyleMedium2"),
             ("showFirstColumn", "0"),

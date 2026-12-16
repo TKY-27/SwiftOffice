@@ -47,6 +47,12 @@ swiftoffice_status_t swiftoffice_doc_open_file(
     const char *password_or_null,
     swiftoffice_doc_t **out_doc
 );
+swiftoffice_status_t swiftoffice_doc_open_file_ex(
+    const char *path,
+    const char *password_or_null,
+    int32_t allow_macros,
+    swiftoffice_doc_t **out_doc
+);
 void swiftoffice_doc_close(swiftoffice_doc_t *doc);
 
 /* Format detection, inspection, summary & validation */
@@ -57,13 +63,33 @@ swiftoffice_status_t swiftoffice_detect_format_bytes(
     const char *password_or_null,
     char **out_format_utf8
 );
+swiftoffice_status_t swiftoffice_detect_format_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    int32_t allow_macros,
+    char **out_format_utf8
+);
 swiftoffice_status_t swiftoffice_inspect_bytes_json(
     const uint8_t *bytes,
     size_t len,
     char **out_report_json
 );
+swiftoffice_status_t swiftoffice_inspect_bytes_json_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    int32_t allow_macros,
+    char **out_report_json
+);
 swiftoffice_status_t swiftoffice_inspect_file_json(
     const char *path,
+    char **out_report_json
+);
+swiftoffice_status_t swiftoffice_inspect_file_json_ex(
+    const char *path,
+    const char *password_or_null,
+    int32_t allow_macros,
     char **out_report_json
 );
 swiftoffice_status_t swiftoffice_doc_summary_json(
@@ -80,6 +106,13 @@ swiftoffice_status_t swiftoffice_validate_bytes_json(
     const char *password_or_null,
     char **out_report_json
 );
+swiftoffice_status_t swiftoffice_validate_bytes_json_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    int32_t allow_macros,
+    char **out_report_json
+);
 
 /* Text extraction & template replacement */
 swiftoffice_status_t swiftoffice_doc_extract_text(
@@ -94,6 +127,15 @@ swiftoffice_status_t swiftoffice_extract_text_bytes(
     int32_t include_notes,
     char **out_utf8
 );
+swiftoffice_status_t swiftoffice_extract_text_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    int32_t markdown,
+    int32_t include_notes,
+    int32_t allow_macros,
+    char **out_utf8
+);
 swiftoffice_status_t swiftoffice_doc_replace_text_json(
     swiftoffice_doc_t *doc,
     const char *replacements_json_utf8,
@@ -104,6 +146,16 @@ swiftoffice_status_t swiftoffice_replace_text_bytes(
     size_t len,
     const char *password_or_null,
     const char *replacements_json_utf8,
+    uint8_t **out_bytes,
+    size_t *out_len,
+    int32_t *out_count
+);
+swiftoffice_status_t swiftoffice_replace_text_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    const char *replacements_json_utf8,
+    int32_t allow_macros,
     uint8_t **out_bytes,
     size_t *out_len,
     int32_t *out_count
@@ -147,6 +199,17 @@ swiftoffice_status_t swiftoffice_export_bytes(
     uint8_t **out_bytes,
     size_t *out_len
 );
+swiftoffice_status_t swiftoffice_export_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    const char *format_utf8,
+    int32_t page_index,
+    double scale,
+    int32_t allow_macros,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
 swiftoffice_status_t swiftoffice_doc_convert(
     const swiftoffice_doc_t *doc,
     const char *target_format_utf8,
@@ -160,6 +223,16 @@ swiftoffice_status_t swiftoffice_convert_bytes(
     const char *target_format_utf8,
     const char *password_or_null,
     const char *output_password_or_null,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
+swiftoffice_status_t swiftoffice_convert_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *target_format_utf8,
+    const char *password_or_null,
+    const char *output_password_or_null,
+    int32_t allow_macros,
     uint8_t **out_bytes,
     size_t *out_len
 );
@@ -178,10 +251,26 @@ swiftoffice_status_t swiftoffice_encrypt_bytes(
     uint8_t **out_bytes,
     size_t *out_len
 );
+swiftoffice_status_t swiftoffice_encrypt_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_utf8,
+    int32_t allow_macros,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
 swiftoffice_status_t swiftoffice_decrypt_bytes(
     const uint8_t *bytes,
     size_t len,
     const char *password_utf8,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
+swiftoffice_status_t swiftoffice_decrypt_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_utf8,
+    int32_t allow_macros,
     uint8_t **out_bytes,
     size_t *out_len
 );
@@ -205,6 +294,16 @@ swiftoffice_status_t swiftoffice_sanitize_bytes(
     size_t *out_len,
     char **out_report_json
 );
+swiftoffice_status_t swiftoffice_sanitize_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    const char *profile_utf8,
+    int32_t allow_macros,
+    uint8_t **out_bytes,
+    size_t *out_len,
+    char **out_report_json
+);
 swiftoffice_status_t swiftoffice_doc_diff_json(
     const swiftoffice_doc_t *lhs,
     const swiftoffice_doc_t *rhs,
@@ -218,6 +317,15 @@ swiftoffice_status_t swiftoffice_diff_bytes_json(
     const char *password_or_null,
     char **out_diff_json
 );
+swiftoffice_status_t swiftoffice_diff_bytes_json_ex(
+    const uint8_t *lhs_bytes,
+    size_t lhs_len,
+    const uint8_t *rhs_bytes,
+    size_t rhs_len,
+    const char *password_or_null,
+    int32_t allow_macros,
+    char **out_diff_json
+);
 
 /* Spreadsheet recalculation & cell access */
 swiftoffice_status_t swiftoffice_xlsx_recalculate(swiftoffice_doc_t *doc);
@@ -225,6 +333,14 @@ swiftoffice_status_t swiftoffice_recalculate_bytes(
     const uint8_t *bytes,
     size_t len,
     const char *password_or_null,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
+swiftoffice_status_t swiftoffice_recalculate_bytes_ex(
+    const uint8_t *bytes,
+    size_t len,
+    const char *password_or_null,
+    int32_t allow_macros,
     uint8_t **out_bytes,
     size_t *out_len
 );

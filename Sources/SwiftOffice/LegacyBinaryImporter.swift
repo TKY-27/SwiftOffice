@@ -1,5 +1,7 @@
 #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
 import CoreFoundation
+#elseif canImport(WinSDK)
+import WinSDK
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -363,6 +365,10 @@ enum LegacyTextCodec {
                 return decoded
             }
         }
+        #elseif canImport(WinSDK)
+        if let decoded = decodeWithWinSDK(rawData, codePage: codePage) {
+            return decoded
+        }
         #elseif canImport(Glibc)
         if let decoded = decodeWithGlibcIconv(rawData, codePage: codePage) {
             return decoded
@@ -393,6 +399,25 @@ enum LegacyTextCodec {
         }
         return decodeSingleByteTable(bytes, highTable: cp1252High)
     }
+
+    #if canImport(WinSDK)
+    private static func decodeWithWinSDK(_ rawData: Data, codePage: UInt16) -> String? {
+        if rawData.isEmpty { return "" }
+        guard let byteCount = Int32(exactly: rawData.count) else { return nil }
+        return rawData.withUnsafeBytes { rawBuf -> String? in
+            guard let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: CHAR.self) else { return nil }
+            let needed = MultiByteToWideChar(UINT(codePage), 0, basePtr, byteCount, nil, 0)
+            guard needed > 0 else { return nil }
+            var wide = [WCHAR](repeating: 0, count: Int(needed))
+            let written = wide.withUnsafeMutableBufferPointer { wideBuf in
+                MultiByteToWideChar(UINT(codePage), 0, basePtr, byteCount, wideBuf.baseAddress, needed)
+            }
+            guard written > 0 else { return nil }
+            let units = wide.prefix(Int(written)).map { UInt16(truncatingIfNeeded: $0) }
+            return String(decoding: units, as: UTF16.self)
+        }
+    }
+    #endif
 
     #if canImport(Glibc)
     private static func iconvCharsets(for codePage: UInt16) -> [String] {
@@ -717,10 +742,32 @@ enum BIFFSpec {
         (value.isNaN || value.isInfinite) ? .error("#NUM!") : .number(value)
     }
 
-    static func applyHyperlinks(_ patches: [BIFFHyperlinkPatch], to sheet: inout Worksheet) {
+    static func validatedRow(_ zeroBasedRow: Int, label: String) throws(OfficeError) -> Int {
+        guard zeroBasedRow >= 0 && zeroBasedRow < CellAddress.maxRow else {
+            throw .invalidArchive("Out-of-bounds \(label) row index \(zeroBasedRow) in legacy spreadsheet")
+        }
+        return zeroBasedRow + 1
+    }
+
+    static func validatedColumn(_ zeroBasedCol: Int, label: String) throws(OfficeError) -> Int {
+        guard zeroBasedCol >= 0 && zeroBasedCol < CellAddress.maxColumn else {
+            throw .invalidArchive("Out-of-bounds \(label) column index \(zeroBasedCol) in legacy spreadsheet")
+        }
+        return zeroBasedCol + 1
+    }
+
+    static func applyHyperlinks(_ patches: [BIFFHyperlinkPatch], to sheet: inout Worksheet) throws(OfficeError) {
         for patch in patches {
-            for row in patch.startRow ... min(patch.endRow, patch.startRow + 256) {
-                for col in patch.startCol ... min(patch.endCol, patch.startCol + 64) {
+            guard patch.startRow >= 1, patch.startRow <= CellAddress.maxRow,
+                  patch.endRow >= patch.startRow, patch.endRow <= CellAddress.maxRow,
+                  patch.startCol >= 1, patch.startCol <= CellAddress.maxColumn,
+                  patch.endCol >= patch.startCol, patch.endCol <= CellAddress.maxColumn else {
+                throw .invalidArchive("Out-of-bounds hyperlink coordinates in legacy spreadsheet")
+            }
+            let maxRow = min(patch.endRow, min(CellAddress.maxRow, patch.startRow + 256))
+            let maxCol = min(patch.endCol, min(CellAddress.maxColumn, patch.startCol + 64))
+            for row in patch.startRow ... maxRow {
+                for col in patch.startCol ... maxCol {
                     let prev = sheet[row, col] ?? Cell(.blank)
                     sheet[row, col] = Cell(prev.value, style: prev.style, formula: prev.formula, hyperlink: patch.target)
                 }

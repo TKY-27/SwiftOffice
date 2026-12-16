@@ -1,6 +1,57 @@
 import Foundation
+#if canImport(WASILibc)
+import WASILibc
+#elseif canImport(WinSDK)
+import ucrt
+#endif
 
-// MARK: - High-Precision Pure-Swift Numerical Special Functions (macOS & Linux Portable)
+// MARK: - High-Precision Pure-Swift Numerical Special Functions (macOS, Linux, Windows & WASI Portable)
+
+extension SpecialMath {
+    static func excelPower(_ base: Double, _ exp: Double) throws(ExcelError) -> Double {
+        guard base.isFinite, exp.isFinite else { throw .num }
+        if base == 0.0 {
+            if exp == 0.0 { throw .num }
+            if exp < 0.0 { throw .div0 }
+            return 0.0
+        }
+        if base < 0.0 && Foundation.floor(exp) != exp {
+            guard let (numP, denQ) = oddDenominatorRational(abs(exp)), denQ % 2 == 1 else {
+                throw .num
+            }
+            let mag = Foundation.pow(-base, exp)
+            guard mag.isFinite else { throw .num }
+            return (numP % 2 != 0) ? -mag : mag
+        }
+        let res = Foundation.pow(base, exp)
+        guard res.isFinite else { throw .num }
+        return res
+    }
+
+    private static func oddDenominatorRational(_ x: Double) -> (Int64, Int64)? {
+        let tol = 1.0e-12 * max(1.0, x)
+        var rem = x
+        var pPrev: Int64 = 0, pCurr: Int64 = 1
+        var qPrev: Int64 = 1, qCurr: Int64 = 0
+        for _ in 0..<24 {
+            let flr = Foundation.floor(rem)
+            guard flr <= 1_000_000.0 else { break }
+            let a = Int64(flr)
+            let pNext = a * pCurr + pPrev
+            let qNext = a * qCurr + qPrev
+            if qNext > 1024 { break }
+            pPrev = pCurr; pCurr = pNext
+            qPrev = qCurr; qCurr = qNext
+            if abs(x - Double(pCurr) / Double(qCurr)) <= tol {
+                return (pCurr, qCurr)
+            }
+            let frac = rem - flr
+            if frac <= 1.0e-15 { break }
+            rem = 1.0 / frac
+        }
+        return nil
+    }
+}
 
 enum SpecialMath: Sendable {
     private static let lanczosG: Double = 7.0
@@ -390,7 +441,7 @@ enum SpecialMath: Sendable {
             }
             return sign * sum
         }
-        if ax > max(30.0, Double(n * n) * 0.5) {
+        if ax > max(30.0, Double(n) * Double(n) * 0.5) {
             return sign * besselJYAsymptotic(n: n, x: ax, isY: false)
         }
         // Miller's downward recurrence normalized via Neumann identity `J_0 + 2 * sum_{m>=1} J_{2m} == 1`
@@ -430,7 +481,7 @@ enum SpecialMath: Sendable {
             }
             return sign * sum
         }
-        let mu = 4.0 * Double(n * n)
+        let mu = 4.0 * Double(n) * Double(n)
         var term = 1.0, sum = 1.0
         for k in 1...40 {
             let twoKMinus1 = Double(2 * k - 1)
@@ -471,7 +522,6 @@ enum SpecialMath: Sendable {
             }
             k1 = s1
         } else {
-            // Steed / Temme continued fraction for K_0, K_1 (x > 2)
             (k0, k1) = besselK01LargeX(x)
         }
         if n == 0 { return k0 }
@@ -486,40 +536,35 @@ enum SpecialMath: Sendable {
     }
 
     private static func besselK01LargeX(_ x: Double) -> (Double, Double) {
-        // Rational Chebyshev minimax / asymptotic Hankel-Kumme evaluation for x > 2
-        if x >= 18.0 {
-            func asymK(order: Int) -> Double {
-                let mu = 4.0 * Double(order * order)
-                var term = 1.0, sum = 1.0
-                for k in 1...35 {
-                    let odd = Double(2 * k - 1)
-                    term *= (mu - odd * odd) / (Double(k) * 8.0 * x)
-                    sum += term
-                    if abs(term) <= 1e-16 * abs(sum) { break }
-                }
-                return Foundation.sqrt(.pi / (2.0 * x)) * Foundation.exp(-x) * sum
-            }
-            return (asymK(order: 0), asymK(order: 1))
-        }
-        // Continued fraction for K_1(x)/K_0(x) + Wronskian `I_0(x)*K_1(x) + I_1(x)*K_0(x) = 1/x`
-        var b = 2.0 * (1.0 + x), d = 1.0 / b, h = d, c = b
-        for k in 1...200 {
-            let ak = -(Double(k) - 0.5) * (Double(k) - 0.5)
+        if x > 708.0 { return (0.0, 0.0) }
+        // Temme (1975) Steed CF2 algorithm for K_0(x) and K_1(x) across all x > 2
+        var b = 2.0 * (1.0 + x)
+        var d = 1.0 / b
+        var delh = d
+        var h = delh
+        var q1 = 0.0, q2 = 1.0
+        let a1 = 0.25
+        var q = a1, c = a1, a = -a1
+        var s = 1.0 + q * delh
+        for step in 2...1000 {
+            a -= 2.0 * Double(step - 1)
+            c = -a * c / Double(step)
+            let qNew = (q1 - b * q2) / a
+            q1 = q2; q2 = qNew
+            q += c * qNew
             b += 2.0
-            d = b + ak * d
-            if abs(d) < tinyVal { d = tinyVal }
-            c = b + ak / c
-            if abs(c) < tinyVal { c = tinyVal }
-            d = 1.0 / d
-            let del = c * d
-            h *= del
-            if abs(del - 1.0) <= 1e-16 { break }
+            let denom = b + a * d
+            d = 1.0 / (abs(denom) < tinyVal ? tinyVal : denom)
+            delh = (b * d - 1.0) * delh
+            h += delh
+            let dels = q * delh
+            s += dels
+            if abs(dels) <= 1.0e-16 * abs(s) && abs(delh) <= 1.0e-16 * abs(h) { break }
         }
-        let ratioK1OverK0 = 1.0 + 0.5 / x + (-0.25) * h / x
-        let i0 = (try? besselI(n: 0, x: x)) ?? 1.0
-        let i1 = (try? besselI(n: 1, x: x)) ?? 1.0
-        let k0 = (1.0 / x) / (i0 * ratioK1OverK0 + i1)
-        return (k0, k0 * ratioK1OverK0)
+        h *= a1
+        let k0 = Foundation.sqrt(.pi / (2.0 * x)) * Foundation.exp(-x) / s
+        let k1 = k0 * (0.5 + x - h) / x
+        return (k0, k1)
     }
 
     static func besselY(n: Int, x: Double) throws(ExcelError) -> Double {
@@ -566,7 +611,7 @@ enum SpecialMath: Sendable {
     }
 
     private static func besselJYAsymptotic(n: Int, x: Double, isY: Bool) -> Double {
-        let mu = 4.0 * Double(n * n), eightX = 8.0 * x
+        let mu = 4.0 * Double(n) * Double(n), eightX = 8.0 * x
         var p = 1.0, q = 0.0, term = 1.0
         for k in 1...40 {
             let odd = Double(2 * k - 1)

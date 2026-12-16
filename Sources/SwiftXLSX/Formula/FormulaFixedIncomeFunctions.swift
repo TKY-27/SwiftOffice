@@ -95,9 +95,9 @@ enum FixedIncomeDayCount {
         return (targetYear, targetMonth, forceEndOfMonth ? maxDay : min(day, maxDay))
     }
 
-    /// US NASD 30/360 (`european == false`) and European 30E/360 (`european == true`) day count.
+    /// Standalone Excel `DAYS360(start, end, [method])` day count (`FALSE` = US method, `TRUE` = European 30E/360).
     static func days360(
-        startSerial: Int, endSerial: Int, european: Bool, uses1904: Bool, preserveEndFebRule: Bool = true
+        startSerial: Int, endSerial: Int, european: Bool, uses1904: Bool
     ) throws(ExcelError) -> Int {
         let s = try civilFromSerial(startSerial, uses1904: uses1904)
         let e = try civilFromSerial(endSerial, uses1904: uses1904)
@@ -107,10 +107,25 @@ enum FixedIncomeDayCount {
         }
         var d1 = s.day, d2 = e.day
         let sFebEnd = (s.month == 2 && s.day == daysInMonth(year: s.year, month: 2))
-        let eFebEnd = (e.month == 2 && e.day == daysInMonth(year: e.year, month: 2))
-        if preserveEndFebRule && sFebEnd && eFebEnd { d2 = 30 }
         if d1 == 31 || sFebEnd { d1 = 30 }
         if d2 == 31 && d1 == 30 { d2 = 30 }
+        return (e.year - s.year) * 360 + (e.month - s.month) * 30 + (d2 - d1)
+    }
+
+    /// NASD/PSA 30/360 day count shared by `YEARFRAC(..., 0)` and Fixed-Income Bond `basis == 0`.
+    static func days360NASD(
+        startSerial: Int, endSerial: Int, uses1904: Bool
+    ) throws(ExcelError) -> Int {
+        if startSerial == endSerial { return 0 }
+        let s = try civilFromSerial(startSerial, uses1904: uses1904)
+        let e = try civilFromSerial(endSerial, uses1904: uses1904)
+        var d1 = s.day, d2 = e.day
+        let sFebEnd = (s.month == 2 && s.day == daysInMonth(year: s.year, month: 2))
+        let eFebEnd = (e.month == 2 && e.day == daysInMonth(year: e.year, month: 2))
+        if d1 == 31 { d1 = 30 }
+        if d2 == 31 && d1 == 30 { d2 = 30 }
+        if sFebEnd && eFebEnd { d2 = 30 }
+        if sFebEnd { d1 = 30 }
         return (e.year - s.year) * 360 + (e.month - s.month) * 30 + (d2 - d1)
     }
 
@@ -121,7 +136,7 @@ enum FixedIncomeDayCount {
         let actualDays = Double(hi - lo)
         switch basis {
         case 0:
-            return Double(try days360(startSerial: lo, endSerial: hi, european: false, uses1904: uses1904)) / 360.0
+            return Double(try days360NASD(startSerial: lo, endSerial: hi, uses1904: uses1904)) / 360.0
         case 2: return actualDays / 360.0
         case 3: return actualDays / 365.0
         case 4:
@@ -174,9 +189,8 @@ enum FixedIncomeDayCount {
         switch basis {
         case 0:
             daysInPeriod = 360.0 / Double(frequency)
-            daysBS = Double(try days360(
-                startSerial: pcdSerial, endSerial: settlement,
-                european: false, uses1904: uses1904, preserveEndFebRule: false
+            daysBS = Double(try days360NASD(
+                startSerial: pcdSerial, endSerial: settlement, uses1904: uses1904
             ))
             daysNC = daysInPeriod - daysBS
         case 1:
@@ -211,9 +225,8 @@ enum FixedIncomeDayCount {
         let days: Double, denom: Double
         switch basis {
         case 0:
-            days = Double(try days360(
-                startSerial: ovStart, endSerial: ovEnd,
-                european: false, uses1904: uses1904, preserveEndFebRule: false
+            days = Double(try days360NASD(
+                startSerial: ovStart, endSerial: ovEnd, uses1904: uses1904
             ))
             denom = 360.0 / Double(frequency)
         case 1:
@@ -274,8 +287,9 @@ extension FormulaEvaluationEngine {
                 }
             }
         case "ACCRINTM":
+            let opt34: [Int: ScalarValue] = [3: .number(1000.0), 4: .number(0)]
             return try liftArgs(
-                arguments, arity: 4...5, defaults: [4: .number(0)], context: context
+                arguments, arity: 3...5, defaults: opt34, context: context
             ) { a throws(ExcelError) in
                 let issue = Int(floor(try a.date(0))), set = Int(floor(try a.date(1)))
                 let rate = try a.num(2), par = try a.num(3), basis = try a.int(4)
@@ -288,8 +302,8 @@ extension FormulaEvaluationEngine {
                 return .number(res)
             }
         case "ACCRINT":
-            let opt67: [Int: ScalarValue] = [6: .number(0), 7: .boolean(true)]
-            return try liftArgs(arguments, arity: 6...8, defaults: opt67, context: context) { a throws(ExcelError) in
+            let opt467: [Int: ScalarValue] = [4: .number(1000.0), 6: .number(0), 7: .boolean(true)]
+            return try liftArgs(arguments, arity: 6...8, defaults: opt467, context: context) { a throws(ExcelError) in
                 let issue = Int(floor(try a.date(0))), firstInt = Int(floor(try a.date(1)))
                 let set = Int(floor(try a.date(2))), rate = try a.num(3), par = try a.num(4)
                 let freq = try a.int(5), basis = try a.int(6)

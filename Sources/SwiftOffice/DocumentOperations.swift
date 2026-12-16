@@ -213,19 +213,54 @@ enum UnsafeLinkDetector {
         "ms-officecmd", "ms-word", "ms-excel", "ms-powerpoint", "search-ms",
         "ldap", "ldaps", "jar", "mk", "its", "ms-its", "res", "hcp", "shell",
         "about", "ws", "wss", "sftp", "ssh", "gopher", "news", "nntp",
-        "onenote", "outlook", "teams"
+        "onenote", "outlook", "teams", "ppaction"
     ]
 
-    static func isUnsafeOrExternal(_ rawTarget: String) -> Bool {
-        let cleanedScalars = rawTarget.unicodeScalars.filter { scalar in
+    private static let safeSlideJumpActions: Set<String> = [
+        "ppaction://hlinkshowjump?jump=nextslide",
+        "ppaction://hlinkshowjump?jump=previousslide",
+        "ppaction://hlinkshowjump?jump=firstslide",
+        "ppaction://hlinkshowjump?jump=lastslide",
+        "ppaction://hlinkshowjump?jump=endshow",
+        "ppaction://hlinkshowjump?jump=lastslideviewed"
+    ]
+
+    private static let unconditionalUnsafeFieldVerbs: Set<String> = [
+        "DDE", "DDEAUTO", "INCLUDEPICTURE", "INCLUDETEXT", "LINK",
+        "IMPORT", "DATABASE", "RD", "AUTOTEXT", "AUTOTEXTLIST", "GLOSSARY"
+    ]
+
+    private static func stripControlsAndWhitespace(_ rawTarget: String) -> String {
+        let scalars = rawTarget.unicodeScalars.filter { scalar in
             scalar.value > 0x20 && scalar.value != 0x7F && !CharacterSet.whitespacesAndNewlines.contains(scalar)
         }
-        let cleaned = String(String.UnicodeScalarView(cleanedScalars))
-        guard !cleaned.isEmpty else { return false }
+        return String(String.UnicodeScalarView(scalars))
+    }
 
+    static func isUnsafeActionURI(_ rawAction: String) -> Bool {
+        let cleaned = stripControlsAndWhitespace(rawAction).lowercased()
+        guard !cleaned.isEmpty else { return false }
+        if cleaned.hasPrefix("ppaction://") {
+            return !safeSlideJumpActions.contains(cleaned)
+        }
+        return true
+    }
+
+    static func isUnsafeOrExternal(_ rawTarget: String) -> Bool {
+        let cleaned = stripControlsAndWhitespace(rawTarget)
+        guard !cleaned.isEmpty else { return false }
         if cleaned.hasPrefix("#") {
             return false
         }
+        if cleaned.lowercased().hasPrefix("ppaction://") {
+            return isUnsafeActionURI(cleaned)
+        }
+        return true
+    }
+
+    static func isUnsafeFormulaLiteral(_ rawTarget: String) -> Bool {
+        let cleaned = stripControlsAndWhitespace(rawTarget)
+        guard !cleaned.isEmpty, !cleaned.hasPrefix("#") else { return false }
         if cleaned.hasPrefix("\\\\") || cleaned.hasPrefix("//") || cleaned.hasPrefix("\\/") || cleaned.hasPrefix("/\\") {
             return true
         }
@@ -258,36 +293,82 @@ enum UnsafeLinkDetector {
     static func wordFieldIsUnsafe(_ instruction: String) -> Bool {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let upper = trimmed.uppercased()
-        if upper.hasPrefix("DDE ") || upper.hasPrefix("DDEAUTO ") || upper == "DDE" || upper == "DDEAUTO" {
+        let chars = Array(trimmed)
+        var verbEnd = 0
+        while verbEnd < chars.count && (chars[verbEnd].isLetter || chars[verbEnd].isNumber || chars[verbEnd] == ".") {
+            verbEnd += 1
+        }
+        guard verbEnd > 0 else { return false }
+        if verbEnd < chars.count {
+            let delim = chars[verbEnd]
+            guard delim.isWhitespace || delim == "\"" || delim == "'" || delim == "\\" else {
+                return false
+            }
+        }
+        let verb = String(chars[0 ..< verbEnd]).uppercased()
+        if unconditionalUnsafeFieldVerbs.contains(verb) {
             return true
         }
-        let externalFieldVerbs = ["HYPERLINK", "INCLUDEPICTURE", "INCLUDETEXT", "IMPORT", "LINK", "RD"]
-        guard externalFieldVerbs.contains(where: { upper.hasPrefix($0 + " ") || upper.hasPrefix($0 + "\"") }) else {
-            return false
+        guard verb == "HYPERLINK" else { return false }
+        let rest = String(chars[verbEnd...])
+        return hyperlinkFieldHasExternalTarget(rest)
+    }
+
+    private static func hyperlinkFieldHasExternalTarget(_ argsText: String) -> Bool {
+        let tokens = tokenizeField(argsText)
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let lower = tok.lowercased()
+            if lower == "\\l" || lower == "\\o" || lower == "\\t" || lower == "\\*" {
+                idx += 2
+                continue
+            }
+            if (lower.hasPrefix("\\l") || lower.hasPrefix("\\o") || lower.hasPrefix("\\t")) && !lower.hasPrefix("\\\\") {
+                idx += 1
+                continue
+            }
+            if lower.hasPrefix("\\") && !lower.hasPrefix("\\\\") {
+                idx += 1
+                continue
+            }
+            if isUnsafeOrExternal(tok) {
+                return true
+            }
+            idx += 1
         }
-        for tok in tokenizeField(trimmed).dropFirst() where !tok.hasPrefix("\\") || tok.hasPrefix("\\\\") {
-            if isUnsafeOrExternal(tok) { return true }
-        }
-        return upper.hasPrefix("INCLUDEPICTURE") || upper.hasPrefix("INCLUDETEXT") || upper.hasPrefix("LINK")
+        return false
     }
 
     private static func tokenizeField(_ trimmed: String) -> [String] {
         var tokens: [String] = []
         var current = ""
-        var inQuotes = false
+        var quoteChar: Character?
         for ch in trimmed {
-            if ch == "\"" {
-                inQuotes.toggle()
-                if !inQuotes && !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
+            if let activeQuote = quoteChar {
+                if ch == activeQuote {
+                    quoteChar = nil
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                    }
+                } else {
+                    current.append(ch)
                 }
-            } else if ch.isWhitespace && !inQuotes {
+            } else if ch == "\"" || ch == "'" {
                 if !current.isEmpty {
                     tokens.append(current)
                     current = ""
                 }
+                quoteChar = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else if ch == "\\" && !current.isEmpty && current != "\\" {
+                tokens.append(current)
+                current = "\\"
             } else {
                 current.append(ch)
             }

@@ -134,14 +134,20 @@ extension CFBContainer {
         compareCFBNames(lhs, rhs) == .orderedSame
     }
 
-    private static func uppercaseUTF16Unit(_ unit: UInt16) -> UInt16 {
+    static func uppercaseUTF16Unit(_ unit: UInt16) -> UInt16 {
         if unit >= 0x0061, unit <= 0x007A {
             return unit - 0x0020
         }
-        if unit >= 0x0080, let scalar = Unicode.Scalar(unit) {
+        guard unit >= 0x0080 else { return unit }
+        // [MS-CFB] §2.6.4 / Windows RtlUpcaseUnicodeChar invariants:
+        // Never fold non-ASCII units (U+0131 'ı', U+017F 'ſ') into ASCII, and exclude post-Unicode-5.0 case blocks.
+        if unit == 0x0131 || unit == 0x017F || (unit >= 0x10D0 && unit <= 0x10FF) || (unit >= 0xAB70 && unit <= 0xABBF) {
+            return unit
+        }
+        if let scalar = Unicode.Scalar(unit) {
             let upper = String(scalar).uppercased()
             let units = Array(upper.utf16)
-            if units.count == 1 {
+            if units.count == 1, units[0] >= 0x0080 {
                 return units[0]
             }
         }
@@ -186,6 +192,9 @@ extension CFBContainer {
 
         if tail.isEmpty {
             if let existing = findNodeIndex(named: head, in: nodes) {
+                if case .storage = nodes[existing] {
+                    return
+                }
                 let preservedName = nodes[existing].name
                 nodes[existing] = .stream(name: preservedName, data: data)
             } else {
@@ -196,13 +205,10 @@ extension CFBContainer {
         }
 
         if let existing = findNodeIndex(named: head, in: nodes) {
-            let preservedName = nodes[existing].name
-            var subChildren: [CFBNode]
-            if case let .storage(_, current) = nodes[existing] {
-                subChildren = current
-            } else {
-                subChildren = []
+            guard case let .storage(preservedName, current) = nodes[existing] else {
+                return
             }
+            var subChildren = current
             insertStream(data: data, components: tail, into: &subChildren)
             nodes[existing] = .storage(name: preservedName, children: subChildren)
         } else {
@@ -651,6 +657,11 @@ extension CFBContainer {
         }
 
         sortNodes(&children)
+        if children.count > 1 {
+            for idx in 1..<children.count where cfbNamesEqual(children[idx - 1].name, children[idx].name) {
+                throw .invalidArchive("Duplicate sibling directory entry '\(children[idx].name)' in CFB storage")
+            }
+        }
         return children
     }
 

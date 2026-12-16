@@ -90,22 +90,32 @@ enum NumeralTransliteration: Sendable, Equatable {
         return out
     }
 
-    func formatPositionalGeneral(_ absValue: Double, fallback: String) -> String {
-        if self == .dbNum3 { return apply(to: fallback) }
-        guard absValue.isFinite, absValue >= 0, absValue < 1e16,
-              absValue.truncatingRemainder(dividingBy: 1) == 0 else {
-            return apply(to: fallback)
+    func formatPositionalInteger(_ n: Int64) -> String {
+        if n == 0 { return self == .dbNum3 ? "０" : "〇" }
+        if self == .dbNum3 && abs(n) < 10_000 { return apply(to: String(abs(n))) }
+        let digits: [String]
+        let smallUnits: [String]
+        let largeUnits: [String]
+        let omitOneBeforeSmallUnit: Bool
+        switch self {
+        case .dbNum1:
+            digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+            smallUnits = ["", "十", "百", "千"]
+            largeUnits = ["", "万", "億", "兆"]
+            omitOneBeforeSmallUnit = true
+        case .dbNum2:
+            digits = ["", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"]
+            smallUnits = ["", "拾", "百", "阡"]
+            largeUnits = ["", "萬", "億", "兆"]
+            omitOneBeforeSmallUnit = false
+        case .dbNum3:
+            digits = ["", "１", "２", "３", "４", "５", "６", "７", "８", "９"]
+            smallUnits = ["", "十", "百", "千"]
+            largeUnits = ["", "万", "億", "兆"]
+            omitOneBeforeSmallUnit = false
         }
-        let n = Int64(absValue)
-        if n == 0 { return "〇" }
-        let isDaiji = (self == .dbNum2)
-        let digits = isDaiji
-            ? ["", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"]
-            : ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
-        let smallUnits = isDaiji ? ["", "拾", "百", "阡"] : ["", "十", "百", "千"]
-        let largeUnits = isDaiji ? ["", "萬", "億", "兆"] : ["", "万", "億", "兆"]
 
-        var remaining = n
+        var remaining = abs(n)
         var groupIndex = 0
         var groups: [String] = []
         while remaining > 0 && groupIndex < largeUnits.count {
@@ -120,7 +130,7 @@ enum NumeralTransliteration: Sendable, Equatable {
                     (chunk % 10, 0)
                 ]
                 for (d, uIdx) in positions where d > 0 {
-                    if uIdx > 0 && d == 1 && !isDaiji {
+                    if uIdx > 0 && d == 1 && omitOneBeforeSmallUnit {
                         s += smallUnits[uIdx]
                     } else {
                         s += digits[d] + smallUnits[uIdx]
@@ -132,6 +142,26 @@ enum NumeralTransliteration: Sendable, Equatable {
             groupIndex += 1
         }
         return groups.reversed().joined()
+    }
+
+    func formatPositionalGeneral(_ absValue: Double, fallback: String) -> String {
+        guard absValue.isFinite, absValue >= 0, absValue < 1e16 else {
+            return apply(to: fallback)
+        }
+        let canon = SpreadsheetFormat.canonicalNumberString(absValue)
+        if !canon.contains("E") && !canon.contains("e") {
+            let parts = canon.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+            if let intVal = Int64(parts[0]) {
+                let intStr = formatPositionalInteger(intVal)
+                if parts.count == 2 && !parts[1].isEmpty {
+                    return intStr + "." + apply(to: String(parts[1]))
+                }
+                return intStr
+            }
+        } else if absValue >= 1.0 && absValue.truncatingRemainder(dividingBy: 1) == 0 {
+            return formatPositionalInteger(Int64(absValue))
+        }
+        return apply(to: fallback)
     }
 }
 
@@ -450,6 +480,8 @@ struct ParsedFormat: Sendable, Equatable {
                 if !localePart.isEmpty {
                     localeCodeHex = localePart
                     if let lcid = UInt64(localePart, radix: 16), (lcid & 0x0008_0000) != 0 {
+                        useGannen = true
+                    } else if localePart.lowercased().contains("-x-gannen") {
                         useGannen = true
                     }
                 }

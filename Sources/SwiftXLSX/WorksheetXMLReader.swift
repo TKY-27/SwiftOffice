@@ -12,6 +12,8 @@ extension Worksheet {
         let themePalette: [String]
         let strings: [String]
         let phonetics: [String?]
+        let richSIs: [SwiftOfficeCore.XMLElement?]
+        let dynamicArrayCMIndices: Set<Int>
         let epoch1904: Bool
         let limits: SecurityLimits
     }
@@ -27,6 +29,8 @@ extension Worksheet {
         themePalette: [String],
         strings: [String],
         phonetics: [String?],
+        richSIs: [SwiftOfficeCore.XMLElement?] = [],
+        dynamicArrayCMIndices: Set<Int> = [],
         epoch1904: Bool,
         limits: SecurityLimits,
         remaining: inout Int
@@ -44,6 +48,8 @@ extension Worksheet {
             themePalette: themePalette,
             strings: strings,
             phonetics: phonetics,
+            richSIs: richSIs,
+            dynamicArrayCMIndices: dynamicArrayCMIndices,
             epoch1904: epoch1904,
             limits: limits
         )
@@ -111,13 +117,40 @@ extension Worksheet {
         }
     }
 
+    private static func preScanSharedFormulaMasters(
+        _ data: SwiftOfficeCore.XMLElement
+    ) -> [Int: (anchor: CellAddress, expression: String)] {
+        var masters: [Int: (anchor: CellAddress, expression: String)] = [:]
+        var prevRow = 0
+        for row in data.children(localName: "row") {
+            let rIdx = row[attribute: "r"].flatMap(Int.init) ?? prevRow + 1
+            guard (1...CellAddress.maxRow).contains(rIdx) else { continue }
+            prevRow = rIdx
+            var col = 0
+            for cell in row.children(localName: "c") {
+                let addr = (cell[attribute: "r"].flatMap { try? CellAddress($0) })
+                    ?? (try? CellAddress(row: rIdx, column: col + 1))
+                guard let addr else { continue }
+                col = addr.column
+                guard let fNode = cell.firstChild(localName: "f"),
+                      fNode[attribute: "t"] == "shared",
+                      let si = fNode[attribute: "si"].flatMap(Int.init) else { continue }
+                let expr = ExcelNameNormalizer.stripXMLQualification(fNode.textContent)
+                if !expr.isEmpty {
+                    masters[si] = (addr, expr)
+                }
+            }
+        }
+        return masters
+    }
+
     private static func readSheetDataRows(
         _ data: SwiftOfficeCore.XMLElement,
         context ctx: WorksheetReadContext,
         remaining: inout Int,
         into result: inout Worksheet
     ) throws {
-        var sharedFormulas: [Int: (anchor: CellAddress, expression: String)] = [:]
+        var sharedFormulas = preScanSharedFormulaMasters(data)
         var activeSpillRanges: [CellRange] = []
         var previous = 0
         for row in data.children(localName: "row") {
@@ -144,9 +177,12 @@ extension Worksheet {
                 guard let id = Int(styleIndex), ctx.styles.indices.contains(id) else {
                     throw SpreadsheetError.invalidCell("Invalid style for \(address)")
                 }
+                let cellCM = cell[attribute: "cm"].flatMap(Int.init)
                 let fInfo = readCellFormula(
                     cell.firstChild(localName: "f"),
                     address: address,
+                    cellCM: cellCM,
+                    dynamicArrayCMIndices: ctx.dynamicArrayCMIndices,
                     sharedFormulas: &sharedFormulas,
                     activeSpillRanges: &activeSpillRanges
                 )
@@ -154,6 +190,7 @@ extension Worksheet {
                     cell,
                     strings: ctx.strings,
                     phonetics: ctx.phonetics,
+                    richSIs: ctx.richSIs,
                     isDateStyle: ctx.isDateStyles[id],
                     epoch1904: ctx.epoch1904
                 )
@@ -168,6 +205,8 @@ extension Worksheet {
                     phoneticText: parsedVal.phonetic
                 )
                 builtCell.spillTargetRange = fInfo.spillRange
+                builtCell.legacyArrayRange = fInfo.legacyRange
+                builtCell.richTextSI = parsedVal.richSI
                 if fInfo.formula == nil && !activeSpillRanges.isEmpty
                     && activeSpillRanges.contains(where: { $0.contains(address) }) {
                     builtCell.isSpilledValue = true
@@ -180,37 +219,47 @@ extension Worksheet {
     private static func readCellFormula(
         _ fNode: SwiftOfficeCore.XMLElement?,
         address: CellAddress,
+        cellCM: Int?,
+        dynamicArrayCMIndices: Set<Int>,
         sharedFormulas: inout [Int: (anchor: CellAddress, expression: String)],
         activeSpillRanges: inout [CellRange]
-    ) -> (formula: String?, spillRange: CellRange?) {
-        guard let fNode else { return (nil, nil) }
+    ) -> (formula: String?, spillRange: CellRange?, legacyRange: CellRange?) {
+        guard let fNode else { return (nil, nil, nil) }
         let rawFormula = ExcelNameNormalizer.stripXMLQualification(fNode.textContent)
         if fNode[attribute: "t"] == "shared", let si = fNode[attribute: "si"].flatMap(Int.init) {
             if !rawFormula.isEmpty {
                 sharedFormulas[si] = (address, rawFormula)
-                return (rawFormula, nil)
+                return (rawFormula, nil, nil)
             }
             if let master = sharedFormulas[si] {
                 let shifted = SpreadsheetXML.shiftSharedFormula(
                     master.expression, from: master.anchor, to: address
                 )
-                return (shifted, nil)
+                return (shifted, nil, nil)
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
         if fNode[attribute: "t"] == "array" {
-            guard !rawFormula.isEmpty else { return (nil, nil) }
-            var spillRange: CellRange?
-            if let refAttr = fNode[attribute: "ref"],
-               let parsedRange = try? CellRange(refAttr),
-               parsedRange.start == address,
-               parsedRange.rowCount > 1 || parsedRange.columnCount > 1 {
-                spillRange = parsedRange
-                activeSpillRanges.append(parsedRange)
+            guard !rawFormula.isEmpty else { return (nil, nil, nil) }
+            let parsedRange: CellRange = {
+                if let refAttr = fNode[attribute: "ref"] {
+                    if let rng = try? CellRange(refAttr) { return rng }
+                    if let single = try? CellAddress(refAttr) {
+                        return CellRange(uncheckedStart: single, end: single)
+                    }
+                }
+                return CellRange(uncheckedStart: address, end: address)
+            }()
+            let isDynamicArray = cellCM.map { dynamicArrayCMIndices.contains($0) } ?? false
+            if isDynamicArray {
+                if parsedRange.start == address && (parsedRange.rowCount > 1 || parsedRange.columnCount > 1) {
+                    activeSpillRanges.append(parsedRange)
+                }
+                return (rawFormula, parsedRange, nil)
             }
-            return (rawFormula, spillRange)
+            return (rawFormula, nil, parsedRange)
         }
-        return (rawFormula.isEmpty ? nil : rawFormula, nil)
+        return (rawFormula.isEmpty ? nil : rawFormula, nil, nil)
     }
 
     private static func readHyperlinks(
@@ -281,33 +330,89 @@ extension Worksheet {
                 let cols = tRoot.firstChild(localName: "tableColumns")?
                     .children(localName: "tableColumn")
                     .compactMap { $0[attribute: "name"] } ?? []
-                result.tables.append(SpreadsheetTable(
+                var tbl = SpreadsheetTable(
                     name: tName,
                     sheetName: ctx.sheetName,
                     range: tRange,
                     columnNames: cols,
                     hasHeaderRow: hasHeader,
                     hasTotalsRow: hasTotals
-                ))
+                )
+                tbl.sourceTableElement = tRoot
+                result.tables.append(tbl)
             }
         }
 
-        for rel in ctx.package.relationships(for: ctx.sheetPath)
-        where rel.type.hasSuffix("/comments") && !rel.isExternal {
-            guard let cPath = try? SpreadsheetXML.path(rel, from: ctx.sheetPath),
-                  let cRoot = try? SpreadsheetXML.part(ctx.package, cPath, ctx.limits),
-                  cRoot.localName == "comments" else { continue }
-            let authors = cRoot.firstChild(localName: "authors")?
-                .children(localName: "author")
-                .map(\.textContent) ?? []
-            for cNode in cRoot.firstChild(localName: "commentList")?.children(localName: "comment") ?? [] {
-                guard let ref = cNode[attribute: "ref"], let addr = try? CellAddress(ref) else { continue }
-                let authorID = cNode[attribute: "authorId"].flatMap(Int.init) ?? -1
-                let author = authors.indices.contains(authorID) ? authors[authorID] : ""
-                let text = cNode.firstChild(localName: "text").map(SpreadsheetXML.richString) ?? ""
-                result.comments[addr] = CellComment(author: author, text: text)
+        for rel in ctx.package.relationships(for: ctx.sheetPath) where !rel.isExternal {
+            if rel.type.hasSuffix("/comments") {
+                guard let cPath = try? SpreadsheetXML.path(rel, from: ctx.sheetPath),
+                      let cRoot = try? SpreadsheetXML.part(ctx.package, cPath, ctx.limits),
+                      cRoot.localName == "comments" else { continue }
+                let authors = cRoot.firstChild(localName: "authors")?
+                    .children(localName: "author")
+                    .map(\.textContent) ?? []
+                for cNode in cRoot.firstChild(localName: "commentList")?.children(localName: "comment") ?? [] {
+                    guard let ref = cNode[attribute: "ref"], let addr = try? CellAddress(ref) else { continue }
+                    let authorID = cNode[attribute: "authorId"].flatMap(Int.init) ?? -1
+                    let author = authors.indices.contains(authorID) ? authors[authorID] : ""
+                    let text = cNode.firstChild(localName: "text").map(SpreadsheetXML.richString) ?? ""
+                    result.comments[addr] = CellComment(author: author, text: text)
+                }
+            } else if rel.type.hasSuffix("/vmlDrawing"),
+                      let vmlPath = try? SpreadsheetXML.path(rel, from: ctx.sheetPath),
+                      let vmlData = try? ctx.package.partData(vmlPath, limits: ctx.limits),
+                      let vmlText = String(data: vmlData, encoding: .utf8) {
+                let fragments = Self.extractNonNoteVMLFragments(from: vmlText)
+                if !fragments.isEmpty {
+                    result.preservedNonNoteVMLFragments.append(contentsOf: fragments)
+                    for vRel in ctx.package.relationships(for: vmlPath) {
+                        let resolved = vRel.isExternal
+                            ? vRel.target
+                            : OPCPackage.resolveTarget(vRel.target, relativeTo: vmlPath)
+                        result.preservedVMLRelationships.append(PreservedPartRelationship(
+                            oldId: vRel.id, type: vRel.type, resolvedTarget: resolved, isExternal: vRel.isExternal
+                        ))
+                    }
+                }
             }
         }
+    }
+
+    private static func extractNonNoteVMLFragments(from vml: String) -> [String] {
+        var kept: [String] = []
+        for tagName in ["v:shapetype", "v:shape"] {
+            let openPrefix = "<\(tagName)"
+            let closeToken = "</\(tagName)>"
+            var searchStart = vml.startIndex
+            while let openRange = vml.range(of: openPrefix, range: searchStart..<vml.endIndex) {
+                let afterTag = openRange.upperBound
+                if afterTag < vml.endIndex {
+                    let ch = vml[afterTag]
+                    guard ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == ">" || ch == "/" else {
+                        searchStart = afterTag
+                        continue
+                    }
+                }
+                guard let gtRange = vml.range(of: ">", range: afterTag..<vml.endIndex) else { break }
+                let headerSlice = vml[openRange.lowerBound..<gtRange.upperBound]
+                let fragment: String
+                if headerSlice.dropLast().hasSuffix("/") {
+                    fragment = String(headerSlice)
+                    searchStart = gtRange.upperBound
+                } else if let closeRange = vml.range(of: closeToken, range: gtRange.upperBound..<vml.endIndex) {
+                    fragment = String(vml[openRange.lowerBound..<closeRange.upperBound])
+                    searchStart = closeRange.upperBound
+                } else {
+                    break
+                }
+                if tagName == "v:shapetype" {
+                    if !fragment.contains("_x0000_t202") { kept.append(fragment) }
+                } else if !fragment.contains("ObjectType=\"Note\"") && !fragment.contains("ObjectType='Note'") {
+                    kept.append(fragment)
+                }
+            }
+        }
+        return kept
     }
 
     private static func readPageSetup(_ root: SwiftOfficeCore.XMLElement) -> WorksheetPageSetup? {
@@ -377,6 +482,14 @@ extension Worksheet {
         }
     }
 
+    private static func parseConditionalRuleType(_ raw: String) -> ConditionalFormatRule.RuleType? {
+        switch raw {
+        case "containsBlanks": return .blanks
+        case "notContainsBlanks": return .notBlanks
+        default: return ConditionalFormatRule.RuleType(rawValue: raw)
+        }
+    }
+
     private static func readConditionalFormats(
         _ root: SwiftOfficeCore.XMLElement,
         dxfStyles: [CellStyle],
@@ -388,7 +501,7 @@ extension Worksheet {
             guard !ranges.isEmpty else { continue }
             for ruleNode in cfNode.children(localName: "cfRule") {
                 guard let rawType = ruleNode[attribute: "type"],
-                      let rType = ConditionalFormatRule.RuleType(rawValue: rawType) else { continue }
+                      let rType = parseConditionalRuleType(rawType) else { continue }
                 let priority = ruleNode[attribute: "priority"].flatMap(Int.init) ?? (rules.count + 1)
                 let op = ruleNode[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
                 let formulas = ruleNode.children(localName: "formula").map(\.textContent)
@@ -398,6 +511,12 @@ extension Worksheet {
                 let colors = ruleNode.firstChild(localName: "colorScale")?
                     .children(localName: "color")
                     .compactMap { SpreadsheetStyles.resolveColor($0, theme: theme) } ?? []
+                let isBottom: Bool
+                if rType == .aboveAverage, let aboveAttr = ruleNode[attribute: "aboveAverage"] {
+                    isBottom = !SpreadsheetXML.flag(aboveAttr)
+                } else {
+                    isBottom = SpreadsheetXML.flag(ruleNode[attribute: "bottom"])
+                }
                 rules.append(ConditionalFormatRule(
                     ranges: ranges,
                     type: rType,
@@ -407,7 +526,7 @@ extension Worksheet {
                     text: ruleNode[attribute: "text"],
                     rank: ruleNode[attribute: "rank"].flatMap(Int.init),
                     percent: SpreadsheetXML.flag(ruleNode[attribute: "percent"]),
-                    bottom: SpreadsheetXML.flag(ruleNode[attribute: "bottom"]),
+                    bottom: isBottom,
                     style: dxfStyle,
                     colorScaleColors: colors
                 ))
@@ -420,38 +539,46 @@ extension Worksheet {
         _ node: SwiftOfficeCore.XMLElement,
         strings: [String],
         phonetics: [String?],
+        richSIs: [SwiftOfficeCore.XMLElement?],
         isDateStyle: Bool,
         epoch1904: Bool
-    ) throws -> (value: CellValue, phonetic: String?) {
+    ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
         let value = node.firstChild(localName: "v")?.textContent ?? ""
         let invalid = SpreadsheetError.invalidCell(node[attribute: "r"] ?? "unknown")
         switch node[attribute: "t"] ?? "n" {
         case "s":
             guard let id = Int(value), strings.indices.contains(id) else { throw invalid }
             let ph = phonetics.indices.contains(id) ? phonetics[id] : nil
-            return (.text(strings[id]), ph)
+            let rich = richSIs.indices.contains(id) ? richSIs[id] : nil
+            return (.text(strings[id]), ph, rich)
         case "inlineStr":
-            guard let isNode = node.firstChild(localName: "is") else { return (.text(""), nil) }
+            guard let isNode = node.firstChild(localName: "is") else { return (.text(""), nil, nil) }
             let parsed = SpreadsheetXML.richStringWithPhonetic(isNode)
-            return (.text(parsed.text), parsed.phonetic)
+            var rich: SwiftOfficeCore.XMLElement?
+            if isNode.firstChild(localName: "r") != nil {
+                var asSI = isNode
+                asSI.name = "si"
+                rich = asSI
+            }
+            return (.text(parsed.text), parsed.phonetic, rich)
         case "str":
-            return (.text(SpreadsheetXML.unescape(value)), nil)
+            return (.text(SpreadsheetXML.unescape(value)), nil, nil)
         case "b":
             let lower = value.lowercased()
             guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else { throw invalid }
-            return (.boolean(lower == "1" || lower == "true"), nil)
+            return (.boolean(lower == "1" || lower == "true"), nil, nil)
         case "e":
-            return (.error(value), nil)
+            return (.error(value), nil, nil)
         case "d":
             guard let date = ExcelDateEngine.parseISO8601Date(value) else { throw invalid }
-            return (.date(date), nil)
+            return (.date(date), nil, nil)
         case "n":
-            guard !value.isEmpty else { return (.blank, nil) }
+            guard !value.isEmpty else { return (.blank, nil, nil) }
             guard let number = Double(value), number.isFinite else { throw invalid }
             if isDateStyle, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-                return (.date(date), nil)
+                return (.date(date), nil, nil)
             }
-            return (.number(number), nil)
+            return (.number(number), nil, nil)
         default:
             throw invalid
         }

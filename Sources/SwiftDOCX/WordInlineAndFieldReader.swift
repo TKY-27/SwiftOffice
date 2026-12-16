@@ -212,7 +212,7 @@ extension WordPartReader {
     ) throws(OfficeError) {
         let revID = element.attribute(localName: "id").flatMap(Int.init) ?? 0
         let author = element.attribute(localName: "author") ?? ""
-        let date = element.attribute(localName: "date")
+        let date = WordXML.normalizedXSDateTime(element.attribute(localName: "date"))
         var subState = InlineCollectorState(activeComments: state.activeComments)
         try collectInlines(
             element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: isDeletion, state: &subState
@@ -360,9 +360,9 @@ extension WordPartReader {
         guard let id = child.attribute(localName: "id").flatMap(Int.init) else { return }
         switch child.localName {
         case "footnoteReference":
-            if id > 0 { state.emit(.footnoteReference(id)) }
+            if id >= 0 { state.emit(.footnoteReference(id)) }
         case "endnoteReference":
-            if id > 0 { state.emit(.endnoteReference(id)) }
+            if id >= 0 { state.emit(.endnoteReference(id)) }
         case "commentReference":
             state.emit(.commentReference(id))
         case "commentRangeStart":

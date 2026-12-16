@@ -214,14 +214,6 @@ enum DelimitedTextCodec {
         case quoteInQuoted
     }
 
-    private struct CSVParseCursor {
-        var records: [[String]] = []
-        var row: [String] = []
-        var field: String = ""
-        var state: ParseState = .fieldStart
-        var hasContent: Bool = false
-    }
-
     private static let knownErrors: Set<String> = [
         "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?",
         "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!", "#CALC!",
@@ -342,46 +334,47 @@ enum DelimitedTextCodec {
         return sheet
     }
 
+    private struct CSVScalarCursor {
+        var records: [[String]] = []
+        var row: [String] = []
+        var field = String.UnicodeScalarView()
+        var state: ParseState = .fieldStart
+        var hasContent: Bool = false
+    }
+
     private static func parseRawRecords(_ text: String, delimiter: Character) -> [[String]] {
-        var cursor = CSVParseCursor()
-        var chars = text.makeIterator()
-        var pendingChar: Character?
+        var scalars = text.unicodeScalars[...]
+        if scalars.first?.value == 0xFEFF { scalars = scalars.dropFirst() }
+        guard !scalars.isEmpty else { return [] }
+        let delimScalar: UnicodeScalar = delimiter.unicodeScalars.first ?? ","
+        var cursor = CSVScalarCursor()
 
-        while true {
-            let nextChar: Character?
-            if let buffered = pendingChar {
-                nextChar = buffered
-                pendingChar = nil
-            } else {
-                nextChar = chars.next()
-            }
-            guard let chr = nextChar else { break }
-
-            if chr == "\r\n" {
-                handleNewline("\r\n", cursor: &cursor)
-            } else if chr == "\r" || chr == "\n" {
-                var literal = String(chr)
-                if chr == "\r", let peek = chars.next() {
-                    if peek == "\n" { literal = "\r\n" } else { pendingChar = peek }
+        while let sc = scalars.popFirst() {
+            if sc == "\r" {
+                if scalars.first == "\n" {
+                    scalars.removeFirst()
+                    handleScalarNewline("\r\n", cursor: &cursor)
+                } else {
+                    handleScalarNewline("\r", cursor: &cursor)
                 }
-                handleNewline(literal, cursor: &cursor)
+            } else if sc == "\n" {
+                handleScalarNewline("\n", cursor: &cursor)
             } else {
-                stepCharacter(chr, delimiter: delimiter, cursor: &cursor)
+                stepScalar(sc, delimiter: delimScalar, cursor: &cursor)
             }
         }
-
         if cursor.hasContent || cursor.state != .fieldStart || !cursor.field.isEmpty || !cursor.row.isEmpty {
-            cursor.row.append(cursor.field)
+            cursor.row.append(String(cursor.field))
             cursor.records.append(cursor.row)
         }
         return cursor.records
     }
 
-    private static func handleNewline(_ literalNewline: String, cursor: inout CSVParseCursor) {
+    private static func handleScalarNewline(_ nl: String, cursor: inout CSVScalarCursor) {
         if cursor.state == .inQuoted {
-            cursor.field.append(literalNewline)
+            cursor.field.append(contentsOf: nl.unicodeScalars)
         } else {
-            cursor.row.append(cursor.field)
+            cursor.row.append(String(cursor.field))
             cursor.records.append(cursor.row)
             cursor.row.removeAll(keepingCapacity: true)
             cursor.field.removeAll(keepingCapacity: true)
@@ -390,41 +383,60 @@ enum DelimitedTextCodec {
         }
     }
 
-    private static func stepCharacter(_ chr: Character, delimiter: Character, cursor: inout CSVParseCursor) {
+    private static func stepScalar(_ sc: UnicodeScalar, delimiter: UnicodeScalar, cursor: inout CSVScalarCursor) {
         switch cursor.state {
         case .fieldStart:
             cursor.hasContent = true
-            if chr == delimiter {
+            if sc == delimiter {
                 cursor.row.append("")
-            } else if chr == "\"" {
+            } else if sc == "\"" {
                 cursor.state = .inQuoted
             } else {
-                cursor.field.append(chr)
+                cursor.field.append(sc)
                 cursor.state = .inUnquoted
             }
         case .inUnquoted:
-            if chr == delimiter {
-                cursor.row.append(cursor.field)
+            if sc == delimiter {
+                cursor.row.append(String(cursor.field))
                 cursor.field.removeAll(keepingCapacity: true)
                 cursor.state = .fieldStart
             } else {
-                cursor.field.append(chr)
+                cursor.field.append(sc)
             }
         case .inQuoted:
-            if chr == "\"" { cursor.state = .quoteInQuoted } else { cursor.field.append(chr) }
+            if sc == "\"" { cursor.state = .quoteInQuoted } else { cursor.field.append(sc) }
         case .quoteInQuoted:
-            if chr == "\"" {
+            if sc == "\"" {
                 cursor.field.append("\"")
                 cursor.state = .inQuoted
-            } else if chr == delimiter {
-                cursor.row.append(cursor.field)
+            } else if sc == delimiter {
+                cursor.row.append(String(cursor.field))
                 cursor.field.removeAll(keepingCapacity: true)
                 cursor.state = .fieldStart
             } else {
-                cursor.field.append(chr)
+                cursor.field.append(sc)
                 cursor.state = .inUnquoted
             }
         }
+    }
+
+    static func shouldEscapeFormulaInjection(_ str: String) -> Bool {
+        guard let firstScalar = str.unicodeScalars.first else { return false }
+        let v0 = firstScalar.value
+        if v0 == 0x09 || v0 == 0x0A || v0 == 0x0D || v0 == 0x0B || v0 == 0x0C {
+            return true
+        }
+        guard let sig = str.unicodeScalars.first(where: {
+            !$0.properties.isWhitespace && $0.value != 0xFEFF
+        }) else {
+            return false
+        }
+        guard "=+-@|＝＋－＠｜".unicodeScalars.contains(sig) else { return false }
+        if sig == "+" || sig == "-" {
+            let trimmed = str.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            if parseInferredNumber(trimmed) != nil { return false }
+        }
+        return true
     }
 
     private static func convertField(_ raw: String, options: DelimitedTextOptions) -> CellValue {
@@ -442,11 +454,13 @@ enum DelimitedTextCodec {
     }
 
     private static func stripFormulaEscapePrefix(_ raw: String) -> String? {
-        guard raw.first == "'", raw.count >= 2 else { return nil }
-        let rest = raw.dropFirst()
-        guard let trigger = rest.first else { return nil }
-        if trigger == "=" || trigger == "+" || trigger == "-" || trigger == "@" || trigger == "\t" || trigger == "\r" {
-            return String(rest)
+        guard raw.unicodeScalars.first == "'", raw.unicodeScalars.count >= 2 else { return nil }
+        let restStr = String(raw.unicodeScalars.dropFirst())
+        if shouldEscapeFormulaInjection(restStr) {
+            return restStr
+        }
+        if let trigger = restStr.unicodeScalars.first, trigger == "+" || trigger == "-" {
+            return restStr
         }
         return nil
     }
@@ -526,9 +540,7 @@ enum DelimitedTextCodec {
         case .blank:
             return ""
         case .text(let str):
-            if options.escapeFormulaInjectionOnWrite,
-               let first = str.first,
-               first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            if options.escapeFormulaInjectionOnWrite, shouldEscapeFormulaInjection(str) {
                 return "'" + str
             }
             return str
@@ -644,7 +656,7 @@ enum OOXMLXStringCodec {
     private static let uppercaseHex: [UInt8] = Array("0123456789ABCDEF".utf8)
 
     static func unescape(_ input: String) -> String {
-        guard input.contains("_x") || input.contains("_X") else {
+        guard input.contains("_x") else {
             return input
         }
         let bytes = Array(input.utf8)
@@ -678,18 +690,15 @@ enum OOXMLXStringCodec {
         guard let firstByte = text.utf8.first, let lastByte = text.utf8.last else {
             return false
         }
-        if firstByte == 0x20 || lastByte == 0x20 {
-            return true
-        }
-        for byte in text.utf8 {
-            if byte == 0x09 || byte == 0x0A || byte == 0x0D {
-                return true
-            }
-        }
-        return false
+        let ws: (UInt8) -> Bool = { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
+        return ws(firstByte) || ws(lastByte)
     }
 
-    static func appendEscapedXMLText(_ text: String, into buffer: inout [UInt8]) {
+    static func appendEscapedXMLText(
+        _ text: String,
+        escapeXString: Bool = true,
+        into buffer: inout [UInt8]
+    ) {
         let bytes = Array(text.utf8)
         var index = 0
         while index < bytes.count {
@@ -701,12 +710,18 @@ enum OOXMLXStringCodec {
                 buffer.append(contentsOf: [0x26, 0x6C, 0x74, 0x3B])
             case 0x3E:
                 buffer.append(contentsOf: [0x26, 0x67, 0x74, 0x3B])
-            case 0x09, 0x0A, 0x0D:
+            case 0x09, 0x0A:
                 buffer.append(byte)
+            case 0x0D:
+                if escapeXString {
+                    appendXStringControlEscape(0x0D, into: &buffer)
+                } else {
+                    buffer.append(0x0D)
+                }
             case 0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F:
                 appendXStringControlEscape(byte, into: &buffer)
             case 0x5F:
-                if isLiteralXStringEscape(bytes, at: index) {
+                if escapeXString && isLiteralXStringEscape(bytes, at: index) {
                     buffer.append(contentsOf: [0x5F, 0x78, 0x30, 0x30, 0x35, 0x46, 0x5F])
                 } else {
                     buffer.append(0x5F)
@@ -719,7 +734,8 @@ enum OOXMLXStringCodec {
     }
 
     static func appendEscapedXMLAttribute(_ text: String, into buffer: inout [UInt8]) {
-        for byte in text.utf8 {
+        let bytes = Array(text.utf8)
+        for (index, byte) in bytes.enumerated() {
             switch byte {
             case 0x26:
                 buffer.append(contentsOf: [0x26, 0x61, 0x6D, 0x70, 0x3B])
@@ -729,8 +745,14 @@ enum OOXMLXStringCodec {
                 buffer.append(contentsOf: [0x26, 0x67, 0x74, 0x3B])
             case 0x22:
                 buffer.append(contentsOf: [0x26, 0x71, 0x75, 0x6F, 0x74, 0x3B])
-            case 0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F:
+            case 0x00...0x08, 0x0B, 0x0C, 0x0D, 0x0E...0x1F:
                 appendXStringControlEscape(byte, into: &buffer)
+            case 0x5F:
+                if isLiteralXStringEscape(bytes, at: index) {
+                    buffer.append(contentsOf: [0x5F, 0x78, 0x30, 0x30, 0x35, 0x46, 0x5F])
+                } else {
+                    buffer.append(0x5F)
+                }
             default:
                 buffer.append(byte)
             }
@@ -746,7 +768,7 @@ enum OOXMLXStringCodec {
     private static func isLiteralXStringEscape(_ bytes: [UInt8], at index: Int) -> Bool {
         guard index + 6 < bytes.count else { return false }
         guard bytes[index] == 0x5F,
-              bytes[index + 1] == 0x78 || bytes[index + 1] == 0x58,
+              bytes[index + 1] == 0x78,
               bytes[index + 6] == 0x5F else {
             return false
         }
@@ -759,7 +781,7 @@ enum OOXMLXStringCodec {
     private static func parseEscapeAt(_ bytes: [UInt8], index: Int) -> UInt16? {
         guard index + 6 < bytes.count else { return nil }
         guard bytes[index] == 0x5F,
-              bytes[index + 1] == 0x78 || bytes[index + 1] == 0x58,
+              bytes[index + 1] == 0x78,
               bytes[index + 6] == 0x5F else {
             return nil
         }

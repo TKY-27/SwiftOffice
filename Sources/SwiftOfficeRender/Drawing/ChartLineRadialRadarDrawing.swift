@@ -1,5 +1,18 @@
 import SwiftOfficeCore
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
+#elseif canImport(ucrt)
+import ucrt
+#elseif canImport(WASILibc)
+import WASILibc
+#endif
 
 // MARK: - Line, Area, Pie/Doughnut, Scatter/Bubble & Radar Chart Lowering
 
@@ -409,7 +422,8 @@ extension VisualElements {
         let sliceCount = max(chart.categories.count, rawValues.count)
 
         let (cx, cy) = (bounds.midX, bounds.midY)
-        let radius = min(bounds.width, bounds.height) * (chart.showsDataLabels ? 0.78 : 0.88) / 2
+        let hasDataLabels = chart.showsDataLabels || chart.showsPercentDataLabels
+        let radius = min(bounds.width, bounds.height) * (hasDataLabels ? 0.78 : 0.88) / 2
         guard radius > .pt(2) else { return [] }
 
         if total <= 1e-12 || rawValues.isEmpty {
@@ -455,7 +469,7 @@ extension VisualElements {
             ))
         }
 
-        if chart.showsDataLabels {
+        if hasDataLabels {
             let lblH = dataLabelFontSize * 1.65
             for spec in labelSpecs {
                 let text = chart.showsPercentDataLabels

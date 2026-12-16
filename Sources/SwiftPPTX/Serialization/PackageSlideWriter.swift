@@ -292,7 +292,8 @@ extension PackageSerializer {
             }
             let posX = Int((comment.position.x.points * 8.0).rounded())
             let posY = Int((comment.position.y.points * 8.0).rounded())
-            let dt = comment.createdAt ?? fallbackDT
+            let rawDT = (comment.createdAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dt = rawDT.contains("T") ? rawDT : (rawDT.count == 10 ? "\(rawDT)T00:00:00Z" : fallbackDT)
             cmElements.append(
                 SwiftOfficeCore.XMLElement(
                     "p:cm",
@@ -424,40 +425,103 @@ extension PackageSerializer {
             let norm = OPCPackage.normalizePartPath(custom)
             if package.hasPart(norm) { return norm }
         }
+        let wantedType = slide.layout.ooxmlType
         let standardPath = "ppt/slideLayouts/slideLayout\(slide.layout.rawValue).xml"
-        if package.hasPart(standardPath) { return standardPath }
+        if package.hasPart(standardPath), layoutMatchesType(at: standardPath, expectedType: wantedType) {
+            return standardPath
+        }
+        for candidate in package.partPaths.sorted()
+        where candidate.hasPrefix("/ppt/slideLayouts/") && candidate.hasSuffix(".xml") && !candidate.hasSuffix(".rels") {
+            if layoutMatchesType(at: candidate, expectedType: wantedType) {
+                return candidate
+            }
+        }
 
-        if let firstLayout = package.partPaths.sorted().first(where: {
-            $0.hasPrefix("/ppt/slideLayouts/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
-        }) {
-            return firstLayout
+        var targetLayoutPath = standardPath
+        if package.hasPart(targetLayoutPath) {
+            var nextNum = 12
+            while package.hasPart("ppt/slideLayouts/slideLayout\(nextNum).xml") {
+                nextNum += 1
+            }
+            targetLayoutPath = "ppt/slideLayouts/slideLayout\(nextNum).xml"
         }
 
         let fallbackDoc = ThemeAndMasterSerializer.buildSlideLayoutDocument(
             kind: slide.layout, slideSize: presentation.slideSize, defaultLanguage: defaultLanguage
         )
-        try package.setXMLPart(standardPath, contentType: OPCContentTypes.slideLayout, document: fallbackDoc)
+        try package.setXMLPart(targetLayoutPath, contentType: OPCContentTypes.slideLayout, document: fallbackDoc)
 
         let activeMasterPath = package.partPaths.sorted().first(where: {
             $0.hasPrefix("/ppt/slideMasters/") && $0.hasSuffix(".xml") && !$0.hasSuffix(".rels")
         }) ?? "ppt/slideMasters/slideMaster1.xml"
         package.addRelationship(
-            from: standardPath, type: OPCRelationshipTypes.slideMaster,
-            target: OPCPackage.relativeTarget(to: activeMasterPath, from: standardPath), preferredId: "rId1"
+            from: targetLayoutPath, type: OPCRelationshipTypes.slideMaster,
+            target: OPCPackage.relativeTarget(to: activeMasterPath, from: targetLayoutPath), preferredId: "rId1"
         )
         if package.hasPart(activeMasterPath) {
-            let normStandard = OPCPackage.normalizePartPath(standardPath)
-            let alreadyLinked = package.relationships(for: activeMasterPath).contains {
-                !$0.isExternal && OPCPackage.resolveTarget($0.target, relativeTo: activeMasterPath) == normStandard
-            }
-            if !alreadyLinked {
-                package.addRelationship(
-                    from: activeMasterPath, type: OPCRelationshipTypes.slideLayout,
-                    target: OPCPackage.relativeTarget(to: standardPath, from: activeMasterPath)
-                )
+            try registerLayoutOnSlideMaster(layoutPath: targetLayoutPath, masterPath: activeMasterPath)
+        }
+        return targetLayoutPath
+    }
+
+    private func layoutMatchesType(at path: String, expectedType: String) -> Bool {
+        guard let doc = try? package.xmlPart(path, limits: options.limits) else { return false }
+        return doc.root.attribute(localName: "type") == expectedType
+    }
+
+    private mutating func registerLayoutOnSlideMaster(
+        layoutPath: String,
+        masterPath: String
+    ) throws(OfficeError) {
+        let normLayout = OPCPackage.normalizePartPath(layoutPath)
+        let layoutRelId: String
+        if let existingRel = package.relationships(for: masterPath).first(where: {
+            !$0.isExternal && OPCPackage.resolveTarget($0.target, relativeTo: masterPath) == normLayout
+        }) {
+            layoutRelId = existingRel.id
+        } else {
+            layoutRelId = package.addRelationship(
+                from: masterPath, type: OPCRelationshipTypes.slideLayout,
+                target: OPCPackage.relativeTarget(to: layoutPath, from: masterPath)
+            )
+        }
+
+        guard var masterDoc = try package.xmlPart(masterPath, limits: options.limits) else { return }
+        var maxID: UInt64 = 2_147_483_648
+        for path in package.partPaths
+        where path.hasPrefix("/ppt/slideMasters/") && path.hasSuffix(".xml") && !path.hasSuffix(".rels") {
+            if let doc = try? package.xmlPart(path, limits: options.limits) {
+                for el in doc.root.firstChild(localName: "sldLayoutIdLst")?.children(localName: "sldLayoutId") ?? [] {
+                    if let raw = el[attribute: "id"], let parsed = UInt64(raw) {
+                        maxID = max(maxID, parsed)
+                    }
+                }
             }
         }
-        return standardPath
+        let newEntry = SwiftOfficeCore.XMLElement(
+            "p:sldLayoutId", [("id", String(maxID + 1)), ("r:id", layoutRelId)]
+        )
+        if let idx = masterDoc.root.children.firstIndex(where: {
+            if case .element(let el) = $0 { return el.localName == "sldLayoutIdLst" }
+            return false
+        }), case .element(var listEl) = masterDoc.root.children[idx] {
+            let hasRel = listEl.children(localName: "sldLayoutId").contains {
+                PackageReader.relIdAttribute("id", on: $0) == layoutRelId
+            }
+            if !hasRel {
+                listEl.append(newEntry)
+                masterDoc.root.children[idx] = .element(listEl)
+                try package.setXMLPart(masterPath, contentType: OPCContentTypes.slideMaster, document: masterDoc)
+            }
+        } else {
+            let listEl = SwiftOfficeCore.XMLElement("p:sldLayoutIdLst", [], elements: [newEntry])
+            let insertAfterIdx = masterDoc.root.children.lastIndex(where: {
+                if case .element(let el) = $0 { return el.localName == "cSld" || el.localName == "clrMap" }
+                return false
+            }).map { $0 + 1 } ?? masterDoc.root.children.endIndex
+            masterDoc.root.children.insert(.element(listEl), at: insertAfterIdx)
+            try package.setXMLPart(masterPath, contentType: OPCContentTypes.slideMaster, document: masterDoc)
+        }
     }
 
     private mutating func serializeSlideBackground(

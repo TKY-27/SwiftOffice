@@ -400,6 +400,14 @@ extension SpreadsheetFormat {
         return false
     }
 
+    package static func isPureTextFormat(_ code: String) -> Bool {
+        guard !code.isEmpty else { return false }
+        let parsed = ParsedFormat.parse(code)
+        guard parsed.sections.count == 1 else { return false }
+        let sec = parsed.sections[0]
+        return sec.condition == nil && sec.containsTextPlaceholder && !sec.isGeneralOnly
+    }
+
     /// Excel pretends that 1900 was a leap year. Serial 60 has no corresponding Gregorian Date;
     /// negative serials are invalid dates.
     public static func date(_ serial: Double, epoch1904: Bool) -> Date? {

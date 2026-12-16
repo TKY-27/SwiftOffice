@@ -10,14 +10,17 @@ enum XMLByteSliceDecoder {
         unescapeXString: Bool
     ) -> String {
         guard !range.isEmpty else { return "" }
-        var hasAmpersand = false
-        for pos in range where bytes[pos] == 0x26 {
-            hasAmpersand = true
-            break
+        var needsSlow = false
+        for pos in range {
+            let b = bytes[pos]
+            if b == 0x26 || b == 0x0D {
+                needsSlow = true
+                break
+            }
         }
 
         let rawString: String
-        if !hasAmpersand {
+        if !needsSlow {
             let slice = UnsafeBufferPointer(rebasing: bytes[range])
             rawString = String(decoding: slice, as: UTF8.self)
         } else {
@@ -35,14 +38,24 @@ enum XMLByteSliceDecoder {
         var cursor = range.lowerBound
 
         while cursor < range.upperBound {
-            if bytes[cursor] == 0x26,
+            let b = bytes[cursor]
+            if b == 0x0D {
+                decoded.append(0x0A)
+                if cursor + 1 < range.upperBound && bytes[cursor + 1] == 0x0A {
+                    cursor += 2
+                } else {
+                    cursor += 1
+                }
+                continue
+            }
+            if b == 0x26,
                let semiPos = findSemicolon(bytes, from: cursor + 1, limit: min(range.upperBound, cursor + 12)) {
                 if appendResolvedEntity(bytes, entityRange: (cursor + 1)..<semiPos, into: &decoded) {
                     cursor = semiPos + 1
                     continue
                 }
             }
-            decoded.append(bytes[cursor])
+            decoded.append(b)
             cursor += 1
         }
         return String(decoding: decoded, as: UTF8.self)

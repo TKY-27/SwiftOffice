@@ -76,7 +76,7 @@ public enum OMMLFormatter {
 
     private static func formatRunLaTeX(text: String, style: OMMLRunStyle) -> String {
         guard !text.isEmpty else { return "" }
-        if style.isNormalText && style.script == nil && !style.isBold && text.contains(where: \.isWhitespace) {
+        if style.isNormalText && style.script == nil && !style.isBold {
             return "\\text{\(escapeLaTeXText(text))}"
         }
         var out = ""
@@ -87,7 +87,7 @@ public enum OMMLFormatter {
                 if idx + 1 < chars.count, chars[idx + 1].isLetter {
                     out += " "
                 }
-            } else if ch == "{" || ch == "}" {
+            } else if "{}#$%&_".contains(ch) {
                 out += "\\\(ch)"
             } else {
                 out.append(ch)
@@ -105,7 +105,7 @@ public enum OMMLFormatter {
             return style.isItalic == true ? "\\boldsymbol{\(out)}" : "\\mathbf{\(out)}"
         }
         if style.isNormalText {
-            return "\\mathrm{\(out)}"
+            return "\\text{\(escapeLaTeXText(text))}"
         }
         if style.isItalic == false && style.script == nil {
             if standardFunctions.contains(text) || limitFunctions.contains(text) {
@@ -187,12 +187,7 @@ public enum OMMLFormatter {
         case .equationArray(let eqs):
             return "\\begin{aligned} \(eqs.map(toLaTeX).joined(separator: " \\\\ ")) \\end{aligned}"
         case .functionApply(let fn, let arg):
-            let rawName = OMMLSerializer.plainText(fn).trimmingCharacters(in: .whitespaces)
-            let a = toLaTeX(arg)
-            if standardFunctions.contains(rawName) || limitFunctions.contains(rawName) {
-                return "\\\(rawName){\(a)}"
-            }
-            return "\\operatorname{\(toLaTeX(fn))}(\(a))"
+            return formatFunctionApplyLaTeX(fn: fn, arg: arg)
         case .limitLower(let base, let lim):
             let rawBase = OMMLSerializer.plainText(base).trimmingCharacters(in: .whitespaces)
             if limitFunctions.contains(rawBase) {
@@ -214,6 +209,50 @@ public enum OMMLFormatter {
         }
     }
 
+    private static func formatFunctionApplyLaTeX(fn: [OMMLNode], arg: [OMMLNode]) -> String {
+        var baseNodes = fn
+        var subNodes: [OMMLNode]?
+        var supNodes: [OMMLNode]?
+        var isStarred = false
+        if fn.count == 1 {
+            switch fn[0] {
+            case .subscriptNode(let b, let s):
+                baseNodes = b; subNodes = s
+            case .superscript(let b, let p):
+                baseNodes = b; supNodes = p
+            case .subSuperscript(let b, let s, let p):
+                baseNodes = b; subNodes = s; supNodes = p
+            case .limitLower(let b, let l):
+                baseNodes = b; subNodes = l; isStarred = true
+            case .limitUpper(let b, let l):
+                if b.count == 1, case .limitLower(let innerB, let innerS) = b[0] {
+                    baseNodes = innerB; subNodes = innerS; supNodes = l; isStarred = true
+                } else {
+                    baseNodes = b; supNodes = l; isStarred = true
+                }
+            default:
+                break
+            }
+        }
+        let rawBase = OMMLSerializer.plainText(baseNodes).trimmingCharacters(in: .whitespaces)
+        let scripts = (subNodes.map { "_{\(toLaTeX($0))}" } ?? "")
+            + (supNodes.map { "^{\(toLaTeX($0))}" } ?? "")
+        let a = toLaTeX(arg)
+        if standardFunctions.contains(rawBase) || limitFunctions.contains(rawBase) {
+            let head = "\\\(rawBase)\(scripts)"
+            if a.isEmpty { return head }
+            if a.hasPrefix("\\left") { return "\(head)\(a)" }
+            return "\(head){\(a)}"
+        }
+        let star = isStarred ? "*" : ""
+        let head = "\\operatorname\(star){\(escapeLaTeXText(rawBase))}\(scripts)"
+        if a.isEmpty { return head }
+        if a.hasPrefix("\\left") || a.hasPrefix("(") || a.hasPrefix("[") {
+            return "\(head)\(a)"
+        }
+        return "\(head) \(a)"
+    }
+
     private static func escapeDelimiterLaTeX(_ raw: String) -> String {
         switch raw {
         case "": return "."
@@ -226,6 +265,13 @@ public enum OMMLFormatter {
         case "⌋": return "\\rfloor "
         case "⌈": return "\\lceil "
         case "⌉": return "\\rceil "
+        case "↑": return "\\uparrow "
+        case "↓": return "\\downarrow "
+        case "↕": return "\\updownarrow "
+        case "⇑": return "\\Uparrow "
+        case "⇓": return "\\Downarrow "
+        case "⇕": return "\\Updownarrow "
+        case "\\": return "\\backslash "
         default: return raw
         }
     }
@@ -239,7 +285,19 @@ public enum OMMLFormatter {
             let cmd = pos == .top ? "\\overline" : "\\underline"
             return "\(cmd){\(toLaTeX(base))}"
         case .box(let opts, let base):
-            return opts.isBordered ? "\\boxed{\(toLaTeX(base))}" : "{\(toLaTeX(base))}"
+            let inner = toLaTeX(base)
+            let allBordersHidden = opts.hideTop && opts.hideBottom && opts.hideLeft && opts.hideRight
+            let hasVisibleBorder = opts.isBordered && !allBordersHidden
+            if !hasVisibleBorder {
+                if opts.strikeBottomLeftToTopRight && opts.strikeTopLeftToBottomRight {
+                    return "\\xcancel{\(inner)}"
+                }
+                if opts.strikeBottomLeftToTopRight { return "\\cancel{\(inner)}" }
+                if opts.strikeTopLeftToBottomRight { return "\\bcancel{\(inner)}" }
+                if opts.strikeHorizontal || opts.strikeVertical { return "\\cancel{\(inner)}" }
+                return "{\(inner)}"
+            }
+            return "\\boxed{\(inner)}"
         case .groupChar(_, let pos, _, let base):
             let cmd = pos == .top ? "\\overbrace" : "\\underbrace"
             return "\(cmd){\(toLaTeX(base))}"
@@ -258,14 +316,23 @@ public enum OMMLFormatter {
 
     public static func toMathML(_ nodes: [OMMLNode], display: Bool) -> String {
         let mode = display ? "block" : "inline"
-        let body = nodes.count == 1 ? nodeToMathML(nodes[0]) : "<mrow>\(nodes.map(nodeToMathML).joined())</mrow>"
+        let items = nodes.flatMap(nodeToMathMLItems)
+        let body: String
+        if items.isEmpty {
+            body = "<mrow/>"
+        } else if items.count == 1 {
+            body = items[0]
+        } else {
+            body = "<mrow>\(items.joined())</mrow>"
+        }
         return "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"\(mode)\">\(body)</math>"
     }
 
     private static func mrow(_ nodes: [OMMLNode]) -> String {
-        if nodes.isEmpty { return "<mrow/>" }
-        if nodes.count == 1 { return nodeToMathML(nodes[0]) }
-        return "<mrow>\(nodes.map(nodeToMathML).joined())</mrow>"
+        let items = nodes.flatMap(nodeToMathMLItems)
+        if items.isEmpty { return "<mrow/>" }
+        if items.count == 1 { return items[0] }
+        return "<mrow>\(items.joined())</mrow>"
     }
 
     private static func escXML(_ raw: String) -> String {
@@ -283,29 +350,73 @@ public enum OMMLFormatter {
         return out
     }
 
-    private static func nodeToMathML(_ node: OMMLNode) -> String {
+    private static func nodeToMathMLItems(_ node: OMMLNode) -> [String] {
         switch node {
         case .run(let text, let style):
-            return runMathML(text: text, style: style)
+            return runMathMLItems(text: text, style: style)
         case .fraction, .superscript, .subscriptNode, .subSuperscript, .preSubSuperscript, .radical:
-            return scriptOrFractionMathML(node)
+            return [scriptOrFractionMathML(node)]
         case .nary, .delimiter, .matrix, .equationArray, .functionApply, .limitLower, .limitUpper:
-            return structureMathML(node)
+            return [structureMathML(node)]
         case .accent, .bar, .box, .groupChar, .phantom:
-            return decoratorMathML(node)
+            return [decoratorMathML(node)]
         }
     }
 
-    private static func runMathML(text: String, style: OMMLRunStyle) -> String {
-        let escaped = escXML(text)
-        if style.isNormalText { return "<mtext>\(escaped)</mtext>" }
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty && trimmed.allSatisfy({ $0.isNumber || $0 == "." }) {
-            return "<mn>\(escaped)</mn>"
+    private static let mathMLOperatorChars: Set<Character> = Set(
+        "+-*/=<>±∓×÷·∗⋆∘•⊕⊖⊗⊙≤≥≠≈≡∼≃≅∝≪≫∀∃∄∈∉∋⊂⊆⊃⊇∪∩∖→←⇒⇐↔⇔↦↑↓↕⇑⇓⇕∠⊥∥|‖()[]{},;:!%&$"
+    )
+
+    private static func runMathMLItems(text: String, style: OMMLRunStyle) -> [String] {
+        if style.isNormalText { return ["<mtext>\(escXML(text))</mtext>"] }
+        if text.isEmpty { return [] }
+        if text.allSatisfy(\.isWhitespace) { return ["<mtext>\(escXML(text))</mtext>"] }
+
+        let chars = Array(text)
+        var items: [String] = []
+        var idx = 0
+        while idx < chars.count {
+            let ch = chars[idx]
+            if ch.isWhitespace {
+                idx += 1
+                continue
+            }
+            if ch.isNumber {
+                var num = String(ch)
+                idx += 1
+                while idx < chars.count && (chars[idx].isNumber
+                    || (chars[idx] == "." && idx + 1 < chars.count && chars[idx + 1].isNumber)) {
+                    num.append(chars[idx])
+                    idx += 1
+                }
+                items.append(formatNumberMathML(num, style: style))
+            } else if mathMLOperatorChars.contains(ch) {
+                items.append("<mo>\(escXML(String(ch)))</mo>")
+                idx += 1
+            } else {
+                var ident = String(ch)
+                idx += 1
+                while idx < chars.count && !chars[idx].isWhitespace
+                    && !chars[idx].isNumber && !mathMLOperatorChars.contains(chars[idx]) {
+                    ident.append(chars[idx])
+                    idx += 1
+                }
+                items.append(formatIdentifierMathML(ident, style: style))
+            }
         }
-        if !trimmed.isEmpty && trimmed.allSatisfy({ "+-*/=<>±∓×÷·≤≥≠≈≡∼∝→←⇒⇐↔⇔∈∉⊂⊆⊃⊇∪∩".contains($0) }) {
-            return "<mo>\(escaped)</mo>"
+        return items
+    }
+
+    private static func formatNumberMathML(_ raw: String, style: OMMLRunStyle) -> String {
+        let escaped = escXML(raw)
+        if style.isBold {
+            return "<mn mathvariant=\"bold\">\(escaped)</mn>"
         }
+        return "<mn>\(escaped)</mn>"
+    }
+
+    private static func formatIdentifierMathML(_ raw: String, style: OMMLRunStyle) -> String {
+        let escaped = escXML(raw)
         switch style.script {
         case "double-struck":
             return "<mi mathvariant=\"double-struck\">\(escaped)</mi>"
@@ -313,6 +424,10 @@ public enum OMMLFormatter {
             return "<mi mathvariant=\"script\">\(escaped)</mi>"
         case "fraktur":
             return "<mi mathvariant=\"fraktur\">\(escaped)</mi>"
+        case "sans-serif":
+            return "<mi mathvariant=\"sans-serif\">\(escaped)</mi>"
+        case "monospace":
+            return "<mi mathvariant=\"monospace\">\(escaped)</mi>"
         default:
             break
         }
@@ -384,6 +499,7 @@ public enum OMMLFormatter {
             let trs = eqs.map { "<mtr><mtd>\(mrow($0))</mtd></mtr>" }.joined()
             return "<mtable columnalign=\"left\">\(trs)</mtable>"
         case .functionApply(let fn, let arg):
+            if arg.isEmpty { return mrow(fn) }
             return "<mrow>\(mrow(fn))<mo>&#x2061;</mo>\(mrow(arg))</mrow>"
         case .limitLower(let base, let lim):
             return "<munder>\(mrow(base))\(mrow(lim))</munder>"

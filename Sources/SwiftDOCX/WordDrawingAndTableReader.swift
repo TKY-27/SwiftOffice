@@ -569,6 +569,84 @@ enum WordXML {
         "darkMagenta": "800080", "darkRed": "800000", "darkYellow": "808000",
         "darkGray": "808080", "lightGray": "C0C0C0", "black": "000000", "white": "FFFFFF"
     ]
+
+    /// Returns `raw` trimmed if it conforms to XML Schema 1.0 `xs:dateTime`, or `nil` for invalid/zero dates.
+    static func normalizedXSDateTime(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tIdx = trimmed.firstIndex(of: "T") else { return nil }
+        var dateSlice = Substring(trimmed[..<tIdx])
+        if dateSlice.first == "-" { dateSlice = dateSlice.dropFirst() }
+        let dateParts = dateSlice.split(separator: "-", omittingEmptySubsequences: false)
+        guard dateParts.count == 3,
+              dateParts[0].count >= 4,
+              !(dateParts[0].count > 4 && dateParts[0].first == "0"),
+              dateParts[0].allSatisfy(\.isASCIINumber),
+              let year = Int(dateParts[0]), year != 0,
+              dateParts[1].count == 2, dateParts[1].allSatisfy(\.isASCIINumber),
+              let month = Int(dateParts[1]), (1...12).contains(month),
+              dateParts[2].count == 2, dateParts[2].allSatisfy(\.isASCIINumber),
+              let day = Int(dateParts[2]), (1...daysInMonth(year: year, month: month)).contains(day) else {
+            return nil
+        }
+
+        var timeRest = Substring(trimmed[trimmed.index(after: tIdx)...])
+        if timeRest.last == "Z" {
+            timeRest = timeRest.dropLast()
+        } else if let tzIdx = timeRest.lastIndex(where: { $0 == "+" || $0 == "-" }) {
+            let tz = timeRest[timeRest.index(after: tzIdx)...].split(separator: ":", omittingEmptySubsequences: false)
+            guard tz.count == 2,
+                  tz[0].count == 2, tz[0].allSatisfy(\.isASCIINumber),
+                  tz[1].count == 2, tz[1].allSatisfy(\.isASCIINumber),
+                  let tzh = Int(tz[0]), let tzm = Int(tz[1]),
+                  (0...14).contains(tzh), (0...59).contains(tzm),
+                  !(tzh == 14 && tzm > 0) else {
+                return nil
+            }
+            timeRest = timeRest[..<tzIdx]
+        }
+
+        let timeParts = timeRest.split(separator: ":", omittingEmptySubsequences: false)
+        guard timeParts.count == 3,
+              timeParts[0].count == 2, timeParts[0].allSatisfy(\.isASCIINumber),
+              timeParts[1].count == 2, timeParts[1].allSatisfy(\.isASCIINumber),
+              let hour = Int(timeParts[0]), let minute = Int(timeParts[1]) else {
+            return nil
+        }
+        let secFrac = timeParts[2].split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(secFrac.count),
+              secFrac[0].count == 2, secFrac[0].allSatisfy(\.isASCIINumber),
+              let second = Int(secFrac[0]) else {
+            return nil
+        }
+        let fracAllZero: Bool
+        if secFrac.count == 2 {
+            guard !secFrac[1].isEmpty, secFrac[1].allSatisfy(\.isASCIINumber) else { return nil }
+            fracAllZero = secFrac[1].allSatisfy { $0 == "0" }
+        } else {
+            fracAllZero = true
+        }
+        let validTime = ((0...23).contains(hour) && (0...59).contains(minute) && (0...59).contains(second))
+            || (hour == 24 && minute == 0 && second == 0 && fracAllZero)
+        return validTime ? trimmed : nil
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return leap ? 29 : 28
+        default: return 31
+        }
+    }
+}
+
+private extension Character {
+    var isASCIINumber: Bool {
+        guard let ascii = asciiValue else { return false }
+        return ascii >= 0x30 && ascii <= 0x39
+    }
 }
 
 extension SwiftOfficeCore.XMLElement {

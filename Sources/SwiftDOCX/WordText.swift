@@ -491,8 +491,7 @@ extension WordDocument {
         var md = WordMarkdown.blocks(allBlocks)
         if !footnotes.isEmpty {
             let notesMD = footnotes.map { note in
-                let body = WordPlainText.blocks(note.blocks).replacingOccurrences(of: "\n", with: " ")
-                return "[^\(note.id)]: \(body)"
+                "[^\(note.id)]: \(WordMarkdown.singleLineBlocks(note.blocks))"
             }.joined(separator: "\n")
             if !notesMD.isEmpty {
                 md += (md.isEmpty ? "" : "\n\n") + notesMD
@@ -500,8 +499,7 @@ extension WordDocument {
         }
         if !endnotes.isEmpty {
             let notesMD = endnotes.map { note in
-                let body = WordPlainText.blocks(note.blocks).replacingOccurrences(of: "\n", with: " ")
-                return "[^en\(note.id)]: \(body)"
+                "[^en\(note.id)]: \(WordMarkdown.singleLineBlocks(note.blocks))"
             }.joined(separator: "\n")
             if !notesMD.isEmpty {
                 md += (md.isEmpty ? "" : "\n\n") + notesMD
@@ -584,7 +582,9 @@ enum WordMarkdown {
             case .lineBreak, .pageBreak, .columnBreak:
                 output += "\\\n"
             case .image(let image):
-                output += "![\(escape(image.altText ?? ""))](\(image.asset.suggestedFileName ?? "image"))"
+                let alt = collapseNewlines(escape(image.altText ?? ""))
+                let target = encodeURLTarget(safeImageTarget(image.asset.suggestedFileName))
+                output += "![\(alt)](\(target))"
             case .field(let field):
                 output += escape(field.cachedResult ?? field.evaluatedText())
             case .ruby(let ruby):
@@ -604,11 +604,11 @@ enum WordMarkdown {
                     output += inlines(rev.content)
                 }
             case .shape(let shape):
-                let shapeText = blocks(shape.textBlocks).replacingOccurrences(of: "\n", with: " ")
+                let shapeText = singleLineBlocks(shape.textBlocks)
                 if !shapeText.isEmpty { output += shapeText }
             case .chart(let wordChart):
-                let label = wordChart.chart.title ?? wordChart.altText ?? "Chart"
-                output += "*[\(escape(label))]*"
+                let label = collapseNewlines(escape(wordChart.chart.title ?? wordChart.altText ?? "Chart"))
+                output += "*[\(label)]*"
             case .math(let math):
                 let tex = math.toLaTeX()
                 output += math.isDisplay ? "$$\(tex)$$" : "$\(tex)$"
@@ -627,10 +627,7 @@ enum WordMarkdown {
         if run.format.italic { text = "*\(text)*" }
         if run.format.bold { text = "**\(text)**" }
         if let link = run.link, WordLinkSafety.isSafeForExport(link) {
-            let safeTarget = link
-                .replacingOccurrences(of: " ", with: "%20")
-                .replacingOccurrences(of: ")", with: "%29")
-            text = "[\(text)](\(safeTarget))"
+            text = "[\(collapseNewlines(text))](\(encodeURLTarget(link)))"
         }
         let leading = run.text.prefix { $0 == " " || $0 == "\t" }
         let trailing = run.text.reversed().prefix { $0 == " " || $0 == "\t" }
@@ -640,10 +637,75 @@ enum WordMarkdown {
     private static func escape(_ text: String) -> String {
         var output = ""
         for character in text {
-            if "\\`*_[]<>|#~".contains(character) { output.append("\\") }
+            if "\\`*_[]<>|#~&".contains(character) { output.append("\\") }
             output.append(character)
         }
         return output
+    }
+
+    static func singleLineBlocks(_ blocks: [WordBlock]) -> String {
+        blocks.compactMap { block -> String? in
+            switch block {
+            case .pageBreak:
+                return nil
+            case .preserved(let node):
+                let text = collapseNewlines(escape(node.plainText))
+                return text.isEmpty ? nil : text
+            case .paragraph(let paragraph):
+                let text = collapseNewlines(inlines(paragraph.content))
+                return text.isEmpty ? nil : text
+            case .table(let nested):
+                let rows = nested.rows.compactMap { row -> String? in
+                    let cells = row.cells.compactMap { cell -> String? in
+                        guard cell.verticalMerge != .continue else { return nil }
+                        let value = singleLineBlocks(cell.blocks)
+                        return value.isEmpty ? nil : value
+                    }
+                    return cells.isEmpty ? nil : cells.joined(separator: " ")
+                }
+                return rows.isEmpty ? nil : rows.joined(separator: " ")
+            }
+        }.joined(separator: " ")
+    }
+
+    private static func collapseNewlines(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\\\r\n", with: " ")
+            .replacingOccurrences(of: "\\\n", with: " ")
+            .replacingOccurrences(of: "\\\r", with: " ")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
+    private static func safeImageTarget(_ suggested: String?) -> String {
+        let trimmed = (suggested ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !WordLinkSafety.isUnsafeForValidation(trimmed),
+              WordLinkSafety.extractedScheme(trimmed) == nil || WordLinkSafety.isSafeForExport(trimmed) else {
+            return "image"
+        }
+        return trimmed
+    }
+
+    static func encodeURLTarget(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let mustEncode = v <= 0x20 || v == 0x7F
+                || scalar == "(" || scalar == ")"
+                || scalar == "<" || scalar == ">"
+                || scalar == "\"" || scalar == "\\"
+            if mustEncode {
+                for byte in String(scalar).utf8 {
+                    out += String(format: "%%%02X", byte)
+                }
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
     }
 
     private static func table(_ table: WordTable) -> String {
@@ -653,15 +715,19 @@ enum WordMarkdown {
             var cells: [String] = []
             for cell in row.cells {
                 let text = cell.verticalMerge == .continue ? "" : cell.blocks.compactMap { block -> String? in
-                    if case .paragraph(let paragraph) = block { return inlines(paragraph.content) }
-                    if case .table(let nested) = block {
-                        return WordPlainText.blocks([.table(nested)]).replacingOccurrences(of: "\n", with: " ")
+                    switch block {
+                    case .paragraph(let paragraph):
+                        return inlines(paragraph.content)
+                    case .table(let nested):
+                        return singleLineBlocks([.table(nested)])
+                    case .preserved(let node) where !node.plainText.isEmpty:
+                        return escape(node.plainText)
+                    default:
+                        return nil
                     }
-                    return nil
                 }.joined(separator: "<br>")
                     .replacingOccurrences(of: "\\\n", with: "<br>")
-                    .replacingOccurrences(of: "\n", with: " ")
-                cells.append(text)
+                cells.append(collapseNewlines(text))
                 cells += Array(repeating: "", count: max(cell.columnSpan, 1) - 1)
             }
             cells += Array(repeating: "", count: max(columns - cells.count, 0))

@@ -215,8 +215,15 @@ extension FormulaEvaluationEngine {
     }
 
     private func indexedCandidateRows(matcher: CriteriaMatcher, index: ColumnCriteriaIndex) -> [Int]? {
-        if let lk = matcher.exactLookupKey {
-            return index.exactBuckets[lk] ?? []
+        if let keys = matcher.exactLookupKeys {
+            if keys.count == 1 {
+                return index.exactBuckets[keys[0]] ?? []
+            }
+            var out: [Int] = []
+            for k in keys {
+                if let bucket = index.exactBuckets[k] { out.append(contentsOf: bucket) }
+            }
+            return out
         }
         if matcher.isEmptyOnlyCriterion {
             return index.emptyOnlyRows

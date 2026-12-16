@@ -11,7 +11,7 @@ struct WordSubstitution: Sendable {
     let plan: TemplateReplacementPlan
     private let sortedUTF8Entries: [(key: [UInt8], value: [UInt8])]
 
-    private static let skippedContainerNames: Set<String> = [
+    static let skippedContainerNames: Set<String> = [
         "pPr", "rPr", "tblPr", "trPr", "tcPr", "sdtPr", "sectPr",
         "del", "moveFrom", "instrText", "delInstrText", "delText",
         "oMathParaPr", "ctrlPr", "argPr", "fPr", "sSupPr", "sSubPr",
@@ -20,12 +20,12 @@ struct WordSubstitution: Sendable {
         "limLowPr", "limUppPr", "groupChrPr", "phantPr"
     ]
 
-    private static let stretchBreakNames: Set<String> = [
+    static let stretchBreakNames: Set<String> = [
         "tab", "ptab", "cr", "br", "noBreakHyphen", "fldChar",
         "footnoteReference", "endnoteReference", "commentReference"
     ]
 
-    private static let subScopeNames: Set<String> = [
+    static let subScopeNames: Set<String> = [
         "ins", "fldSimple", "ruby", "rt", "rubyBase", "oMath", "oMathPara"
     ]
 
@@ -474,26 +474,50 @@ public struct WordTemplate: Sendable {
 
     private func scanAllPlaceholderMatches(prefix: String, suffix: String) -> [Placeholder] {
         guard !prefix.isEmpty, !suffix.isEmpty else { return [] }
-        let fullText = document.extractPlainText(options: WordTextOptions(
-            includeHeadersAndFooters: true,
-            includeFootnotesAndEndnotes: true,
-            includeComments: true
-        ))
-        var matches: [Placeholder] = []
-        var searchStart = fullText.startIndex
+        var scopes: [String] = []
+        for sec in document.sections {
+            for hdr in [sec.firstPageHeader, sec.header, sec.evenPageHeader].compactMap({ $0 }) {
+                Self.collectScopes(in: hdr, into: &scopes)
+            }
+        }
+        for sec in document.sections {
+            Self.collectScopes(in: sec.blocks, into: &scopes)
+        }
+        for sec in document.sections {
+            for ftr in [sec.firstPageFooter, sec.footer, sec.evenPageFooter].compactMap({ $0 }) {
+                Self.collectScopes(in: ftr, into: &scopes)
+            }
+        }
+        for note in document.footnotes { Self.collectScopes(in: note.blocks, into: &scopes) }
+        for note in document.endnotes { Self.collectScopes(in: note.blocks, into: &scopes) }
+        for comment in document.comments { Self.collectScopes(in: comment.blocks, into: &scopes) }
 
-        while let openRange = fullText.range(of: prefix, range: searchStart..<fullText.endIndex) {
+        var matches: [Placeholder] = []
+        for scope in scopes where !scope.isEmpty {
+            Self.scanMatches(in: scope, prefix: prefix, suffix: suffix, into: &matches)
+        }
+        return matches
+    }
+
+    private static func scanMatches(
+        in text: String,
+        prefix: String,
+        suffix: String,
+        into matches: inout [Placeholder]
+    ) {
+        var searchStart = text.startIndex
+        while let openRange = text.range(of: prefix, range: searchStart..<text.endIndex) {
             let afterOpen = openRange.upperBound
-            guard let closeRange = fullText.range(of: suffix, range: afterOpen..<fullText.endIndex) else {
+            guard let closeRange = text.range(of: suffix, range: afterOpen..<text.endIndex) else {
                 break
             }
-            let nextPossibleOpen = fullText.index(after: openRange.lowerBound)
+            let nextPossibleOpen = text.index(after: openRange.lowerBound)
             if nextPossibleOpen < closeRange.lowerBound,
-               let nestedOpen = fullText.range(of: prefix, range: nextPossibleOpen..<closeRange.lowerBound) {
+               let nestedOpen = text.range(of: prefix, range: nextPossibleOpen..<closeRange.lowerBound) {
                 searchStart = nestedOpen.lowerBound
                 continue
             }
-            let innerSlice = fullText[afterOpen..<closeRange.lowerBound]
+            let innerSlice = text[afterOpen..<closeRange.lowerBound]
             if innerSlice.contains(where: \.isNewline) {
                 searchStart = afterOpen
                 continue
@@ -503,10 +527,131 @@ public struct WordTemplate: Sendable {
                 searchStart = closeRange.upperBound
                 continue
             }
-            let exactToken = String(fullText[openRange.lowerBound..<closeRange.upperBound])
+            let exactToken = String(text[openRange.lowerBound..<closeRange.upperBound])
             matches.append(Placeholder(name: rawName, token: exactToken))
             searchStart = closeRange.upperBound
         }
-        return matches
+    }
+
+    private static func collectScopes(in blocks: [WordBlock], into scopes: inout [String]) {
+        for block in blocks {
+            switch block {
+            case .pageBreak:
+                break
+            case .preserved(let node):
+                collectXMLScopes(in: node.xml, into: &scopes)
+            case .paragraph(let para):
+                collectInlineScopes(in: para.content, into: &scopes)
+            case .table(let tbl):
+                for row in tbl.rows {
+                    for cell in row.cells { collectScopes(in: cell.blocks, into: &scopes) }
+                }
+            }
+        }
+    }
+
+    private static func collectInlineScopes(in content: [WordInline], into scopes: inout [String]) {
+        var stretch = ""
+        func flush() {
+            if !stretch.isEmpty {
+                scopes.append(stretch)
+                stretch.removeAll(keepingCapacity: true)
+            }
+        }
+        for inline in content {
+            switch inline {
+            case .text(let run):
+                stretch += run.text
+            case .field(let field):
+                flush()
+                if let cached = field.cachedResult, !cached.isEmpty { scopes.append(cached) }
+            case .ruby(let ruby):
+                flush()
+                if !ruby.phonetic.isEmpty { scopes.append(ruby.phonetic) }
+                if !ruby.base.isEmpty { scopes.append(ruby.base) }
+            case .revision(let rev) where rev.type == .insertion:
+                flush()
+                collectInlineScopes(in: rev.content, into: &scopes)
+            case .shape(let shape):
+                flush()
+                collectScopes(in: shape.textBlocks, into: &scopes)
+            case .math(let math):
+                flush()
+                if let preserved = math.preservedElement {
+                    collectXMLScopes(in: preserved.xml, into: &scopes)
+                } else if !math.nodes.isEmpty {
+                    collectMathScopes(in: math.nodes, into: &scopes)
+                } else if !math.text.isEmpty {
+                    scopes.append(math.text)
+                }
+            case .preserved(let node):
+                flush()
+                collectXMLScopes(in: node.xml, into: &scopes)
+            default:
+                flush()
+            }
+        }
+        flush()
+    }
+
+    private static func collectMathScopes(in nodes: [OMMLNode], into scopes: inout [String]) {
+        for node in nodes {
+            switch node {
+            case .run(let txt, _):
+                if !txt.isEmpty { scopes.append(txt) }
+            case .fraction(let n, let d, _):
+                collectMathScopes(in: n, into: &scopes); collectMathScopes(in: d, into: &scopes)
+            case .superscript(let b, let p), .subscriptNode(let b, let p),
+                 .limitLower(let b, let p), .limitUpper(let b, let p), .functionApply(let b, let p):
+                collectMathScopes(in: b, into: &scopes); collectMathScopes(in: p, into: &scopes)
+            case .subSuperscript(let b, let s, let p), .preSubSuperscript(let s, let p, let b):
+                collectMathScopes(in: b, into: &scopes)
+                collectMathScopes(in: s, into: &scopes)
+                collectMathScopes(in: p, into: &scopes)
+            case .radical(let deg, let rad):
+                if let deg { collectMathScopes(in: deg, into: &scopes) }
+                collectMathScopes(in: rad, into: &scopes)
+            case .nary(_, let sub, let sup, let body, _):
+                if let sub { collectMathScopes(in: sub, into: &scopes) }
+                if let sup { collectMathScopes(in: sup, into: &scopes) }
+                collectMathScopes(in: body, into: &scopes)
+            case .delimiter(_, _, _, let elems), .equationArray(let elems):
+                for el in elems { collectMathScopes(in: el, into: &scopes) }
+            case .matrix(let rows):
+                for row in rows { for cell in row { collectMathScopes(in: cell, into: &scopes) } }
+            case .accent(_, let b), .bar(_, let b), .box(_, let b), .groupChar(_, _, _, let b), .phantom(_, let b):
+                collectMathScopes(in: b, into: &scopes)
+            }
+        }
+    }
+
+    private static func collectXMLScopes(in element: SwiftOfficeCore.XMLElement, into scopes: inout [String]) {
+        var current = ""
+        func flush() {
+            if !current.isEmpty {
+                scopes.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        func walk(_ el: SwiftOfficeCore.XMLElement) {
+            let local = el.localName
+            if WordSubstitution.skippedContainerNames.contains(local) { return }
+            if local == "t" && el.prefix != "a" {
+                current += el.textContent
+            } else if WordSubstitution.stretchBreakNames.contains(local) {
+                flush()
+            } else if local == "p" || local == "tc" || local == "tr" || local == "txbxContent"
+                        || local == "AlternateContent" || local == "Choice" || local == "Fallback"
+                        || local == "drawing" || local == "pict" || local == "object"
+                        || WordSubstitution.subScopeNames.contains(local) {
+                flush()
+                el.elementChildren.forEach(walk)
+                flush()
+            } else {
+                el.elementChildren.forEach(walk)
+            }
+        }
+        walk(element)
+        flush()
     }
 }

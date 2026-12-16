@@ -116,7 +116,7 @@ public enum OOXMLCrypto: Sendable {
         password: String,
         spinCount: Int = 100_000
     ) throws(OfficeError) -> Data {
-        let effectiveSpinCount = min(max(spinCount, 1), maxAllowedSpinCount)
+        let effectiveSpinCount = min(max(spinCount, 0), maxAllowedSpinCount)
         let keyDataSalt = try OfficeCryptoPrimitives.randomBytes(count: 16)
         let secretKey = try OfficeCryptoPrimitives.randomBytes(count: 32)
         let wrappedPassword = try buildAgilePasswordWrap(
@@ -267,6 +267,12 @@ extension OOXMLCrypto {
         }
         let hmacKey = try decodeRequiredBase64Attribute("encryptedHmacKey", on: integrityElem, blockSize: keyData.blockSize)
         let hmacVal = try decodeRequiredBase64Attribute("encryptedHmacValue", on: integrityElem, blockSize: keyData.blockSize)
+        guard hmacKey.count >= keyData.hashSize, hmacVal.count >= keyData.hashSize else {
+            throw .malformedXML(
+                part: encryptionInfoStreamName,
+                reason: "encryptedHmacKey or encryptedHmacValue shorter than hashSize (\(keyData.hashSize))"
+            )
+        }
         let dataIntegrity = AgileDataIntegrity(encryptedHmacKey: hmacKey, encryptedHmacValue: hmacVal)
         let encryptedKeyElem = try findPasswordEncryptedKeyElement(in: root)
         let passwordKey = try parseAgilePasswordEncryptor(from: encryptedKeyElem, packageKeyByteCount: keyData.keyBits / 8)
@@ -385,6 +391,9 @@ extension OOXMLCrypto {
         let verIn = try decodeRequiredBase64Attribute("encryptedVerifierHashInput", on: element, blockSize: cipher.blockSize)
         let verHash = try decodeRequiredBase64Attribute("encryptedVerifierHashValue", on: element, blockSize: cipher.blockSize)
         let keyVal = try decodeRequiredBase64Attribute("encryptedKeyValue", on: element, blockSize: cipher.blockSize)
+        guard verIn.count >= cipher.saltSize else {
+            throw .malformedXML(part: encryptionInfoStreamName, reason: "encryptedVerifierHashInput too short")
+        }
         guard verHash.count >= cipher.hashSize else {
             throw .malformedXML(part: encryptionInfoStreamName, reason: "encryptedVerifierHashValue too short")
         }
@@ -593,6 +602,9 @@ extension OOXMLCrypto {
             guard rawKeyBits == 0 || rawKeyBits == 256 else { throw .invalidArchive("Mismatched AES-256 keySize") }
             return 256
         case 0:
+            if rawKeyBits == 0 {
+                return 128
+            }
             guard rawKeyBits == 128 || rawKeyBits == 192 || rawKeyBits == 256 else {
                 throw .encryptedDocument("Unsupported Standard AES keySize (\(rawKeyBits))")
             }

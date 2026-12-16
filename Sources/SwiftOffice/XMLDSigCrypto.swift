@@ -295,6 +295,9 @@ package struct X509ParsedCertificate: Sendable, Equatable {
     package let subjectCommonName: String?
     package let notBefore: String?
     package let notAfter: String?
+    package let notBeforeDate: Date?
+    package let notAfterDate: Date?
+    package let basicConstraintsCA: Bool?
     package let publicKey: X509PublicKey
     let tbsBytes: Data
     let issuerRaw: [UInt8]
@@ -385,29 +388,6 @@ package enum X509CertificateParser {
     private static let oidCommonName: [UInt8] = [0x55, 0x04, 0x03]
     private static let oidOrganization: [UInt8] = [0x55, 0x04, 0x0A]
 
-    package static func parseVerifiedLeaf(from derCerts: [[UInt8]]) -> X509ParsedCertificate? {
-        guard !derCerts.isEmpty else { return nil }
-        var parsedChain: [X509ParsedCertificate] = []
-        parsedChain.reserveCapacity(derCerts.count)
-        for der in derCerts {
-            guard let cert = parse(derBytes: der) else { return nil }
-            parsedChain.append(cert)
-        }
-        let leaf = parsedChain[0]
-        if leaf.issuerRaw != leaf.subjectRaw,
-           let issuerCert = parsedChain.dropFirst().first(where: { $0.subjectRaw == leaf.issuerRaw }) {
-            guard XMLDSigCryptoVerifier.verify(
-                signedBytes: leaf.tbsBytes,
-                signatureBytes: leaf.signatureBytes,
-                algorithmURI: leaf.signatureAlgorithmURI,
-                publicKey: issuerCert.publicKey
-            ) else {
-                return nil
-            }
-        }
-        return leaf
-    }
-
     package static func parse(derBytes: [UInt8]) -> X509ParsedCertificate? {
         var topCursor = 0
         guard let certSeq = ASN1DER.readNode(derBytes, at: &topCursor, end: derBytes.count),
@@ -437,9 +417,11 @@ package enum X509CertificateParser {
         let subjectNode = tbsChildren[idx + 4]
         let spkiNode = tbsChildren[idx + 5]
 
-        let (notBefore, notAfter) = parseValidity(validityNode, in: derBytes)
+        let validity = parseValidityWithDates(validityNode, in: derBytes)
+        guard validity.notBeforeDate != nil, validity.notAfterDate != nil else { return nil }
         let subjectCN = parseSubjectCommonName(subjectNode, in: derBytes)
         guard let publicKey = parseSPKI(spkiNode, in: derBytes) else { return nil }
+        let basicCA = parseBasicConstraintsCA(from: tbsChildren.dropFirst(idx + 6), in: derBytes)
 
         let issuerRaw = Array(issuerNode.rawSlice)
         let subjectRaw = Array(subjectNode.rawSlice)
@@ -450,7 +432,8 @@ package enum X509CertificateParser {
                 signedBytes: tbsData,
                 signatureBytes: certSigBytes,
                 algorithmURI: certSigURI,
-                publicKey: publicKey
+                publicKey: publicKey,
+                allowDERECDSA: true
             ) else {
                 return nil
             }
@@ -458,8 +441,11 @@ package enum X509CertificateParser {
 
         return X509ParsedCertificate(
             subjectCommonName: subjectCN,
-            notBefore: notBefore,
-            notAfter: notAfter,
+            notBefore: validity.notBefore,
+            notAfter: validity.notAfter,
+            notBeforeDate: validity.notBeforeDate,
+            notAfterDate: validity.notAfterDate,
+            basicConstraintsCA: basicCA,
             publicKey: publicKey,
             tbsBytes: tbsData,
             issuerRaw: issuerRaw,
@@ -481,30 +467,25 @@ package enum X509CertificateParser {
 
     private static func mapCertSignatureOID(_ oid: [UInt8]) -> String? {
         switch oid {
-        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]: return "#rsa-sha1"
-        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]: return "#rsa-sha256"
-        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]: return "#rsa-sha384"
-        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]: return "#rsa-sha512"
-        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]: return "#ecdsa-sha1"
-        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]: return "#ecdsa-sha256"
-        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]: return "#ecdsa-sha384"
-        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]: return "#ecdsa-sha512"
-        default: return nil
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]:
+            return "http://www.w3.org/2000/09/xmldsig#rsa-sha1"
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]:
+            return "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]:
+            return "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]:
+            return "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]:
+            return "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1"
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]:
+            return "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]:
+            return "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]:
+            return "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
+        default:
+            return nil
         }
-    }
-
-    private static func parseValidity(_ node: ASN1Node, in bytes: [UInt8]) -> (String?, String?) {
-        guard node.tag == 0x30,
-              let kids = ASN1DER.readChildren(of: node.value, in: bytes),
-              kids.count >= 2 else {
-            return (nil, nil)
-        }
-        return (decodeASN1Time(kids[0]), decodeASN1Time(kids[1]))
-    }
-
-    private static func decodeASN1Time(_ node: ASN1Node) -> String? {
-        guard node.tag == 0x17 || node.tag == 0x18 else { return nil }
-        return String(decoding: node.value, as: UTF8.self)
     }
 
     private static func parseSubjectCommonName(_ node: ASN1Node, in bytes: [UInt8]) -> String? {
@@ -585,7 +566,8 @@ package enum X509CertificateParser {
               kids.count == 2,
               let modulus = ASN1DER.decodePositiveInteger(kids[0]),
               let exponent = ASN1DER.decodePositiveInteger(kids[1]),
-              modulus.count >= 64 && modulus.count <= 1024,
+              modulus.count <= 1024,
+              BigUInt(bigEndianBytes: modulus).bitLength >= 2048,
               (modulus.last ?? 0) & 1 == 1,
               !exponent.isEmpty else {
             return nil
@@ -593,7 +575,7 @@ package enum X509CertificateParser {
         return .rsa(modulus: modulus, exponent: exponent)
     }
 
-    private static func parseECPoint(_ raw: [UInt8], coordLen: Int, isP256: Bool) -> X509PublicKey? {
+    static func parseECPoint(_ raw: [UInt8], coordLen: Int, isP256: Bool) -> X509PublicKey? {
         if raw.count == 1 + 2 * coordLen && raw[0] == 0x04 {
             let qx = Array(raw[1 ..< (1 + coordLen)])
             let qy = Array(raw[(1 + coordLen) ..< (1 + 2 * coordLen)])
@@ -768,11 +750,17 @@ struct ECCurveParams: Sendable {
         return acc
     }
 
-    func verifyECDSA(qxBytes: [UInt8], qyBytes: [UInt8], signature: [UInt8], digest: [UInt8]) -> Bool {
+    func verifyECDSA(
+        qxBytes: [UInt8],
+        qyBytes: [UInt8],
+        signature: [UInt8],
+        digest: [UInt8],
+        allowDER: Bool = false
+    ) -> Bool {
         let qx = BigUInt(bigEndianBytes: qxBytes)
         let qy = BigUInt(bigEndianBytes: qyBytes)
         guard isOnCurve(qx: qx, qy: qy),
-              let (r, s) = parseECDSASignature(signature) else {
+              let (r, s) = parseECDSASignature(signature, allowDER: allowDER) else {
             return false
         }
         let n = nCtx.modulus
@@ -804,12 +792,13 @@ struct ECCurveParams: Sendable {
         return v == r
     }
 
-    private func parseECDSASignature(_ raw: [UInt8]) -> (r: BigUInt, s: BigUInt)? {
+    private func parseECDSASignature(_ raw: [UInt8], allowDER: Bool) -> (r: BigUInt, s: BigUInt)? {
         if raw.count == 2 * coordByteLength {
             let r = BigUInt(bigEndianBytes: raw[0 ..< coordByteLength])
             let s = BigUInt(bigEndianBytes: raw[coordByteLength ..< (2 * coordByteLength)])
             return (r, s)
         }
+        guard allowDER else { return nil }
         var cursor = 0
         if raw.first == 0x30,
            let seq = ASN1DER.readNode(raw, at: &cursor, end: raw.count),
@@ -831,16 +820,17 @@ package enum XMLDSigCryptoVerifier {
         case ecdsa(OfficeHashAlgorithm)
 
         package init?(algorithmURI: String) {
-            let lower = algorithmURI.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lower.hasSuffix("#rsa-sha1") { self = .rsa(.sha1); return }
-            if lower.hasSuffix("#rsa-sha256") { self = .rsa(.sha256); return }
-            if lower.hasSuffix("#rsa-sha384") { self = .rsa(.sha384); return }
-            if lower.hasSuffix("#rsa-sha512") { self = .rsa(.sha512); return }
-            if lower.hasSuffix("#ecdsa-sha1") { self = .ecdsa(.sha1); return }
-            if lower.hasSuffix("#ecdsa-sha256") { self = .ecdsa(.sha256); return }
-            if lower.hasSuffix("#ecdsa-sha384") { self = .ecdsa(.sha384); return }
-            if lower.hasSuffix("#ecdsa-sha512") { self = .ecdsa(.sha512); return }
-            return nil
+            switch algorithmURI.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "http://www.w3.org/2000/09/xmldsig#rsa-sha1": self = .rsa(.sha1)
+            case "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256": self = .rsa(.sha256)
+            case "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384": self = .rsa(.sha384)
+            case "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512": self = .rsa(.sha512)
+            case "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1": self = .ecdsa(.sha1)
+            case "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256": self = .ecdsa(.sha256)
+            case "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384": self = .ecdsa(.sha384)
+            case "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512": self = .ecdsa(.sha512)
+            default: return nil
+            }
         }
 
         package var hashAlgorithm: OfficeHashAlgorithm {
@@ -854,7 +844,8 @@ package enum XMLDSigCryptoVerifier {
         signedBytes: Data,
         signatureBytes: [UInt8],
         algorithmURI: String,
-        publicKey: X509PublicKey
+        publicKey: X509PublicKey,
+        allowDERECDSA: Bool = false
     ) -> Bool {
         guard let scheme = SignatureScheme(algorithmURI: algorithmURI) else { return false }
         let digest = OfficeCryptoPrimitives.hash(scheme.hashAlgorithm, signedBytes)
@@ -868,9 +859,21 @@ package enum XMLDSigCryptoVerifier {
                 hashAlgorithm: hashAlg
             )
         case let (.ecdsa(_), .ecP256(qx, qy)):
-            return ECCurveParams.p256.verifyECDSA(qxBytes: qx, qyBytes: qy, signature: signatureBytes, digest: digest)
+            return ECCurveParams.p256.verifyECDSA(
+                qxBytes: qx,
+                qyBytes: qy,
+                signature: signatureBytes,
+                digest: digest,
+                allowDER: allowDERECDSA
+            )
         case let (.ecdsa(_), .ecP384(qx, qy)):
-            return ECCurveParams.p384.verifyECDSA(qxBytes: qx, qyBytes: qy, signature: signatureBytes, digest: digest)
+            return ECCurveParams.p384.verifyECDSA(
+                qxBytes: qx,
+                qyBytes: qy,
+                signature: signatureBytes,
+                digest: digest,
+                allowDER: allowDERECDSA
+            )
         default:
             return false
         }
@@ -884,8 +887,8 @@ package enum XMLDSigCryptoVerifier {
         hashAlgorithm: OfficeHashAlgorithm
     ) -> Bool {
         let k = modulusBytes.count
-        guard k >= 64, signatureBytes.count == k else { return false }
         let n = BigUInt(bigEndianBytes: modulusBytes)
+        guard n.bitLength >= 2048, k <= 1024, signatureBytes.count == k else { return false }
         let e = BigUInt(bigEndianBytes: exponentBytes)
         let s = BigUInt(bigEndianBytes: signatureBytes)
         guard !s.isZero, BigUInt.compare(s, n) < 0,

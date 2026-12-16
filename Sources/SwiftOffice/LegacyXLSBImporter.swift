@@ -16,9 +16,19 @@ struct XLSBStreamReader {
 
     mutating func nextRecord() throws(OfficeError) -> XLSBRecord? {
         guard cursor.remaining > 0 else { return nil }
-        let recID = try readVarint(label: "record ID")
+        let recID = try readRecordID()
         let recLen = try readVarint(label: "record length")
         return XLSBRecord(recordID: recID, payload: try cursor.readSlice(recLen))
+    }
+
+    private mutating func readRecordID() throws(OfficeError) -> Int {
+        let low = try cursor.readUInt8()
+        if (low & 0x80) == 0 { return Int(low) }
+        let high = try cursor.readUInt8()
+        guard (high & 0x80) == 0 else {
+            throw .invalidArchive("Malformed [MS-XLSB] record ID exceeds 2-byte varint limit")
+        }
+        return Int(low & 0x7F) | (Int(high & 0x7F) << 7)
     }
 
     private mutating func readVarint(label: String) throws(OfficeError) -> Int {
@@ -275,7 +285,7 @@ struct XLSBWorkbookImporter {
         while let rec = try stream.nextRecord() {
             try applySheetRecord(rec: rec, context: context, currentRow: &currentRow, links: &hyperlinks, sheet: &sheet)
         }
-        BIFFSpec.applyHyperlinks(hyperlinks, to: &sheet)
+        try BIFFSpec.applyHyperlinks(hyperlinks, to: &sheet)
         return sheet
     }
 
@@ -289,7 +299,7 @@ struct XLSBWorkbookImporter {
         switch rec.recordID {
         case 0x0000 where rec.payload.count >= 12:
             var reader = BinaryCursor(rec.payload)
-            currentRow = Int(try reader.readInt32LE()) + 1
+            currentRow = try BIFFSpec.validatedRow(Int(try reader.readInt32LE()), label: "XLSB BrtRowHdr")
             _ = try reader.readUInt32LE()
             let heightTwips = try reader.readUInt16LE()
             if reader.remaining >= 2 {
@@ -305,13 +315,19 @@ struct XLSBWorkbookImporter {
         case 0x003C where rec.payload.count >= 18:
             try applyXLSBColInfo(rec.payload, to: &sheet)
         case 0x0001 ... 0x000B, 0x003E:
-            if currentRow >= 1 { try decodeCell(rec: rec, row: currentRow, context: context, into: &sheet) }
+            guard (1 ... CellAddress.maxRow).contains(currentRow) else {
+                throw .invalidArchive("XLSB cell record encountered outside valid row")
+            }
+            try decodeCell(rec: rec, row: currentRow, context: context, into: &sheet)
         case 0x00B0 where rec.payload.count >= 16:
             var reader = BinaryCursor(rec.payload)
-            let rFirst = max(1, Int(try reader.readInt32LE()) + 1)
-            let rLast = max(rFirst, Int(try reader.readInt32LE()) + 1)
-            let cFirst = max(1, Int(try reader.readInt32LE()) + 1)
-            let cLast = max(cFirst, Int(try reader.readInt32LE()) + 1)
+            let rFirst = try BIFFSpec.validatedRow(Int(try reader.readInt32LE()), label: "XLSB merge")
+            let rLast = try BIFFSpec.validatedRow(Int(try reader.readInt32LE()), label: "XLSB merge")
+            let cFirst = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB merge")
+            let cLast = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB merge")
+            guard rFirst <= rLast, cFirst <= cLast else {
+                throw .invalidArchive("Reversed XLSB BrtMergeCell coordinates")
+            }
             if let range = try? CellRange(
                 start: CellAddress(row: rFirst, column: cFirst),
                 end: CellAddress(row: rLast, column: cLast)
@@ -319,7 +335,7 @@ struct XLSBWorkbookImporter {
                 sheet.mergedRanges.append(range)
             }
         case 0x01EE where rec.payload.count >= 20:
-            if let patch = parseHyperlink(rec.payload, relsMap: context.sheetRels) { links.append(patch) }
+            if let patch = try parseHyperlink(rec.payload, relsMap: context.sheetRels) { links.append(patch) }
         default:
             break
         }
@@ -327,17 +343,20 @@ struct XLSBWorkbookImporter {
 
     private func applyXLSBColInfo(_ payload: Data.SubSequence, to sheet: inout Worksheet) throws(OfficeError) {
         var reader = BinaryCursor(payload)
-        let cFirst = max(0, Int(try reader.readInt32LE()))
-        let cLast = min(16_383, Int(try reader.readInt32LE()))
+        let cFirst = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB col")
+        let cLast = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB col")
         let coldx = try reader.readUInt32LE()
         _ = try reader.readUInt32LE()
         let flags = try reader.readUInt16LE()
-        guard cFirst <= cLast, cLast - cFirst <= 1024 else { return }
+        guard cFirst <= cLast else {
+            throw .invalidArchive("Reversed XLSB BrtColInfo column range")
+        }
+        guard cLast - cFirst <= 1024 else { return }
         let isHidden = (flags & 0x0001) != 0
         let width = isHidden ? 0.0 : Double(coldx) / 256.0
-        for col0 in cFirst ... cLast {
-            if isHidden { sheet.hiddenColumns.insert(col0 + 1) }
-            sheet.columnWidths[col0 + 1] = width
+        for col in cFirst ... cLast {
+            if isHidden { sheet.hiddenColumns.insert(col) }
+            sheet.columnWidths[col] = width
         }
     }
 
@@ -349,8 +368,7 @@ struct XLSBWorkbookImporter {
     ) throws(OfficeError) {
         guard rec.payload.count >= 8 else { return }
         var reader = BinaryCursor(rec.payload)
-        let col0 = Int(try reader.readInt32LE())
-        guard col0 >= 0, col0 < 16_384 else { return }
+        let col = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB cell")
         let styleRef = Int((try reader.readUInt32LE()) & 0x00FF_FFFF)
         let style = (styleRef >= 0 && styleRef < context.styles.count) ? context.styles[styleRef] : nil
 
@@ -379,19 +397,25 @@ struct XLSBWorkbookImporter {
             return
         }
         if let resolved = style {
-            sheet[row, col0 + 1] = Cell(value, style: resolved, formula: nil, hyperlink: nil)
+            sheet[row, col] = Cell(value, style: resolved, formula: nil, hyperlink: nil)
         } else {
-            sheet[row, col0 + 1] = Cell(value)
+            sheet[row, col] = Cell(value)
         }
     }
 
-    private func parseHyperlink(_ payload: Data.SubSequence, relsMap: [String: String]) -> BIFFHyperlinkPatch? {
+    private func parseHyperlink(
+        _ payload: Data.SubSequence,
+        relsMap: [String: String]
+    ) throws(OfficeError) -> BIFFHyperlinkPatch? {
         var reader = BinaryCursor(payload)
-        guard let rFirst = try? reader.readInt32LE(),
-              let rLast = try? reader.readInt32LE(),
-              let cFirst = try? reader.readInt32LE(),
-              let cLast = try? reader.readInt32LE(),
-              let relID = try? XLSBStreamReader.readWideString(&reader),
+        let startRow = try BIFFSpec.validatedRow(Int(try reader.readInt32LE()), label: "XLSB BrtHLink")
+        let endRow = try BIFFSpec.validatedRow(Int(try reader.readInt32LE()), label: "XLSB BrtHLink")
+        let startCol = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB BrtHLink")
+        let endCol = try BIFFSpec.validatedColumn(Int(try reader.readInt32LE()), label: "XLSB BrtHLink")
+        guard startRow <= endRow, startCol <= endCol else {
+            throw .invalidArchive("Reversed XLSB BrtHLink coordinates")
+        }
+        guard let relID = try? XLSBStreamReader.readWideString(&reader),
               let location = try? XLSBStreamReader.readWideString(&reader) else {
             return nil
         }
@@ -399,10 +423,10 @@ struct XLSBWorkbookImporter {
         if !location.isEmpty { target = target.isEmpty ? "#\(location)" : "\(target)#\(location)" }
         guard !target.isEmpty else { return nil }
         return BIFFHyperlinkPatch(
-            startRow: max(1, Int(rFirst) + 1),
-            endRow: max(1, max(Int(rFirst), Int(rLast)) + 1),
-            startCol: max(1, Int(cFirst) + 1),
-            endCol: max(1, max(Int(cFirst), Int(cLast)) + 1),
+            startRow: startRow,
+            endRow: endRow,
+            startCol: startCol,
+            endCol: endCol,
             target: target
         )
     }

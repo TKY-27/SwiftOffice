@@ -69,7 +69,7 @@ extension CFBContainer {
             }
         }
 
-        return Self.assembleV3Archive(
+        return try Self.assembleV3Archive(
             flatEntries: &flatEntries,
             miniStream: miniStream,
             miniFAT: miniFAT,
@@ -98,6 +98,18 @@ extension CFBContainer {
         flatEntries[0].childID = rootChildID
     }
 
+    private static func validateCFBEntryName(_ name: String) throws(OfficeError) {
+        let units = Array(name.utf16)
+        guard units.count >= 1, units.count <= 31 else {
+            throw .invalidArchive("CFB entry name '\(name)' must be 1...31 UTF-16 code units")
+        }
+        for unit in units {
+            if unit == 0x0000 || unit == 0x002F || unit == 0x005C || unit == 0x003A || unit == 0x0021 {
+                throw .invalidArchive("CFB entry name '\(name)' contains prohibited [MS-CFB] character")
+            }
+        }
+    }
+
     private static func appendSiblingSubtree(
         children: [CFBNode],
         into flatEntries: inout [FlatEntry]
@@ -111,10 +123,7 @@ extension CFBContainer {
         indices.reserveCapacity(sorted.count)
 
         for node in sorted {
-            let utf16Count = node.name.utf16.count
-            guard utf16Count >= 1, utf16Count <= 31 else {
-                throw .invalidArchive("CFB entry name '\(node.name)' must be 1...31 UTF-16 code units")
-            }
+            try validateCFBEntryName(node.name)
             let newIndex = flatEntries.count
             indices.append(newIndex)
             switch node {
@@ -204,16 +213,21 @@ extension CFBContainer {
         miniStream: Data,
         miniFAT: [UInt32],
         regularPayloads: [(entryIndex: Int, bytes: Data)]
-    ) -> Data {
+    ) throws(OfficeError) -> Data {
         let layout = computeV3Layout(
             flatEntries: &flatEntries,
             miniStreamByteCount: miniStream.count,
             miniFATCount: miniFAT.count,
             regularPayloads: regularPayloads
         )
+        let (sectorBytes, mulOv) = layout.totalSectors.multipliedReportingOverflow(by: v3SectorSize)
+        let (totalBytes, addOv) = headerSize.addingReportingOverflow(sectorBytes)
+        guard !mulOv, !addOv, UInt64(totalBytes) < 0x8000_0000 else {
+            throw .invalidArchive("CFB v3 container size exceeds 2 GiB format limit")
+        }
         let fat = buildV3FAT(layout: layout)
         let firstDIFATSector = layout.numDIFATSectors > 0 ? UInt32(layout.difatStartSector) : endOfChain
-        var output = Data(repeating: 0, count: headerSize + layout.totalSectors * v3SectorSize)
+        var output = Data(repeating: 0, count: totalBytes)
 
         writeV3Header(
             into: &output,

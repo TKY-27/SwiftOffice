@@ -353,6 +353,12 @@ private struct SheetLayout {
         addEdge(borders.bottom, x1: x, y1: y + height, x2: x + width, y2: y + height)
         addEdge(borders.left, x1: x, y1: y, x2: x, y2: y + height)
         addEdge(borders.right, x1: x + width, y1: y, x2: x + width, y2: y + height)
+        if borders.diagonalDown {
+            addEdge(borders.diagonal, x1: x, y1: y, x2: x + width, y2: y + height)
+        }
+        if borders.diagonalUp {
+            addEdge(borders.diagonal, x1: x, y1: y + height, x2: x + width, y2: y)
+        }
     }
 
     private func appendSparklineElements(
@@ -715,9 +721,11 @@ private extension CellBorderEdge {
         case .none: return nil
         case .hair: (lineWidth, dash) = (0.35, .solid)
         case .dotted: (lineWidth, dash) = (0.75, .dot)
-        case .dashed: (lineWidth, dash) = (0.75, .dash)
+        case .dashed, .dashDot, .dashDotDot: (lineWidth, dash) = (0.75, .dash)
         case .thin: (lineWidth, dash) = (0.75, .solid)
         case .medium: (lineWidth, dash) = (1.5, .solid)
+        case .mediumDashed, .mediumDashDot, .mediumDashDotDot, .slantDashDot:
+            (lineWidth, dash) = (1.5, .dash)
         case .double: (lineWidth, dash) = (1.75, .solid)
         case .thick: (lineWidth, dash) = (2.25, .solid)
         }

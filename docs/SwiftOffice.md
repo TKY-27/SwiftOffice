@@ -11,7 +11,7 @@
 
 ## Enterprise Security, Inspection & Diff
 
-- `document.sanitize(options: .government)`: Performs clean-room Content Disarm & Reconstruction (CDR), discarding unmodeled OPC parts and `.preserved` XML, converting `.docm`/`.xlsm`/`.pptm` to `.docx`/`.xlsx`/`.pptx`, stripping `<w:vanish/>` hidden runs and `veryHidden` worksheets, removing comments/notes/revisions/metadata, and blocking `smb://`, `ms-msdt:`, DDE, `WEBSERVICE`, and UNC (`\\server\share`) targets.
+- `document.sanitize(options: .government)`: Performs clean-room Content Disarm & Reconstruction (CDR), discarding unmodeled OPC parts and `.preserved` XML, converting `.docm`/`.xlsm`/`.pptm` to `.docx`/`.xlsx`/`.pptx`, stripping `<w:vanish/>` hidden runs and `hidden` and `veryHidden` worksheets, removing comments/notes/revisions/metadata, and blocking `smb://`, `ms-msdt:`, DDE, `WEBSERVICE`, and UNC (`\\server\share`) targets.
 - `try OfficeDocument.inspect(data: bytes)`: Returns a `PackageInspectionReport` detailing container type, `[MS-OFFCRYPTO]` metadata, external targets, VBA/ActiveX/customXml indicators, and cryptographic RSA/ECDSA XML-DSig verification (`verifiedSignatures`, `failedSignatures`, `verifiedSignatureDigests`, `failedSignatureDigests`, `signerSubjects`).
 - `lhs.diff(against: rhs)`: Computes a Myers O(ND) LCS `DocumentDiff` across metadata, Word blocks/sections/comments, Excel sheets/cells/defined names/tables, and PowerPoint slides/elements.
 
@@ -23,7 +23,7 @@ All file subcommands support `-` stdin, `-o -` stdout, and `--password <pw>`, `-
 - `swiftoffice inspect [--json] [--password <pw>] [--password-stdin] <input|->`
 - `swiftoffice validate [--strict] [--json] [--password <pw>] [--password-stdin] [--allow-macros] <file|->...`
 - `swiftoffice recalc [--allow-macros] [--password <pw>] [--password-stdin] <input.xlsx|-> [-o <output.xlsx|->]`
-- `swiftoffice replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> --set KEY=VALUE ...`
+- `swiftoffice replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> [--set KEY=VALUE ...] [--map-json <json>]`
 - `swiftoffice convert <input|-> -o <output|-> [--to <fmt>] [--password-stdin] [--output-password <pw>] [--output-password-stdin]`
 - `swiftoffice encrypt <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)`
 - `swiftoffice decrypt <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)`

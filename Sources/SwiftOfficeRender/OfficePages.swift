@@ -137,13 +137,13 @@ public struct OfficePages: Sendable {
         return Data((html + "</body></html>").utf8)
     }
 
-    private func exportPDF() throws -> Data {
-        #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
-        return try pdfData()
-        #else
+    func pdfData() throws -> Data {
         let resolvedPages = try (0..<count).map { try page(at: $0) }
         return try PDFDrawing.render(resolvedPages)
-        #endif
+    }
+
+    private func exportPDF() throws -> Data {
+        try pdfData()
     }
 
     private func exportPNG(scale: Double) throws -> Data {

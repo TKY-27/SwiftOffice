@@ -125,6 +125,43 @@ export interface PackageInspectionReport {
   signerSubjects: string[];
 }
 
+export interface DocumentSummary {
+  format: "docx" | "xlsx" | "pptx";
+  variant: string;
+  title?: string | null;
+  author?: string | null;
+  unitCount: number;
+  tableCount: number;
+  formulaCount: number;
+}
+
+export interface DocumentProperties {
+  title?: string | null;
+  subject?: string | null;
+  creator?: string | null;
+  keywords?: string | null;
+  description?: string | null;
+  lastModifiedBy?: string | null;
+  revision?: string | null;
+  created?: string | null;
+  modified?: string | null;
+  category?: string | null;
+  contentStatus?: string | null;
+  language?: string | null;
+  application?: string | null;
+  company?: string | null;
+  manager?: string | null;
+  custom?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface DocumentInfo {
+  byteSize: number;
+  summary: DocumentSummary;
+  pageCount: number;
+  properties: DocumentProperties;
+}
+
 export class SwiftOfficeError extends Error {
   code?: string;
   constructor(message: string, cause?: unknown, code?: string);
@@ -134,7 +171,7 @@ export function backendMode(): BackendMode;
 export function version(): string;
 export function detectFormat(input: DocumentInput, opts?: OpenOptions): string;
 export function inspect(input: DocumentInput, opts?: OpenOptions): PackageInspectionReport;
-export function info(input: DocumentInput, opts?: OpenOptions): Record<string, unknown>;
+export function info(input: DocumentInput, opts?: OpenOptions): DocumentInfo;
 export function validate(input: DocumentInput, opts?: OpenOptions): ValidationReport;
 export function extractText(input: DocumentInput, opts?: ExtractTextOptions): string;
 export function exportDocument(input: DocumentInput, opts?: ExportOptions): Buffer;

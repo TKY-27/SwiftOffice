@@ -66,6 +66,9 @@ enum DocumentSanitizer {
         } else {
             doc.sections = sections
         }
+        if options.stripExternalLinks {
+            DocumentSanitizerPackageScrubber.scrubWordIfNeeded(&doc, report: &report)
+        }
         return report
     }
 
@@ -131,6 +134,11 @@ enum DocumentSanitizer {
             report.clearedMetadataFields = clearMetadata(&book.properties)
         }
 
+        let needsPivotReconcile = shouldStripHidden || options.stripExternalLinks || shouldStripUnmodeled
+        let prePivotState = needsPivotReconcile
+            ? PivotTableEngine.capturePreSanitizeState(in: book)
+            : nil
+
         if shouldStripHidden {
             var keptSheets: [Worksheet] = []
             for sheet in book.sheets {
@@ -141,16 +149,11 @@ enum DocumentSanitizer {
                 }
             }
             if keptSheets.isEmpty && !book.sheets.isEmpty {
+                report.removedHiddenItems += book.pivotTables.count
+                book.pivotTables.removeAll()
                 keptSheets = [Worksheet(name: "Sheet1")]
             }
             book.sheets = keptSheets
-            let validNames = Set(book.sheets.map { $0.name.lowercased() })
-            let beforePivots = book.pivotTables.count
-            book.pivotTables.removeAll { pivot in
-                !validNames.contains(pivot.sourceSheetName.lowercased())
-                    || !validNames.contains(pivot.targetSheetName.lowercased())
-            }
-            report.removedHiddenItems += (beforePivots - book.pivotTables.count)
         }
 
         if options.stripExternalLinks {
@@ -176,6 +179,17 @@ enum DocumentSanitizer {
             }
         }
 
+        if let prePivotState {
+            let removedPivots = PivotTableEngine.reconcileAfterSanitize(
+                in: &book,
+                preState: prePivotState,
+                stripHidden: shouldStripHidden
+            )
+            if shouldStripHidden {
+                report.removedHiddenItems += removedPivots
+            }
+        }
+
         if options.cleanRoomRebuild {
             let cleanSheets: [Worksheet] = book.sheets.map(rebuildCleanWorksheet)
             book = Workbook(
@@ -187,6 +201,8 @@ enum DocumentSanitizer {
                 pivotTables: book.pivotTables
             )
             report.performedCleanRoomRebuild = true
+        } else if options.stripExternalLinks {
+            DocumentSanitizerPackageScrubber.scrubWorkbookIfNeeded(&book, report: &report)
         }
         return report
     }
@@ -299,6 +315,8 @@ enum DocumentSanitizer {
                 variant: .pptx
             )
             report.performedCleanRoomRebuild = true
+        } else if options.stripExternalLinks {
+            DocumentSanitizerPackageScrubber.scrubPresentationIfNeeded(&pres, report: &report)
         }
 
         return report
@@ -404,6 +422,10 @@ extension DocumentSanitizer {
                     report.removedUnmodeledItems += 1
                     continue
                 }
+                if ctx.stripExternalLinks && (pres.xml.localName == "altChunk" || pres.xml.localName == "subDoc") {
+                    report.removedExternalLinks += max(1, pres.relationships.count)
+                    continue
+                }
                 sanitizeWordPreserved(&pres, ctx: ctx, report: &report)
                 output.append(.preserved(pres))
             case .paragraph(var para):
@@ -435,6 +457,8 @@ extension DocumentSanitizer {
             case .preserved(var pres):
                 if ctx.stripUnmodeled {
                     report.removedUnmodeledItems += 1
+                } else if ctx.stripExternalLinks && (pres.xml.localName == "altChunk" || pres.xml.localName == "subDoc") {
+                    report.removedExternalLinks += max(1, pres.relationships.count)
                 } else {
                     sanitizeWordPreserved(&pres, ctx: ctx, report: &report)
                     out.append(.preserved(pres))

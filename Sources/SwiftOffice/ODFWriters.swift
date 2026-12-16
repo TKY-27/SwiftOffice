@@ -15,8 +15,19 @@ struct ODTContentWriter {
         var paragraph: WordParagraph
     }
 
+    private struct NoteMaps {
+        var comments: [Int: WordComment] = [:]
+        var footnotes: [Int: WordNote] = [:]
+        var endnotes: [Int: WordNote] = [:]
+    }
+
     func write(_ document: WordDocument) throws(OfficeError) -> Data {
         var registry = ODFWriterRegistry()
+        var notes = NoteMaps()
+        for item in document.comments { notes.comments[item.id] = item }
+        for item in document.footnotes { notes.footnotes[item.id] = item }
+        for item in document.endnotes { notes.endnotes[item.id] = item }
+
         var allBlocks: [WordBlock] = []
         if !document.sections.isEmpty {
             for (secIdx, section) in document.sections.enumerated() {
@@ -27,7 +38,7 @@ struct ODTContentWriter {
             allBlocks = document.blocks
         }
 
-        let bodyNodes = serializeBlocks(allBlocks, registry: &registry)
+        let bodyNodes = serializeBlocks(allBlocks, notes: notes, registry: &registry)
         registry.autoStyles.append(makeListStyle(name: "L_bullet", numbered: false))
         registry.autoStyles.append(makeListStyle(name: "L_num", numbered: true))
 
@@ -39,7 +50,11 @@ struct ODTContentWriter {
         )
     }
 
-    private func serializeBlocks(_ blocks: [WordBlock], registry: inout ODFWriterRegistry) -> [XMLElement] {
+    private func serializeBlocks(
+        _ blocks: [WordBlock],
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> [XMLElement] {
         var out: [XMLElement] = []
         var pendingList: [ListEntry] = []
 
@@ -49,37 +64,41 @@ struct ODTContentWriter {
                     pendingList.append(ListEntry(item: listInfo, paragraph: para))
                 } else {
                     if !pendingList.isEmpty {
-                        out.append(contentsOf: buildLists(pendingList, registry: &registry))
+                        out.append(contentsOf: buildLists(pendingList, notes: notes, registry: &registry))
                         pendingList.removeAll()
                     }
-                    out.append(serializeParagraph(para, registry: &registry))
+                    out.append(serializeParagraph(para, notes: notes, registry: &registry))
                 }
             } else if case .table(let table) = block {
                 if !pendingList.isEmpty {
-                    out.append(contentsOf: buildLists(pendingList, registry: &registry))
+                    out.append(contentsOf: buildLists(pendingList, notes: notes, registry: &registry))
                     pendingList.removeAll()
                 }
-                out.append(serializeTable(table, registry: &registry))
+                out.append(serializeTable(table, notes: notes, registry: &registry))
             } else if case .pageBreak = block {
                 if !pendingList.isEmpty {
-                    out.append(contentsOf: buildLists(pendingList, registry: &registry))
+                    out.append(contentsOf: buildLists(pendingList, notes: notes, registry: &registry))
                     pendingList.removeAll()
                 }
-                out.append(serializeParagraph(WordParagraph(content: [.pageBreak]), registry: &registry))
+                out.append(serializeParagraph(WordParagraph(content: [.pageBreak]), notes: notes, registry: &registry))
             }
         }
-        if !pendingList.isEmpty { out.append(contentsOf: buildLists(pendingList, registry: &registry)) }
+        if !pendingList.isEmpty { out.append(contentsOf: buildLists(pendingList, notes: notes, registry: &registry)) }
         return out
     }
 
-    private func buildLists(_ entries: [ListEntry], registry: inout ODFWriterRegistry) -> [XMLElement] {
+    private func buildLists(
+        _ entries: [ListEntry],
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> [XMLElement] {
         var result: [XMLElement] = []
         var idx = 0
         while idx < entries.count {
             let rootKind = entries[idx].item.kind
             var items: [XMLElement] = []
             while idx < entries.count, entries[idx].item.kind == rootKind {
-                var node = serializeParagraph(entries[idx].paragraph, registry: &registry)
+                var node = serializeParagraph(entries[idx].paragraph, notes: notes, registry: &registry)
                 for _ in 0 ..< max(0, min(8, entries[idx].item.level)) {
                     node = XMLElement(odfName: "text:list", [:], elements: [XMLElement(odfName: "text:list-item", [:], elements: [node])])
                 }
@@ -92,7 +111,11 @@ struct ODTContentWriter {
         return result
     }
 
-    private func serializeParagraph(_ para: WordParagraph, registry: inout ODFWriterRegistry) -> XMLElement {
+    private func serializeParagraph(
+        _ para: WordParagraph,
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
         var tag = "text:p"
         var parent = "Standard"
         var attrs: [String: String] = [:]
@@ -122,7 +145,13 @@ struct ODTContentWriter {
 
         var children: [XMLElement] = []
         for inline in para.content {
-            appendInline(inline, singleElementParagraph: para.content.count == 1, registry: &registry, into: &children)
+            appendInline(
+                inline,
+                singleElementParagraph: para.content.count == 1,
+                notes: notes,
+                registry: &registry,
+                into: &children
+            )
         }
         return XMLElement(odfName: tag, attrs, elements: children)
     }
@@ -130,6 +159,7 @@ struct ODTContentWriter {
     private func appendInline(
         _ inline: WordInline,
         singleElementParagraph: Bool,
+        notes: NoteMaps,
         registry: inout ODFWriterRegistry,
         into children: inout [XMLElement]
     ) {
@@ -164,12 +194,73 @@ struct ODTContentWriter {
                     "xlink:show": "embed", "xlink:actuate": "onLoad"
                 ], elements: [])
             ]))
+        case .commentReference(let id):
+            if let comment = notes.comments[id] {
+                children.append(serializeAnnotation(comment, registry: &registry))
+            }
+        case .footnoteReference(let id):
+            if let note = notes.footnotes[id] {
+                children.append(serializeNote(note, noteClass: "footnote", prefix: "ftn", registry: &registry))
+            }
+        case .endnoteReference(let id):
+            if let note = notes.endnotes[id] {
+                children.append(serializeNote(note, noteClass: "endnote", prefix: "edn", registry: &registry))
+            }
         default:
             break
         }
     }
 
-    private func serializeTable(_ table: WordTable, registry: inout ODFWriterRegistry) -> XMLElement {
+    private func serializeAnnotation(_ comment: WordComment, registry: inout ODFWriterRegistry) -> XMLElement {
+        var elems: [XMLElement] = []
+        if !comment.author.isEmpty {
+            elems.append(XMLElement.odfText("dc:creator", [:], comment.author))
+        }
+        if let rawDate = comment.date?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDate.isEmpty {
+            let parsed = OPCPackage.parseW3CDTF(rawDate)
+                ?? X509CertificateParser.parseISO8601Timestamp(rawDate)
+                ?? (rawDate.count == 10 ? X509CertificateParser.parseISO8601Timestamp(rawDate + "T00:00:00Z") : nil)
+            if let validDate = parsed {
+                elems.append(XMLElement.odfText("dc:date", [:], OPCPackage.formatW3CDTF(validDate)))
+            }
+        }
+        let bodyBlocks = serializeBlocks(comment.blocks, notes: NoteMaps(), registry: &registry).filter {
+            let local = ODFXML.localName(of: $0.name)
+            return local == "p" || local == "list"
+        }
+        if bodyBlocks.isEmpty {
+            elems.append(XMLElement(odfName: "text:p", [:], elements: []))
+        } else {
+            elems.append(contentsOf: bodyBlocks)
+        }
+        return XMLElement(odfName: "office:annotation", [:], elements: elems)
+    }
+
+    private func serializeNote(
+        _ note: WordNote,
+        noteClass: String,
+        prefix: String,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        var bodyBlocks = serializeBlocks(note.blocks, notes: NoteMaps(), registry: &registry)
+        if bodyBlocks.isEmpty {
+            bodyBlocks = [XMLElement(odfName: "text:p", [:], elements: [])]
+        }
+        return XMLElement(
+            odfName: "text:note",
+            ["text:id": "\(prefix)\(note.id)", "text:note-class": noteClass],
+            elements: [
+                XMLElement.odfText("text:note-citation", [:], "\(note.id)"),
+                XMLElement(odfName: "text:note-body", [:], elements: bodyBlocks)
+            ]
+        )
+    }
+
+    private func serializeTable(
+        _ table: WordTable,
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
         let maxCols = table.rows.reduce(1) { cur, row in
             max(cur, row.cells.reduce(0) { $0 + max(1, $1.columnSpan) })
         }
@@ -179,15 +270,29 @@ struct ODTContentWriter {
         var headerRows: [XMLElement] = []
         var bodyRows: [XMLElement] = []
 
-        for row in table.rows {
+        for (rIdx, row) in table.rows.enumerated() {
             var cellNodes: [XMLElement] = []
+            var gridCol = 0
             for cell in row.cells {
-                let span = max(1, cell.columnSpan)
-                let attrs = span > 1 ? ["table:number-columns-spanned": "\(span)"] : [:]
-                var blocks = serializeBlocks(cell.blocks, registry: &registry)
+                let cSpan = max(1, cell.columnSpan)
+                if cell.verticalMerge == .continue {
+                    for _ in 0 ..< cSpan {
+                        cellNodes.append(XMLElement(odfName: "table:covered-table-cell", [:], elements: []))
+                    }
+                    gridCol += cSpan
+                    continue
+                }
+                var attrs: [String: String] = [:]
+                if cSpan > 1 { attrs["table:number-columns-spanned"] = "\(cSpan)" }
+                if cell.verticalMerge == .restart {
+                    let rSpan = computeVerticalRowSpan(in: table.rows, startRow: rIdx, targetGridCol: gridCol)
+                    if rSpan > 1 { attrs["table:number-rows-spanned"] = "\(rSpan)" }
+                }
+                var blocks = serializeBlocks(cell.blocks, notes: notes, registry: &registry)
                 if blocks.isEmpty { blocks.append(XMLElement(odfName: "text:p", [:], elements: [])) }
                 cellNodes.append(XMLElement(odfName: "table:table-cell", attrs, elements: blocks))
-                for _ in 1 ..< span { cellNodes.append(XMLElement(odfName: "table:covered-table-cell", [:], elements: [])) }
+                for _ in 1 ..< cSpan { cellNodes.append(XMLElement(odfName: "table:covered-table-cell", [:], elements: [])) }
+                gridCol += cSpan
             }
             let rowElem = XMLElement(odfName: "table:table-row", [:], elements: cellNodes)
             if row.isHeader && bodyRows.isEmpty { headerRows.append(rowElem) } else { bodyRows.append(rowElem) }
@@ -195,6 +300,27 @@ struct ODTContentWriter {
         if !headerRows.isEmpty { children.append(XMLElement(odfName: "table:table-header-rows", [:], elements: headerRows)) }
         children.append(contentsOf: bodyRows)
         return XMLElement(odfName: "table:table", [:], elements: children)
+    }
+
+    private func computeVerticalRowSpan(in rows: [WordTableRow], startRow: Int, targetGridCol: Int) -> Int {
+        var span = 1
+        var rIdx = startRow + 1
+        while rIdx < rows.count {
+            var col = 0
+            var matchedContinue = false
+            for cell in rows[rIdx].cells {
+                let cSpan = max(1, cell.columnSpan)
+                if col == targetGridCol {
+                    matchedContinue = (cell.verticalMerge == .continue)
+                    break
+                }
+                col += cSpan
+            }
+            guard matchedContinue else { break }
+            span += 1
+            rIdx += 1
+        }
+        return span
     }
 
     private func makeListStyle(name: String, numbered: Bool) -> XMLElement {
@@ -333,8 +459,23 @@ struct ODSContentWriter {
             }
         }
 
+        if !sheet.definedNames.isEmpty {
+            let localNamed = sheet.definedNames.keys.sorted().compactMap { key -> XMLElement? in
+                guard let expr = sheet.definedNames[key], !expr.isEmpty else { return nil }
+                return XMLElement(odfName: "table:named-expression", [
+                    "table:name": key,
+                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, definedNames: definedNames)
+                ], elements: [])
+            }
+            if !localNamed.isEmpty {
+                nodes.append(XMLElement(odfName: "table:named-expressions", [:], elements: localNamed))
+            }
+        }
+
         var tableAttrs: [String: String] = ["table:name": sheet.name]
-        if sheet.isHidden { tableAttrs["table:display"] = "false" }
+        if sheet.isHidden || sheet.visibility != .visible {
+            tableAttrs["table:style-name"] = registry.internTableStyle(display: false)
+        }
         return XMLElement(odfName: "table:table", tableAttrs, elements: nodes)
     }
 
@@ -582,9 +723,24 @@ struct ODPContentWriter {
             return [makeTextFrame(presClass: nil, rect: rect, paragraphs: serializeTextBody(box.text, registry: &registry))]
 
         case .shape(let shape):
-            guard let body = shape.text, !body.plainText.isEmpty else { return [] }
             let rect = frameToRect(shape.frame, fallbackY: fallbackY)
-            return [makeTextFrame(presClass: nil, rect: rect, paragraphs: serializeTextBody(body, registry: &registry))]
+            var shapeChildren: [XMLElement] = []
+            if let body = shape.text, !body.plainText.isEmpty {
+                shapeChildren.append(contentsOf: serializeTextBody(body, registry: &registry))
+            }
+            let odfGeomType: String = switch shape.geometry.ooxmlName {
+            case "ellipse": "ellipse"
+            case "roundRect": "round-rectangle"
+            case "diamond": "diamond"
+            case "triangle": "isosceles-triangle"
+            default: "rectangle"
+            }
+            shapeChildren.append(XMLElement(
+                odfName: "draw:enhanced-geometry",
+                ["draw:type": odfGeomType],
+                elements: []
+            ))
+            return [XMLElement(odfName: "draw:custom-shape", rectAttributes(rect), elements: shapeChildren)]
 
         case .picture(let pic):
             guard !pic.image.data.isEmpty else { return [] }
@@ -618,9 +774,11 @@ struct ODPContentWriter {
             ])]
 
         case .group(let grp):
-            return grp.elements.enumerated().flatMap { idx, child in
+            let groupChildren = grp.elements.enumerated().flatMap { idx, child in
                 serializeElement(child, fallbackY: fallbackY + Double(idx) * 40.0, registry: &registry)
             }
+            guard !groupChildren.isEmpty else { return [] }
+            return [XMLElement(odfName: "draw:g", [:], elements: groupChildren)]
 
         case .chart, .connector:
             return []

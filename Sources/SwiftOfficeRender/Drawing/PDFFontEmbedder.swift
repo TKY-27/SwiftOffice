@@ -71,6 +71,7 @@ struct PDFEncodedGlyph: Sendable {
     let pdfCode: UInt16
     let glyphID: UInt16
     let utf16Units: [UInt16]
+    var fallbackWidth1000: Int = 1_000
 }
 
 struct PDFSegmentedChunk {
@@ -81,7 +82,9 @@ struct PDFSegmentedChunk {
     var characterCount: Int
 }
 
-enum PDFFontEmbedder {
+package enum PDFFontEmbedder {
+    @TaskLocal package static var disableSystemFontFallback = false
+
     static func advanceFactor(
         for ch: Character,
         style: TextStyle,
@@ -116,6 +119,10 @@ enum PDFFontEmbedder {
         if !isEA, scalars.count == 1, PDFWinAnsiEncoder.winAnsiByte(scalar: scalars[0].value) != nil {
             let base = standard14BaseFont(for: requested, bold: wantBold, italic: wantItalic)
             return standard14AdvanceFactor(for: Character(scalars[0]), baseFont: base)
+        }
+
+        if disableSystemFontFallback {
+            return HeuristicTextMeasurer.characterWidthFactor(ch)
         }
 
         let primary = OfficeFontRegistry.shared.resolveFont(family: requested, bold: wantBold, italic: wantItalic)
@@ -167,7 +174,8 @@ enum PDFFontEmbedder {
             let reqFamily = isEA ? eaFamily : latFamily
             let customFace = isEA ? customEA : customLat
 
-            if idx + 1 < scalars.count, OfficeFontRegistry.isVariationSelector(scalars[idx + 1].value) {
+            if !disableSystemFontFallback,
+               idx + 1 < scalars.count, OfficeFontRegistry.isVariationSelector(scalars[idx + 1].value) {
                 let vsVal = scalars[idx + 1].value
                 let primary = customFace ?? OfficeFontRegistry.shared.resolveFont(
                     family: reqFamily, bold: wantBold, italic: wantItalic
@@ -197,35 +205,62 @@ enum PDFFontEmbedder {
                 let baseFont = standard14BaseFont(for: reqFamily, bold: wantBold, italic: wantItalic)
                 let adv = standard14AdvanceFactor(for: ch, baseFont: baseFont)
                 appendChunk(
-                    text: String(ch),
-                    glyph: nil,
-                    backend: .standard14(baseFont: baseFont),
-                    advance: adv,
-                    into: &result
+                    text: String(ch), glyph: nil,
+                    backend: .standard14(baseFont: baseFont), advance: adv, into: &result
                 )
                 idx += 1
                 continue
             }
 
-            let primary = OfficeFontRegistry.shared.resolveFont(family: reqFamily, bold: wantBold, italic: wantItalic)
-            if let hit = OfficeFontRegistry.shared.resolveGlyph(
-                primary: primary, scalar: val, bold: wantBold, italic: wantItalic
-            ) {
-                appendGlyphHit(hit, baseScalar: val, wantBold: wantBold, wantItalic: wantItalic, into: &result)
-            } else if let us = UnicodeScalar(val) {
-                let ch = Character(us)
-                let adv = HeuristicTextMeasurer.characterWidthFactor(ch)
-                appendChunk(
-                    text: String(ch),
-                    glyph: nil,
-                    backend: .cidFallbackCJK(syntheticBold: wantBold, syntheticItalic: wantItalic),
-                    advance: adv,
-                    into: &result
+            if !disableSystemFontFallback {
+                let primary = OfficeFontRegistry.shared.resolveFont(
+                    family: reqFamily, bold: wantBold, italic: wantItalic
                 )
+                if let hit = OfficeFontRegistry.shared.resolveGlyph(
+                    primary: primary, scalar: val, bold: wantBold, italic: wantItalic
+                ) {
+                    appendGlyphHit(hit, baseScalar: val, wantBold: wantBold, wantItalic: wantItalic, into: &result)
+                    idx += 1
+                    continue
+                }
             }
-            idx += 1
+
+            let trailingVS: UInt32? = (idx + 1 < scalars.count
+                && OfficeFontRegistry.isVariationSelector(scalars[idx + 1].value))
+                ? scalars[idx + 1].value : nil
+            appendFallbackScalar(
+                val, variationSelector: trailingVS,
+                wantBold: wantBold, wantItalic: wantItalic, into: &result
+            )
+            idx += (trailingVS != nil) ? 2 : 1
         }
         return result
+    }
+
+    private static func appendFallbackScalar(
+        _ baseScalar: UInt32,
+        variationSelector: UInt32?,
+        wantBold: Bool,
+        wantItalic: Bool,
+        into result: inout [PDFSegmentedChunk]
+    ) {
+        guard let us = UnicodeScalar(baseScalar) else { return }
+        var str = String(us)
+        if let vs = variationSelector, let vsScalar = UnicodeScalar(vs) {
+            str.append(Character(vsScalar))
+        }
+        let adv = HeuristicTextMeasurer.characterWidthFactor(Character(us)) + (wantBold ? 0.035 : 0.0)
+        let w1000 = max(250, min(2_000, Int((adv * 1000.0).rounded())))
+        let glyph = PDFEncodedGlyph(
+            pdfCode: 0, glyphID: 0, utf16Units: Array(str.utf16), fallbackWidth1000: w1000
+        )
+        appendChunk(
+            text: str,
+            glyph: glyph,
+            backend: .cidFallbackCJK(syntheticBold: wantBold, syntheticItalic: wantItalic),
+            advance: adv,
+            into: &result
+        )
     }
 
     private static func appendGlyphHit(
@@ -241,7 +276,7 @@ enum PDFFontEmbedder {
         if let vs = variationSelector, let vsScalar = UnicodeScalar(vs) {
             str.append(Character(vsScalar))
         }
-        let utf16 = Array(String(us).utf16)
+        let utf16 = Array(str.utf16)
         let code = hit.font.pdfCharacterCode(for: hit.glyphID)
         let synBold = wantBold && !hit.font.isBoldFace
         let synItalic = wantItalic && !hit.font.isItalicFace
@@ -292,7 +327,7 @@ extension PDFFontEmbedder {
     static func populateEmbeddedFontObject(
         face: SFNTFontFace,
         type0ObjectID: Int,
-        usedCodes: [UInt16: (gid: UInt16, utf16: [UInt16])],
+        usedCodes: [UInt16: PDFGlyphUsageKey],
         store: inout PDFObjectStore
     ) {
         let cleanPS = sanitizePDFName(face.postScriptName)
@@ -307,14 +342,16 @@ extension PDFFontEmbedder {
         let flags = face.isFixedPitch ? 33 : 32
 
         let sortedCodes = usedCodes.keys.sorted()
+        let orderedGIDs = sortedCodes.map { usedCodes[$0]?.glyphID ?? 0 }
         let wEntries = sortedCodes.compactMap { code -> String? in
             guard let entry = usedCodes[code] else { return nil }
-            return "\(code) [\(face.scaledWidth1000(for: entry.gid))]"
+            return "\(code) [\(face.scaledWidth1000(for: entry.glyphID))]"
         }
         let widthsArray = "/W [ \(wEntries.joined(separator: " ")) ]"
 
         let cidID: Int
-        if face.hasCFF && !face.hasTrueTypeOutlines, let cffBytes = face.cidKeyedCFFData() {
+        if face.hasCFF && !face.hasTrueTypeOutlines,
+           let cffBytes = face.subsetCIDKeyedCFFData(orderedOriginalGIDs: orderedGIDs) {
             let (compressed, filter) = compressStream(cffBytes)
             let ff3ID = store.addObject(
                 "<< /Subtype /CIDFontType0C \(filter)/Length \(compressed.count) >>",
@@ -343,17 +380,29 @@ extension PDFFontEmbedder {
                     + "/Ascent \(ascent) /Descent \(descent) /CapHeight \(capH) /StemV 80 "
                     + "/FontFile2 \(ff2ID) 0 R >>"
             )
+            let cidMapRaw = buildCIDToGIDMapData(usedCodes: usedCodes, maxCode: sortedCodes.last ?? 0)
+            let (cidMapStream, cidMapFilter) = compressStream(cidMapRaw)
+            let cidMapID = store.addObject(
+                "<< \(cidMapFilter)/Length \(cidMapStream.count) >>",
+                stream: cidMapStream
+            )
             cidID = store.addObject(
                 "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /\(cleanPS) "
                     + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
-                    + "/FontDescriptor \(fdID) 0 R /DW 1000 \(widthsArray) /CIDToGIDMap /Identity >>"
+                    + "/FontDescriptor \(fdID) 0 R /DW 1000 \(widthsArray) /CIDToGIDMap \(cidMapID) 0 R >>"
             )
         } else {
-            populateFallbackType0(type0ObjectID: type0ObjectID, store: &store)
+            let fallbackEntries = usedCodes.mapValues {
+                PDFFallbackGlyphEntry(utf16Units: $0.utf16Units, width1000: 1_000)
+            }
+            populateSyntheticFallbackFontObject(
+                type0ObjectID: type0ObjectID, entriesByCode: fallbackEntries, store: &store
+            )
             return
         }
 
-        let cmapText = buildToUnicodeCMap(usedCodes: usedCodes)
+        let utf16Map = usedCodes.mapValues(\.utf16Units)
+        let cmapText = buildToUnicodeCMap(utf16ByCode: utf16Map)
         let (cmapStream, cmapFilter) = compressStream(Data(cmapText.utf8))
         let toUnicodeID = store.addObject(
             "<< \(cmapFilter)/Length \(cmapStream.count) >>",
@@ -368,22 +417,60 @@ extension PDFFontEmbedder {
         )
     }
 
-    private static func populateFallbackType0(type0ObjectID: Int, store: inout PDFObjectStore) {
-        let fallbackFD = store.addObject(
-            "<< /Type /FontDescriptor /FontName /HeiseiKakuGo-W5 /Flags 4 "
-                + "/FontBBox [-100 -250 1000 900] /ItalicAngle 0 /Ascent 880 "
-                + "/Descent -120 /CapHeight 740 /StemV 80 >>"
+    static func populateSyntheticFallbackFontObject(
+        type0ObjectID: Int,
+        entriesByCode: [UInt16: PDFFallbackGlyphEntry],
+        store: inout PDFObjectStore
+    ) {
+        let baseName = "SwiftOfficeFallback"
+        let sfntBytes = PDFSyntheticFallbackFont.buildTrueTypeData(entriesByCode: entriesByCode)
+        let (compressed, filter) = compressStream(sfntBytes)
+        let ff2ID = store.addObject(
+            "<< \(filter)/Length \(compressed.count) /Length1 \(sfntBytes.count) >>",
+            stream: compressed
         )
-        let fallbackCID = store.addObject(
-            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 "
-                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> "
-                + "/FontDescriptor \(fallbackFD) 0 R /DW 1000 >>"
+        let fdID = store.addObject(
+            "<< /Type /FontDescriptor /FontName /\(baseName) /Flags 32 "
+                + "/FontBBox [0 -200 1000 880] /ItalicAngle 0 "
+                + "/Ascent 880 /Descent -120 /CapHeight 740 /StemV 80 "
+                + "/FontFile2 \(ff2ID) 0 R >>"
+        )
+        let sortedCodes = entriesByCode.keys.sorted()
+        let wEntries = sortedCodes.compactMap { code -> String? in
+            guard let entry = entriesByCode[code] else { return nil }
+            return "\(code) [\(entry.width1000)]"
+        }
+        let widths = wEntries.isEmpty ? "" : " /W [ \(wEntries.joined(separator: " ")) ]"
+        let cidID = store.addObject(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /\(baseName) "
+                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                + "/FontDescriptor \(fdID) 0 R /DW 1000\(widths) /CIDToGIDMap /Identity >>"
+        )
+        let cmapText = buildToUnicodeCMap(utf16ByCode: entriesByCode.mapValues(\.utf16Units))
+        let (cmapStream, cmapFilter) = compressStream(Data(cmapText.utf8))
+        let toUnicodeID = store.addObject(
+            "<< \(cmapFilter)/Length \(cmapStream.count) >>",
+            stream: cmapStream
         )
         store.setObject(
             type0ObjectID,
-            body: "<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5 "
-                + "/Encoding /UniJIS-UTF16-H /DescendantFonts [\(fallbackCID) 0 R] >>"
+            body: "<< /Type /Font /Subtype /Type0 /BaseFont /\(baseName) "
+                + "/Encoding /Identity-H /DescendantFonts [ \(cidID) 0 R ] "
+                + "/ToUnicode \(toUnicodeID) 0 R >>"
         )
+    }
+
+    private static func buildCIDToGIDMapData(
+        usedCodes: [UInt16: PDFGlyphUsageKey], maxCode: UInt16
+    ) -> Data {
+        let total = Int(maxCode) + 1
+        var out = Data(count: total * 2)
+        for (code, usage) in usedCodes where Int(code) < total {
+            let idx = Int(code) * 2
+            out[idx] = UInt8((usage.glyphID >> 8) & 0xFF)
+            out[idx + 1] = UInt8(usage.glyphID & 0xFF)
+        }
+        return out
     }
 
     private static func compressStream(_ raw: Data) -> (Data, String) {
@@ -393,10 +480,8 @@ extension PDFFontEmbedder {
         return (raw, "")
     }
 
-    private static func buildToUnicodeCMap(
-        usedCodes: [UInt16: (gid: UInt16, utf16: [UInt16])]
-    ) -> String {
-        let sorted = usedCodes.keys.sorted()
+    private static func buildToUnicodeCMap(utf16ByCode: [UInt16: [UInt16]]) -> String {
+        let sorted = utf16ByCode.keys.sorted()
         var lines: [String] = [
             "/CIDInit /ProcSet findresource begin",
             "12 dict begin",
@@ -415,7 +500,7 @@ extension PDFFontEmbedder {
             lines.append("\(chunkEnd - idx) beginbfchar")
             for k in idx..<chunkEnd {
                 let code = sorted[k]
-                let units = usedCodes[code]?.utf16 ?? [0xFFFD]
+                let units = utf16ByCode[code] ?? [0xFFFD]
                 let dstHex = units.map { String(format: "%04X", $0) }.joined()
                 lines.append(String(format: "<%04X> <%@>", code, dstHex))
             }
@@ -441,15 +526,14 @@ extension PDFFontEmbedder {
         usesMajor: Bool
     ) -> String {
         let set = usesMajor ? theme.fonts.major : theme.fonts.minor
+        let themeEA = theme.fonts.resolvedEastAsian(major: usesMajor, language: style.language)
         let raw = isEA
-            ? (style.fonts.eastAsian ?? set.eastAsian ?? style.fonts.latin ?? set.latin ?? "Noto Sans CJK JP")
+            ? (style.fonts.eastAsian ?? themeEA ?? style.fonts.latin ?? set.latin ?? "Noto Sans CJK JP")
             : (style.fonts.latin ?? set.latin ?? "Helvetica")
-        guard raw.hasPrefix("+mj") || raw.hasPrefix("+mn") else { return raw }
-        let targetSet = raw.hasPrefix("+mj") ? theme.fonts.major : theme.fonts.minor
-        if raw.hasSuffix("-ea") {
-            return targetSet.eastAsian ?? (isEA ? "Noto Sans CJK JP" : "Helvetica")
+        if let resolved = theme.fonts.resolveTypefaceToken(raw, language: style.language) {
+            return resolved
         }
-        return targetSet.latin ?? "Helvetica"
+        return isEA ? (themeEA ?? "Noto Sans CJK JP") : "Helvetica"
     }
 
     private static func sanitizePDFName(_ raw: String) -> String {

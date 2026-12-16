@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(WASILibc)
+import WASILibc
+#elseif canImport(ucrt)
+import ucrt
+#endif
 import SwiftOfficeCore
 
 // MARK: - Shared Kinsoku Tokenizer & Styled-Run Layout

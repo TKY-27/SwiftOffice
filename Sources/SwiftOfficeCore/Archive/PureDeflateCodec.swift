@@ -83,8 +83,8 @@ public enum PureAdler32: Sendable {
     }
 
     public static func checksum(_ buffer: UnsafeRawBufferPointer, initial: UInt32) -> UInt32 {
-        var sum1 = initial & 0xFFFF
-        var sum2 = (initial >> 16) & 0xFFFF
+        var sum1 = (initial & 0xFFFF) % modulus
+        var sum2 = ((initial >> 16) & 0xFFFF) % modulus
         var offset = 0
         let total = buffer.count
 
@@ -229,6 +229,15 @@ public enum PureDeflateCodec: Sendable {
             default:
                 throw .invalidArchive("Invalid DEFLATE block type 11")
             }
+        }
+
+        if let expectedSize, sink.bytes.count != expectedSize {
+            throw .invalidArchive("Decompressed size mismatch: expected \(expectedSize), got \(sink.bytes.count)")
+        }
+        reader.alignToByte()
+        let trailingBytes = (reader.bitCount / 8) + (reader.buffer.count - reader.byteOffset)
+        if trailingBytes > 0 {
+            throw .invalidArchive("Trailing data (\(trailingBytes) bytes) after DEFLATE final block")
         }
 
         return Data(sink.bytes)

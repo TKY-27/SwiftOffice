@@ -74,31 +74,37 @@ public struct ThemePalette: Sendable, Hashable, Codable {
         self.followedHyperlink = followedHyperlink
     }
 
-    public func resolve(_ scheme: SchemeColor, isDarkMaster: Bool = false) -> (UInt8, UInt8, UInt8)? {
-        let target: SlideColor
+    package func rawEntry(for scheme: SchemeColor, isDarkMaster: Bool) -> SlideColor {
         switch scheme {
-        case .dk1: target = dark1
-        case .lt1: target = light1
-        case .dk2: target = dark2
-        case .lt2: target = light2
-        case .accent1: target = accent1
-        case .accent2: target = accent2
-        case .accent3: target = accent3
-        case .accent4: target = accent4
-        case .accent5: target = accent5
-        case .accent6: target = accent6
-        case .hlink: target = hyperlink
-        case .folHlink: target = followedHyperlink
-        case .tx1: target = isDarkMaster ? light1 : dark1
-        case .bg1: target = isDarkMaster ? dark1 : light1
-        case .tx2: target = isDarkMaster ? light2 : dark2
-        case .bg2: target = isDarkMaster ? dark2 : light2
-        case .phClr: target = accent1
+        case .dk1: return dark1
+        case .lt1: return light1
+        case .dk2: return dark2
+        case .lt2: return light2
+        case .accent1: return accent1
+        case .accent2: return accent2
+        case .accent3: return accent3
+        case .accent4: return accent4
+        case .accent5: return accent5
+        case .accent6: return accent6
+        case .hlink: return hyperlink
+        case .folHlink: return followedHyperlink
+        case .tx1: return isDarkMaster ? light1 : dark1
+        case .bg1: return isDarkMaster ? dark1 : light1
+        case .tx2: return isDarkMaster ? light2 : dark2
+        case .bg2: return isDarkMaster ? dark2 : light2
+        case .phClr: return accent1
         }
-        guard let hex = target.hexString, hex.count == 6, let val = UInt32(hex, radix: 16) else {
+    }
+
+    public func resolve(_ scheme: SchemeColor, isDarkMaster: Bool = false) -> (UInt8, UInt8, UInt8)? {
+        let target = rawEntry(for: scheme, isDarkMaster: isDarkMaster)
+        guard let rgb = resolveSlideColor(target, isDarkMaster: isDarkMaster, allowPhClr: true) else {
             return nil
         }
-        return (UInt8((val >> 16) & 0xFF), UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF))
+        let r = UInt8(clampedInt((rgb.r * 255.0).rounded(), min: 0, max: 255))
+        let g = UInt8(clampedInt((rgb.g * 255.0).rounded(), min: 0, max: 255))
+        let b = UInt8(clampedInt((rgb.b * 255.0).rounded(), min: 0, max: 255))
+        return (r, g, b)
     }
 }
 
@@ -118,6 +124,55 @@ public struct ThemeFonts: Sendable, Hashable, Codable {
         self.minor = minor
         self.majorScriptOverrides = majorScriptOverrides
         self.minorScriptOverrides = minorScriptOverrides
+    }
+
+    package func resolvedEastAsian(major isMajor: Bool, language: String? = nil) -> String? {
+        let set = isMajor ? major : minor
+        if let ea = set.eastAsian?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ea.isEmpty, !ea.hasPrefix("+") {
+            return ea
+        }
+        let overrides = isMajor ? majorScriptOverrides : minorScriptOverrides
+        if let lang = language?.lowercased(), !lang.isEmpty {
+            let preferredScript: String? = if lang.hasPrefix("ja") {
+                "Jpan"
+            } else if lang.contains("hant") || lang.contains("tw") || lang.contains("hk") || lang.contains("mo") {
+                "Hant"
+            } else if lang.hasPrefix("zh") {
+                "Hans"
+            } else if lang.hasPrefix("ko") {
+                "Hang"
+            } else {
+                nil
+            }
+            if let script = preferredScript,
+               let hit = overrides[script]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hit.isEmpty {
+                return hit
+            }
+        }
+        for script in ["Jpan", "Hans", "Hant", "Hang"] {
+            if let hit = overrides[script]?.trimmingCharacters(in: .whitespacesAndNewlines), !hit.isEmpty {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    package func resolveTypefaceToken(_ token: String?, language: String? = nil) -> String? {
+        guard let raw = token?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard raw.hasPrefix("+mj") || raw.hasPrefix("+mn") else { return raw }
+        let isMajor = raw.hasPrefix("+mj")
+        let set = isMajor ? major : minor
+        if raw.hasSuffix("-ea") {
+            return resolvedEastAsian(major: isMajor, language: language)
+        }
+        if raw.hasSuffix("-cs") {
+            return set.complexScript ?? set.latin
+        }
+        return set.latin
     }
 }
 

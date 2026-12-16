@@ -718,6 +718,22 @@ extension PackageSerializer {
             from: chartPartPath, type: OPCRelationshipTypes.package,
             target: OPCPackage.relativeTarget(to: workbookPartPath, from: chartPartPath), preferredId: "rId1"
         )
+        for extraRel in chartElement.preservedChartRelationships {
+            if extraRel.isExternal {
+                guard let safe = HyperlinkSanitizer.safeExternalURLString(extraRel.target) else { continue }
+                package.addRelationship(
+                    from: chartPartPath, type: extraRel.type, target: safe, isExternal: true
+                )
+            } else {
+                let absTarget = OPCPackage.normalizePartPath(extraRel.target)
+                guard package.hasPart(absTarget) else { continue }
+                package.addRelationship(
+                    from: chartPartPath, type: extraRel.type,
+                    target: OPCPackage.relativeTarget(to: absTarget, from: chartPartPath),
+                    preferredId: extraRel.oldId == workbookRelId ? nil : extraRel.oldId
+                )
+            }
+        }
 
         let chartDoc = DrawingMLChartWriter.buildChartDocument(
             for: chartElement.chart, workbookRelId: workbookRelId, defaultLanguage: defaultLanguage
@@ -767,7 +783,12 @@ extension PackageSerializer {
         for rel in preserved.relationships {
             let finalTarget: String
             if rel.isExternal {
-                finalTarget = rel.target
+                let trimmed = rel.target.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      let safeURL = HyperlinkSanitizer.safeExternalURLString(trimmed) else {
+                    continue
+                }
+                finalTarget = safeURL
             } else {
                 let isRootAnchored = rel.target.hasPrefix("/")
                     || rel.target.hasPrefix("ppt/")
@@ -777,6 +798,7 @@ extension PackageSerializer {
                     : OPCPackage.resolveTarget(rel.target, relativeTo: baseSlide)
                 let selfSlide = OPCPackage.normalizePartPath(slidePartPath)
                 let absTarget = resolveOutputPartPath(rawAbsTarget, fallbackSlidePath: selfSlide) ?? selfSlide
+                guard plannedSlidePaths.contains(absTarget) || package.hasPart(absTarget) else { continue }
                 finalTarget = OPCPackage.relativeTarget(to: absTarget, from: slidePartPath)
             }
             let newId = package.addRelationship(
@@ -785,7 +807,10 @@ extension PackageSerializer {
             relMap[rel.oldId] = newId
         }
 
-        var element = Self.remapRelationshipAttributes(in: preserved.xml, using: relMap)
+        let activeRelIDs = Set(package.relationships(for: slidePartPath).map(\.id))
+        var element = Self.remapAndSanitizePreservedXML(
+            in: preserved.xml, using: relMap, activeRelIDs: activeRelIDs
+        )
         Self.reassignShapeIDs(
             in: &element,
             idAllocator: &idAllocator,
@@ -796,5 +821,45 @@ extension PackageSerializer {
             Self.applyTopLevelFrame(frame, to: &element)
         }
         return element
+    }
+
+    private static func remapAndSanitizePreservedXML(
+        in element: SwiftOfficeCore.XMLElement,
+        using map: [String: String],
+        activeRelIDs: Set<String>
+    ) -> SwiftOfficeCore.XMLElement {
+        var updated = element
+        var keptAttrs: [SwiftOfficeCore.XMLAttribute] = []
+        keptAttrs.reserveCapacity(updated.attributes.count)
+        for var attr in updated.attributes {
+            if attr.prefix == "r" && !attr.value.isEmpty {
+                if let replacement = map[attr.value] {
+                    attr.value = replacement
+                    keptAttrs.append(attr)
+                } else if activeRelIDs.contains(attr.value) {
+                    keptAttrs.append(attr)
+                }
+            } else {
+                keptAttrs.append(attr)
+            }
+        }
+        updated.attributes = keptAttrs
+        updated.children = updated.children.compactMap { child in
+            switch child {
+            case .text(let s):
+                return .text(s)
+            case .element(let childEl):
+                let sanitized = remapAndSanitizePreservedXML(
+                    in: childEl, using: map, activeRelIDs: activeRelIDs
+                )
+                if (sanitized.localName == "hlinkClick" || sanitized.localName == "hlinkHover")
+                    && sanitized[attribute: "r:id"] == nil
+                    && (sanitized.attribute(localName: "action") ?? "").isEmpty {
+                    return nil
+                }
+                return .element(sanitized)
+            }
+        }
+        return updated
     }
 }

@@ -431,7 +431,7 @@ extension PackageReader {
         return doc.root.children(localName: "cm").map { cmEl in
             let authorID = cmEl.attribute(localName: "authorId") ?? ""
             let info = authors[authorID] ?? CommentAuthorInfo(name: "", initials: "")
-            let dt = nonEmpty(cmEl.attribute(localName: "dt"))
+            let dt = normalizeCommentTimestamp(cmEl.attribute(localName: "dt"))
             let text = cmEl.firstChild(localName: "text")?.textContent ?? ""
             let posEl = cmEl.firstChild(localName: "pos")
             let rawX = posEl?.attribute(localName: "x").flatMap(Double.init) ?? 0.0
@@ -441,6 +441,18 @@ extension PackageReader {
                 position: SlidePoint(x: .pt(rawX / 8.0), y: .pt(rawY / 8.0)), createdAt: dt
             )
         }
+    }
+
+    private static func normalizeCommentTimestamp(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let chars = Array(trimmed)
+        if chars.count == 10, chars[4] == "-", chars[7] == "-",
+           chars.enumerated().allSatisfy({ $0.offset == 4 || $0.offset == 7 || $0.element.isASCII && $0.element.isNumber }) {
+            return "\(trimmed)T00:00:00Z"
+        }
+        return trimmed
     }
 
     static func readCustomTableStyles(
@@ -516,6 +528,7 @@ extension PackageReader {
         consumedChartParts: Set<String>,
         consumedCommentParts: Set<String>,
         slideExtraRelationships: [String: [PreservedRelationship]],
+        preservedNotesMasterIdLst: SwiftOfficeCore.XMLElement?,
         preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement?,
         preservedPresentationNodes: [SwiftOfficeCore.XMLElement],
         customTableStyles: [String: ResolvedTableStylePalette]
@@ -578,6 +591,7 @@ extension PackageReader {
             presentationRelationships: preservedPresRels,
             rootRelationships: preservedRootRels,
             slideExtraRelationships: slideExtraRelationships,
+            preservedNotesMasterIdLst: preservedNotesMasterIdLst,
             preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
             preservedPresentationNodes: preservedPresentationNodes,
             customTableStyles: customTableStyles

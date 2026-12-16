@@ -71,8 +71,8 @@ extension FormulaEvaluationEngine {
             switch Self.staticCoerceNumber(idxMat[0][0], uses1904: uses1904) {
             case .failure(let e): throw e
             case .success(let d):
+                guard d.isFinite, d >= 1.0, d < Double(arguments.count) else { throw .value }
                 let idx = Int(trunc(d))
-                guard idx >= 1 && idx < arguments.count else { throw .value }
                 return arguments[idx] == .omitted ? .scalar(.number(0.0)) : evaluateAST(arguments[idx], context: context)
             }
         }
@@ -80,9 +80,10 @@ extension FormulaEvaluationEngine {
         var outRows = idxMat.count, outCols = idxMat[0].count
         for row in idxMat {
             for cell in row {
-                if case .success(let d) = Self.staticCoerceNumber(cell, uses1904: uses1904) {
+                if case .success(let d) = Self.staticCoerceNumber(cell, uses1904: uses1904),
+                   d.isFinite, d >= 1.0, d < Double(arguments.count) {
                     let idx = Int(trunc(d))
-                    if idx >= 1 && idx < arguments.count && choices[idx] == nil {
+                    if choices[idx] == nil {
                         let mat = arguments[idx] == .omitted
                             ? [[ScalarValue.number(0.0)]] : valueToMatrix(evaluateAST(arguments[idx], context: context))
                         choices[idx] = mat
@@ -97,7 +98,8 @@ extension FormulaEvaluationEngine {
                 switch Self.staticCoerceNumber(s, uses1904: uses1904) {
                 case .failure(let e): return .error(e)
                 case .success(let d):
-                    guard let chosen = choices[Int(trunc(d))] else { return .error(.value) }
+                    guard d.isFinite, d >= 1.0, d < Double(arguments.count),
+                          let chosen = choices[Int(trunc(d))] else { return .error(.value) }
                     return Self.broadcastElem(chosen, r: r, c: c) ?? .error(.na)
                 }
             }
@@ -625,8 +627,14 @@ extension FormulaEvaluationEngine {
 
         let rowMat = arguments[1] == .omitted
             ? [[ScalarValue.number(0)]] : valueToMatrix(evaluateAST(arguments[1], context: context))
-        let colProvided = arguments.count >= 3 && arguments[2] != .omitted
-        let colMat = colProvided ? valueToMatrix(evaluateAST(arguments[2], context: context)) : [[ScalarValue.number(1)]]
+        let hasColSlot = arguments.count >= 3
+        let colMat: [[ScalarValue]] = if !hasColSlot {
+            [[ScalarValue.number(1)]]
+        } else if arguments[2] == .omitted {
+            [[ScalarValue.number(0)]]
+        } else {
+            valueToMatrix(evaluateAST(arguments[2], context: context))
+        }
         let singleIdx = rowMat.count == 1 && rowMat[0].count == 1 && colMat.count == 1 && colMat[0].count == 1
 
         if case .reference(let ref) = base {
@@ -635,7 +643,7 @@ extension FormulaEvaluationEngine {
             guard !area.is3D else { throw .value }
             if singleIdx {
                 return try sliceReferenceIndex(
-                    area: area, rScalar: rowMat[0][0], cScalar: colMat[0][0], colProvided: colProvided
+                    area: area, rScalar: rowMat[0][0], cScalar: colMat[0][0], hasColSlot: hasColSlot
                 )
             }
         }
@@ -643,19 +651,22 @@ extension FormulaEvaluationEngine {
         let mat = valueToMatrix(base)
         if singleIdx {
             return try sliceSingleMatrixIndex(
-                mat: mat, rScalar: rowMat[0][0], cScalar: colMat[0][0], colProvided: colProvided
+                mat: mat, rScalar: rowMat[0][0], cScalar: colMat[0][0], hasColSlot: hasColSlot
             )
         }
-        return sliceBroadcastMatrixIndex(mat: mat, rowMat: rowMat, colMat: colMat, colProvided: colProvided)
+        return sliceBroadcastMatrixIndex(mat: mat, rowMat: rowMat, colMat: colMat, hasColSlot: hasColSlot)
     }
 
     private func sliceReferenceIndex(
-        area: ReferenceArea, rScalar: ScalarValue, cScalar: ScalarValue, colProvided: Bool
+        area: ReferenceArea, rScalar: ScalarValue, cScalar: ScalarValue, hasColSlot: Bool
     ) throws(ExcelError) -> FormulaValue {
         let norm = area.rawRange.normalized, uses1904 = workbook.uses1904DateSystem
         var rNum = try ScalarArgs(values: [rScalar], uses1904: uses1904).int(0)
-        var cNum = colProvided ? try ScalarArgs(values: [cScalar], uses1904: uses1904).int(0) : 1
-        if !colProvided && norm.rowCount == 1 && norm.columnCount > 1 && rNum >= 1 { cNum = rNum; rNum = 1 }
+        var cNum = hasColSlot ? try ScalarArgs(values: [cScalar], uses1904: uses1904).int(0) : 1
+        if !hasColSlot {
+            if norm.rowCount > 1 && norm.columnCount > 1 { throw .ref }
+            if norm.rowCount == 1 && norm.columnCount > 1 { cNum = rNum; rNum = 1 }
+        }
         guard rNum >= 0 && cNum >= 0 else { throw .value }
         guard (rNum == 0 || rNum <= norm.rowCount) && (cNum == 0 || cNum <= norm.columnCount) else { throw .ref }
         let rStart = rNum == 0 ? norm.start.row : (norm.start.row + rNum - 1)
@@ -672,12 +683,15 @@ extension FormulaEvaluationEngine {
     }
 
     private func sliceSingleMatrixIndex(
-        mat: [[ScalarValue]], rScalar: ScalarValue, cScalar: ScalarValue, colProvided: Bool
+        mat: [[ScalarValue]], rScalar: ScalarValue, cScalar: ScalarValue, hasColSlot: Bool
     ) throws(ExcelError) -> FormulaValue {
         let mRows = mat.count, mCols = mat[0].count, uses1904 = workbook.uses1904DateSystem
         var rNum = try ScalarArgs(values: [rScalar], uses1904: uses1904).int(0)
-        var cNum = colProvided ? try ScalarArgs(values: [cScalar], uses1904: uses1904).int(0) : 1
-        if !colProvided && mRows == 1 && mCols > 1 && rNum >= 1 { cNum = rNum; rNum = 1 }
+        var cNum = hasColSlot ? try ScalarArgs(values: [cScalar], uses1904: uses1904).int(0) : 1
+        if !hasColSlot {
+            if mRows > 1 && mCols > 1 { throw .ref }
+            if mRows == 1 && mCols > 1 { cNum = rNum; rNum = 1 }
+        }
         guard rNum >= 0 && cNum >= 0 else { throw .value }
         guard (rNum == 0 || rNum <= mRows) && (cNum == 0 || cNum <= mCols) else { throw .ref }
         if rNum == 0 && cNum == 0 { return .array(mat) }
@@ -688,7 +702,7 @@ extension FormulaEvaluationEngine {
     }
 
     private func sliceBroadcastMatrixIndex(
-        mat: [[ScalarValue]], rowMat: [[ScalarValue]], colMat: [[ScalarValue]], colProvided: Bool
+        mat: [[ScalarValue]], rowMat: [[ScalarValue]], colMat: [[ScalarValue]], hasColSlot: Bool
     ) -> FormulaValue {
         let mRows = mat.count, mCols = mat[0].count, uses1904 = workbook.uses1904DateSystem
         let outRows = max(rowMat.count, colMat.count), outCols = max(rowMat[0].count, colMat[0].count)
@@ -698,8 +712,11 @@ extension FormulaEvaluationEngine {
                       let cv = Self.broadcastElem(colMat, r: r, c: c) else { return .error(.na) }
                 do throws(ExcelError) {
                     let sa = ScalarArgs(values: [rv, cv], uses1904: uses1904)
-                    var rNum = try sa.int(0), cNum = colProvided ? try sa.int(1) : 1
-                    if !colProvided && mRows == 1 && mCols > 1 && rNum >= 1 { cNum = rNum; rNum = 1 }
+                    var rNum = try sa.int(0), cNum = hasColSlot ? try sa.int(1) : 1
+                    if !hasColSlot {
+                        if mRows > 1 && mCols > 1 { throw .ref }
+                        if mRows == 1 && mCols > 1 { cNum = rNum; rNum = 1 }
+                    }
                     guard rNum >= 1 && cNum >= 1 else { throw .value }
                     guard rNum <= mRows && cNum <= mCols else { throw .ref }
                     let v = mat[rNum - 1][cNum - 1]

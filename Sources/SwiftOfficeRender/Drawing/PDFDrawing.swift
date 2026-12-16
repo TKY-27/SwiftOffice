@@ -257,9 +257,14 @@ struct PDFDocumentBuilder {
     private var imageCache: [String: PDFEmbeddedImageInfo] = [:]
     private var standardFontObjIDs: [String: Int] = [:]
     private var cidCJKFontObjID: Int?
+    private var nextFallbackCode: UInt16 = 0
+    private var fallbackCodeByUTF16: [[UInt16]: UInt16] = [:]
+    private var fallbackEntriesByCode: [UInt16: PDFFallbackGlyphEntry] = [:]
     private var embeddedFaces: [String: SFNTFontFace] = [:]
     private var embeddedFontObjIDs: [String: Int] = [:]
-    private var usedGlyphsByFont: [String: [UInt16: (gid: UInt16, utf16: [UInt16])]] = [:]
+    private var nextPDFCodeByFont: [String: UInt16] = [:]
+    private var assignedPDFCodesByFont: [String: [PDFGlyphUsageKey: UInt16]] = [:]
+    private var usedGlyphsByFont: [String: [UInt16: PDFGlyphUsageKey]] = [:]
 
     init(pageCount: Int, slideIDToIndex: [SlideID: Int]) {
         self.catalogID = store.reserveID()
@@ -315,6 +320,13 @@ struct PDFDocumentBuilder {
                 face: face,
                 type0ObjectID: objID,
                 usedCodes: glyphMap,
+                store: &store
+            )
+        }
+        if let fallbackObjID = cidCJKFontObjID {
+            PDFFontEmbedder.populateSyntheticFallbackFontObject(
+                type0ObjectID: fallbackObjID,
+                entriesByCode: fallbackEntriesByCode,
                 store: &store
             )
         }
@@ -397,24 +409,25 @@ extension PDFDocumentBuilder {
         return id
     }
 
-    mutating func registerFallbackCJKFont() -> Int {
+    mutating func reserveFallbackCJKFont() -> Int {
         if let existing = cidCJKFontObjID { return existing }
-        let fdID = store.addObject(
-            "<< /Type /FontDescriptor /FontName /HeiseiKakuGo-W5 /Flags 4 "
-                + "/FontBBox [-100 -250 1000 900] /ItalicAngle 0 /Ascent 880 "
-                + "/Descent -120 /CapHeight 740 /StemV 80 >>"
+        let id = store.reserveID()
+        cidCJKFontObjID = id
+        return id
+    }
+
+    mutating func allocateFallbackGlyphCode(utf16Units: [UInt16], width1000: Int) -> UInt16 {
+        if let existing = fallbackCodeByUTF16[utf16Units] {
+            return existing
+        }
+        let next = nextFallbackCode < 65_534 ? (nextFallbackCode + 1) : 65_534
+        nextFallbackCode = next
+        fallbackCodeByUTF16[utf16Units] = next
+        fallbackEntriesByCode[next] = PDFFallbackGlyphEntry(
+            utf16Units: utf16Units,
+            width1000: max(250, min(2_000, width1000))
         )
-        let cidID = store.addObject(
-            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 "
-                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> "
-                + "/FontDescriptor \(fdID) 0 R /DW 1000 /W [32 126 500] >>"
-        )
-        let type0ID = store.addObject(
-            "<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5 "
-                + "/Encoding /UniJIS-UTF16-H /DescendantFonts [\(cidID) 0 R] >>"
-        )
-        cidCJKFontObjID = type0ID
-        return type0ID
+        return next
     }
 
     mutating func reserveEmbeddedFont(key: String, face: SFNTFontFace) -> Int {
@@ -425,10 +438,19 @@ extension PDFDocumentBuilder {
         return id
     }
 
-    mutating func recordEmbeddedGlyph(fontKey: String, pdfCode: UInt16, glyphID: UInt16, utf16Units: [UInt16]) {
-        if usedGlyphsByFont[fontKey]?[pdfCode] == nil {
-            usedGlyphsByFont[fontKey, default: [:]][pdfCode] = (gid: glyphID, utf16: utf16Units)
+    mutating func allocateEmbeddedGlyphCode(
+        fontKey: String, glyphID: UInt16, utf16Units: [UInt16]
+    ) -> UInt16 {
+        let usage = PDFGlyphUsageKey(glyphID: glyphID, utf16Units: utf16Units)
+        if let existing = assignedPDFCodesByFont[fontKey]?[usage] {
+            return existing
         }
+        let prev = nextPDFCodeByFont[fontKey] ?? 0
+        let code = prev < 65_534 ? (prev + 1) : 65_534
+        nextPDFCodeByFont[fontKey] = code
+        assignedPDFCodesByFont[fontKey, default: [:]][usage] = code
+        usedGlyphsByFont[fontKey, default: [:]][code] = usage
+        return code
     }
 
     mutating func embedImage(_ asset: ImageAsset) -> PDFEmbeddedImageInfo? {

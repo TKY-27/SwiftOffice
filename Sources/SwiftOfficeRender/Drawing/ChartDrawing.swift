@@ -1,5 +1,18 @@
 import SwiftOfficeCore
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(CRT)
+import CRT
+#elseif canImport(ucrt)
+import ucrt
+#elseif canImport(WASILibc)
+import WASILibc
+#endif
 
 extension VisualElements {
     static let chartAccentCycle: [SchemeColor] = [

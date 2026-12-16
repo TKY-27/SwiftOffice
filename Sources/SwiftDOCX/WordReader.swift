@@ -720,7 +720,7 @@ enum WordReader {
             if noteType == "separator" || noteType == "continuationSeparator" || noteType == "continuationNotice" {
                 continue
             }
-            guard let id = el.attribute(localName: "id").flatMap(Int.init), id > 0 else { continue }
+            guard let id = el.attribute(localName: "id").flatMap(Int.init), id >= 0 else { continue }
             notes.append(WordNote(id: id, blocks: try partReader.blocks(in: el.elementChildren)))
         }
         return notes
@@ -741,7 +741,7 @@ enum WordReader {
                 id: id,
                 author: cmEl.attribute(localName: "author") ?? "",
                 initials: cmEl.attribute(localName: "initials"),
-                date: cmEl.attribute(localName: "date"),
+                date: WordXML.normalizedXSDateTime(cmEl.attribute(localName: "date")),
                 blocks: try partReader.blocks(in: cmEl.elementChildren)
             ))
         }

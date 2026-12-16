@@ -539,7 +539,9 @@ extension ZIPArchive {
         uncompSize32: UInt32,
         compSize32: UInt32,
         localOffset32: UInt32,
-        diskStart16: UInt16
+        diskStart16: UInt16,
+        cdOffset: UInt64 = .max,
+        isValidLocalHeaderOffset: ((UInt64) -> Bool)? = nil
     ) throws(OfficeError) -> (uncompSize: UInt64, compSize: UInt64, localOffset: UInt64, diskStart: UInt32) {
         let needUncomp = uncompSize32 == 0xFFFF_FFFF
         let needComp = compSize32 == 0xFFFF_FFFF
@@ -568,7 +570,9 @@ extension ZIPArchive {
                     uncomp32: uncompSize32,
                     comp32: compSize32,
                     offset32: localOffset32,
-                    disk16: diskStart16
+                    disk16: diskStart16,
+                    cdOffset: cdOffset,
+                    isValidLocalHeaderOffset: isValidLocalHeaderOffset
                 )
             }
             pos = fieldEnd
@@ -583,13 +587,14 @@ extension ZIPArchive {
         uncomp32: UInt32,
         comp32: UInt32,
         offset32: UInt32,
-        disk16: UInt16
+        disk16: UInt16,
+        cdOffset: UInt64,
+        isValidLocalHeaderOffset: ((UInt64) -> Bool)?
     ) throws(OfficeError) -> (uncompSize: UInt64, compSize: UInt64, localOffset: UInt64, diskStart: UInt32) {
         let needUncomp = uncomp32 == 0xFFFF_FFFF
         let needComp = comp32 == 0xFFFF_FFFF
         let needOffset = offset32 == 0xFFFF_FFFF
         let needDisk = disk16 == 0xFFFF
-        let fieldEnd = fieldStart + fieldSize
 
         var requiredBytes = 0
         if needUncomp { requiredBytes += 8 }
@@ -597,11 +602,34 @@ extension ZIPArchive {
         if needOffset { requiredBytes += 8 }
         if needDisk { requiredBytes += 4 }
 
-        var uncomp = UInt64(uncomp32)
-        var comp = UInt64(comp32)
-        var loc = UInt64(offset32)
-        var disk = UInt32(disk16)
+        guard fieldSize >= requiredBytes else {
+            throw .invalidArchive("Truncated ZIP64 extra field")
+        }
 
+        // Standard PKWARE APPNOTE §4.5.3 sequential layout first
+        var cursor = fieldStart
+        var seqUncomp = UInt64(uncomp32)
+        var seqComp = UInt64(comp32)
+        var seqLoc = UInt64(offset32)
+        var seqDisk = UInt32(disk16)
+        if needUncomp {
+            seqUncomp = readUInt64LE(raw, at: cursor)
+            cursor += 8
+        }
+        if needComp {
+            seqComp = readUInt64LE(raw, at: cursor)
+            cursor += 8
+        }
+        if needOffset {
+            seqLoc = readUInt64LE(raw, at: cursor)
+            cursor += 8
+        }
+        if needDisk {
+            seqDisk = readUInt32LE(raw, at: cursor)
+        }
+        let sequential = (uncompSize: seqUncomp, compSize: seqComp, localOffset: seqLoc, diskStart: seqDisk)
+
+        // Only consider non-standard fixed 16/24/28-byte blocks when sequential layout fails physical validation
         if let fixed = tryParseFixedZIP64Block(
             raw,
             fieldStart: fieldStart,
@@ -612,30 +640,18 @@ extension ZIPArchive {
             offset32: offset32,
             disk16: disk16
         ) {
-            return fixed
+            if needOffset, let validateLFH = isValidLocalHeaderOffset {
+                if !validateLFH(sequential.localOffset) && validateLFH(fixed.localOffset) {
+                    return fixed
+                }
+            } else if !needOffset, sequential.localOffset <= cdOffset {
+                let maxComp = cdOffset - sequential.localOffset
+                if sequential.compSize > maxComp && fixed.compSize <= maxComp {
+                    return fixed
+                }
+            }
         }
-
-        var cursor = fieldStart
-        if needUncomp {
-            guard cursor + 8 <= fieldEnd else { throw .invalidArchive("Truncated ZIP64 uncompressed size") }
-            uncomp = readUInt64LE(raw, at: cursor)
-            cursor += 8
-        }
-        if needComp {
-            guard cursor + 8 <= fieldEnd else { throw .invalidArchive("Truncated ZIP64 compressed size") }
-            comp = readUInt64LE(raw, at: cursor)
-            cursor += 8
-        }
-        if needOffset {
-            guard cursor + 8 <= fieldEnd else { throw .invalidArchive("Truncated ZIP64 header offset") }
-            loc = readUInt64LE(raw, at: cursor)
-            cursor += 8
-        }
-        if needDisk {
-            guard cursor + 4 <= fieldEnd else { throw .invalidArchive("Truncated ZIP64 disk start") }
-            disk = readUInt32LE(raw, at: cursor)
-        }
-        return (uncomp, comp, loc, disk)
+        return sequential
     }
 
     private static func tryParseFixedZIP64Block(

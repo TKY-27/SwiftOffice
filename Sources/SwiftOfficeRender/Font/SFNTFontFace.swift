@@ -21,6 +21,7 @@ package final class SFNTFontFace: Sendable {
     package let subfamilyName: String
     package let fullName: String
     package let postScriptName: String
+    package let localizedNames: [String]
     package let isBoldFace: Bool
     package let isItalicFace: Bool
     package let isFixedPitch: Bool
@@ -131,7 +132,9 @@ package final class SFNTFontFace: Sendable {
         (self.familyName, self.typographicFamilyName, self.subfamilyName) = (
             names.family, names.typoFamily, names.subfamily
         )
-        (self.fullName, self.postScriptName) = (names.full, names.postScript)
+        (self.fullName, self.postScriptName, self.localizedNames) = (
+            names.full, names.postScript, names.localized
+        )
         let (subBold, subItalic) = Self.styleFlags(fromSubfamily: names.subfamily)
         self.isBoldFace = metrics.isBold || subBold
         self.isItalicFace = metrics.isItalic || subItalic
@@ -149,6 +152,7 @@ extension SFNTFontFace {
 
     private struct ExtractedNames {
         let family, typoFamily, subfamily, full, postScript: String
+        let localized: [String]
     }
 
     @inline(__always)
@@ -259,10 +263,16 @@ extension SFNTFontFace {
     }
 
     private static let wantedNameIDs: Set<UInt16> = [1, 2, 4, 6, 16, 17]
+    private static let indexedLocalizedNameIDs: Set<UInt16> = [1, 2, 4, 16]
 
-    private static func collectNameEntries(in raw: Data, nameSlice: TableSlice?) -> [UInt16: String] {
-        guard let ns = nameSlice, ns.length >= 6 else { return [:] }
+    private static func collectNameEntries(
+        in raw: Data, nameSlice: TableSlice?
+    ) -> (primary: [UInt16: String], localized: [String]) {
+        guard let ns = nameSlice, ns.length >= 6 else { return ([:], []) }
         var entries = [UInt16: String]()
+        var scores = [UInt16: Int]()
+        var localized = [String]()
+        var seenLoc = Set<String>()
         let count = min(512, Int(u16BE(raw, ns.offset + 2)))
         let strBase = ns.offset + Int(u16BE(raw, ns.offset + 4))
         for idx in 0..<count {
@@ -270,30 +280,51 @@ extension SFNTFontFace {
             guard rec + 12 <= ns.end else { break }
             let nameID = u16BE(raw, rec + 6)
             guard wantedNameIDs.contains(nameID) else { continue }
-            let (platform, sLen, sOff) = (
-                u16BE(raw, rec), Int(u16BE(raw, rec + 8)), strBase + Int(u16BE(raw, rec + 10))
-            )
+            let (platform, encoding, lang) = (u16BE(raw, rec), u16BE(raw, rec + 2), u16BE(raw, rec + 4))
+            let (sLen, sOff) = (Int(u16BE(raw, rec + 8)), strBase + Int(u16BE(raw, rec + 10)))
             guard sLen > 0, sOff >= ns.offset, sOff + sLen <= ns.end,
-                  let decoded = decodeNameString(in: raw, offset: sOff, length: sLen, platform: platform),
+                  let decoded = decodeNameString(
+                      in: raw, offset: sOff, length: sLen, platform: platform, encoding: encoding
+                  ),
                   !decoded.isEmpty else { continue }
-            if platform == 3 || entries[nameID] == nil { entries[nameID] = decoded }
+            if indexedLocalizedNameIDs.contains(nameID), seenLoc.insert(decoded).inserted {
+                localized.append(decoded)
+            }
+            let score = if platform == 3 && lang == 0x0409 {
+                4
+            } else if (platform == 3 && (lang & 0xFF) == 9) || platform == 0 {
+                3
+            } else if platform == 1 && lang == 0 {
+                2
+            } else {
+                1
+            }
+            if score > (scores[nameID] ?? 0) {
+                entries[nameID] = decoded
+                scores[nameID] = score
+            }
         }
-        return entries
+        return (entries, localized)
     }
 
     private static func parseNames(in raw: Data, nameSlice: TableSlice?, alias: String?) -> ExtractedNames {
-        let entries = collectNameEntries(in: raw, nameSlice: nameSlice)
+        let (entries, localized) = collectNameEntries(in: raw, nameSlice: nameSlice)
         let fam = alias?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? entries[16] ?? entries[1] ?? "OfficeSans"
         let typo = entries[16] ?? fam
         let sub = entries[17] ?? entries[2] ?? "Regular"
         let full = entries[4] ?? "\(fam) \(sub)"
         let cleanPS = sanitizePostScriptName(entries[6] ?? fam)
-        return ExtractedNames(family: fam, typoFamily: typo, subfamily: sub, full: full, postScript: cleanPS)
+        return ExtractedNames(
+            family: fam, typoFamily: typo, subfamily: sub,
+            full: full, postScript: cleanPS, localized: localized
+        )
     }
 
-    private static func decodeNameString(in raw: Data, offset: Int, length: Int, platform: UInt16) -> String? {
-        if platform == 0 || platform == 3 {
+    private static func decodeNameString(
+        in raw: Data, offset: Int, length: Int, platform: UInt16, encoding: UInt16
+    ) -> String? {
+        if platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10)) {
             guard length >= 2, length % 2 == 0 else { return nil }
             var units = [UInt16]()
             units.reserveCapacity(length / 2)
@@ -305,7 +336,7 @@ extension SFNTFontFace {
             }
             return String(utf16CodeUnits: units, count: units.count).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if platform == 1 {
+        if platform == 1 && encoding == 0 {
             let start = raw.startIndex + offset
             let slice = raw[start..<(start + length)].filter { $0 >= 0x20 && $0 < 0x7F }
             return String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -519,6 +550,22 @@ extension SFNTFontFace {
     /// ISO 32000-1 Table 126 compliant CID-keyed (`ROS = Adobe-Identity-0`) CFF stream for `/Subtype /CIDFontType0C`.
     package func cidKeyedCFFData() -> Data? {
         cffTable?.cidKeyedCFFData(postScriptName: postScriptName, unitsPerEm: unitsPerEm, bbox: bbox)
+    }
+
+    /// Subset CID-keyed (`ROS = Adobe-Identity-0`) CFF stream mapping CIDs `1...N` 1-to-1 to `orderedOriginalGIDs`.
+    package func subsetCIDKeyedCFFData(orderedOriginalGIDs: [UInt16]) -> Data? {
+        cffTable?.subsetCIDKeyedCFFData(
+            orderedOriginalGIDs: orderedOriginalGIDs,
+            postScriptName: postScriptName,
+            unitsPerEm: unitsPerEm,
+            bbox: bbox
+        )
+    }
+
+    /// Original CFF Top DICT `ROS` tuple when `isCIDKeyedCFF` is `true`.
+    package var cffROS: (registry: String, ordering: String, supplement: Int)? {
+        guard let cffTable, cffTable.isCIDKeyed else { return nil }
+        return (cffTable.cidRegistry, cffTable.cidOrdering, cffTable.cidSupplement)
     }
 
     /// Standalone SFNT TrueType bytes for PDF `/FontFile2` embedding with valid 32-bit OpenType

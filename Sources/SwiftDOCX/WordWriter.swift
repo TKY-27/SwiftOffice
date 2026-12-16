@@ -162,7 +162,14 @@ struct WordWriter {
         }
         package.overrideContentTypes[mainPath] = mainContentType
 
-        let regenerated = ["/image", "/hyperlink", "/header", "/footer", "/chart", "/footnotes", "/endnotes", "/comments"]
+        var regenerated = [
+            "/image", "/hyperlink", "/header", "/footer", "/chart",
+            "/footnotes", "/endnotes", "/comments",
+            "/commentsExtended", "/commentsIds", "/commentsExtensible"
+        ]
+        if document.comments.isEmpty {
+            regenerated.append("/people")
+        }
         var kept: [OPCRelationship] = []
         for rel in package.relationships(for: mainPath) {
             if regenerated.contains(where: rel.type.hasSuffix) {
@@ -174,6 +181,13 @@ struct WordWriter {
             }
         }
         package.relationshipsByPart[OPCPackage.normalizePartPath(mainPath)] = kept
+        for extPart in ["/word/commentsExtended.xml", "/word/commentsIds.xml", "/word/commentsExtensible.xml"]
+        where package.hasPart(extPart) {
+            orphanCandidates.insert(extPart)
+        }
+        if document.comments.isEmpty, package.hasPart("/word/people.xml") {
+            orphanCandidates.insert("/word/people.xml")
+        }
 
         styles = try WordStyleIDs(package: &package, mainPath: mainPath, limits: limits)
         numbering = try WordNumberingBuilder(package: package, mainPath: mainPath, limits: limits)
@@ -231,10 +245,10 @@ struct WordWriter {
         WordSchema.finalizeRootNamespaces(on: &root, preserving: sourceDocumentRoot)
         try package.setXMLPart(mainPath, contentType: mainContentType, document: SwiftOfficeCore.XMLDocument(root: root))
 
-        try writeNotesPart(kind: "footnote", notes: document.footnotes)
-        try writeNotesPart(kind: "endnote", notes: document.endnotes)
+        let fnSepIDs = try writeNotesPart(kind: "footnote", notes: document.footnotes)
+        let enSepIDs = try writeNotesPart(kind: "endnote", notes: document.endnotes)
         try writeCommentsPart(document.comments)
-        try writeSettingsPartIfNeeded()
+        try writeSettingsPartIfNeeded(footnoteSeparatorIDs: fnSepIDs, endnoteSeparatorIDs: enSepIDs)
         if !document.properties.isEmpty || document.sourcePackage != nil {
             try package.writeDocumentProperties(document.properties)
         }
@@ -581,8 +595,8 @@ extension WordWriter {
         )
     }
 
-    private mutating func writeNotesPart(kind: String, notes: [WordNote]) throws(OfficeError) {
-        guard !notes.isEmpty else { return }
+    private mutating func writeNotesPart(kind: String, notes: [WordNote]) throws(OfficeError) -> [Int] {
+        guard !notes.isEmpty else { return [] }
         let plural = kind + "s"
         let path = "/word/\(plural).xml"
         let existingRoot = try? package.xmlPart(path, limits: limits)?.root
@@ -594,23 +608,19 @@ extension WordWriter {
             return t == "separator" || t == "continuationSeparator" || t == "continuationNotice"
         }
 
-        var children: [SwiftOfficeCore.XMLElement]
-        if !preservedSeparators.isEmpty {
-            children = preservedSeparators
-        } else {
-            children = [
-                SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "separator"), ("w:id", "-1")], elements: [
-                    SwiftOfficeCore.XMLElement("w:p", elements: [
-                        SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:separator")])
-                    ])
-                ]),
-                SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "continuationSeparator"), ("w:id", "0")], elements: [
-                    SwiftOfficeCore.XMLElement("w:p", elements: [
-                        SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:continuationSeparator")])
-                    ])
+        var children: [SwiftOfficeCore.XMLElement] = !preservedSeparators.isEmpty ? preservedSeparators : [
+            SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "separator"), ("w:id", "-1")], elements: [
+                SwiftOfficeCore.XMLElement("w:p", elements: [
+                    SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:separator")])
                 ])
-            ]
-        }
+            ]),
+            SwiftOfficeCore.XMLElement("w:\(kind)", [("w:type", "continuationSeparator"), ("w:id", "0")], elements: [
+                SwiftOfficeCore.XMLElement("w:p", elements: [
+                    SwiftOfficeCore.XMLElement("w:r", elements: [SwiftOfficeCore.XMLElement("w:continuationSeparator")])
+                ])
+            ])
+        ]
+        let separatorIDs = Self.assignNonCollidingSeparatorIDs(on: &children, userNoteIDs: Set(notes.map(\.id)))
 
         let refStyleID = styles.noteReferenceID(kind: kind)
         let refMarkerTag = "w:\(kind)Ref"
@@ -651,6 +661,32 @@ extension WordWriter {
             type: kind == "footnote" ? WordRelationshipTypes.footnotes : WordRelationshipTypes.endnotes,
             target: OPCPackage.relativeTarget(to: path, from: mainPath)
         )
+        return separatorIDs
+    }
+
+    private static func assignNonCollidingSeparatorIDs(
+        on separators: inout [SwiftOfficeCore.XMLElement],
+        userNoteIDs: Set<Int>
+    ) -> [Int] {
+        var used = userNoteIDs
+        var nextNeg = -1
+        var result: [Int] = []
+        for idx in separators.indices {
+            let current = separators[idx].attribute(localName: "id").flatMap(Int.init)
+            let chosen: Int
+            if let current, !used.contains(current) {
+                chosen = current
+            } else {
+                while used.contains(nextNeg) { nextNeg -= 1 }
+                chosen = nextNeg
+                nextNeg -= 1
+                separators[idx].attributes.removeAll { $0.localName == "id" }
+                separators[idx].attributes.append(SwiftOfficeCore.XMLAttribute("w:id", String(chosen)))
+            }
+            used.insert(chosen)
+            result.append(chosen)
+        }
+        return result
     }
 
     private mutating func writeCommentsPart(_ comments: [WordComment]) throws(OfficeError) {
@@ -664,7 +700,7 @@ extension WordWriter {
         for comment in comments {
             var attrs = [("w:id", String(comment.id)), ("w:author", comment.author)]
             if let initials = comment.initials { attrs.append(("w:initials", initials)) }
-            if let date = comment.date { attrs.append(("w:date", date)) }
+            if let date = WordXML.normalizedXSDateTime(comment.date) { attrs.append(("w:date", date)) }
             var cmBlocks = try blocks(comment.blocks, part: path, pageTextWidth: document.pageSetup.textWidth)
             if cmBlocks.isEmpty { cmBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
             children.append(SwiftOfficeCore.XMLElement("w:comment", attrs, elements: cmBlocks))
@@ -686,7 +722,10 @@ extension WordWriter {
         )
     }
 
-    private mutating func writeSettingsPartIfNeeded() throws(OfficeError) {
+    private mutating func writeSettingsPartIfNeeded(
+        footnoteSeparatorIDs: [Int],
+        endnoteSeparatorIDs: [Int]
+    ) throws(OfficeError) {
         let rel = package.relationships(for: mainPath).first { !$0.isExternal && $0.type.hasSuffix("/settings") }
         let needsSettings = rel != nil || document.evenAndOddHeaders
             || !document.footnotes.isEmpty || !document.endnotes.isEmpty
@@ -707,6 +746,7 @@ extension WordWriter {
         Self.syncNotePropertiesInSettings(
             into: &root,
             hasNotes: !document.footnotes.isEmpty,
+            separatorIDs: footnoteSeparatorIDs,
             prLocalName: "footnotePr",
             prTag: "w:footnotePr",
             itemLocalName: "footnote",
@@ -715,11 +755,14 @@ extension WordWriter {
         Self.syncNotePropertiesInSettings(
             into: &root,
             hasNotes: !document.endnotes.isEmpty,
+            separatorIDs: endnoteSeparatorIDs,
             prLocalName: "endnotePr",
             prTag: "w:endnotePr",
             itemLocalName: "endnote",
             itemTag: "w:endnote"
         )
+
+        WordSchema.normalizeSettingsRoot(&root)
 
         try package.setXMLPart(
             path,
@@ -738,18 +781,25 @@ extension WordWriter {
     private static func syncNotePropertiesInSettings(
         into root: inout SwiftOfficeCore.XMLElement,
         hasNotes: Bool,
+        separatorIDs: [Int],
         prLocalName: String,
         prTag: String,
         itemLocalName: String,
         itemTag: String
     ) {
         if hasNotes {
-            if root.firstChild(localName: prLocalName) == nil {
-                let pr = SwiftOfficeCore.XMLElement(prTag, elements: [
-                    SwiftOfficeCore.XMLElement(itemTag, [("w:id", "-1")]),
-                    SwiftOfficeCore.XMLElement(itemTag, [("w:id", "0")])
-                ])
-                WordSchema.insertSettingElement(pr, into: &root)
+            let refs = (separatorIDs.isEmpty ? [-1, 0] : separatorIDs).map {
+                SwiftOfficeCore.XMLElement(itemTag, [("w:id", String($0))])
+            }
+            if var existing = root.firstChild(localName: prLocalName) {
+                existing.children.removeAll {
+                    if case .element(let sub) = $0 { return sub.localName == itemLocalName }
+                    return false
+                }
+                for ref in refs { existing.append(ref) }
+                WordSchema.insertSettingElement(existing, into: &root)
+            } else {
+                WordSchema.insertSettingElement(SwiftOfficeCore.XMLElement(prTag, elements: refs), into: &root)
             }
         } else {
             root.children = root.children.compactMap { child in

@@ -87,6 +87,7 @@ struct PackageSerializer {
     let presentation: Presentation
     let options: WriteOptions
     let defaultLanguage: String
+    let resolvedNumericSlideIDs: [UInt32]
     let slideIndexByID: [SlideID: Int]
     let outputSlidePathBySourcePath: [String: String]
     let plannedSlidePaths: Set<String>
@@ -112,6 +113,8 @@ struct PackageSerializer {
         self.options = options
         let trimmedLang = presentation.defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         self.defaultLanguage = trimmedLang.isEmpty ? "en-US" : trimmedLang
+        let numericIDs = Presentation.resolveNumericSlideIDs(for: presentation.slides)
+        self.resolvedNumericSlideIDs = numericIDs
 
         var map: [SlideID: Int] = [:]
         var slidePathMap: [String: String] = [:]
@@ -132,10 +135,11 @@ struct PackageSerializer {
                 }
             }
         }
-        for idx in presentation.slides.indices {
-            let positionalID = SlideID("slide-\(256 + idx)")
-            if map[positionalID] == nil {
-                map[positionalID] = idx
+        for (idx, slide) in presentation.slides.enumerated()
+        where Presentation.explicitNumericSlideID(slide.id) == nil {
+            let assignedID = SlideID("slide-\(numericIDs[idx])")
+            if map[assignedID] == nil {
+                map[assignedID] = idx
             }
         }
         self.slideIndexByID = map
@@ -209,11 +213,56 @@ extension PackageSerializer {
         )
 
         try writeRootRelationshipsAndDocumentProperties(presentationPart: presentationPart)
+        pruneUnreachableParts()
 
         return try package.serialize(
             deterministicTimestamps: options.deterministicTimestamps,
             limits: options.limits
         )
+    }
+
+    private mutating func pruneUnreachableParts() {
+        var reachableLower: Set<String> = []
+        var queue: [String] = []
+
+        for rootKey in ["", "/"] {
+            for rel in package.relationships(for: rootKey) where !rel.isExternal {
+                let target = OPCPackage.resolveTarget(rel.target, relativeTo: "")
+                if reachableLower.insert(target.lowercased()).inserted {
+                    queue.append(target)
+                }
+            }
+        }
+        for rawPath in package.partPaths {
+            let norm = OPCPackage.normalizePartPath(rawPath)
+            if norm.hasPrefix("/docProps/") || norm.hasPrefix("/_xmlsignatures/") {
+                if reachableLower.insert(norm.lowercased()).inserted {
+                    queue.append(norm)
+                }
+            }
+        }
+
+        var head = 0
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+            for rel in package.relationships(for: current) where !rel.isExternal {
+                let target = OPCPackage.resolveTarget(rel.target, relativeTo: current)
+                if reachableLower.insert(target.lowercased()).inserted {
+                    queue.append(target)
+                }
+            }
+        }
+
+        for rawPath in package.partPaths {
+            let norm = OPCPackage.normalizePartPath(rawPath)
+            if norm.caseInsensitiveCompare("/[Content_Types].xml") == .orderedSame || norm.hasSuffix(".rels") {
+                continue
+            }
+            if !reachableLower.contains(norm.lowercased()) {
+                package.removePart(norm)
+            }
+        }
     }
 
     private mutating func emitFallbackNotesMaster(
@@ -788,11 +837,7 @@ extension PackageSerializer {
         children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
         if let notesMasterRelId {
-            children.append(
-                SwiftOfficeCore.XMLElement("p:notesMasterIdLst", [], elements: [
-                    SwiftOfficeCore.XMLElement("p:notesMasterId", [("r:id", notesMasterRelId)])
-                ])
-            )
+            children.append(buildNotesMasterIdList(notesMasterRelId: notesMasterRelId))
         }
 
         if let handoutMasterRelId {
@@ -801,31 +846,37 @@ extension PackageSerializer {
 
         if !slideRelIds.isEmpty {
             let sldEntries = slideRelIds.enumerated().map { idx, relId in
-                SwiftOfficeCore.XMLElement("p:sldId", [("id", String(256 + idx)), ("r:id", relId)])
+                SwiftOfficeCore.XMLElement("p:sldId", [("id", String(resolvedNumericSlideIDs[idx])), ("r:id", relId)])
             }
             children.append(SwiftOfficeCore.XMLElement("p:sldIdLst", [], elements: sldEntries))
         }
-
         children.append(SwiftOfficeCore.XMLElement("p:sldSz", [
             ("cx", String(max(0, presentation.slideSize.width.emu))),
             ("cy", String(max(0, presentation.slideSize.height.emu)))
         ]))
         children.append(SwiftOfficeCore.XMLElement("p:notesSz", [("cx", "6858000"), ("cy", "9144000")]))
-
         appendPreservedPresentationChildren(into: &children)
-
         let root = SwiftOfficeCore.XMLElement(
             "p:presentation",
             [
-                ("xmlns:a", OPCNamespaces.drawingML),
-                ("xmlns:r", OPCNamespaces.relationships),
-                ("xmlns:p", OPCNamespaces.presentationML),
-                ("saveSubsetFonts", "1"),
-                ("autoCompressPictures", "0")
+                ("xmlns:a", OPCNamespaces.drawingML), ("xmlns:r", OPCNamespaces.relationships),
+                ("xmlns:p", OPCNamespaces.presentationML), ("saveSubsetFonts", "1"), ("autoCompressPictures", "0")
             ],
             elements: children
         )
         return SwiftOfficeCore.XMLDocument(root: root)
+    }
+
+    private func buildNotesMasterIdList(notesMasterRelId: String) -> SwiftOfficeCore.XMLElement {
+        if let preservedNotes = presentation.preservedStore?.preservedNotesMasterIdLst,
+           let firstChild = preservedNotes.firstChild(localName: "notesMasterId") {
+            var idNode = firstChild
+            idNode[attribute: "r:id"] = notesMasterRelId
+            return SwiftOfficeCore.XMLElement("p:notesMasterIdLst", [], elements: [idNode])
+        }
+        return SwiftOfficeCore.XMLElement("p:notesMasterIdLst", [], elements: [
+            SwiftOfficeCore.XMLElement("p:notesMasterId", [("r:id", notesMasterRelId)])
+        ])
     }
 
     private func buildHandoutMasterIdList(handoutMasterRelId: String) -> SwiftOfficeCore.XMLElement {
@@ -845,8 +896,7 @@ extension PackageSerializer {
         let preservedNodes = presRelRemap.isEmpty
             ? rawNodes
             : rawNodes.map { Self.remapRelationshipAttributes(in: $0, using: presRelRemap) }
-        let preStyleOrder = ["smartTags", "embeddedFontLst", "custShowLst", "photoAlbum", "custDataLst", "kinsoku"]
-        for tagName in preStyleOrder {
+        for tagName in ["smartTags", "embeddedFontLst", "custShowLst", "photoAlbum", "custDataLst", "kinsoku"] {
             for node in preservedNodes where node.localName == tagName { children.append(node) }
         }
         if var preservedDefaultStyle = preservedNodes.first(where: { $0.localName == "defaultTextStyle" }) {
@@ -854,8 +904,7 @@ extension PackageSerializer {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveImportedLang = (importedLang?.isEmpty == false) ? importedLang : nil
             if let effectiveImportedLang, effectiveImportedLang != defaultLanguage {
-                let patched = Self.patchDefaultRunLanguages(in: &preservedDefaultStyle, to: defaultLanguage)
-                if patched {
+                if Self.patchDefaultRunLanguages(in: &preservedDefaultStyle, to: defaultLanguage) {
                     children.append(preservedDefaultStyle)
                 } else {
                     children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
@@ -867,7 +916,6 @@ extension PackageSerializer {
             children.append(ThemeAndMasterSerializer.buildDefaultTextStyle(defaultLanguage: defaultLanguage))
         }
         for node in preservedNodes where node.localName == "modifyVerifier" { children.append(node) }
-
         var extChildren: [SwiftOfficeCore.XMLElement] = []
         let sectionExtURI = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
         for node in preservedNodes where node.localName == "extLst" {
@@ -875,42 +923,37 @@ extension PackageSerializer {
                 extChildren.append(ext)
             }
         }
-        if !presentation.sections.isEmpty {
-            extChildren.append(buildSectionsExtension(uri: sectionExtURI))
-        }
+        if !presentation.sections.isEmpty { extChildren.append(buildSectionsExtension(uri: sectionExtURI)) }
         if !extChildren.isEmpty {
             children.append(SwiftOfficeCore.XMLElement("p:extLst", [], elements: extChildren))
         }
     }
 
     private static func patchDefaultRunLanguages(
-        in element: inout SwiftOfficeCore.XMLElement,
-        to language: String
+        in element: inout SwiftOfficeCore.XMLElement, to language: String
     ) -> Bool {
         var patchedAny = false
-        if element.localName == "defRPr" {
-            element[attribute: "lang"] = language
-            patchedAny = true
-        }
+        if element.localName == "defRPr" { element[attribute: "lang"] = language; patchedAny = true }
         for idx in element.children.indices {
-            if case .element(var child) = element.children[idx] {
-                if patchDefaultRunLanguages(in: &child, to: language) {
-                    patchedAny = true
-                    element.children[idx] = .element(child)
-                }
+            if case .element(var child) = element.children[idx],
+               patchDefaultRunLanguages(in: &child, to: language) {
+                patchedAny = true; element.children[idx] = .element(child)
             }
         }
         return patchedAny
     }
 
     private func buildSectionsExtension(uri: String) -> SwiftOfficeCore.XMLElement {
+        var seenNums = Set<UInt32>()
         let sectionElements = presentation.sections.enumerated().map { secIdx, section -> SwiftOfficeCore.XMLElement in
             let sectionGUID = options.deterministicTimestamps
                 ? String(format: "{10000000-0000-4000-8000-%012X}", secIdx + 1)
                 : "{\(UUID().uuidString.uppercased())}"
             let sldIdElements = section.slideIDs.compactMap { id -> SwiftOfficeCore.XMLElement? in
                 guard let sldIdx = slideIndexByID[id] else { return nil }
-                return SwiftOfficeCore.XMLElement("p14:sldId", [("id", String(256 + sldIdx))])
+                let num = resolvedNumericSlideIDs[sldIdx]
+                guard seenNums.insert(num).inserted else { return nil }
+                return SwiftOfficeCore.XMLElement("p14:sldId", [("id", String(num))])
             }
             return SwiftOfficeCore.XMLElement(
                 "p14:section", [("name", section.name), ("id", sectionGUID)],

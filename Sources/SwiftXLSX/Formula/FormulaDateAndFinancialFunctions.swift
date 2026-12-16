@@ -152,8 +152,46 @@ extension FormulaEvaluationEngine {
                     FixedIncomeDayCount.yearFrac(startSerial: lo, endSerial: hi, basis: basis, uses1904: uses1904)
                 )
             }
+        case "DATEDIF":
+            return try liftArgs(arguments, arity: 3...3, context: context) { a throws(ExcelError) in
+                let d1 = floor(try a.date(0)), d2 = floor(try a.date(1))
+                guard d1.isFinite, d2.isFinite, d1 >= 0.0, d2 >= 0.0,
+                      d1 <= 4_000_000.0, d2 <= 4_000_000.0, d1 <= d2 else { throw .num }
+                let unit = try a.str(2).trimmingCharacters(in: .whitespaces).uppercased()
+                return try .number(Double(Self.computeDatedif(
+                    startSerial: Int(d1), endSerial: Int(d2), unit: unit, uses1904: uses1904
+                )))
+            }
         default:
             return nil
+        }
+    }
+
+    private static func computeDatedif(
+        startSerial s1: Int, endSerial s2: Int, unit: String, uses1904: Bool
+    ) throws(ExcelError) -> Int {
+        if unit == "D" { return s2 - s1 }
+        let c1 = try FixedIncomeDayCount.civilFromSerial(s1, uses1904: uses1904)
+        let c2 = try FixedIncomeDayCount.civilFromSerial(s2, uses1904: uses1904)
+        var months = (c2.year - c1.year) * 12 + (c2.month - c1.month)
+        if c2.day < c1.day { months -= 1 }
+        switch unit {
+        case "Y": return months / 12
+        case "M": return months
+        case "YM": return months % 12
+        case "MD":
+            if c2.day >= c1.day { return c2.day - c1.day }
+            let prevYear = c2.month == 1 ? (c2.year - 1) : c2.year
+            let prevMonth = c2.month == 1 ? 12 : (c2.month - 1)
+            return FixedIncomeDayCount.daysInMonth(year: prevYear, month: prevMonth) + c2.day - c1.day
+        case "YD":
+            let wrap = (c2.month < c1.month) || (c2.month == c1.month && c2.day < c1.day)
+            let projMonthStart = try FixedIncomeDayCount.serialFromCivil(
+                year: c1.year + (wrap ? 1 : 0), month: c2.month, day: 1, uses1904: uses1904
+            )
+            return (projMonthStart + c2.day - 1) - s1
+        default:
+            throw .num
         }
     }
 

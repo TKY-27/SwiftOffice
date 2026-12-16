@@ -12,17 +12,21 @@ extension WordDocument {
         if let header { html.output += "<header>\n"; html.blocks(header); html.output += "</header>\n" }
         html.output += "<main>\n"
         html.blocks(Self.preparingClickableTOCBlocks(allBlocks))
-        if !footnotes.isEmpty || !endnotes.isEmpty {
+        if !footnotes.isEmpty {
             html.output += "<section class=\"footnotes\">\n<ol>\n"
             for note in footnotes {
                 var inner = WordHTML()
                 inner.blocks(note.blocks)
-                html.output += "<li id=\"fn-\(note.id)\">\(inner.output)</li>\n"
+                html.output += "<li id=\"fn-\(note.id)\" value=\"\(note.id)\">\(inner.output)</li>\n"
             }
+            html.output += "</ol>\n</section>\n"
+        }
+        if !endnotes.isEmpty {
+            html.output += "<section class=\"endnotes\">\n<ol>\n"
             for note in endnotes {
                 var inner = WordHTML()
                 inner.blocks(note.blocks)
-                html.output += "<li id=\"en-\(note.id)\">\(inner.output)</li>\n"
+                html.output += "<li id=\"en-\(note.id)\" value=\"\(note.id)\">\(inner.output)</li>\n"
             }
             html.output += "</ol>\n</section>\n"
         }
@@ -34,7 +38,7 @@ extension WordDocument {
         <html>
         <head>
         <meta charset="utf-8">
-        <title>\(WordHTML.escape(properties.title ?? ""))</title>
+        <title>\(WordHTML.escapePlainText(properties.title ?? ""))</title>
         <style>
         body { font-family: Calibri, Arial, sans-serif; font-size: 11pt;
           max-width: \(WordHTML.number(page.textWidth))pt; margin: \(WordHTML.number(page.margins.top))pt auto; }
@@ -162,7 +166,7 @@ struct WordHTML {
             output += "<div class=\"page-break\"></div>\n"
         case .preserved(let node):
             if !node.plainText.isEmpty {
-                output += "<p>\(Self.escape(node.plainText))</p>\n"
+                output += "<p>\(Self.escapeText(node.plainText))</p>\n"
             }
         case .table(let table):
             self.table(table)
@@ -172,10 +176,10 @@ struct WordHTML {
             case .heading(let level): "h\(min(max(level, 1), 6))"
             case .normal, .custom: "p"
             }
-            let idAttr = paragraph.bookmarks.first.map { " id=\"\(Self.escape($0))\"" } ?? ""
+            let idAttr = paragraph.bookmarks.first.map { " id=\"\(Self.escapeAttribute($0))\"" } ?? ""
             let dirAttr = paragraph.isRightToLeft ? " dir=\"rtl\"" : ""
             let extraAnchors = paragraph.bookmarks.dropFirst()
-                .map { "<a id=\"\(Self.escape($0))\"></a>" }
+                .map { "<a id=\"\(Self.escapeAttribute($0))\"></a>" }
                 .joined()
             let content = inlines(paragraph.content)
             let body = extraAnchors + (content.isEmpty ? "<br>" : content)
@@ -223,7 +227,7 @@ struct WordHTML {
                 let fakeRun = WordRun(field.cachedResult ?? field.evaluatedText(), format: field.format)
                 output += self.run(fakeRun)
             case .ruby(let ruby):
-                output += "<ruby>\(Self.escape(ruby.base))<rt>\(Self.escape(ruby.phonetic))</rt></ruby>"
+                output += "<ruby>\(Self.escapeText(ruby.base))<rt>\(Self.escapeText(ruby.phonetic))</rt></ruby>"
             case .footnoteReference(let id):
                 output += "<sup><a href=\"#fn-\(id)\">[\(id)]</a></sup>"
             case .endnoteReference(let id):
@@ -235,9 +239,7 @@ struct WordHTML {
                     output += inlines(rev.content)
                 }
             case .shape(let shape):
-                var inner = WordHTML()
-                inner.blocks(shape.textBlocks)
-                output += "<span class=\"shape\">\(inner.output)</span>"
+                output += "<span class=\"shape\">\(inlineBlocks(shape.textBlocks))</span>"
             case .chart(let wordChart):
                 let frame = SlideFrame.pt(x: 0, y: 0, width: max(1, wordChart.width), height: max(1, wordChart.height))
                 let page = OfficePage(
@@ -251,17 +253,39 @@ struct WordHTML {
                 if OMMLMathRenderer.hasStructuredConstructs(math.nodes) || math.preservedElement != nil {
                     output += "<span class=\"math\">\(math.toMathML())</span>"
                 } else {
-                    output += "<span class=\"math\">\(Self.escape(math.text))</span>"
+                    output += "<span class=\"math\">\(Self.escapeText(math.text))</span>"
                 }
             case .preserved(let node):
-                if !node.plainText.isEmpty { output += Self.escape(node.plainText) }
+                if !node.plainText.isEmpty { output += Self.escapeText(node.plainText) }
             }
         }
         return output
     }
 
+    private func inlineBlocks(_ blocks: [WordBlock]) -> String {
+        blocks.compactMap { block -> String? in
+            switch block {
+            case .pageBreak:
+                return "<br class=\"page-break\">"
+            case .preserved(let node):
+                return node.plainText.isEmpty ? nil : Self.escapeText(node.plainText)
+            case .paragraph(let paragraph):
+                let content = inlines(paragraph.content)
+                let style = paragraphStyle(paragraph)
+                return style.isEmpty ? content : "<span\(style)>\(content)</span>"
+            case .table(let table):
+                let rows = table.rows.map { row in
+                    row.cells.filter { $0.verticalMerge != .continue }
+                        .map { inlineBlocks($0.blocks) }
+                        .joined(separator: "&emsp;")
+                }
+                return rows.joined(separator: "<br>")
+            }
+        }.joined(separator: "<br>")
+    }
+
     private func run(_ run: WordRun) -> String {
-        var text = Self.escape(run.text)
+        var text = Self.escapeText(run.text)
         let format = run.format
         var css: [String] = []
         if let font = format.fontName {
@@ -285,7 +309,10 @@ struct WordHTML {
         if format.underline { text = "<u>\(text)</u>" }
         if format.italic { text = "<em>\(text)</em>" }
         if format.bold { text = "<strong>\(text)</strong>" }
-        if let link = run.link, Self.isSafeLink(link) { text = "<a href=\"\(Self.escape(link))\">\(text)</a>" }
+        if let link = run.link, Self.isSafeLink(link) {
+            let href = Self.escapeAttribute(Self.sanitizeHref(link))
+            text = "<a href=\"\(href)\">\(text)</a>"
+        }
         return text
     }
 
@@ -293,7 +320,7 @@ struct WordHTML {
         let format = image.asset.formatHint.flatMap { $0 == .unknown ? nil : $0 }
             ?? (try? image.asset.inspectMetadata())?.format
         guard let format, format != .unknown else { return "" }
-        let alt = Self.escape(image.altText ?? "")
+        let alt = Self.escapeAttribute(image.altText ?? "")
         let src = "data:\(format.mimeType);base64,\(image.asset.data.base64EncodedString())"
         return "<img src=\"\(src)\" "
             + "alt=\"\(alt)\" style=\"width: \(Self.number(image.width))pt; height: \(Self.number(image.height))pt\">"
@@ -304,24 +331,41 @@ struct WordHTML {
             var column = 0
             return row.cells.map { cell in defer { column += max(cell.columnSpan, 1) }; return column }
         }
+        var coveredByRow = Array(repeating: Set<Int>(), count: table.rows.count)
         let clsAttr = table.hasBorders ? " class=\"bordered\"" : ""
         let dirAttr = table.isRightToLeft ? " dir=\"rtl\"" : ""
         output += "<table\(clsAttr)\(dirAttr)>\n"
         for (rowIndex, row) in table.rows.enumerated() {
             output += "<tr>"
-            for (cellIndex, cell) in row.cells.enumerated() where cell.verticalMerge != .continue {
+            for (cellIndex, cell) in row.cells.enumerated() {
+                let colStart = starts[rowIndex][cellIndex]
+                let colSpan = max(cell.columnSpan, 1)
+                let cellCols = colStart..<(colStart + colSpan)
+                if cellCols.allSatisfy({ coveredByRow[rowIndex].contains($0) }) {
+                    continue
+                }
                 let tag = row.isHeader ? "th" : "td"
-                var attributes = ""
-                if cell.columnSpan > 1 { attributes += " colspan=\"\(cell.columnSpan)\"" }
+                var attributes = colSpan > 1 ? " colspan=\"\(colSpan)\"" : ""
+                if cell.verticalMerge == .continue {
+                    output += "<\(tag)\(attributes)></\(tag)>"
+                    continue
+                }
                 if cell.verticalMerge == .restart {
-                    let column = starts[rowIndex][cellIndex]
                     var span = 1
                     for below in (rowIndex + 1)..<table.rows.count {
-                        guard let index = starts[below].firstIndex(of: column),
-                              table.rows[below].cells[index].verticalMerge == .continue else { break }
+                        guard Self.rowContinuesVerticalMerge(
+                            row: table.rows[below],
+                            rowStarts: starts[below],
+                            colRange: cellCols
+                        ) else { break }
                         span += 1
                     }
-                    if span > 1 { attributes += " rowspan=\"\(span)\"" }
+                    if span > 1 {
+                        attributes += " rowspan=\"\(span)\""
+                        for below in (rowIndex + 1)..<(rowIndex + span) {
+                            for col in cellCols { coveredByRow[below].insert(col) }
+                        }
+                    }
                 }
                 var cellCSS: [String] = []
                 if let fill = cell.backgroundColor.flatMap(WordXML.hexColor) {
@@ -343,11 +387,76 @@ struct WordHTML {
         output += "</table>\n"
     }
 
+    private static func rowContinuesVerticalMerge(
+        row: WordTableRow,
+        rowStarts: [Int],
+        colRange: Range<Int>
+    ) -> Bool {
+        var covered = Set<Int>()
+        for (idx, cell) in row.cells.enumerated() {
+            let start = rowStarts[idx]
+            let end = start + max(cell.columnSpan, 1)
+            guard end > colRange.lowerBound && start < colRange.upperBound else { continue }
+            guard cell.verticalMerge == .continue,
+                  start >= colRange.lowerBound,
+                  end <= colRange.upperBound else {
+                return false
+            }
+            for col in start..<end { covered.insert(col) }
+        }
+        return colRange.allSatisfy { covered.contains($0) }
+    }
+
     static func isSafeLink(_ link: String) -> Bool {
         WordLinkSafety.isSafeForExport(link)
     }
 
-    static func escape(_ text: String) -> String {
+    static func sanitizeHref(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v <= 0x20 || v == 0x7F {
+                for byte in String(scalar).utf8 { out += String(format: "%%%02X", byte) }
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    static func escapeText(_ text: String) -> String {
+        var output = ""
+        output.reserveCapacity(text.count)
+        for character in text {
+            switch character {
+            case "&": output += "&amp;"
+            case "<": output += "&lt;"
+            case ">": output += "&gt;"
+            case "\n": output += "<br>"
+            case "\t": output += "&emsp;"
+            default: output.append(character)
+            }
+        }
+        return output
+    }
+
+    static func escapePlainText(_ text: String) -> String {
+        var output = ""
+        output.reserveCapacity(text.count)
+        for character in text {
+            switch character {
+            case "&": output += "&amp;"
+            case "<": output += "&lt;"
+            case ">": output += "&gt;"
+            case "\r\n", "\n", "\r": output += " "
+            default: output.append(character)
+            }
+        }
+        return output
+    }
+
+    static func escapeAttribute(_ text: String) -> String {
         var output = ""
         output.reserveCapacity(text.count)
         for character in text {
@@ -357,8 +466,10 @@ struct WordHTML {
             case ">": output += "&gt;"
             case "\"": output += "&quot;"
             case "'": output += "&#39;"
-            case "\n": output += "<br>"
-            case "\t": output += "&emsp;"
+            case "\n": output += "&#10;"
+            case "\r": output += "&#13;"
+            case "\t": output += "&#9;"
+            case "\r\n": output += "&#13;&#10;"
             default: output.append(character)
             }
         }

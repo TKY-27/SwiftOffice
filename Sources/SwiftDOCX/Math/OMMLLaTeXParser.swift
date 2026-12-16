@@ -218,14 +218,10 @@ private struct OMMLLaTeXParserState {
         return attachPostfixes(to: atom, depth: depth + 1, stopTokens: stopTokens)
     }
 
-    mutating func attachPostfixes(
-        to atom: OMMLNode,
-        depth: Int,
-        stopTokens: Set<String>
-    ) -> OMMLNode {
+    mutating func parsePostfixScripts(depth: Int) -> (sub: [OMMLNode]?, sup: [OMMLNode]?) {
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else { return (nil, nil) }
         var sub: [OMMLNode]?
         var sup: [OMMLNode]?
-
         while !isAtEnd {
             skipWhitespace()
             guard let ch = peek(), ch == "_" || ch == "^" else { break }
@@ -237,6 +233,37 @@ private struct OMMLLaTeXParserState {
                 sup = arg
             }
         }
+        return (sub, sup)
+    }
+
+    static func wrapWithScripts(
+        base: [OMMLNode],
+        sub: [OMMLNode]?,
+        sup: [OMMLNode]?,
+        asLimits: Bool = false
+    ) -> [OMMLNode] {
+        if asLimits {
+            switch (sub, sup) {
+            case (nil, nil): return base
+            case (let s?, nil): return [.limitLower(base: base, limit: s)]
+            case (nil, let p?): return [.limitUpper(base: base, limit: p)]
+            case (let s?, let p?): return [.limitUpper(base: [.limitLower(base: base, limit: s)], limit: p)]
+            }
+        }
+        switch (sub, sup) {
+        case (nil, nil): return base
+        case (let s?, nil): return [.subscriptNode(base: base, sub: s)]
+        case (nil, let p?): return [.superscript(base: base, sup: p)]
+        case (let s?, let p?): return [.subSuperscript(base: base, sub: s, sup: p)]
+        }
+    }
+
+    mutating func attachPostfixes(
+        to atom: OMMLNode,
+        depth: Int,
+        stopTokens: Set<String>
+    ) -> OMMLNode {
+        let (sub, sup) = parsePostfixScripts(depth: depth)
 
         if case .nary(let sym, let oldSub, let oldSup, let oldBody, let loc) = atom {
             let effSub = sub ?? oldSub
@@ -261,33 +288,40 @@ private struct OMMLLaTeXParserState {
             if pos == .bottom, let sub { return .limitLower(base: [atom], limit: sub) }
         }
 
-        switch (sub, sup) {
-        case (nil, nil):
-            return atom
-        case (let s?, nil):
-            return .subscriptNode(base: [atom], sub: s)
-        case (nil, let p?):
-            return .superscript(base: [atom], sup: p)
-        case (let s?, let p?):
-            return .subSuperscript(base: [atom], sub: s, sup: p)
-        }
+        return Self.wrapWithScripts(base: [atom], sub: sub, sup: sup)[0]
     }
 
     mutating func parseNaryBody(depth: Int, stopTokens: Set<String>) -> [OMMLNode] {
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else { return [] }
         var body: [OMMLNode] = []
+        var parenDepth = 0
+        var bracketDepth = 0
+
         while !isAtEnd {
             skipWhitespace()
             guard let ch = peek() else { break }
-            if ch == "}" || ch == "&" || ch == "+" || ch == "-" || ch == "=" { break }
-            let saved = cursor
+            if ch == "}" || ch == "&" { break }
+            if parenDepth == 0 && bracketDepth == 0,
+               "+-=)],;".contains(ch) {
+                break
+            }
             if ch == "\\" {
+                let saved = cursor
                 let cmd = readCommandName()
+                cursor = saved
                 if cmd == "right" || cmd == "end" || cmd == "middle"
                     || cmd == "\\" || stopTokens.contains(cmd) {
-                    cursor = saved
                     break
                 }
-                cursor = saved
+            }
+            if ch == "(" {
+                parenDepth += 1
+            } else if ch == ")" && parenDepth > 0 {
+                parenDepth -= 1
+            } else if ch == "[" {
+                bracketDepth += 1
+            } else if ch == "]" && bracketDepth > 0 {
+                bracketDepth -= 1
             }
             let before = cursor
             guard let term = parseTerm(depth: depth + 1, stopTokens: stopTokens),
@@ -297,8 +331,25 @@ private struct OMMLLaTeXParserState {
         return OMMLLaTeXParser.coalesceRuns(body)
     }
 
+    mutating func skipAtDepthLimit() {
+        skipWhitespace()
+        guard let ch = peek() else { return }
+        if ch == "{" {
+            _ = parseBraceText()
+        } else if ch == "\\" {
+            _ = readCommandName()
+            if peek() == "{" { _ = parseBraceText() }
+        } else if ch != "}" && ch != "&" {
+            cursor += 1
+        }
+    }
+
     mutating func parseRequiredArg(depth: Int) -> [OMMLNode] {
         skipWhitespace()
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else {
+            skipAtDepthLimit()
+            return []
+        }
         guard let ch = peek() else { return [] }
         if ch == "{" {
             cursor += 1
@@ -315,6 +366,16 @@ private struct OMMLLaTeXParserState {
     mutating func parseOptionalBracketArg(depth: Int) -> [OMMLNode]? {
         skipWhitespace()
         guard peek() == "[" else { return nil }
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else {
+            cursor += 1
+            var bracketDepth = 1
+            while cursor < chars.count && bracketDepth > 0 {
+                let ch = chars[cursor]
+                cursor += 1
+                if ch == "[" { bracketDepth += 1 } else if ch == "]" { bracketDepth -= 1 }
+            }
+            return []
+        }
         cursor += 1
         var out: [OMMLNode] = []
         while !isAtEnd {
@@ -358,6 +419,10 @@ private struct OMMLLaTeXParserState {
 
     mutating func parseAtom(depth: Int, stopTokens: Set<String>) -> OMMLNode? {
         skipWhitespace()
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else {
+            skipAtDepthLimit()
+            return nil
+        }
         guard let ch = peek() else { return nil }
         switch ch {
         case "{":
@@ -401,31 +466,45 @@ extension OMMLLaTeXParserState {
         }
         if OMMLFormatter.standardFunctions.contains(cmd) {
             let fnNode = OMMLNode.run(text: cmd, style: OMMLRunStyle(isItalic: false))
-            let arg = parseFunctionArgument(depth: depth + 1, stopTokens: stopTokens)
-            return .functionApply(name: [fnNode], argument: arg)
+            return parseNamedFunction(
+                nameNodes: [fnNode],
+                asLimits: false,
+                preserveFunctionNodeWhenBare: false,
+                depth: depth + 1,
+                stopTokens: stopTokens
+            )
         }
         return parseStructuralCommand(cmd, depth: depth, stopTokens: stopTokens)
     }
 
-    mutating func parseFunctionArgument(depth: Int, stopTokens: Set<String>) -> [OMMLNode] {
-        skipWhitespace()
-        if peek() == "(" {
-            cursor += 1
-            var inner: [OMMLNode] = []
-            while !isAtEnd && peek() != ")" {
-                let before = cursor
-                if let term = parseTerm(depth: depth + 1, stopTokens: stopTokens), cursor > before {
-                    inner.append(term)
-                } else if !isAtEnd && peek() != ")" {
-                    let ch = chars[cursor]
-                    cursor += 1
-                    inner.append(.run(String(ch)))
-                }
-            }
-            if peek() == ")" { cursor += 1 }
-            return [.delimiter(open: "(", close: ")", separator: "|", elements: [OMMLLaTeXParser.coalesceRuns(inner)])]
+    mutating func parseNamedFunction(
+        nameNodes: [OMMLNode],
+        asLimits: Bool,
+        preserveFunctionNodeWhenBare: Bool,
+        depth: Int,
+        stopTokens: Set<String>
+    ) -> OMMLNode {
+        let (sub, sup) = parsePostfixScripts(depth: depth + 1)
+        let decorated = Self.wrapWithScripts(base: nameNodes, sub: sub, sup: sup, asLimits: asLimits)
+        let arg = parseFunctionArgument(depth: depth + 1, stopTokens: stopTokens)
+        if arg.isEmpty && !preserveFunctionNodeWhenBare {
+            if decorated.isEmpty { return .run("") }
+            return decorated.count == 1 ? decorated[0] : .box(isBordered: false, base: decorated)
         }
-        if peek() == "\\" {
+        return .functionApply(name: decorated, argument: arg)
+    }
+
+    mutating func parseFunctionArgument(depth: Int, stopTokens: Set<String>) -> [OMMLNode] {
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else { return [] }
+        skipWhitespace()
+        guard let next = peek() else { return [] }
+        if "}&)],;=+-".contains(next) || isStopCommand(stopTokens: stopTokens) {
+            return []
+        }
+        if next == "(" {
+            return [parseParenthesizedArg(depth: depth + 1, stopTokens: stopTokens)]
+        }
+        if next == "\\" {
             let saved = cursor
             let nextCmd = readCommandName()
             cursor = saved
@@ -433,10 +512,31 @@ extension OMMLLaTeXParserState {
                 return [delim]
             }
         }
-        if let nextTerm = parseTerm(depth: depth + 1, stopTokens: stopTokens) {
-            return [nextTerm]
+        guard let nextTerm = parseTerm(depth: depth + 1, stopTokens: stopTokens) else {
+            return []
         }
-        return []
+        if peek() == "(" {
+            let callParens = parseParenthesizedArg(depth: depth + 1, stopTokens: stopTokens)
+            return [nextTerm, callParens]
+        }
+        return [nextTerm]
+    }
+
+    private mutating func parseParenthesizedArg(depth: Int, stopTokens: Set<String>) -> OMMLNode {
+        cursor += 1
+        var inner: [OMMLNode] = []
+        while !isAtEnd && peek() != ")" {
+            let before = cursor
+            if let term = parseTerm(depth: depth + 1, stopTokens: stopTokens), cursor > before {
+                inner.append(term)
+            } else if !isAtEnd && peek() != ")" {
+                let ch = chars[cursor]
+                cursor += 1
+                inner.append(.run(String(ch)))
+            }
+        }
+        if peek() == ")" { cursor += 1 }
+        return .delimiter(open: "(", close: ")", separator: "|", elements: [OMMLLaTeXParser.coalesceRuns(inner)])
     }
 
     mutating func parseStructuralCommand(
@@ -477,12 +577,20 @@ extension OMMLLaTeXParserState {
             let env = parseBraceText()
             return parseEnvironment(env, depth: depth + 1)
         case "operatorname":
+            skipWhitespace()
+            let isStarred = peek() == "*"
+            if isStarred { cursor += 1 }
             let nameNodes = Self.applyRunStyle(
                 OMMLRunStyle(isItalic: false),
                 to: parseRequiredArg(depth: depth + 1)
             )
-            let arg = parseFunctionArgument(depth: depth + 1, stopTokens: stopTokens)
-            return .functionApply(name: nameNodes, argument: arg)
+            return parseNamedFunction(
+                nameNodes: nameNodes,
+                asLimits: isStarred,
+                preserveFunctionNodeWhenBare: true,
+                depth: depth + 1,
+                stopTokens: stopTokens
+            )
         default:
             return parseDecoratorOrFontCommand(cmd, depth: depth)
         }
@@ -662,6 +770,8 @@ extension OMMLLaTeXParserState {
             switch cmd {
             case "{", "lbrace": return "{"
             case "}", "rbrace": return "}"
+            case "[", "lbrack": return "["
+            case "]", "rbrack": return "]"
             case "|", "Vert": return "‖"
             case "vert": return "|"
             case "langle": return "⟨"
@@ -670,7 +780,19 @@ extension OMMLLaTeXParserState {
             case "rfloor": return "⌋"
             case "lceil": return "⌈"
             case "rceil": return "⌉"
-            default: return cmd
+            case "uparrow": return "↑"
+            case "downarrow": return "↓"
+            case "updownarrow": return "↕"
+            case "Uparrow": return "⇑"
+            case "Downarrow": return "⇓"
+            case "Updownarrow": return "⇕"
+            case "backslash": return "\\"
+            case "slash": return "/"
+            default:
+                if let sym = OMMLLaTeXParser.symbolCommands[cmd], sym.unicodeScalars.count == 1 {
+                    return sym
+                }
+                return cmd.unicodeScalars.first.map(String.init) ?? ""
             }
         }
         cursor += 1
@@ -678,6 +800,7 @@ extension OMMLLaTeXParserState {
     }
 
     mutating func parseLeftRightDelimiter(depth: Int) -> OMMLNode {
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else { return .run("") }
         let openTok = readDelimiterToken()
         var segments: [[OMMLNode]] = []
         var separator = "|"
@@ -704,6 +827,7 @@ extension OMMLLaTeXParserState {
 
     mutating func parseEnvironment(_ env: String, depth: Int) -> OMMLNode {
         if env == "array" { _ = parseBraceText() }
+        guard depth < OMMLLaTeXParser.maxRecursionDepth else { return .run("") }
         var rows: [[[OMMLNode]]] = []
         var currentRow: [[OMMLNode]] = []
 

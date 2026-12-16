@@ -242,6 +242,48 @@ struct CLIIntegrationTests {
         }
     }
 
+    @Test func cliReplaceMapJSONEqualsKeysEmptyMapAndShellCompletions() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftoffice-cli-w6a-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let inURL = dir.appendingPathComponent("eq.docx")
+        let emptyOutURL = dir.appendingPathComponent("empty.docx")
+        let eqOutURL = dir.appendingPathComponent("eq-out.docx")
+        try WordDocument(blocks: [.paragraph("Formula A=B and {{TOKEN}}.")]).write(to: inURL)
+
+        let emptyRun = try Self.captureCLI([
+            "replace", inURL.path, "-o", emptyOutURL.path, "--map-json", "{}"
+        ])
+        #expect(emptyRun.code == 0)
+        #expect(String(decoding: emptyRun.stdout, as: UTF8.self).contains("Replaced 0 occurrences"))
+
+        let eqRun = try Self.captureCLI([
+            "replace", inURL.path, "-o", eqOutURL.path,
+            "--replacements-json", #"{"A=B":"X=Y"}"#,
+            "{{TOKEN}}=DONE"
+        ])
+        #expect(eqRun.code == 0)
+        let reopened = try OfficeDocument(contentsOf: eqOutURL)
+        #expect(reopened.plainText().contains("Formula X=Y and DONE."))
+
+        let zshComp = try Self.captureCLI(["completions", "zsh"])
+        #expect(zshComp.code == 0)
+        let zshText = String(decoding: zshComp.stdout, as: UTF8.self)
+        #expect(zshText.contains("#compdef swiftoffice"))
+        #expect(zshText.contains("--map-json"))
+        #expect(zshText.contains("_files"))
+
+        let bashComp = try Self.captureCLI(["completions", "bash"])
+        #expect(bashComp.code == 0)
+        #expect(String(decoding: bashComp.stdout, as: UTF8.self).contains("complete -o default -F _swiftoffice"))
+
+        let fishComp = try Self.captureCLI(["completions", "fish"])
+        #expect(fishComp.code == 0)
+        #expect(String(decoding: fishComp.stdout, as: UTF8.self).contains("complete -c swiftoffice"))
+    }
+
     private static func makeMacroEnabledWorkbookData() throws -> Data {
         let base = try Workbook(sheets: [Worksheet(name: "MacroSheet", rows: [["Total", 42]])]).data()
         var pkg = try OPCPackage(data: base)

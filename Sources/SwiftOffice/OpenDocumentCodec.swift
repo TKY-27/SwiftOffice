@@ -70,7 +70,7 @@ public enum OpenDocumentCodec: Sendable {
             return detected
         }
         guard let manifestData = try? ODFArchiveHelper.extractEntry("META-INF/manifest.xml", from: archive, limits: limits),
-              let doc = try? XMLTreeParser.parse(manifestData, partName: "META-INF/manifest.xml", limits: limits) else {
+              let doc = try? XMLTreeParser.parseODF(manifestData, partName: "META-INF/manifest.xml", limits: limits) else {
             return nil
         }
         for child in doc.root.elementChildren where ODFXML.hasLocalName(child, "file-entry") {
@@ -103,7 +103,7 @@ public enum OpenDocumentCodec: Sendable {
         }
         if manifestHasMacrosOrTemplate(in: archive, limits: limits) { return true }
         if let contentData = try? ODFArchiveHelper.extractEntry("content.xml", from: archive, limits: limits),
-           let contentDoc = try? XMLTreeParser.parse(contentData, partName: "content.xml", limits: limits) {
+           let contentDoc = try? XMLTreeParser.parseODF(contentData, partName: "content.xml", limits: limits) {
             if let scripts = ODFXML.firstChild(contentDoc.root, local: "scripts"),
                !scripts.elementChildren.isEmpty {
                 return true
@@ -119,7 +119,7 @@ public enum OpenDocumentCodec: Sendable {
             from: archive,
             limits: limits
         ),
-              let doc = try? XMLTreeParser.parse(
+              let doc = try? XMLTreeParser.parseODF(
                   manifestData,
                   partName: "META-INF/manifest.xml",
                   limits: limits
@@ -254,7 +254,7 @@ enum ODFNamespaces {
             "xmlns:table": table, "xmlns:draw": draw, "xmlns:fo": xslFO,
             "xmlns:xlink": xlink, "xmlns:dc": dublinCore, "xmlns:meta": meta,
             "xmlns:number": number, "xmlns:presentation": presentation,
-            "xmlns:svg": svg, "xmlns:of": openFormula, "office:version": "1.2"
+            "xmlns:svg": svg, "xmlns:of": openFormula, "office:version": "1.3"
         ]
     }
 
@@ -263,14 +263,14 @@ enum ODFNamespaces {
             "xmlns:office": office, "xmlns:style": style, "xmlns:text": text,
             "xmlns:table": table, "xmlns:draw": draw, "xmlns:fo": xslFO,
             "xmlns:svg": svg, "xmlns:number": number, "xmlns:presentation": presentation,
-            "office:version": "1.2"
+            "office:version": "1.3"
         ]
     }
 
     static func metaRootAttributes() -> [String: String] {
         [
             "xmlns:office": office, "xmlns:dc": dublinCore,
-            "xmlns:meta": meta, "xmlns:xlink": xlink, "office:version": "1.2"
+            "xmlns:meta": meta, "xmlns:xlink": xlink, "office:version": "1.3"
         ]
     }
 }
@@ -367,6 +367,8 @@ enum ODFXML {
                 case "a":
                     if firstLink == nil { firstLink = attr(child, "xlink:href", local: "href") }
                     collectPlain(child, into: &output, firstLink: &firstLink)
+                case "annotation", "annotation-end", "note", "note-citation", "note-body":
+                    break
                 default:
                     collectPlain(child, into: &output, firstLink: &firstLink)
                 }
@@ -441,7 +443,7 @@ enum ODFArchiveHelper {
         guard let manifestData = try extractEntry("META-INF/manifest.xml", from: archive, limits: limits) else {
             return
         }
-        let doc = try XMLTreeParser.parse(manifestData, partName: "META-INF/manifest.xml", limits: limits)
+        let doc = try XMLTreeParser.parseODF(manifestData, partName: "META-INF/manifest.xml", limits: limits)
         for entry in doc.root.elementChildren
         where ODFXML.hasLocalName(entry, "file-entry") && ODFXML.firstChild(entry, local: "encryption-data") != nil {
             throw .encryptedDocument("Encrypted OpenDocument package")
@@ -477,11 +479,11 @@ enum ODFPackageLoader {
         guard let contentData = try ODFArchiveHelper.extractEntry("content.xml", from: archive, limits: limits) else {
             throw .invalidArchive("Missing content.xml in OpenDocument package")
         }
-        let contentDoc = try XMLTreeParser.parse(contentData, partName: "content.xml", limits: limits)
+        let contentDoc = try XMLTreeParser.parseODF(contentData, partName: "content.xml", limits: limits)
 
         var catalog = ODFStyleCatalog()
         if let stylesData = try ODFArchiveHelper.extractEntry("styles.xml", from: archive, limits: limits) {
-            let stylesDoc = try XMLTreeParser.parse(stylesData, partName: "styles.xml", limits: limits)
+            let stylesDoc = try XMLTreeParser.parseODF(stylesData, partName: "styles.xml", limits: limits)
             catalog.absorb(documentRoot: stylesDoc.root)
         }
         catalog.absorb(documentRoot: contentDoc.root)
@@ -497,7 +499,7 @@ enum ODFPackageLoader {
         guard let metaData = try ODFArchiveHelper.extractEntry("meta.xml", from: archive, limits: limits) else {
             return props
         }
-        let doc = try XMLTreeParser.parse(metaData, partName: "meta.xml", limits: limits)
+        let doc = try XMLTreeParser.parseODF(metaData, partName: "meta.xml", limits: limits)
         guard let metaElem = ODFXML.firstChild(doc.root, local: "meta") else { return props }
 
         var initialCreator: String?

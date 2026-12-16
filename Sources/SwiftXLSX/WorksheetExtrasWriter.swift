@@ -51,8 +51,13 @@ extension Worksheet {
         for (idx, rule) in conditionalFormats.enumerated() where !rule.ranges.isEmpty {
             let sqref = SpreadsheetXML.formatSqref(rule.ranges)
             guard !sqref.isEmpty else { continue }
+            let xmlType: String = switch rule.type {
+            case .blanks: "containsBlanks"
+            case .notBlanks: "notContainsBlanks"
+            default: rule.type.rawValue
+            }
             var attrs: [(String, String)] = [
-                ("type", rule.type.rawValue),
+                ("type", xmlType),
                 ("priority", String(max(1, rule.priority > 0 ? rule.priority : (idx + 1))))
             ]
             if let ruleStyle = rule.style {
@@ -63,7 +68,11 @@ extension Worksheet {
             if let txt = rule.text, !txt.isEmpty { attrs.append(("text", txt)) }
             if let rank = rule.rank { attrs.append(("rank", String(rank))) }
             if rule.percent { attrs.append(("percent", "1")) }
-            if rule.bottom { attrs.append(("bottom", "1")) }
+            if rule.type == .aboveAverage {
+                if rule.bottom { attrs.append(("aboveAverage", "0")) }
+            } else if rule.bottom {
+                attrs.append(("bottom", "1"))
+            }
 
             var ruleChildren: [SwiftOfficeCore.XMLElement] = []
             for f in rule.formulas where !f.isEmpty {
@@ -71,6 +80,13 @@ extension Worksheet {
                 ruleChildren.append(
                     SwiftOfficeCore.XMLElement("formula", text: ExcelNameNormalizer.qualifyFormulaForXML(clean))
                 )
+            }
+            if ruleChildren.isEmpty, rule.type == .blanks || rule.type == .notBlanks {
+                let firstCell = rule.ranges[0].normalized.start.description
+                let expr = rule.type == .blanks
+                    ? "LEN(TRIM(\(firstCell)))=0"
+                    : "LEN(TRIM(\(firstCell)))>0"
+                ruleChildren.append(SwiftOfficeCore.XMLElement("formula", text: expr))
             }
             if rule.type == .colorScale && rule.colorScaleColors.count >= 2 {
                 let count = min(3, rule.colorScaleColors.count)
@@ -135,9 +151,25 @@ extension Worksheet {
     }
 
     func buildCommentsVML() -> String {
-        var shapes = ""
+        var maxUsedID = 1024
+        for frag in preservedNonNoteVMLFragments {
+            var cursor = frag.startIndex
+            while let r = frag.range(of: "_x0000_s", range: cursor..<frag.endIndex) {
+                var end = r.upperBound
+                while end < frag.endIndex, frag[end].isASCII && frag[end].isNumber {
+                    end = frag.index(after: end)
+                }
+                if let parsed = Int(frag[r.upperBound..<end]), parsed > maxUsedID {
+                    maxUsedID = parsed
+                }
+                cursor = end
+            }
+        }
+        let preservedBlock = preservedNonNoteVMLFragments.joined()
+        var shapes = preservedBlock
+        let zBase = preservedNonNoteVMLFragments.count
         for (idx, addr) in comments.keys.sorted().enumerated() {
-            let shapeID = 1025 + idx
+            let shapeID = maxUsedID + 1 + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
             let anchorCol1 = min(CellAddress.maxColumn - 1, col0 + 1)
@@ -145,7 +177,7 @@ extension Worksheet {
             shapes += """
             <v:shape id="_x0000_s\(shapeID)" type="#_x0000_t202" \
             style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;\
-            width:108pt;height:59.25pt;z-index:\(idx + 1);visibility:hidden" \
+            width:108pt;height:59.25pt;z-index:\(zBase + idx + 1);visibility:hidden" \
             fillcolor="#ffffe1" o:insetmode="auto">\
             <v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/>\
             <v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/></v:textbox>\
@@ -154,14 +186,16 @@ extension Worksheet {
             <x:AutoFill>False</x:AutoFill><x:Row>\(row0)</x:Row><x:Column>\(col0)</x:Column></x:ClientData></v:shape>
             """
         }
+        let noteTypeDecl = comments.isEmpty ? "" : """
+        <v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">\
+        <v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>
+        """
         return """
         <xml xmlns:v="urn:schemas-microsoft-com:vml" \
         xmlns:o="urn:schemas-microsoft-com:office:office" \
         xmlns:x="urn:schemas-microsoft-com:office:excel">\
         <o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout>\
-        <v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">\
-        <v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>\
-        \(shapes)</xml>
+        \(noteTypeDecl)\(shapes)</xml>
         """
     }
 
@@ -173,11 +207,9 @@ extension Worksheet {
         nextChartID: inout Int
     ) throws -> SwiftOfficeCore.XMLDocument {
         var anchorNodes: [SwiftOfficeCore.XMLElement] = []
+        let baseObjID = Self.maxPreservedCNvPrID(in: preservedDrawingAnchors) + 1
         for (idx, item) in drawings.enumerated() {
-            let objectID = String(idx + 2)
-            let fromMarker = Self.buildAnchorMarker(
-                tag: "xdr:from", address: item.from, offset: item.fromOffset
-            )
+            let objectID = String(max(2, baseObjID) + idx)
             let objectElement: SwiftOfficeCore.XMLElement
             switch item.content {
             case .picture(let asset):
@@ -203,7 +235,23 @@ extension Worksheet {
                 )
             }
 
-            if let to = item.to {
+            if item.isAbsoluteAnchor {
+                let sz = item.size ?? SlideSize(width: .pt(240), height: .pt(160))
+                let posNode = SwiftOfficeCore.XMLElement("xdr:pos", [
+                    ("x", String(item.fromOffset.x.emu)),
+                    ("y", String(item.fromOffset.y.emu))
+                ])
+                let extNode = SwiftOfficeCore.XMLElement("xdr:ext", [
+                    ("cx", String(max(1, sz.width.emu))),
+                    ("cy", String(max(1, sz.height.emu)))
+                ])
+                anchorNodes.append(SwiftOfficeCore.XMLElement("xdr:absoluteAnchor", elements: [
+                    posNode, extNode, objectElement, SwiftOfficeCore.XMLElement("xdr:clientData")
+                ]))
+            } else if let to = item.to {
+                let fromMarker = Self.buildAnchorMarker(
+                    tag: "xdr:from", address: item.from, offset: item.fromOffset
+                )
                 let toMarker = Self.buildAnchorMarker(
                     tag: "xdr:to", address: to, offset: item.toOffset
                 )
@@ -211,6 +259,9 @@ extension Worksheet {
                     fromMarker, toMarker, objectElement, SwiftOfficeCore.XMLElement("xdr:clientData")
                 ]))
             } else {
+                let fromMarker = Self.buildAnchorMarker(
+                    tag: "xdr:from", address: item.from, offset: item.fromOffset
+                )
                 let sz = item.size ?? SlideSize(width: .pt(240), height: .pt(160))
                 let extNode = SwiftOfficeCore.XMLElement("xdr:ext", [
                     ("cx", String(max(1, sz.width.emu))),
@@ -220,6 +271,9 @@ extension Worksheet {
                     fromMarker, extNode, objectElement, SwiftOfficeCore.XMLElement("xdr:clientData")
                 ]))
             }
+        }
+        for preserved in preservedDrawingAnchors {
+            anchorNodes.append(Self.remapPreservedAnchor(preserved, drawingPart: drawingPart, package: &package))
         }
         let wsDr = SwiftOfficeCore.XMLElement(
             "xdr:wsDr",
@@ -231,6 +285,55 @@ extension Worksheet {
             elements: anchorNodes
         )
         return SwiftOfficeCore.XMLDocument(root: wsDr)
+    }
+
+    private static func maxPreservedCNvPrID(in anchors: [PreservedDrawingAnchor]) -> Int {
+        var maxID = 1
+        func visit(_ el: SwiftOfficeCore.XMLElement) {
+            if el.localName == "cNvPr", let id = el[attribute: "id"].flatMap(Int.init), id > maxID {
+                maxID = id
+            }
+            for child in el.elementChildren { visit(child) }
+        }
+        for a in anchors { visit(a.element) }
+        return maxID
+    }
+
+    private static func remapPreservedAnchor(
+        _ preserved: PreservedDrawingAnchor,
+        drawingPart: String,
+        package: inout OPCPackage
+    ) -> SwiftOfficeCore.XMLElement {
+        guard !preserved.relationships.isEmpty else { return preserved.element }
+        var idMap: [String: String] = [:]
+        for rel in preserved.relationships {
+            let target = rel.isExternal
+                ? rel.resolvedTarget
+                : OPCPackage.relativeTarget(to: rel.resolvedTarget, from: drawingPart)
+            let newId = package.addRelationship(
+                from: drawingPart,
+                type: rel.type,
+                target: target,
+                isExternal: rel.isExternal
+            )
+            idMap[rel.oldId] = newId
+        }
+        func rewrite(_ el: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+            var copy = el
+            for idx in copy.attributes.indices where copy.attributes[idx].name.hasPrefix("r:") {
+                if let mapped = idMap[copy.attributes[idx].value] {
+                    copy.attributes[idx].value = mapped
+                }
+            }
+            copy.children = copy.children.map { child in
+                if case .element(let childEl) = child {
+                    return .element(rewrite(childEl))
+                }
+                return child
+            }
+            return copy
+        }
+        return rewrite(preserved.element)
     }
 
     private static func buildAnchorMarker(

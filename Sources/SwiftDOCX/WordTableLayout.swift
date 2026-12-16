@@ -112,13 +112,13 @@ struct WordTableStyleCascade {
         let look = table.tableLook
         if !look.noVBand && !isFirstCol && !isLastCol {
             let colOffset = (look.firstColumn && style.conditions[.firstCol] != nil) ? 1 : 0
-            let bandIdx = max(0, pos.colStart - colOffset) / max(1, style.colBandSize)
+            let bandIdx = max(0, pos.colStart - colOffset) / max(1, style.colBandSize ?? 1)
             let key: WordTableStyleConditionType = (bandIdx % 2 == 0) ? .band1Vert : .band2Vert
             if let c = style.conditions[key] { cond.merge(from: c) }
         }
         if !look.noHBand && !isFirstRow && !isLastRow {
             let rowOffset = (look.firstRow && style.conditions[.firstRow] != nil) ? 1 : 0
-            let bandIdx = max(0, pos.rowIdx - rowOffset) / max(1, style.rowBandSize)
+            let bandIdx = max(0, pos.rowIdx - rowOffset) / max(1, style.rowBandSize ?? 1)
             let key: WordTableStyleConditionType = (bandIdx % 2 == 0) ? .band1Horz : .band2Horz
             if let c = style.conditions[key] { cond.merge(from: c) }
         }
@@ -233,6 +233,7 @@ extension WordFlow {
         let cascade = WordTableStyleCascade(table: table, resolvedStyles: resolvedStyles)
         var headers = WordColumn()
         var heading = true
+        var pendingInitialHeader = false
         var activeMerges: [Int: ActiveMergedStyle] = [:]
         var mergeOrigins: [Int: MergedPageOrigin] = [:]
 
@@ -242,7 +243,8 @@ extension WordFlow {
             if !row.isHeader { heading = false }
             let curMaxH = activeColumnMaxHeight
             let effectiveHeaderH = headers.height < curMaxH * 0.65 ? headers.height : 0
-            let available = max(12, curMaxH - effectiveHeaderH)
+            let rowFnReserve = heading ? 0 : max(reservedFootnoteHeight, footnoteHeight(for: Self.collectRowFootnotes(row)))
+            let available = max(16, curMaxH - effectiveHeaderH - rowFnReserve)
 
             var cells = try buildRowCellSlices(
                 row: row,
@@ -273,12 +275,40 @@ extension WordFlow {
                     available: available,
                     effectiveHeaderH: effectiveHeaderH,
                     heading: heading,
+                    pendingInitialHeader: &pendingInitialHeader,
                     headers: &headers,
                     mergeOrigins: &mergeOrigins
                 )
             }
         }
+        if pendingInitialHeader && headers.height > 0 {
+            try place(headers)
+        }
         spacing = 6
+    }
+
+    private static func collectRowFootnotes(_ row: WordTableRow) -> [Int] {
+        var ids: [Int] = []
+        func scanBlocks(_ blocks: [WordBlock]) {
+            for block in blocks {
+                switch block {
+                case .paragraph(let p):
+                    for item in p.content {
+                        if case .footnoteReference(let id) = item, !ids.contains(id) { ids.append(id) }
+                        if case .shape(let s) = item { scanBlocks(s.textBlocks) }
+                        if case .revision(let r) = item, r.type == .insertion {
+                            scanBlocks([.paragraph(WordParagraph(content: r.content))])
+                        }
+                    }
+                case .table(let t):
+                    for r in t.rows { for c in r.cells { scanBlocks(c.blocks) } }
+                default:
+                    break
+                }
+            }
+        }
+        for cell in row.cells { scanBlocks(cell.blocks) }
+        return ids
     }
 
     private func buildRowCellSlices(
@@ -461,6 +491,7 @@ extension WordFlow {
         available: Double,
         effectiveHeaderH: Double,
         heading: Bool,
+        pendingInitialHeader: inout Bool,
         headers: inout WordColumn,
         mergeOrigins: inout [Int: MergedPageOrigin]
     ) throws {
@@ -472,34 +503,54 @@ extension WordFlow {
         let computedH = row.isExactHeight && row.height != nil ? minRowH : max(minRowH, tallest)
         let rowHeight = min(available, computedH)
 
-        let pageLimit = max(16, activeColumnMaxHeight - reservedFootnoteHeight)
-        if current.height > 0, current.height + spacing + rowHeight > pageLimit {
+        if heading && headers.height + rowHeight < activeColumnMaxHeight * 0.65 {
+            var hdrFrag = WordColumn(height: rowHeight)
+            var ignoredMerges: [Int: MergedPageOrigin] = [:]
+            for (cell, model) in zip(cells, row.cells) {
+                appendTableCellToRowFragment(
+                    cell: cell, model: model, chunkIdx: chunkIdx,
+                    rowHeight: rowHeight, baseCount: 0,
+                    fragment: &hdrFrag, mergeOrigins: &ignoredMerges
+                )
+            }
+            headers.backgroundElements += hdrFrag.backgroundTranslated(x: 0, y: headers.height)
+            headers.elements += hdrFrag.translated(x: 0, y: headers.height)
+            headers.height += rowHeight
+            for fnID in hdrFrag.footnoteIDs where !headers.footnoteIDs.contains(fnID) {
+                headers.footnoteIDs.append(fnID)
+            }
+            pendingInitialHeader = true
+            return
+        }
+
+        var chunkFootnotes = pendingInitialHeader ? headers.footnoteIDs : []
+        for slice in cells where slice.columns.indices.contains(chunkIdx) {
+            for fnID in slice.columns[chunkIdx].footnoteIDs where !chunkFootnotes.contains(fnID) {
+                chunkFootnotes.append(fnID)
+            }
+        }
+        let headerOnThisPage = pendingInitialHeader ? headers.height : 0
+        let pageLimit = effectiveColumnLimit(adding: chunkFootnotes)
+        if current.height > 0, current.height + spacing + headerOnThisPage + rowHeight > pageLimit {
             try nextColumn()
             mergeOrigins.removeAll()
-            if effectiveHeaderH > 0 { try place(headers) }
+            pendingInitialHeader = false
+            if effectiveHeaderH > 0 { try placeDirectly(headers) }
+        } else if pendingInitialHeader {
+            pendingInitialHeader = false
+            if headers.height > 0 { try placeDirectly(headers) }
         }
 
         var fragment = WordColumn(height: rowHeight)
         let baseCount = current.elements.count
-
         for (cell, model) in zip(cells, row.cells) {
             appendTableCellToRowFragment(
-                cell: cell,
-                model: model,
-                chunkIdx: chunkIdx,
-                rowHeight: rowHeight,
-                baseCount: baseCount,
-                fragment: &fragment,
-                mergeOrigins: &mergeOrigins
+                cell: cell, model: model, chunkIdx: chunkIdx,
+                rowHeight: rowHeight, baseCount: baseCount,
+                fragment: &fragment, mergeOrigins: &mergeOrigins
             )
         }
-
-        try place(fragment)
-        if heading && headers.height + rowHeight < activeColumnMaxHeight * 0.65 {
-            headers.backgroundElements += fragment.backgroundTranslated(x: 0, y: headers.height)
-            headers.elements += fragment.translated(x: 0, y: headers.height)
-            headers.height += rowHeight
-        }
+        try placeDirectly(fragment)
     }
 
     private mutating func appendTableCellToRowFragment(
@@ -512,7 +563,6 @@ extension WordFlow {
         mergeOrigins: inout [Int: MergedPageOrigin]
     ) {
         if model.verticalMerge == .continue,
-           chunkIdx == 0,
            extendActiveVerticalMergeIfPossible(
                origin: mergeOrigins[cell.index],
                rowHeight: rowHeight

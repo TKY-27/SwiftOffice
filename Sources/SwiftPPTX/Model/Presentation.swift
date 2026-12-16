@@ -14,6 +14,7 @@ struct PreservedPackageStore: Sendable, Equatable {
     var presentationRelationships: [PreservedRelationship]
     var rootRelationships: [PreservedRelationship]
     var slideExtraRelationships: [String: [PreservedRelationship]]
+    var preservedNotesMasterIdLst: SwiftOfficeCore.XMLElement?
     var preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement?
     var preservedPresentationNodes: [SwiftOfficeCore.XMLElement]
     var customTableStyles: [String: ResolvedTableStylePalette]
@@ -30,6 +31,7 @@ struct PreservedPackageStore: Sendable, Equatable {
         presentationRelationships: [PreservedRelationship] = [],
         rootRelationships: [PreservedRelationship] = [],
         slideExtraRelationships: [String: [PreservedRelationship]] = [:],
+        preservedNotesMasterIdLst: SwiftOfficeCore.XMLElement? = nil,
         preservedHandoutMasterIdLst: SwiftOfficeCore.XMLElement? = nil,
         preservedPresentationNodes: [SwiftOfficeCore.XMLElement] = [],
         customTableStyles: [String: ResolvedTableStylePalette] = [:],
@@ -45,6 +47,7 @@ struct PreservedPackageStore: Sendable, Equatable {
         self.presentationRelationships = presentationRelationships
         self.rootRelationships = rootRelationships
         self.slideExtraRelationships = slideExtraRelationships
+        self.preservedNotesMasterIdLst = preservedNotesMasterIdLst
         self.preservedHandoutMasterIdLst = preservedHandoutMasterIdLst
         self.preservedPresentationNodes = preservedPresentationNodes
         self.customTableStyles = customTableStyles
@@ -214,7 +217,61 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
             nextNum += 1
         }
         result.id = SlideID("slide-\(nextNum)")
+        result.preservedNumericSlideID = nil
         return result
+    }
+
+    static func explicitNumericSlideID(_ id: SlideID) -> UInt32? {
+        let raw = id.rawValue
+        let digits: Substring
+        if raw.hasPrefix("slide-") {
+            digits = raw.dropFirst(6)
+        } else {
+            digits = raw[...]
+        }
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+              let val = UInt32(digits), val >= 256, val < 2_147_483_648 else {
+            return nil
+        }
+        return val
+    }
+
+    static func preferredNumericSlideID(for slide: Slide) -> UInt32? {
+        if let explicit = explicitNumericSlideID(slide.id) {
+            return explicit
+        }
+        if let preserved = slide.preservedNumericSlideID,
+           preserved >= 256, preserved < 2_147_483_648 {
+            return preserved
+        }
+        return nil
+    }
+
+    static func resolveNumericSlideIDs(for slides: [Slide]) -> [UInt32] {
+        guard !slides.isEmpty else { return [] }
+        var claimed = Set<UInt32>()
+        var assigned = [UInt32?](repeating: nil, count: slides.count)
+        var maxClaimed: UInt32 = 255
+
+        for (idx, slide) in slides.enumerated() {
+            if let num = preferredNumericSlideID(for: slide), !claimed.contains(num) {
+                assigned[idx] = num
+                claimed.insert(num)
+                if num > maxClaimed { maxClaimed = num }
+            }
+        }
+
+        var nextCandidate: UInt32 = max(256, maxClaimed + 1)
+        return assigned.map { existing in
+            if let existing { return existing }
+            while claimed.contains(nextCandidate) && nextCandidate < 2_147_483_647 {
+                nextCandidate += 1
+            }
+            let chosen = nextCandidate
+            claimed.insert(chosen)
+            if nextCandidate < 2_147_483_647 { nextCandidate += 1 }
+            return chosen
+        }
     }
 
     public mutating func addSlide(_ slide: Slide) {

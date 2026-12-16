@@ -71,16 +71,36 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
         allowMacroAndTemplateVariants: Bool = false
     ) throws {
         let raw = try limits.readLocalFile(url)
-        let ext = url.pathExtension.lowercased()
-        if (ext == "csv" || ext == "tsv") && !CFBContainer.hasCFBSignature(raw) && !raw.starts(with: [0x50, 0x4B]) {
-            guard let text = String(data: raw, encoding: .utf8) else {
-                throw OfficeError.invalidArchive("CSV/TSV input is not valid UTF-8")
+        try self.init(
+            data: raw,
+            sourceURL: url,
+            password: password,
+            limits: limits,
+            allowMacroAndTemplateVariants: allowMacroAndTemplateVariants
+        )
+    }
+
+    package init(
+        data raw: Data,
+        sourceURL url: URL?,
+        password: String? = nil,
+        limits: SecurityLimits = .standard,
+        allowMacroAndTemplateVariants: Bool = false
+    ) throws {
+        if let url {
+            let ext = url.pathExtension.lowercased()
+            if (ext == "csv" || ext == "tsv") && !CFBContainer.hasCFBSignature(raw) && !raw.starts(with: [0x50, 0x4B]) {
+                guard let text = String(data: raw, encoding: .utf8) else {
+                    throw OfficeError.invalidArchive("CSV/TSV input is not valid UTF-8")
+                }
+                let sheetName = url.deletingPathExtension().lastPathComponent
+                let cleanName = sheetName.isEmpty ? "Sheet1" : String(sheetName.prefix(31))
+                let ws = ext == "tsv"
+                    ? try Worksheet(tsv: text, name: cleanName)
+                    : try Worksheet(csv: text, name: cleanName)
+                self = .spreadsheet(Workbook(sheets: [ws]))
+                return
             }
-            let sheetName = url.deletingPathExtension().lastPathComponent
-            let cleanName = sheetName.isEmpty ? "Sheet1" : String(sheetName.prefix(31))
-            let ws = ext == "tsv" ? try Worksheet(tsv: text, name: cleanName) : try Worksheet(csv: text, name: cleanName)
-            self = .spreadsheet(Workbook(sheets: [ws]))
-            return
         }
         try self.init(
             data: raw,
@@ -658,5 +678,108 @@ extension OfficeDocument {
         default:
             throw OfficeError.ioError("Unsupported conversion target '\(normalizedTarget)'")
         }
+    }
+
+    package static func inspect(
+        data rawInput: Data,
+        password: String?,
+        limits: SecurityLimits = .standard
+    ) throws -> PackageInspectionReport {
+        var raw = rawInput
+        if OOXMLCrypto.isEncryptedOOXML(raw, limits: limits), let pwd = password, !pwd.isEmpty {
+            raw = try OOXMLCrypto.decrypt(raw, password: pwd, limits: limits)
+        }
+        var report = try inspect(data: raw, limits: limits)
+        if report.isCFBContainer, !report.isEncryptedOOXML,
+           let biffMeta = inspectBIFF8FilePassMetadata(in: raw, limits: limits) {
+            var postDecryptHasMacros = report.hasVBAMacros
+            if let pwd = password, !pwd.isEmpty {
+                do {
+                    _ = try OfficeDocument(data: raw, password: pwd, limits: limits, allowMacroAndTemplateVariants: false)
+                } catch OfficeError.securityLimitExceeded {
+                    postDecryptHasMacros = true
+                } catch OfficeError.encryptedDocument(let reason) {
+                    throw OfficeError.encryptedDocument(reason)
+                } catch {
+                    // Password verified without macro policy violation
+                }
+            }
+            report = PackageInspectionReport(
+                isCFBContainer: report.isCFBContainer,
+                isEncryptedOOXML: report.isEncryptedOOXML,
+                partCount: report.partCount,
+                parts: report.parts,
+                externalTargets: report.externalTargets,
+                hasVBAMacros: postDecryptHasMacros,
+                hasActiveXOrOLE: report.hasActiveXOrOLE,
+                hasCustomXML: report.hasCustomXML,
+                digitalSignatureParts: report.digitalSignatureParts,
+                verifiedSignatureDigests: report.verifiedSignatureDigests,
+                failedSignatureDigests: report.failedSignatureDigests,
+                detectedFormat: report.detectedFormat,
+                encryptionMetadata: biffMeta,
+                verifiedSignatures: report.verifiedSignatures,
+                failedSignatures: report.failedSignatures,
+                signerSubjects: report.signerSubjects
+            )
+        }
+        return report
+    }
+
+    private static func inspectBIFF8FilePassMetadata(
+        in raw: Data,
+        limits: SecurityLimits
+    ) -> EncryptionMetadata? {
+        guard CFBContainer.hasCFBSignature(raw),
+              let cfb = try? CFBContainer(data: raw, limits: limits) else {
+            return nil
+        }
+        let wbName = cfb.rootEntryNames.first {
+            let lower = $0.lowercased()
+            return lower == "workbook" || lower == "book"
+        }
+        guard let streamName = wbName, let stream = cfb.streamData(atPath: streamName) else {
+            return nil
+        }
+        var offset = 0
+        let bytes = Array(stream)
+        while offset + 4 <= bytes.count {
+            let recType = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+            let recLen = Int(UInt16(bytes[offset + 2]) | (UInt16(bytes[offset + 3]) << 8))
+            offset += 4
+            guard offset + recLen <= bytes.count else { break }
+            if recType == 0x002F, recLen >= 2 {
+                return decodeBIFF8FilePassRecord(bytes, offset: offset, recLen: recLen)
+            }
+            if recType == 0x000A { break }
+            offset += recLen
+        }
+        return nil
+    }
+
+    private static func decodeBIFF8FilePassRecord(_ bytes: [UInt8], offset: Int, recLen: Int) -> EncryptionMetadata? {
+        let encType = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        if encType == 0x0000 {
+            return EncryptionMetadata(
+                scheme: .standard, cipherAlgorithm: "BIFF8-XOR", keyBits: 16, hashAlgorithm: "XOR-Verifier", spinCount: 0
+            )
+        }
+        guard encType == 0x0001 else { return nil }
+        let subType: UInt16 = recLen >= 4 ? (UInt16(bytes[offset + 2]) | (UInt16(bytes[offset + 3]) << 8)) : 0x0001
+        if subType == 0x0001 {
+            return EncryptionMetadata(
+                scheme: .standard, cipherAlgorithm: "RC4", keyBits: 40, hashAlgorithm: "MD5", spinCount: 0
+            )
+        }
+        var keyBits = 128
+        if recLen >= 28 {
+            let loWord = UInt32(bytes[offset + 24]) | (UInt32(bytes[offset + 25]) << 8)
+            let hiWord = (UInt32(bytes[offset + 26]) << 16) | (UInt32(bytes[offset + 27]) << 24)
+            let rawBits = Int(loWord | hiWord)
+            if rawBits >= 40 && rawBits <= 256 { keyBits = rawBits }
+        }
+        return EncryptionMetadata(
+            scheme: .standard, cipherAlgorithm: "RC4-CryptoAPI", keyBits: keyBits, hashAlgorithm: "SHA-1", spinCount: 0
+        )
     }
 }

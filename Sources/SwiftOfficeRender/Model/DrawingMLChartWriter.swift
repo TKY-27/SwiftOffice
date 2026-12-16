@@ -693,7 +693,7 @@ extension DrawingMLChartWriter {
     ) -> SwiftOfficeCore.XMLElement {
         let isBubble = kind == .bubble
         let isRadial = kind == .pie || kind == .doughnut
-        let emitPct = showsValues && isRadial && showsPercent
+        let emitPct = isRadial && showsPercent
         let emitVal = showsValues && !isBubble && !emitPct
         return SwiftOfficeCore.XMLElement("c:dLbls", [], elements: [
             SwiftOfficeCore.XMLElement("c:showLegendKey", [("val", "0")]),

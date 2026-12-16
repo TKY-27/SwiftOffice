@@ -244,11 +244,22 @@ public struct FormulaLexer: Sendable {
         let upper = word.uppercased()
         if upper == "TRUE" { return (.boolean(true), idEnd) }
         if upper == "FALSE" { return (.boolean(false), idEnd) }
+        var afterWS = idEnd
+        if braceDepth == 0 {
+            while afterWS < count && (chars[afterWS] == " " || chars[afterWS] == "\t") { afterWS += 1 }
+            if afterWS > idEnd && afterWS < count && chars[afterWS] == "(" &&
+               ExcelNameNormalizer.normalizeFunctionName(word) == "LOG10" {
+                return (.functionName("LOG10"), afterWS)
+            }
+        }
         if braceDepth == 0, let parsed = CellAddress.parseA1Cell(word) {
             return (
                 .cellRef(address: parsed.address, columnAbsolute: parsed.columnAbsolute, rowAbsolute: parsed.rowAbsolute),
                 idEnd
             )
+        }
+        if braceDepth == 0 && afterWS > idEnd && afterWS < count && chars[afterWS] == "(" {
+            return (.functionName(ExcelNameNormalizer.normalizeFunctionName(word)), afterWS)
         }
         return (.identifier(ExcelNameNormalizer.normalizeIdentifier(word)), idEnd)
     }

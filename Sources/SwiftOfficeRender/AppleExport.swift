@@ -69,49 +69,4 @@ extension OfficePage {
         return data as Data
     }
 }
-
-extension OfficePages {
-    func pdfData() throws -> Data {
-        var resolvedPages: [OfficePage] = []
-        resolvedPages.reserveCapacity(count)
-        var slideIDToIndex: [SlideID: Int] = [:]
-        for index in 0..<count {
-            let p = try page(at: index)
-            guard p.size.width > .zero, p.size.height > .zero else {
-                throw OfficeExportError.invalidPageSize
-            }
-            if let pageID = p.pageID {
-                slideIDToIndex[pageID] = index
-            }
-            resolvedPages.append(p)
-        }
-
-        let data = NSMutableData()
-        guard let consumer = CGDataConsumer(data: data),
-              let context = CGContext(consumer: consumer, mediaBox: nil, nil)
-        else { throw OfficeExportError.encodingFailed }
-
-        for (index, page) in resolvedPages.enumerated() {
-            try autoreleasepool {
-                let size = page.size
-                var rect = CGRect(x: 0, y: 0, width: size.width.points, height: size.height.points)
-                let box = Data(bytes: &rect, count: MemoryLayout<CGRect>.size)
-                context.beginPDFPage([kCGPDFContextMediaBox: box] as CFDictionary)
-                defer { context.endPDFPage() }
-                context.addDestination(
-                    ApplePDFLinkRecorder.destinationName(for: index),
-                    at: CGPoint(x: 0, y: size.height.points)
-                )
-                let recorder = ApplePDFLinkRecorder(
-                    pageIndex: index,
-                    pageCount: resolvedPages.count,
-                    slideIDToIndex: slideIDToIndex
-                )
-                try page.draw(in: context, linkRecorder: recorder)
-            }
-        }
-        context.closePDF()
-        return data as Data
-    }
-}
 #endif

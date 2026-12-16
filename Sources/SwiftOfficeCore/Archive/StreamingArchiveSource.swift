@@ -18,16 +18,144 @@ package struct StreamingZIPEntryMeta: Sendable, Equatable {
     package let compressedSize: UInt64
     package let uncompressedSize: UInt64
     package let localHeaderOffset: UInt64
+    package var maxEndOffset: UInt64 = .max
 }
+
+final class ArchiveCloseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    func markClosed() {
+        lock.lock()
+        closed = true
+        lock.unlock()
+    }
+}
+
+#if !os(WASI)
+final class StreamingFileBacking: @unchecked Sendable {
+    let url: URL
+    let size: UInt64
+    private let handle: FileHandle
+    private let fd: Int32
+    private let lock = NSLock()
+    private var isClosed = false
+    private var activeReaders = 0
+
+    init(url: URL, handle: FileHandle, size: UInt64) {
+        self.url = url
+        self.handle = handle
+        self.fd = handle.fileDescriptor
+        self.size = size
+    }
+
+    func close() {
+        var shouldCloseNow = false
+        lock.lock()
+        if !isClosed {
+            isClosed = true
+            shouldCloseNow = (activeReaders == 0)
+        }
+        lock.unlock()
+        if shouldCloseNow {
+            try? handle.close()
+        }
+    }
+
+    func readSlice(offset: UInt64, count: Int) throws(OfficeError) -> Data {
+        guard offset <= size, UInt64(count) <= size - offset else {
+            throw .invalidArchive("Out-of-bounds read in ZIP archive file")
+        }
+        #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        guard let pos = off_t(exactly: offset) else {
+            throw .invalidArchive("ZIP file offset exceeds platform off_t range")
+        }
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            throw .ioError("ZIP archive has been closed")
+        }
+        activeReaders += 1
+        let descriptor = fd
+        lock.unlock()
+
+        defer {
+            var shouldCloseAfterRead = false
+            lock.lock()
+            activeReaders -= 1
+            if isClosed && activeReaders == 0 {
+                shouldCloseAfterRead = true
+            }
+            lock.unlock()
+            if shouldCloseAfterRead {
+                try? handle.close()
+            }
+        }
+
+        var buffer = Data(count: count)
+        var totalRead = 0
+        var ioErrNo: Int32 = 0
+        buffer.withUnsafeMutableBytes { (rawBuf: UnsafeMutableRawBufferPointer) in
+            guard let base = rawBuf.baseAddress else { return }
+            while totalRead < count {
+                let got = pread(descriptor, base.advanced(by: totalRead), count - totalRead, pos + off_t(totalRead))
+                if got > 0 {
+                    totalRead += got
+                } else if got == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    ioErrNo = errno
+                    break
+                }
+            }
+        }
+        if ioErrNo != 0 {
+            let msg = String(cString: strerror(ioErrNo))
+            throw .ioError("I/O error while reading ZIP archive: \(msg)")
+        }
+        guard totalRead == count else {
+            throw .invalidArchive("Unexpected EOF while reading ZIP archive")
+        }
+        return buffer
+        #else
+        lock.lock()
+        defer { lock.unlock() }
+        if isClosed {
+            throw .ioError("ZIP archive has been closed")
+        }
+        do {
+            try handle.seek(toOffset: offset)
+            let slice = try handle.read(upToCount: count) ?? Data()
+            guard slice.count == count else {
+                throw OfficeError.invalidArchive("Unexpected EOF while reading ZIP archive")
+            }
+            return slice
+        } catch let officeErr as OfficeError {
+            throw officeErr
+        } catch {
+            throw .ioError("I/O error while reading ZIP archive: \(error.localizedDescription)")
+        }
+        #endif
+    }
+}
+#endif
 
 /// Random-access, bounded-memory ZIP reader that parses only the Central Directory and
 /// inflates entries incrementally in fixed-size chunks (default 64 KB).
 package final class StreamingZIPArchive {
     enum BackingSource {
         #if !os(WASI)
-        case file(url: URL, handle: FileHandle, size: UInt64)
+        case file(StreamingFileBacking)
         #endif
-        case memory(Data)
+        case memory(Data, ArchiveCloseGate)
     }
 
     static let localHeaderSignature: UInt32 = 0x0403_4B50
@@ -55,7 +183,7 @@ package final class StreamingZIPArchive {
             throw .ioError("Only local file:// URLs are supported (received scheme '\(url.scheme ?? "nil")')")
         }
         #if os(WASI)
-        self.backing = .memory(Data())
+        self.backing = .memory(Data(), ArchiveCloseGate())
         self.limits = limits
         throw .ioError("FileHandle streaming is unavailable on WASI; use StreamingZIPArchive(data:limits:)")
         #else
@@ -67,12 +195,13 @@ package final class StreamingZIPArchive {
             throw .ioError("Failed to open archive '\(url.path)': \(error.localizedDescription)")
         }
 
-        self.backing = .file(url: url, handle: handle, size: fileSize)
+        let fileBacking = StreamingFileBacking(url: url, handle: handle, size: fileSize)
+        self.backing = .file(fileBacking)
         self.limits = limits
         do throws(OfficeError) {
             try parseArchiveStructure(totalSize: fileSize)
         } catch {
-            try? handle.close()
+            fileBacking.close()
             throw error
         }
         #endif
@@ -87,25 +216,24 @@ package final class StreamingZIPArchive {
                 "Archive size (\(data.count) bytes) exceeds maximum limit of \(limits.maxArchiveSize) bytes"
             )
         }
-        self.backing = .memory(data)
+        self.backing = .memory(data, ArchiveCloseGate())
         self.limits = limits
         try parseArchiveStructure(totalSize: UInt64(data.count))
     }
 
     deinit {
-        #if !os(WASI)
-        if case .file(_, let handle, _) = backing {
-            try? handle.close()
-        }
-        #endif
+        close()
     }
 
     package func close() {
+        switch backing {
         #if !os(WASI)
-        if case .file(_, let handle, _) = backing {
-            try? handle.close()
-        }
+        case .file(let fileBacking):
+            fileBacking.close()
         #endif
+        case .memory(_, let gate):
+            gate.markClosed()
+        }
     }
 
     package var entryPaths: [String] {
@@ -174,6 +302,8 @@ extension StreamingZIPArchive {
     private struct ParsedCDEntry {
         let meta: StreamingZIPEntryMeta?
         let method: UInt16
+        let localOffset: UInt64
+        let minLocalEnd: UInt64
         let compressedSize: UInt64
         let uncompressedSize: UInt64
         let nextCursor: Int
@@ -184,9 +314,12 @@ extension StreamingZIPArchive {
         offset: UInt64,
         count: Int
     ) throws(OfficeError) -> Data {
-        if count <= 0 { return Data() }
         switch backing {
-        case .memory(let fullData):
+        case .memory(let fullData, let gate):
+            if gate.isClosed {
+                throw .ioError("ZIP archive has been closed")
+            }
+            if count <= 0 { return Data() }
             let (endOffset, endOv) = offset.addingReportingOverflow(UInt64(count))
             guard !endOv,
                   let start = Int(exactly: offset),
@@ -197,22 +330,12 @@ extension StreamingZIPArchive {
             return Data(fullData[start..<end])
 
         #if !os(WASI)
-        case .file(_, let handle, let fileSize):
-            guard offset <= fileSize, UInt64(count) <= fileSize - offset else {
-                throw .invalidArchive("Out-of-bounds read in ZIP archive file")
+        case .file(let fileBacking):
+            if count <= 0 {
+                _ = try fileBacking.readSlice(offset: offset, count: 0)
+                return Data()
             }
-            do {
-                try handle.seek(toOffset: offset)
-                let slice = try handle.read(upToCount: count) ?? Data()
-                guard slice.count == count else {
-                    throw OfficeError.invalidArchive("Unexpected EOF while reading ZIP archive")
-                }
-                return slice
-            } catch let officeErr as OfficeError {
-                throw officeErr
-            } catch {
-                throw .ioError("I/O error while reading ZIP archive: \(error.localizedDescription)")
-            }
+            return try fileBacking.readSlice(offset: offset, count: count)
         #endif
         }
     }
@@ -330,6 +453,8 @@ extension StreamingZIPArchive {
         byCanon.reserveCapacity(eocd.entryCount)
         var seenLocalOffsets = Set<UInt64>()
         seenLocalOffsets.reserveCapacity(eocd.entryCount)
+        var localRanges: [(start: UInt64, minEnd: UInt64)] = []
+        localRanges.reserveCapacity(eocd.entryCount)
 
         var totalUncompressed: UInt64 = 0
         var totalDeflateCompressed: UInt64 = 0
@@ -342,6 +467,7 @@ extension StreamingZIPArchive {
                 cdOffset: eocd.cdOffset,
                 seenLocalOffsets: &seenLocalOffsets
             )
+            localRanges.append((start: parsed.localOffset, minEnd: parsed.minLocalEnd))
 
             let (nextTotal, totalOv) = totalUncompressed.addingReportingOverflow(parsed.uncompressedSize)
             if totalOv || nextTotal > UInt64(limits.maxTotalUncompressedSize) {
@@ -369,6 +495,22 @@ extension StreamingZIPArchive {
             cursor = parsed.nextCursor
         }
 
+        guard cursor == cdRaw.count else {
+            throw .invalidArchive("Central directory size does not match parsed entries")
+        }
+
+        let nextBoundaryByStart = try Self.verifyAndMapLocalBoundaries(
+            ranges: &localRanges,
+            cdOffset: eocd.cdOffset
+        )
+        for idx in entries.indices {
+            if let bound = nextBoundaryByStart[entries[idx].localHeaderOffset] {
+                entries[idx].maxEndOffset = bound
+                let canon = OPCPackage.canonicalKey(entries[idx].normalizedPath)
+                byCanon[canon] = entries[idx]
+            }
+        }
+
         try validateAggregateRatio(
             totalDeflateCompressed: totalDeflateCompressed,
             totalDeflateUncompressed: totalDeflateUncompressed
@@ -376,6 +518,30 @@ extension StreamingZIPArchive {
 
         self.orderedEntries = entries
         self.entriesByCanonicalKey = byCanon
+    }
+
+    private static func verifyAndMapLocalBoundaries(
+        ranges: inout [(start: UInt64, minEnd: UInt64)],
+        cdOffset: UInt64
+    ) throws(OfficeError) -> [UInt64: UInt64] {
+        guard !ranges.isEmpty else { return [:] }
+        ranges.sort { $0.start < $1.start }
+        var boundaryByStart: [UInt64: UInt64] = [:]
+        boundaryByStart.reserveCapacity(ranges.count)
+        for idx in ranges.indices {
+            if idx + 1 < ranges.count {
+                if ranges[idx].minEnd > ranges[idx + 1].start {
+                    throw .invalidArchive("Overlapping local file entry ranges in ZIP archive")
+                }
+                boundaryByStart[ranges[idx].start] = ranges[idx + 1].start
+            } else {
+                if ranges[idx].minEnd > cdOffset {
+                    throw .invalidArchive("Local file entry range overlaps central directory")
+                }
+                boundaryByStart[ranges[idx].start] = cdOffset
+            }
+        }
+        return boundaryByStart
     }
 
     private func parseSingleCDEntry(
@@ -416,23 +582,45 @@ extension StreamingZIPArchive {
             throw .invalidArchive("Unsupported ZIP compression method \(method)")
         }
 
-        let rawPath = try Self.decodeAndValidateCDFilename(cdRaw: cdRaw, start: nameStart, end: extraStart)
-        let zip64 = try Self.resolveZIP64Fields(
+        let rawPath = try Self.decodeAndValidateCDFilename(
+            cdRaw: cdRaw,
+            nameStart: nameStart,
+            extraStart: extraStart,
+            extraLen: extraLen,
+            flags: flags
+        )
+        let resolved64 = try ZIPArchive.resolveZIP64ExtraField(
             cdRaw,
-            extraOffset: extraStart,
-            extraLength: extraLen,
-            uncomp32: uncompSize32,
-            comp32: compSize32,
-            offset32: localHeaderOffset32,
-            disk16: diskStart16
+            offset: extraStart,
+            length: extraLen,
+            uncompSize32: uncompSize32,
+            compSize32: compSize32,
+            localOffset32: localHeaderOffset32,
+            diskStart16: diskStart16,
+            cdOffset: cdOffset,
+            isValidLocalHeaderOffset: { [backing] loc in
+                let (end30, ov) = loc.addingReportingOverflow(30)
+                guard !ov, end30 <= cdOffset,
+                      let head4 = try? Self.readSlice(from: backing, offset: loc, count: 4) else {
+                    return false
+                }
+                return head4.withTypedUnsafeBytes { Self.readUInt32LE($0, at: 0) == Self.localHeaderSignature }
+            }
+        )
+        let zip64 = ZIP64Resolved(
+            uncompressedSize: resolved64.uncompSize,
+            compressedSize: resolved64.compSize,
+            localHeaderOffset: resolved64.localOffset,
+            diskStart: resolved64.diskStart
         )
 
         guard zip64.diskStart == 0 else {
             throw .invalidArchive("Multi-disk ZIP entries are not supported")
         }
-        let (lfhEnd, lfhOv) = zip64.localHeaderOffset.addingReportingOverflow(30)
-        guard !lfhOv, lfhEnd <= cdOffset else {
-            throw .invalidArchive("Local header offset overlaps central directory")
+        let (lfhNameEnd, lfhOv1) = zip64.localHeaderOffset.addingReportingOverflow(30 + UInt64(nameLen))
+        let (minLocalEnd, lfhOv2) = lfhNameEnd.addingReportingOverflow(zip64.compressedSize)
+        guard !lfhOv1, !lfhOv2, minLocalEnd <= cdOffset else {
+            throw .invalidArchive("Local header or compressed data overlaps central directory")
         }
         guard seenLocalOffsets.insert(zip64.localHeaderOffset).inserted else {
             throw .invalidArchive("Duplicate local header offset in central directory (overlapping entry bomb)")
@@ -454,6 +642,8 @@ extension StreamingZIPArchive {
         return ParsedCDEntry(
             meta: meta,
             method: method,
+            localOffset: zip64.localHeaderOffset,
+            minLocalEnd: minLocalEnd,
             compressedSize: zip64.compressedSize,
             uncompressedSize: zip64.uncompressedSize,
             nextCursor: nextCursor
@@ -462,18 +652,25 @@ extension StreamingZIPArchive {
 
     private static func decodeAndValidateCDFilename(
         cdRaw: UnsafeRawBufferPointer,
-        start: Int,
-        end: Int
+        nameStart: Int,
+        extraStart: Int,
+        extraLen: Int,
+        flags: UInt16
     ) throws(OfficeError) -> String {
-        guard end > start else {
+        guard extraStart > nameStart else {
             throw .invalidArchive("Empty ZIP entry filename")
         }
-        let nameSlice = UnsafeRawBufferPointer(rebasing: cdRaw[start..<end])
-        guard !nameSlice.contains(0),
-              let base = nameSlice.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+        let nameSlice = UnsafeRawBufferPointer(rebasing: cdRaw[nameStart..<extraStart])
+        guard !nameSlice.contains(0) else {
             throw .invalidArchive("ZIP entry filename contains NUL byte")
         }
-        let rawPath = String(decoding: UnsafeBufferPointer(start: base, count: nameSlice.count), as: UTF8.self)
+        let rawPath = try ZIPArchive.decodeEntryPath(
+            nameSlice,
+            rawArchive: cdRaw,
+            extraOffset: extraStart,
+            extraLength: extraLen,
+            isUTF8FlagSet: (flags & utf8LanguageFlag) != 0
+        )
         try validateEntryPath(rawPath)
         return rawPath
     }
@@ -675,37 +872,44 @@ extension StreamingZIPArchive {
 
     private func resolveAndValidateLocalHeader(for meta: StreamingZIPEntryMeta) throws(OfficeError) -> UInt64 {
         let lfh = try Self.readSlice(from: backing, offset: meta.localHeaderOffset, count: 30)
-        let (nameLen, extraLen) = try lfh.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) -> (Int, Int) in
+        let (lfhFlags, nameLen, extraLen): (UInt16, Int, Int) = try lfh.withTypedUnsafeBytes { raw throws(OfficeError) in
             guard Self.readUInt32LE(raw, at: 0) == Self.localHeaderSignature else {
                 throw .invalidArchive("Invalid local file header signature for '\(meta.path)'")
             }
-            let lfhFlags = Self.readUInt16LE(raw, at: 6)
+            let flags = Self.readUInt16LE(raw, at: 6)
             let lfhMethod = Self.readUInt16LE(raw, at: 8)
-            if (lfhFlags & Self.encryptedFlagsMask) != 0 || lfhMethod == 99 {
+            if (flags & Self.encryptedFlagsMask) != 0 || lfhMethod == 99 {
                 throw .encryptedDocument("Password-encrypted local ZIP header")
             }
             guard lfhMethod == meta.method else {
                 throw .invalidArchive("Local file header compression method mismatch for '\(meta.path)'")
             }
-            return (Int(Self.readUInt16LE(raw, at: 26)), Int(Self.readUInt16LE(raw, at: 28)))
+            return (flags, Int(Self.readUInt16LE(raw, at: 26)), Int(Self.readUInt16LE(raw, at: 28)))
         }
         guard nameLen > 0 else {
             throw .invalidArchive("Empty local file header filename for '\(meta.path)'")
         }
         let (nameOffset, nameOv) = meta.localHeaderOffset.addingReportingOverflow(30)
-        guard !nameOv else {
-            throw .invalidArchive("Local file header offset overflow for '\(meta.path)'")
+        let (payloadOffset, payOv) = nameOffset.addingReportingOverflow(UInt64(nameLen + extraLen))
+        let (payloadEnd, endOv) = payloadOffset.addingReportingOverflow(meta.compressedSize)
+        guard !nameOv, !payOv, !endOv, payloadEnd <= meta.maxEndOffset else {
+            throw .invalidArchive("Local file header or compressed data overlaps adjacent entry for '\(meta.path)'")
         }
-        let lfhNameData = try Self.readSlice(from: backing, offset: nameOffset, count: nameLen)
-        let lfhRawName = String(decoding: lfhNameData, as: UTF8.self)
+        let lfhVarData = try Self.readSlice(from: backing, offset: nameOffset, count: nameLen + extraLen)
+        let lfhRawName: String = try lfhVarData.withTypedUnsafeBytes { varRaw throws(OfficeError) in
+            let nameSlice = UnsafeRawBufferPointer(rebasing: varRaw[0..<nameLen])
+            return try ZIPArchive.decodeEntryPath(
+                nameSlice,
+                rawArchive: varRaw,
+                extraOffset: nameLen,
+                extraLength: extraLen,
+                isUTF8FlagSet: (lfhFlags & Self.utf8LanguageFlag) != 0
+            )
+        }
         let lfhNorm = OPCPackage.normalizePartPath(ZIPArchive.stripLeadingSlashes(lfhRawName))
         guard OPCPackage.canonicalKey(lfhNorm) == OPCPackage.canonicalKey(meta.normalizedPath) else {
             let msg = "Local file header filename '\(lfhRawName)' does not match central directory '\(meta.path)'"
             throw .invalidArchive(msg)
-        }
-        let (payloadOffset, payOv) = nameOffset.addingReportingOverflow(UInt64(nameLen + extraLen))
-        guard !payOv else {
-            throw .invalidArchive("Local file header payload offset overflow for '\(meta.path)'")
         }
         return payloadOffset
     }
@@ -728,108 +932,6 @@ extension StreamingZIPArchive {
         for segment in segments where segment == ".." {
             throw .securityLimitExceeded("Path traversal '..' in ZIP entry '\(path)'")
         }
-    }
-
-    private static func resolveZIP64Fields(
-        _ raw: UnsafeRawBufferPointer,
-        extraOffset: Int,
-        extraLength: Int,
-        uncomp32: UInt32,
-        comp32: UInt32,
-        offset32: UInt32,
-        disk16: UInt16
-    ) throws(OfficeError) -> ZIP64Resolved {
-        let defaults = ZIP64Resolved(
-            uncompressedSize: UInt64(uncomp32),
-            compressedSize: UInt64(comp32),
-            localHeaderOffset: UInt64(offset32),
-            diskStart: UInt32(disk16)
-        )
-        let needUncomp = uncomp32 == 0xFFFF_FFFF
-        let needComp = comp32 == 0xFFFF_FFFF
-        let needOffset = offset32 == 0xFFFF_FFFF
-        let needDisk = disk16 == 0xFFFF
-        guard needUncomp || needComp || needOffset || needDisk else {
-            return defaults
-        }
-
-        var pos = extraOffset
-        let end = extraOffset + extraLength
-        while pos + 4 <= end {
-            let headerID = readUInt16LE(raw, at: pos)
-            let fieldSize = Int(readUInt16LE(raw, at: pos + 2))
-            let fieldStart = pos + 4
-            let fieldEnd = fieldStart + fieldSize
-            guard fieldEnd <= end else { break }
-            if headerID == 0x0001 {
-                return try decodeZIP64ExtraPayload(
-                    raw,
-                    fieldStart: fieldStart,
-                    fieldSize: fieldSize,
-                    defaults: defaults,
-                    flags: (needUncomp, needComp, needOffset, needDisk)
-                )
-            }
-            pos = fieldEnd
-        }
-        throw .invalidArchive("Missing required ZIP64 extra field (0x0001)")
-    }
-
-    private static func decodeZIP64ExtraPayload(
-        _ raw: UnsafeRawBufferPointer,
-        fieldStart: Int,
-        fieldSize: Int,
-        defaults: ZIP64Resolved,
-        flags: (uncomp: Bool, comp: Bool, offset: Bool, disk: Bool)
-    ) throws(OfficeError) -> ZIP64Resolved {
-        var neededBytes = 0
-        if flags.uncomp { neededBytes += 8 }
-        if flags.comp { neededBytes += 8 }
-        if flags.offset { neededBytes += 8 }
-        if flags.disk { neededBytes += 4 }
-        guard fieldSize >= neededBytes else {
-            throw .invalidArchive("Truncated ZIP64 extra field")
-        }
-
-        let isFixedLayout = fieldSize == 28
-            || (fieldSize == 24 && !flags.disk)
-            || (fieldSize == 16 && !flags.offset && !flags.disk)
-        if isFixedLayout {
-            var res = defaults
-            let uncomp = flags.uncomp ? readUInt64LE(raw, at: fieldStart) : res.uncompressedSize
-            let comp = flags.comp ? readUInt64LE(raw, at: fieldStart + 8) : res.compressedSize
-            let off = flags.offset ? readUInt64LE(raw, at: fieldStart + 16) : res.localHeaderOffset
-            let disk = flags.disk ? readUInt32LE(raw, at: fieldStart + 24) : res.diskStart
-            res = ZIP64Resolved(
-                uncompressedSize: uncomp,
-                compressedSize: comp,
-                localHeaderOffset: off,
-                diskStart: disk
-            )
-            return res
-        }
-
-        var cursor = fieldStart
-        var uncomp = defaults.uncompressedSize
-        var comp = defaults.compressedSize
-        var off = defaults.localHeaderOffset
-        var disk = defaults.diskStart
-        if flags.uncomp { uncomp = readAndAdvance64(raw, cursor: &cursor) }
-        if flags.comp { comp = readAndAdvance64(raw, cursor: &cursor) }
-        if flags.offset { off = readAndAdvance64(raw, cursor: &cursor) }
-        if flags.disk { disk = readUInt32LE(raw, at: cursor) }
-        return ZIP64Resolved(
-            uncompressedSize: uncomp,
-            compressedSize: comp,
-            localHeaderOffset: off,
-            diskStart: disk
-        )
-    }
-
-    @inline(__always)
-    private static func readAndAdvance64(_ raw: UnsafeRawBufferPointer, cursor: inout Int) -> UInt64 {
-        defer { cursor += 8 }
-        return readUInt64LE(raw, at: cursor)
     }
 
     @inline(__always)

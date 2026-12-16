@@ -66,7 +66,7 @@ package enum Compression {
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
         if data.isEmpty {
-            return Data()
+            throw .invalidArchive("Empty DEFLATE stream")
         }
         return try data.withTypedUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) throws(OfficeError) in
             try decompress(
@@ -87,8 +87,11 @@ package enum Compression {
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
-        if rawBuffer.isEmpty && (expectedSize ?? 0) == 0 && (expectedCRC32 ?? 0) == 0 {
+        if rawBuffer.isEmpty && expectedSize == 0 && (expectedCRC32 ?? 0) == 0 {
             return Data()
+        }
+        if rawBuffer.isEmpty {
+            throw .invalidArchive("Empty DEFLATE stream")
         }
         return try decompress(
             rawBuffer,
@@ -370,6 +373,10 @@ extension Compression {
             }
 
             if status == Z_STREAM_END {
+                let unconsumed = Int(stream.avail_in) + (inputTotal - inputOffset)
+                if unconsumed > 0 {
+                    throw .invalidArchive("Trailing data (\(unconsumed) bytes) after compressed stream end")
+                }
                 break
             }
             if status == Z_OK || status == Z_BUF_ERROR {
@@ -481,8 +488,7 @@ package enum Compression {
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
-        if data.isEmpty { return Data() }
-        return try PureDeflateCodec.inflate(
+        try PureDeflateCodec.inflate(
             data,
             maxUncompressedSize: maxUncompressedSize,
             maxCompressionRatio: maxCompressionRatio
@@ -496,7 +502,7 @@ package enum Compression {
         maxUncompressedSize: Int = SecurityLimits.standard.maxEntryUncompressedSize,
         maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio
     ) throws(OfficeError) -> Data {
-        if rawBuffer.isEmpty && (expectedSize ?? 0) == 0 && (expectedCRC32 ?? 0) == 0 {
+        if rawBuffer.isEmpty && expectedSize == 0 && (expectedCRC32 ?? 0) == 0 {
             return Data()
         }
         let output = try PureDeflateCodec.inflate(

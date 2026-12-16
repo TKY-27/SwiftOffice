@@ -1,5 +1,7 @@
 # SwiftOffice
 
+[English](README.md) | 日本語
+
 SwiftOffice は外部依存ゼロで Office 文書および OpenDocument 文書の読み込み・作成・暗号化・数式再計算・無害化（CDR）・構造差分・署名検証・妥当性検査・描画を行う Swift 6 SDK、C99 共有ライブラリ (`libSwiftOfficeC`)、Python / Node.js バインディング、および CLI (`swiftoffice`) です。
 
 ## 対応フォーマット
@@ -9,7 +11,7 @@ SwiftOffice は外部依存ゼロで Office 文書および OpenDocument 文書�
 | WordprocessingML | `.docx`, `.docm`, `.dotx`, `.dotm` | `.docx`, `.docm`, `.dotx`, `.dotm` |
 | SpreadsheetML | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` |
 | PresentationML | `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm` | `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm` |
-| OpenDocument 1.2 / 1.3 | `.odt`, `.ods`, `.odp` | `.odt`, `.ods`, `.odp`（`XFD1048576` スパース `.ods`・3D OpenFormula 対応） |
+| OpenDocument 1.0–1.3 | `.odt`, `.ods`, `.odp` (1.0–1.3) | `.odt`, `.ods`, `.odp`（ODF 1.3 既定出力・`XFD1048576` スパース `.ods`・3D OpenFormula 対応） |
 | 旧バイナリ形式 | `.doc` (`[MS-DOC]`), `.xls` (`[MS-XLS]` BIFF8 + `FILEPASS`), `.ppt` (`[MS-PPT]`), `.xlsb` (`[MS-XLSB]`) | OOXML / ODF / PDF / SVG / PNG / JPEG / HTML5 / CSV / TSV / Markdown / テキストへ変換 |
 | 区切りテキスト | `.csv` (RFC 4180), `.tsv` | `.csv`, `.tsv`（数式インジェクション自動エスケープ） |
 | 暗号化 OOXML | `[MS-OFFCRYPTO]` Agile v4.4 (AES-256-CBC / SHA-512) および Standard v2.2–4.2 (AES-ECB / SHA-1) | `[MS-OFFCRYPTO]` Agile v4.4 (AES-256-CBC / SHA-512) |
@@ -62,9 +64,9 @@ for try await row in try reader.rows(sheetIndex: 0) {
 
 `swift build -c release --product SwiftOfficeC` で共有ライブラリ (`libSwiftOfficeC.dylib` / `libSwiftOfficeC.so` / `SwiftOfficeC.dll`) をビルドできます。
 
-- **C99 (`swiftoffice.h`)**: `Sources/SwiftOfficeC/include/swiftoffice.h` にて不透明ハンドル `swiftoffice_doc_t` とバイト列 API（検査・検証・テキスト抽出・置換・再計算・変換・暗号化・`.government` CDR・Myers LCS 差分・PDF/SVG/PNG 出力）を公開しています。
-- **Node.js / TypeScript (インプロセス N-API / `process.dlopen`)**: `Bindings/Node` は `process.dlopen` を通じて `libSwiftOfficeC` をインプロセス Node-API アドオンとして直接ロードします（`.d.ts` 型定義同梱・外部 npm 依存ゼロ: `node --test Bindings/Node/test/swiftoffice.test.mjs`）。
-- **Python (`ctypes`)**: `Bindings/Python` は標準ライブラリ `ctypes` のみで `libSwiftOfficeC` を呼び出します（外部パッケージ依存ゼロ: `PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests`）。
+- **C99 (`swiftoffice.h`)**: `Sources/SwiftOfficeC/include/swiftoffice.h` にて不透明ハンドル `swiftoffice_doc_t`、OS ネイティブ TLS によるスレッドセーフなエラー保持 (`swiftoffice_last_error`)、および `_ex`（`allow_macros` 対応）を含むバイト列 API（検査・検証・テキスト抽出・置換・再計算・変換・暗号化・`.government` CDR・Myers LCS 差分・PDF/SVG/PNG 出力）を公開しています。
+- **Node.js / TypeScript (インプロセス N-API / `process.dlopen`)**: `Bindings/Node` は `process.dlopen` を通じて `libSwiftOfficeC` をインプロセス Node-API アドオンとして直接ロードし、`allowMacros` や非ゼロ `byteOffset` を持つ `Buffer.subarray` / `Uint8Array` ビュー、`.d.ts` 型定義に対応します（外部 npm 依存ゼロ: `node --test Bindings/Node/test/swiftoffice.test.mjs`）。
+- **Python (`ctypes` + Wheel)**: `Bindings/Python`（`pip install ./Bindings/Python`・`py.typed` 同梱）は標準ライブラリ `ctypes` のみで `libSwiftOfficeC` を呼び出し、`allow_macros` 制御に対応します（外部パッケージ依存ゼロ: `PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests`）。
 
 ## CLI (`swiftoffice`)
 
@@ -75,13 +77,13 @@ swiftoffice info [--json] [--password <pw>] [--password-stdin] [--allow-macros] 
 swiftoffice inspect [--json] [--password <pw>] [--password-stdin] <input|->
 swiftoffice validate [--strict] [--json] [--password <pw>] [--password-stdin] [--allow-macros] <file|->...
 swiftoffice recalc [--allow-macros] [--password <pw>] [--password-stdin] <input.xlsx|-> [-o <output.xlsx|->]
-swiftoffice replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> --set KEY=VALUE ...
-swiftoffice convert <input|-> -o <output|-> [--to <docx|xlsx|pptx|odt|ods|odp|csv|tsv|pdf|html|md|txt>] [--password-stdin] [--output-password <pw>] [--output-password-stdin]
-swiftoffice encrypt <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)
-swiftoffice decrypt <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)
+swiftoffice replace [--allow-macros] [--password <pw>] [--password-stdin] <input|-> -o <output|-> [--set KEY=VALUE ...] [--map-json <json>]
+swiftoffice convert [--allow-macros] <input|-> -o <output|-> [--to <docx|xlsx|pptx|odt|ods|odp|csv|tsv|pdf|html|md|txt>] [--password-stdin] [--output-password <pw>] [--output-password-stdin]
+swiftoffice encrypt [--allow-macros] <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)
+swiftoffice decrypt [--allow-macros] <input|-> -o <output|-> (--password <pw> | --password-stdin | --password-env <VAR>)
 swiftoffice sanitize [--profile <standard|strict|government>] [--json] [--password <pw>] [--password-stdin] <input|-> -o <output|->
 swiftoffice diff [--json] [--exit-code] [--password <pw>] [--password-stdin] [--allow-macros] <left|-> <right|->
-swiftoffice export <file|-> --format <pdf|svg|png|jpeg|html|md|txt|json|csv|tsv> [-o <path|->] [--page <n>] [--scale <n>] [--password-stdin]
+swiftoffice export [--allow-macros] <file|-> --format <pdf|svg|png|jpeg|html|md|txt|json|csv|tsv> [-o <path|->] [--page <n>] [--scale <n>] [--password-stdin]
 swiftoffice text [--markdown] [--notes] [--password <pw>] [--password-stdin] [--allow-macros] <file|->
 swiftoffice completions <zsh|bash|fish>
 swiftoffice bench [--iterations <n>] [--json]
@@ -94,7 +96,7 @@ swiftoffice bench [--iterations <n>] [--json]
 | `SwiftOfficeCore` | ZIP/ZIP64、64 KB `StreamingZIPEntryStream`、`PureDeflateCodec` (RFC 1951/1950)、OLE2/CFB v3/v4、`[MS-OFFCRYPTO]` Agile v4.4 / Standard v2.2–4.2、OPC、ストリーミング XML、`SecurityLimits` |
 | `SwiftOfficeRender` | 統合シーングラフ、OpenType CFF `'OTTO'` / TrueType `'glyf'`/`'ttcf'` フォントエンジン (`SFNTFontFace`, `CFFCharStringInterpreter`)、DrawingML・19種 ChartML、`[MS-EMF]`/`[MS-WMF]` `MetafileDecoder`、`SoftwareCanvas` アンチエイリアス描画、`PNGCodec`/`JPEGCodec`、SVG・PDF 1.4 |
 | `SwiftDOCX` | WordprocessingML モデル、分割ラン対応テンプレート置換、変更履歴、コメント、脚注、ルビ、全19種 ECMA-376 §22.1 OMML AST + LaTeX パーサ (`toLaTeX`/`toMathML`)、マルチセクション組版 |
-| `SwiftXLSX` | SpreadsheetML モデル、325+ Excel 365 関数 + 全26種 債券・証券関数 (`PRICE`, `YIELD`, `PRICEMAT`, `YIELDMAT`, `DURATION`, `MDURATION`, `COUP*`, `ODDF*`, `ODDL*`, `TBILL*`, `GROUPBY`, `PIVOTBY`, `LINEST`, `REGEX*`)、`PivotTable`、`x14` スパークライン、O(1) 64 KB `StreamingXLSXReader` / ZIP64 `StreamingXLSXWriter`、和暦（元年）・`[DBNum1..3]` 書式 |
+| `SwiftXLSX` | SpreadsheetML モデル、全456種 Excel 関数（全26種 債券・証券関数 `PRICE`, `YIELD`, `PRICEMAT`, `YIELDMAT`, `DURATION`, `MDURATION`, `COUP*`, `ODDF*`, `ODDL*`, `TBILL*` および `GROUPBY`, `PIVOTBY`, `LINEST`, `REGEX*` を含む）、`PivotTable`、`x14` スパークライン、O(1) 64 KB `StreamingXLSXReader` / ZIP64 `StreamingXLSXWriter`、和暦（元年）・`[DBNum1..3]` 書式 |
 | `SwiftPPTX` | PresentationML モデル、マスター/レイアウト/テーマ継承、チャート、表、スライド結合、SmartArt `dsp:drawing` 描画、WCAG・構造検証 |
 | `SwiftOffice` | 統合フォーマット自動判定（ネイティブ保存 `write(to:)` と変換 `convert(to:)`/`convertData(to:)` の分離）、旧バイナリ `.doc`/`.xls`/`.ppt`/`.xlsb` 読込、OpenDocument `.odt`/`.ods`/`.odp` 読み書き、`.government` クリーンルーム CDR `sanitize`、Myers LCS 構造差分 `diff`、RSA/ECDSA XML-DSig 暗号署名検証 `inspect` |
 | `SwiftOfficeC` | C99 ABI (`swiftoffice.h`) および N-API ネイティブエントリ (`libSwiftOfficeC`) |
@@ -108,6 +110,8 @@ swiftoffice bench [--iterations <n>] [--json]
 - [ベンチマーク](docs/BENCHMARKS.md)
 - [互換性マトリクス](docs/COMPATIBILITY.md)
 - [描画・エクスポートガイド](docs/Rendering.md)
+- [技術仕様書](docs/SPECIFICATION.md)
+- [SwiftOffice API ガイド](docs/SwiftOffice.md)
 
 ## ライセンス
 

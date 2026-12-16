@@ -25,6 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node.js 20
+        if: matrix.configuration == 'debug'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Select Swift 6 toolchain
         run: swift --version
 
@@ -36,14 +42,18 @@ jobs:
           fi
           swiftlint lint --strict
 
-      - name: Build (${{ matrix.configuration }})
-        run: swift build -c ${{ matrix.configuration }}
+      - name: Build SwiftOffice & Examples (${{ matrix.configuration }})
+        run: |
+          swift build -c ${{ matrix.configuration }} -Xswiftc -warnings-as-errors
+          if [ "${{ matrix.configuration }}" = "debug" ]; then
+            swift build --package-path Examples --product Convert --product SlidePreview -Xswiftc -warnings-as-errors
+          fi
 
       - name: Run Swift Test Suite (${{ matrix.configuration }})
         if: matrix.configuration == 'debug'
-        run: swift test --parallel
+        run: swift test --parallel -Xswiftc -warnings-as-errors
 
-      - name: Verify C99 ABI, Python ctypes SDK, and Node.js N-API SDK
+      - name: Verify C99 ABI, Python Wheel in Clean Venv & Node.js 20 N-API SDK
         if: matrix.configuration == 'debug'
         run: |
           LIB_DIR="$(swift build -c debug --show-bin-path)"
@@ -59,7 +69,12 @@ jobs:
             -o "${LIB_DIR}/test_c_api"
           "${LIB_DIR}/test_c_api"
 
-          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
+          python3 -m venv /tmp/swiftoffice_py_venv
+          /tmp/swiftoffice_py_venv/bin/pip install --quiet --upgrade pip wheel
+          /tmp/swiftoffice_py_venv/bin/pip wheel --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
+          /tmp/swiftoffice_py_venv/bin/pip install --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
+          (cd /tmp && /tmp/swiftoffice_py_venv/bin/python -m unittest discover -s "${GITHUB_WORKSPACE}/Bindings/Python/tests" -v)
+
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
       - name: Verify CLI & Reproducible Benchmarks
@@ -68,7 +83,7 @@ jobs:
           .build/release/swiftoffice --version
           .build/release/swiftoffice bench --iterations 2 --json
 
-      - name: Generate DocC Documentation Archives
+      - name: Generate DocC Documentation Archives (--warnings-as-errors)
         if: matrix.configuration == 'debug'
         run: |
           SG_ALL="$(pwd)/.build/docc-symbol-graphs"
@@ -82,23 +97,13 @@ jobs:
             mkdir -p "/tmp/docc_sg/$target"
             cp "$SG_ALL/${target}.symbols.json" "/tmp/docc_sg/$target/"
             find "$SG_ALL" -maxdepth 1 -name "${target}@*.symbols.json" -exec cp {} "/tmp/docc_sg/$target/" \;
-            if [ -d "Sources/$target/Documentation.docc" ]; then
-              xcrun docc convert "Sources/$target/Documentation.docc" \
-                --fallback-display-name "$target" \
-                --fallback-bundle-identifier "io.github.tky27.$target" \
-                --fallback-bundle-version "1.0.0" \
-                --additional-symbol-graph-dir "/tmp/docc_sg/$target" \
-                --output-path "/tmp/docc_out/$target.doccarchive" \
-                --warnings-as-errors
-            else
-              xcrun docc convert \
-                --fallback-display-name "$target" \
-                --fallback-bundle-identifier "io.github.tky27.$target" \
-                --fallback-bundle-version "1.0.0" \
-                --additional-symbol-graph-dir "/tmp/docc_sg/$target" \
-                --output-path "/tmp/docc_out/$target.doccarchive" \
-                --warnings-as-errors
-            fi
+            xcrun docc convert "Sources/$target/Documentation.docc" \
+              --fallback-display-name "$target" \
+              --fallback-bundle-identifier "io.github.tky27.$target" \
+              --fallback-bundle-version "1.0.0" \
+              --additional-symbol-graph-dir "/tmp/docc_sg/$target" \
+              --output-path "/tmp/docc_out/$target.doccarchive" \
+              --warnings-as-errors
           done
 
   linux:
@@ -109,24 +114,70 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CJK/Latin Fonts, GCC, libxml2-utils, Python 3, and Node.js 20
+      - name: Install CJK/Latin Fonts, GCC, libxml2-utils, and Python 3
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
             ca-certificates curl fontconfig fonts-dejavu-core fonts-liberation2 \
-            fonts-noto-cjk gcc libc6-dev libxml2-utils nodejs python3
+            fonts-noto-cjk gcc libc6-dev libxml2-utils python3 python3-lxml python3-pip python3-venv
           fc-cache -f
 
-      - name: Swift version
-        run: swift --version
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
-      - name: Build all targets & dynamic C/N-API library
-        run: swift build
+      - name: Build SwiftOffice & Examples (-warnings-as-errors)
+        run: |
+          swift build -Xswiftc -warnings-as-errors
+          swift build --package-path Examples --product Convert --product SlidePreview -Xswiftc -warnings-as-errors
 
-      - name: Run full test suite on Linux
-        run: swift test --parallel
+      - name: Run full test suite on Linux (-warnings-as-errors)
+        run: swift test --parallel -Xswiftc -warnings-as-errors
 
-      - name: Verify C99 ABI, Python ctypes SDK, Node.js N-API SDK & Package Schema Validator
+      - name: Cache Official ECMA-376 5th Ed. XSD & OASIS ODF 1.3 RelaxNG Schemas
+        uses: actions/cache@v4
+        with:
+          path: /tmp/swiftoffice_schemas
+          key: official-ecma376-odf13-schemas-v2
+
+      - name: Fetch Official ECMA-376 XSD & ODF 1.3 RelaxNG Schemas (if uncached)
+        run: |
+          python3 - << 'PY'
+          import io, re, urllib.request, zipfile
+          from pathlib import Path
+          ecma = Path("/tmp/swiftoffice_schemas/ecma376")
+          odf13 = Path("/tmp/swiftoffice_schemas/odf13")
+          if len(list(ecma.glob("*.xsd"))) < 30 or len(list(odf13.glob("*.rng"))) < 2:
+              ecma.mkdir(parents=True, exist_ok=True)
+              odf13.mkdir(parents=True, exist_ok=True)
+              def walk_zip(raw):
+                  with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                      for n in zf.namelist():
+                          if n.lower().endswith(".xsd"): (ecma / Path(n).name).write_bytes(zf.read(n))
+                          elif n.lower().endswith(".zip"): walk_zip(zf.read(n))
+              for url in (
+                  "https://ecma-international.org/wp-content/uploads/ECMA-376-2_5th_edition_december_2021.zip",
+                  "https://ecma-international.org/wp-content/uploads/ECMA-376-4_5th_edition_december_2016.zip",
+              ):
+                  walk_zip(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read())
+              (ecma / "xml.xsd").write_text('<?xml version="1.0" encoding="UTF-8"?><xs:schema targetNamespace="http://www.w3.org/XML/1998/namespace" xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:attribute name="lang" type="xs:string"/><xs:attribute name="space"><xs:simpleType><xs:restriction base="xs:NCName"><xs:enumeration value="default"/><xs:enumeration value="preserve"/></xs:restriction></xs:simpleType></xs:attribute><xs:attribute name="base" type="xs:anyURI"/><xs:attribute name="id" type="xs:ID"/></xs:schema>')
+              (ecma / "dc.xsd").write_text('<?xml version="1.0" encoding="UTF-8"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns="http://purl.org/dc/elements/1.1/" targetNamespace="http://purl.org/dc/elements/1.1/" elementFormDefault="qualified"><xs:import namespace="http://www.w3.org/XML/1998/namespace" schemaLocation="xml.xsd"/><xs:complexType name="SimpleLiteral"><xs:complexContent mixed="true"><xs:restriction base="xs:anyType"><xs:sequence><xs:any processContents="lax" minOccurs="0" maxOccurs="0"/></xs:sequence><xs:attribute ref="xml:lang" use="optional"/></xs:restriction></xs:complexContent></xs:complexType><xs:element name="any" type="SimpleLiteral" abstract="true"/><xs:element name="title" substitutionGroup="any"/><xs:element name="creator" substitutionGroup="any"/><xs:element name="subject" substitutionGroup="any"/><xs:element name="description" substitutionGroup="any"/><xs:element name="date" substitutionGroup="any"/><xs:element name="identifier" substitutionGroup="any"/><xs:element name="language" substitutionGroup="any"/></xs:schema>')
+              (ecma / "dcmitype.xsd").write_text('<?xml version="1.0" encoding="UTF-8"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://purl.org/dc/dcmitype/" elementFormDefault="qualified"><xs:simpleType name="DCMIType"><xs:restriction base="xs:string"/></xs:simpleType></xs:schema>')
+              (ecma / "dcterms.xsd").write_text('<?xml version="1.0" encoding="UTF-8"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:dc="http://purl.org/dc/elements/1.1/" targetNamespace="http://purl.org/dc/terms/" elementFormDefault="qualified"><xs:import namespace="http://www.w3.org/XML/1998/namespace" schemaLocation="xml.xsd"/><xs:import namespace="http://purl.org/dc/elements/1.1/" schemaLocation="dc.xsd"/><xs:complexType name="W3CDTF"><xs:simpleContent><xs:restriction base="dc:SimpleLiteral"><xs:simpleType><xs:union memberTypes="xs:gYear xs:gYearMonth xs:date xs:dateTime"/></xs:simpleType><xs:attribute ref="xml:lang" use="prohibited"/></xs:restriction></xs:simpleContent></xs:complexType><xs:element name="created" substitutionGroup="dc:date"/><xs:element name="modified" substitutionGroup="dc:date"/></xs:schema>')
+              ns_map = {"http://www.w3.org/XML/1998/namespace": "xml.xsd", "http://purl.org/dc/elements/1.1/": "dc.xsd", "http://purl.org/dc/terms/": "dcterms.xsd", "http://purl.org/dc/dcmitype/": "dcmitype.xsd"}
+              for xp in ecma.glob("*.xsd"):
+                  if xp.name in ns_map.values(): continue
+                  t = xp.read_text(encoding="utf-8", errors="ignore")
+                  for u, loc in ns_map.items():
+                      t = re.sub(rf'(<(?:xs|xsd):import\b[^>]*namespace="{re.escape(u)}")(?:\s+schemaLocation="[^"]*")?([^>]*/>)', rf'\1 schemaLocation="{loc}"\2', t)
+                  xp.write_text(t, encoding="utf-8")
+              for rng in ("OpenDocument-v1.3-schema.rng", "OpenDocument-v1.3-manifest-schema.rng"):
+                  u = "https://docs.oasis-open.org/office/OpenDocument/v1.3/os/schemas/" + rng
+                  (odf13 / rng).write_bytes(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read())
+          PY
+
+      - name: Verify C99 ABI, Python Wheel, Node.js 20 N-API & Live ECMA-376/ODF 1.3 Schemas
         run: |
           LIB_DIR="$(swift build --show-bin-path)"
           export SWIFTOFFICE_LIB_PATH="${LIB_DIR}/libSwiftOfficeC.so"
@@ -141,52 +192,77 @@ jobs:
             -o "${LIB_DIR}/test_c_api"
           "${LIB_DIR}/test_c_api"
 
-          PYTHONPATH=Bindings/Python python3 -m unittest discover -s Bindings/Python/tests -v
+          python3 -m venv /tmp/swiftoffice_py_venv
+          /tmp/swiftoffice_py_venv/bin/pip install --quiet --upgrade pip wheel
+          /tmp/swiftoffice_py_venv/bin/pip wheel --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
+          /tmp/swiftoffice_py_venv/bin/pip install --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
+          (cd /tmp && /tmp/swiftoffice_py_venv/bin/python -m unittest discover -s "${GITHUB_WORKSPACE}/Bindings/Python/tests" -v)
+
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
-          PYTHONPATH=Bindings/Python python3 -c '
-          import pathlib, zipfile, swiftoffice
-          out = pathlib.Path("/tmp/swiftoffice_pkg_audit")
+          PYTHONPATH=Bindings/Python python3 - << 'PY'
+          from pathlib import Path
+          import swiftoffice
+          out = Path("/tmp/swiftoffice_pkg_audit")
           out.mkdir(parents=True, exist_ok=True)
-          buf = zipfile.io.BytesIO()
-          with zipfile.ZipFile(buf, "w") as zf:
-              zf.writestr("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>")
-              zf.writestr("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>")
-              zf.writestr("word/document.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Schema Check</w:t></w:r></w:p></w:body></w:document>")
-          (out / "sample.odt").write_bytes(swiftoffice.convert_bytes(buf.getvalue(), "odt"))
-          '
-          python3 Scripts/validate-ecma376-xsd.py --json /tmp/swiftoffice_pkg_audit
-          if [ -d /tmp/ecma376_xsd ]; then
-            python3 Scripts/validate-ecma376-xsd.py --xsd-dir /tmp/ecma376_xsd --json Tests
-          fi
+          fix = Path("Tests/SwiftOfficeTests/Fixtures")
+          for src, fmts in (("ms_word_mac.docx", ("docx", "odt")), ("ms_excel_mac.xlsx", ("xlsx", "ods")), ("ms_powerpoint_mac.pptx", ("pptx", "odp"))):
+              raw = (fix / src).read_bytes()
+              for fmt in fmts:
+                  (out / f"sample.{fmt}").write_bytes(swiftoffice.convert_bytes(raw, fmt))
+          (out / "encrypted.docx").write_bytes(swiftoffice.encrypt_bytes((out / "sample.docx").read_bytes(), "CI-Schema-Key!"))
+          PY
+          python3 Scripts/validate-ecma376-xsd.py \
+            --require-schemas \
+            --xsd-dir /tmp/swiftoffice_schemas/ecma376 \
+            --odf-rng-dir /tmp/swiftoffice_schemas/odf13 \
+            --json /tmp/swiftoffice_pkg_audit
+
+  formal-verification:
+    name: Z3 SMT Formal Verification (5 Core Domains)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Z3 SMT Solver & Prove All 5 Domains
+        run: |
+          python -m pip install --quiet z3-solver
+          python Scripts/formal-verify.py
 
   windows:
     name: Windows Server 2022 (Swift 6.0.3)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Setup Swift 6.0.3 on Windows
         uses: swift-actions/setup-swift@v2
         with:
           swift-version: "6.0.3"
-
-      - name: Build Core, Format & C/N-API Targets on Windows
+      - name: Build Core, Format & C/N-API Targets on Windows (-warnings-as-errors)
         run: |
-          swift build
-          swift build --product SwiftOfficeC
-
-      - name: Run Cross-Platform Tests on Windows
-        run: swift test
-
-      - name: Verify Python ctypes & Node.js N-API SDKs on Windows
+          swift build -Xswiftc -warnings-as-errors
+          swift build --product SwiftOfficeC -Xswiftc -warnings-as-errors
+      - name: Run Cross-Platform Tests on Windows (-warnings-as-errors)
+        run: swift test -Xswiftc -warnings-as-errors
+      - name: Verify Python Wheel & Node.js 20 N-API SDK on Windows
         run: |
           $binDir = (swift build --show-bin-path).Trim()
           $env:SWIFTOFFICE_LIB_PATH = Join-Path $binDir "SwiftOfficeC.dll"
           $env:SWIFTOFFICE_CLI_PATH = Join-Path $binDir "swiftoffice.exe"
           $env:SWIFTOFFICE_REQUIRE_NAPI = "1"
-          $env:PYTHONPATH = "Bindings/Python"
-          python -m unittest discover -s Bindings/Python/tests -v
+          python -m venv C:\Temp\swiftoffice_venv
+          C:\Temp\swiftoffice_venv\Scripts\pip install --quiet --upgrade pip wheel
+          C:\Temp\swiftoffice_venv\Scripts\pip wheel --no-deps Bindings/Python -w C:\Temp\swiftoffice_wheels
+          $whl = (Get-ChildItem C:\Temp\swiftoffice_wheels\swiftoffice-*.whl | Select-Object -First 1).FullName
+          C:\Temp\swiftoffice_venv\Scripts\pip install --no-deps $whl
+          Push-Location C:\Temp
+          C:\Temp\swiftoffice_venv\Scripts\python -m unittest discover -s "$env:GITHUB_WORKSPACE\Bindings\Python\tests" -v
+          Pop-Location
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
   wasi-check:
@@ -194,27 +270,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Swift 6.0.3
-        uses: swift-actions/setup-swift@v2
+      - uses: swift-actions/setup-swift@v2
         with:
           swift-version: "6.0.3"
-
       - name: Install SwiftWasm 6.0.3 WASI SDK
         run: |
           swift sdk install \
             https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0.3-RELEASE/swift-wasm-6.0.3-RELEASE-wasm32-unknown-wasi.artifactbundle.zip \
             --checksum 31d3585b06dd92de390bacc18527801480163188cd7473f492956b5e213a8618
-
-      - name: Build SwiftOfficeCore for wasm32-unknown-wasi
-        run: swift build --swift-sdk 6.0.3-RELEASE-wasm32-unknown-wasi --target SwiftOfficeCore
+      - name: Build SwiftOffice (all 6 library modules) for wasm32-unknown-wasi
+        run: swift build --swift-sdk 6.0.3-RELEASE-wasm32-unknown-wasi --target SwiftOffice
 
   supply-chain-audit:
     name: Zero-Dependency & CycloneDX/SPDX SBOM Audit
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
       - name: Assert zero external package dependencies in Package.swift
         run: |
           python3 -c '
@@ -225,15 +296,12 @@ jobs:
               sys.exit(1)
           print("Verified 0 external SwiftPM dependencies.")
           '
-
       - name: Generate CycloneDX 1.5 & SPDX 2.3 SBOMs
         run: |
           python3 Scripts/generate-sbom.py --version 1.0.0 --out-dir dist/sbom
           test -s dist/sbom/swiftoffice-1.0.0.cdx.json
           test -s dist/sbom/swiftoffice-1.0.0.spdx.json
-
-      - name: Upload SBOM artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: swiftoffice-sbom
           path: dist/sbom/

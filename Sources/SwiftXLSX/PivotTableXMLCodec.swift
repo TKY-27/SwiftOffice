@@ -386,16 +386,20 @@ private extension PivotXMLPackageWriter {
                 let multiAttr = (selected != nil && (selected?.count ?? 0) != 1)
                     ? " multipleItemSelectionAllowed=\"1\""
                     : ""
-                xml += "<pivotField axis=\"\(axisName)\"\(dataAttr) defaultSubtotal=\"0\" showAll=\"0\"\(multiAttr)>"
-                xml += "<items count=\"\(items.count)\">"
-                for (itemIdx, bucket) in items.enumerated() {
-                    if let allowed = selected, !allowed.contains(bucket.filterToken(uses1904: uses1904)) {
-                        xml += "<item h=\"1\" x=\"\(itemIdx)\"/>"
-                    } else {
-                        xml += "<item x=\"\(itemIdx)\"/>"
+                if items.isEmpty {
+                    xml += "<pivotField axis=\"\(axisName)\"\(dataAttr) defaultSubtotal=\"0\" showAll=\"0\"\(multiAttr)/>"
+                } else {
+                    xml += "<pivotField axis=\"\(axisName)\"\(dataAttr) defaultSubtotal=\"0\" showAll=\"0\"\(multiAttr)>"
+                    xml += "<items count=\"\(items.count)\">"
+                    for (itemIdx, bucket) in items.enumerated() {
+                        if let allowed = selected, !allowed.contains(bucket.filterToken(uses1904: uses1904)) {
+                            xml += "<item h=\"1\" x=\"\(itemIdx)\"/>"
+                        } else {
+                            xml += "<item x=\"\(itemIdx)\"/>"
+                        }
                     }
+                    xml += "</items></pivotField>"
                 }
-                xml += "</items></pivotField>"
             } else {
                 xml += "<pivotField\(dataAttr) showAll=\"0\"/>"
             }
@@ -415,25 +419,28 @@ private extension PivotXMLPackageWriter {
         }
 
         let includeGrand = pivot.showColumnGrandTotals && !snapshot.rowFieldIndices.isEmpty
-        let itemCount = snapshot.rowTuples.count + (includeGrand ? 1 : 0)
-        xml += "<rowItems count=\"\(max(itemCount, 1))\">"
+        var rowItemsXML: [String] = []
         for tuple in snapshot.rowTuples {
             if tuple.items.isEmpty {
-                xml += "<i/>"
+                rowItemsXML.append("<i/>")
             } else {
-                xml += "<i>"
+                var itemTag = "<i>"
                 for (level, bucket) in tuple.items.enumerated() {
                     let fldIdx = snapshot.rowFieldIndices[level]
                     let sharedIdx = snapshot.sharedIndexMaps[fldIdx][bucket] ?? 0
-                    xml += "<x v=\"\(sharedIdx)\"/>"
+                    itemTag += "<x v=\"\(sharedIdx)\"/>"
                 }
-                xml += "</i>"
+                itemTag += "</i>"
+                rowItemsXML.append(itemTag)
             }
         }
         if includeGrand {
-            xml += "<i t=\"grand\"><x/></i>"
+            rowItemsXML.append("<i t=\"grand\"><x/></i>")
         }
-        xml += "</rowItems>"
+        if rowItemsXML.isEmpty {
+            rowItemsXML.append("<i/>")
+        }
+        xml += "<rowItems count=\"\(rowItemsXML.count)\">\(rowItemsXML.joined())</rowItems>"
         return xml
     }
 
@@ -512,13 +519,18 @@ private extension PivotXMLPackageWriter {
         xml += "<dataFields count=\"\(pivot.valueFields.count)\">"
         for (pos, valField) in pivot.valueFields.enumerated() {
             let fldIdx = snapshot.valueFieldIndices[pos]
-            let attrs = "name=\"\(pivotEscapeXMLAttr(valField.resolvedDisplayName))\" "
+            var attrs = "name=\"\(pivotEscapeXMLAttr(valField.resolvedDisplayName))\" "
                 + "fld=\"\(fldIdx)\" subtotal=\"\(valField.aggregation.ooxmlFunctionName)\""
             if let numFmt = valField.numberFormat, !numFmt.isEmpty {
-                xml += "<dataField \(attrs)><extLst><ext uri=\"\(customDataFieldExtURI)\">"
-                    + "<sxlsx:numFmt xmlns:sxlsx=\"urn:swiftoffice:xlsx:pivot\" "
-                    + "formatCode=\"\(pivotEscapeXMLAttr(numFmt))\"/>"
-                    + "</ext></extLst></dataField>"
+                if let builtInId = SpreadsheetFormat.canonicalBuiltInCodeToID[numFmt] {
+                    attrs += " numFmtId=\"\(builtInId)\""
+                    xml += "<dataField \(attrs)/>"
+                } else {
+                    xml += "<dataField \(attrs)><extLst><ext uri=\"\(customDataFieldExtURI)\">"
+                        + "<sxlsx:numFmt xmlns:sxlsx=\"urn:swiftoffice:xlsx:pivot\" "
+                        + "formatCode=\"\(pivotEscapeXMLAttr(numFmt))\"/>"
+                        + "</ext></extLst></dataField>"
+                }
             } else {
                 xml += "<dataField \(attrs)/>"
             }
@@ -591,7 +603,7 @@ enum PivotXMLPackageReader {
                     in: package
                 ),
                 let cacheDoc = try package.xmlPart(cachePath, limits: limits),
-                let cacheInfo = parseCacheDefinition(cacheDoc.root) else {
+                let cacheInfo = parseCacheDefinition(cacheDoc.root, sheets: sheets) else {
                     continue
                 }
                 if let parsed = parsePivotDefinition(
@@ -673,9 +685,13 @@ enum PivotXMLPackageReader {
         return nil
     }
 
-    private static func parseCacheDefinition(_ root: XMLElement) -> ParsedCacheInfo? {
+    private static func parseCacheDefinition(
+        _ root: XMLElement,
+        sheets: [Worksheet]
+    ) -> ParsedCacheInfo? {
         var sourceSheet = ""
         var sourceRef = ""
+        var sourceTableName = ""
         var fieldNames: [String] = []
         var sharedTokens: [[String]] = []
 
@@ -687,6 +703,7 @@ enum PivotXMLPackageReader {
                     if case .element(let wsElem) = srcNode, pivotLocalTag(wsElem.name) == "worksheetSource" {
                         sourceSheet = wsElem.attribute(localName: "sheet") ?? ""
                         sourceRef = wsElem.attribute(localName: "ref") ?? ""
+                        sourceTableName = wsElem.attribute(localName: "name") ?? ""
                     }
                 }
             } else if tag == "cacheFields" {
@@ -699,7 +716,25 @@ enum PivotXMLPackageReader {
                 }
             }
         }
-        guard !sourceSheet.isEmpty, let parsedRange = try? CellRange(sourceRef) else {
+        var resolvedRange = try? CellRange(sourceRef)
+        if sourceSheet.isEmpty || resolvedRange == nil, !sourceTableName.isEmpty {
+            for sheet in sheets {
+                if let tbl = sheet.tables.first(where: {
+                    $0.name.caseInsensitiveCompare(sourceTableName) == .orderedSame
+                }) {
+                    sourceSheet = sheet.name
+                    let norm = tbl.range.normalized
+                    if tbl.hasTotalsRow && norm.end.row > norm.start.row {
+                        let endAddr = CellAddress(uncheckedRow: norm.end.row - 1, column: norm.end.column)
+                        resolvedRange = CellRange(uncheckedStart: norm.start, end: endAddr)
+                    } else {
+                        resolvedRange = norm
+                    }
+                    break
+                }
+            }
+        }
+        guard !sourceSheet.isEmpty, let parsedRange = resolvedRange else {
             return nil
         }
         return ParsedCacheInfo(
@@ -905,6 +940,12 @@ enum PivotXMLPackageReader {
                     }
                 }
             }
+        }
+        if let idStr = dataFieldElem.attribute(localName: "numFmtId"),
+           let fmtId = Int(idStr),
+           fmtId > 0,
+           let builtIn = SpreadsheetFormat.code(for: fmtId) {
+            return builtIn
         }
         return nil
     }

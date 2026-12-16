@@ -498,22 +498,12 @@ extension SoftwarePagePainter {
 
     private func resolveFontFamily(for ch: Character, style: TextStyle, usesMajorFont: Bool) -> String? {
         let defaults = usesMajorFont ? theme.fonts.major : theme.fonts.minor
+        let themeEA = theme.fonts.resolvedEastAsian(major: usesMajorFont, language: style.language)
         let primary = HeuristicTextMeasurer.isCJKOrFullwidthCharacter(ch)
-            ? (style.fonts.eastAsian ?? defaults.eastAsian)
+            ? (style.fonts.eastAsian ?? themeEA)
             : (style.fonts.latin ?? defaults.latin)
-        let raw = primary ?? style.fonts.latin ?? defaults.latin ?? style.fonts.eastAsian ?? defaults.eastAsian
-        return resolveThemeFontToken(raw)
-    }
-
-    private func resolveThemeFontToken(_ raw: String?) -> String? {
-        guard let raw, !raw.isEmpty else { return nil }
-        if raw.hasPrefix("+mj") {
-            return raw.hasSuffix("-ea") ? theme.fonts.major.eastAsian : theme.fonts.major.latin
-        }
-        if raw.hasPrefix("+mn") {
-            return raw.hasSuffix("-ea") ? theme.fonts.minor.eastAsian : theme.fonts.minor.latin
-        }
-        return raw
+        let raw = primary ?? style.fonts.latin ?? defaults.latin ?? style.fonts.eastAsian ?? themeEA
+        return theme.fonts.resolveTypefaceToken(raw, language: style.language)
     }
 
     private static func stackedHeight(of lines: [KinsokuLaidOutLine]) -> Double {

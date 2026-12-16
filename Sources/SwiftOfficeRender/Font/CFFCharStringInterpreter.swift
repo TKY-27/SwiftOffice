@@ -16,6 +16,7 @@ package struct CFFTable: Sendable {
         var localBias: Int = 107
         var privateRange: ByteRange?
         var localSubrsRawRange: ByteRange?
+        var fontMatrix: [Double]?
     }
 
     struct RawSliceReader {
@@ -39,7 +40,11 @@ package struct CFFTable: Sendable {
     let tableLength: Int
 
     package let isCIDKeyed: Bool
+    package let cidRegistry: String
+    package let cidOrdering: String
+    package let cidSupplement: Int
     package let numGlyphs: Int
+    let topFontMatrix: [Double]?
     let charStrings: [ByteRange]
     let charStringsRawRange: ByteRange
     let globalSubrs: [ByteRange]
@@ -87,6 +92,16 @@ package struct CFFTable: Sendable {
         self.baseIndex = base
         self.tableLength = tableLength
         self.isCIDKeyed = topDict.hasROS
+        if let ros = topDict.rosOperands {
+            self.cidRegistry = Self.resolveSID(ros.regSID, stringItems: stringIdx.items, in: raw) ?? "Adobe"
+            self.cidOrdering = Self.resolveSID(ros.ordSID, stringItems: stringIdx.items, in: raw) ?? "Identity"
+            self.cidSupplement = ros.sup
+        } else {
+            self.cidRegistry = "Adobe"
+            self.cidOrdering = "Identity"
+            self.cidSupplement = 0
+        }
+        self.topFontMatrix = topDict.fontMatrix
         self.charStrings = csIdx.items
         self.charStringsRawRange = ByteRange(start: csOff, length: csIdx.nextOffset - csOff)
         self.numGlyphs = csIdx.items.count
@@ -99,7 +114,8 @@ package struct CFFTable: Sendable {
         self.defaultFD = Self.parseLocalSubrs(
             in: raw,
             privateSize: topDict.privateSize,
-            privateOffset: topDict.privateOffset
+            privateOffset: topDict.privateOffset,
+            fontMatrix: topDict.fontMatrix
         )
 
         if let fdArrOff = topDict.fdArrayOffset,
@@ -110,7 +126,8 @@ package struct CFFTable: Sendable {
                 return Self.parseLocalSubrs(
                     in: raw,
                     privateSize: fdDict.privateSize,
-                    privateOffset: fdDict.privateOffset
+                    privateOffset: fdDict.privateOffset,
+                    fontMatrix: fdDict.fontMatrix
                 )
             }
         } else {
@@ -133,6 +150,10 @@ package struct CFFTable: Sendable {
 
     /// Evaluates the Type 2 CharString for `glyphID` into font-design-space `CanvasPathSegment`s (Y-up).
     package func outlineSegments(forGlyphID glyphID: UInt16) -> [CanvasPathSegment]? {
+        outlineSegments(forGlyphID: glyphID, allowSEAC: true)
+    }
+
+    private func outlineSegments(forGlyphID glyphID: UInt16, allowSEAC: Bool) -> [CanvasPathSegment]? {
         let gid = Int(glyphID)
         guard gid >= 0, gid < charStrings.count else { return nil }
         let csRange = charStrings[gid]
@@ -150,7 +171,20 @@ package struct CFFTable: Sendable {
         )
         vm.execute(range: csRange, depth: 0)
         vm.finishOpenContour()
-        return vm.segments
+        var result = vm.segments
+        if allowSEAC, !isCIDKeyed, let seac = vm.seacComponents {
+            if let baseGID = glyphIDForStandardEncoding(seac.bchar),
+               let baseSegs = outlineSegments(forGlyphID: baseGID, allowSEAC: false) {
+                result.append(contentsOf: baseSegs)
+            }
+            if let accGID = glyphIDForStandardEncoding(seac.achar),
+               let accSegs = outlineSegments(forGlyphID: accGID, allowSEAC: false) {
+                for seg in accSegs {
+                    result.append(Self.translateSegment(seg, dx: seac.adx, dy: seac.ady))
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -170,6 +204,8 @@ extension CFFTable {
         var subrsRelativeOffset: Int?
         var fdArrayOffset: Int?
         var fdSelectOffset: Int?
+        var fontMatrix: [Double]?
+        var rosOperands: (regSID: Int, ordSID: Int, sup: Int)?
         var hasROS = false
     }
 
@@ -218,27 +254,29 @@ extension CFFTable {
     private static func parseLocalSubrs(
         in raw: RawSliceReader,
         privateSize: Int?,
-        privateOffset: Int?
+        privateOffset: Int?,
+        fontMatrix: [Double]?
     ) -> FontDictInfo {
         guard let pSize = privateSize, let pOff = privateOffset,
               pSize > 0, pOff >= 0, pOff + pSize <= raw.count else {
-            return FontDictInfo()
+            return FontDictInfo(fontMatrix: fontMatrix)
         }
         let pRange = ByteRange(start: pOff, length: pSize)
         let privDict = parseDict(in: raw, range: pRange)
         guard let subrsRel = privDict.subrsRelativeOffset else {
-            return FontDictInfo(privateRange: pRange)
+            return FontDictInfo(privateRange: pRange, fontMatrix: fontMatrix)
         }
         let subrsAbs = pOff + subrsRel
         guard subrsAbs >= 0, subrsAbs < raw.count,
               let subrsIdx = parseIndex(in: raw, at: subrsAbs) else {
-            return FontDictInfo(privateRange: pRange)
+            return FontDictInfo(privateRange: pRange, fontMatrix: fontMatrix)
         }
         return FontDictInfo(
             localSubrs: subrsIdx.items,
             localBias: subroutineBias(count: subrsIdx.items.count),
             privateRange: pRange,
-            localSubrsRawRange: ByteRange(start: subrsAbs, length: subrsIdx.nextOffset - subrsAbs)
+            localSubrsRawRange: ByteRange(start: subrsAbs, length: subrsIdx.nextOffset - subrsAbs),
+            fontMatrix: fontMatrix
         )
     }
 
@@ -282,8 +320,20 @@ extension CFFTable {
             }
         case 19:
             if let v = operands.last { out.subrsRelativeOffset = Int(v) }
+        case 1_207:
+            if operands.count >= 6 {
+                out.fontMatrix = Array(operands.suffix(6))
+            }
         case 1_230:
             out.hasROS = true
+            if operands.count >= 3 {
+                let n = operands.count
+                out.rosOperands = (
+                    regSID: Int(operands[n - 3].rounded()),
+                    ordSID: Int(operands[n - 2].rounded()),
+                    sup: max(0, Int(operands[n - 1].rounded()))
+                )
+            }
         case 1_236:
             if let v = operands.last { out.fdArrayOffset = Int(v) }
         case 1_237:
@@ -291,6 +341,15 @@ extension CFFTable {
         default:
             break
         }
+    }
+
+    private static func resolveSID(_ sid: Int, stringItems: [ByteRange], in raw: RawSliceReader) -> String? {
+        if sid == 140 { return "Adobe" }
+        if sid == 141 { return "Identity" }
+        let customIdx = sid - 391
+        guard customIdx >= 0, customIdx < stringItems.count else { return nil }
+        let bytes = raw.bytes(in: stringItems[customIdx]).filter { $0 >= 0x20 && $0 < 0x7F }
+        return bytes.isEmpty ? nil : String(decoding: bytes, as: UTF8.self)
     }
 
     static func decodeDictNumber(
@@ -362,7 +421,7 @@ extension CFFTable {
         return (fdInfos[fdIdx].localSubrs, fdInfos[fdIdx].localBias)
     }
 
-    private func lookupFDIndex(forGID gid: Int, in raw: RawSliceReader) -> Int? {
+    func lookupFDIndex(forGID gid: Int, in raw: RawSliceReader) -> Int? {
         let fmt = raw[fdSelectOffset]
         if fmt == 0 {
             let idx = fdSelectOffset + 1 + gid
@@ -392,7 +451,7 @@ extension CFFTable {
         return nil
     }
 
-    private func lookupCharsetCID(forGID gid: Int, in raw: RawSliceReader) -> UInt16? {
+    func lookupCharsetCID(forGID gid: Int, in raw: RawSliceReader) -> UInt16? {
         let fmt = raw[charsetOffset]
         if fmt == 0 {
             let pos = charsetOffset + 1 + (gid - 1) * 2
@@ -430,8 +489,17 @@ private struct Type2Interpreter {
     let localSubrs: [CFFTable.ByteRange]
     let localBias: Int
 
+    struct SEACRequest {
+        let adx: Double
+        let ady: Double
+        let bchar: Int
+        let achar: Int
+    }
+
     var stack = [Double]()
+    var transient = [Double](repeating: 0.0, count: 32)
     var segments = [CanvasPathSegment]()
+    var seacComponents: SEACRequest?
     var curX = 0.0
     var curY = 0.0
     var hasOpenContour = false
@@ -440,7 +508,7 @@ private struct Type2Interpreter {
     var terminated = false
     var opCount = 0
 
-    private static let maxCallDepth = 16
+    private static let maxCallDepth = 64
     private static let maxOperations = 32_768
 
     @inline(__always)
@@ -526,6 +594,15 @@ private struct Type2Interpreter {
             callSubroutine(isGlobal: b0 == 29, depth: depth)
         case 14:
             finishOpenContour()
+            if stack.count >= 4 {
+                let n = stack.count
+                seacComponents = SEACRequest(
+                    adx: stack[n - 4],
+                    ady: stack[n - 3],
+                    bchar: Int(stack[n - 2].rounded()),
+                    achar: Int(stack[n - 1].rounded())
+                )
+            }
             clearedWidth = true
             stack.removeAll(keepingCapacity: true)
             terminated = true
@@ -767,10 +844,17 @@ extension Type2Interpreter {
 
     private mutating func applyArithmeticTwoByteOperator(_ b1: UInt8) {
         switch b1 {
-        case 9, 14, 18, 26, 27:
+        case 5, 9, 14, 18, 21, 26, 27, 29:
             applyUnaryStackOp(b1)
-        case 10, 11, 12, 24, 28:
+        case 3, 4, 10, 11, 12, 15, 20, 24, 28, 30:
             applyBinaryStackOp(b1)
+        case 22:
+            guard stack.count >= 4,
+                  let v2 = stack.popLast(), let v1 = stack.popLast(),
+                  let s2 = stack.popLast(), let s1 = stack.popLast() else { return }
+            push(v1 <= v2 ? s1 : s2)
+        case 23:
+            push(1.0)
         default:
             stack.removeAll(keepingCapacity: true)
         }
@@ -783,9 +867,16 @@ extension Type2Interpreter {
         }
         guard let a = stack.popLast() else { return }
         switch op {
+        case 5: push(a == 0.0 ? 1.0 : 0.0)
         case 9: push(abs(a))
         case 14: push(-a)
+        case 21:
+            let idx = Int(a.rounded())
+            push((0..<transient.count).contains(idx) ? transient[idx] : 0.0)
         case 26: push(a > 0 ? a.squareRoot() : 0)
+        case 29:
+            let k = max(0, Int(a.rounded()))
+            if k < stack.count { push(stack[stack.count - 1 - k]) }
         default: break
         }
     }
@@ -798,10 +889,26 @@ extension Type2Interpreter {
         }
         guard let b = stack.popLast(), let a = stack.popLast() else { return }
         switch op {
+        case 3: push((a != 0.0 && b != 0.0) ? 1.0 : 0.0)
+        case 4: push((a != 0.0 || b != 0.0) ? 1.0 : 0.0)
         case 10: push(a + b)
         case 11: push(a - b)
         case 12: push(abs(b) > 1e-12 ? (a / b) : 0)
+        case 15: push(a == b ? 1.0 : 0.0)
+        case 20:
+            let idx = Int(b.rounded())
+            if (0..<transient.count).contains(idx) { transient[idx] = a }
         case 24: push(a * b)
+        case 30:
+            let count = Int(a.rounded())
+            let shift = Int(b.rounded())
+            guard count > 1, stack.count >= count else { return }
+            let start = stack.count - count
+            let window = Array(stack[start..<stack.count])
+            let mod = ((shift % count) + count) % count
+            for idx in 0..<count {
+                stack[start + ((idx + mod) % count)] = window[idx]
+            }
         default: break
         }
     }

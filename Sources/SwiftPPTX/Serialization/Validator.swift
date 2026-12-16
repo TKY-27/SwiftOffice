@@ -33,11 +33,14 @@ struct PresentationValidator {
             )
         }
 
+        let resolvedNums = Presentation.resolveNumericSlideIDs(for: presentation.slides)
         var allSlideIDs: Set<SlideID> = []
         var seenSlideIDs: Set<SlideID> = []
         for (idx, slide) in presentation.slides.enumerated() {
             allSlideIDs.insert(slide.id)
-            allSlideIDs.insert(SlideID("slide-\(256 + idx)"))
+            if Presentation.explicitNumericSlideID(slide.id) == nil {
+                allSlideIDs.insert(SlideID("slide-\(resolvedNums[idx])"))
+            }
             if !seenSlideIDs.insert(slide.id).inserted {
                 issues.append(
                     ValidationIssue(

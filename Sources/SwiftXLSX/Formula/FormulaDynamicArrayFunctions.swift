@@ -466,7 +466,7 @@ extension FormulaEvaluationEngine {
         if config.showHeaders { output.append(config.rowHeaders + config.valHeaders) }
 
         let grandTotalRow: [ScalarValue]? = config.totalDepth != 0 ? {
-            var gt = [ScalarValue](repeating: .blank, count: rowWidth); gt[0] = .text("Total")
+            var gt = [ScalarValue](repeating: .text(""), count: rowWidth); gt[0] = .text("Total")
             for vCol in 0..<valWidth {
                 gt.append(applyAggregator(config.aggregator, subset: allCols[vCol], allValues: allCols[vCol], context: context))
             }
@@ -475,35 +475,73 @@ extension FormulaEvaluationEngine {
 
         if config.totalDepth < 0, let gt = grandTotalRow { output.append(gt) }
         if abs(config.totalDepth) == 2 && rowWidth >= 2 {
-            var outerBuckets: [NormalizedKeyAtom: [Int]] = [:]
-            for idx in allIndices {
-                outerBuckets[Self.normalizeKeyAtom(config.rowFields[idx][0], uses1904: uses1904), default: []].append(idx)
-            }
-            var pos = 0
-            while pos < computedRows.count {
-                let outerAtom = Self.normalizeKeyAtom(computedRows[pos].key[0], uses1904: uses1904)
-                var endPos = pos + 1
-                while endPos < computedRows.count,
-                      Self.normalizeKeyAtom(computedRows[endPos].key[0], uses1904: uses1904) == outerAtom {
-                    endPos += 1
-                }
-                var subRow = [ScalarValue](repeating: .blank, count: rowWidth)
-                subRow[0] = computedRows[pos].key[0]; subRow[1] = .text("Total")
-                let memberIndices = outerBuckets[outerAtom] ?? []
-                for vCol in 0..<valWidth {
-                    let subVals = memberIndices.map { config.values[$0][vCol] }
-                    subRow.append(applyAggregator(config.aggregator, subset: subVals, allValues: allCols[vCol], context: context))
-                }
-                if config.totalDepth < 0 { output.append(subRow) }
-                for idx in pos..<endPos { output.append(computedRows[idx].full) }
-                if config.totalDepth > 0 { output.append(subRow) }
-                pos = endPos
-            }
+            appendHierarchicalGroupBySubtotals(
+                computedRows: computedRows, allIndices: allIndices, allCols: allCols,
+                config: config, uses1904: uses1904, context: context, into: &output
+            )
         } else {
             for item in computedRows { output.append(item.full) }
         }
         if config.totalDepth > 0, let gt = grandTotalRow { output.append(gt) }
         return output
+    }
+
+    private mutating func appendHierarchicalGroupBySubtotals(
+        computedRows: [(key: [ScalarValue], vals: [ScalarValue], full: [ScalarValue])],
+        allIndices: [Int],
+        allCols: [[ScalarValue]],
+        config: GroupByConfig,
+        uses1904: Bool,
+        context: EvaluationContext,
+        into output: inout [[ScalarValue]]
+    ) {
+        let rowWidth = config.rowFields[0].count, valWidth = config.values[0].count
+        var outerDataIndices: [NormalizedKeyAtom: [Int]] = [:]
+        for idx in allIndices {
+            outerDataIndices[Self.normalizeKeyAtom(config.rowFields[idx][0], uses1904: uses1904), default: []].append(idx)
+        }
+        var outerOrder: [NormalizedKeyAtom] = []
+        var outerComputedRows: [NormalizedKeyAtom: [[ScalarValue]]] = [:]
+        var outerDisplayKey: [NormalizedKeyAtom: ScalarValue] = [:]
+        for item in computedRows {
+            let atom = Self.normalizeKeyAtom(item.key[0], uses1904: uses1904)
+            if outerComputedRows[atom] == nil {
+                outerOrder.append(atom)
+                outerDisplayKey[atom] = item.key[0]
+            }
+            outerComputedRows[atom, default: []].append(item.full)
+        }
+        let outerSpecs = config.sortSpecs.filter { colSpec in
+            let idx = abs(colSpec) - 1
+            return idx == 0 || idx >= rowWidth
+        }
+        var groups: [(subRow: [ScalarValue], sortRow: [ScalarValue], members: [[ScalarValue]])] = []
+        groups.reserveCapacity(outerOrder.count)
+        for atom in outerOrder {
+            let disp = outerDisplayKey[atom] ?? .text("")
+            var subRow = [ScalarValue](repeating: .text(""), count: rowWidth)
+            subRow[0] = disp; subRow[1] = .text("Total")
+            var sortRow = [ScalarValue](repeating: .text(""), count: rowWidth)
+            sortRow[0] = disp
+            let memberIndices = outerDataIndices[atom] ?? []
+            for vCol in 0..<valWidth {
+                let agg = applyAggregator(
+                    config.aggregator, subset: memberIndices.map { config.values[$0][vCol] },
+                    allValues: allCols[vCol], context: context
+                )
+                subRow.append(agg); sortRow.append(agg)
+            }
+            groups.append((subRow, sortRow, outerComputedRows[atom] ?? []))
+        }
+        let effOuterSpecs = outerSpecs.isEmpty ? [1] : outerSpecs
+        groups.sort {
+            Self.compareRowsBySpecs(lhs: $0.sortRow, rhs: $1.sortRow, specs: effOuterSpecs, uses1904: uses1904)
+        }
+        for grp in groups {
+            if config.totalDepth < 0 { output.append(grp.subRow) }
+            output.append(contentsOf: grp.members)
+            if config.totalDepth > 0 { output.append(grp.subRow) }
+        }
     }
 
     private mutating func evalPivotBy(arguments: [FormulaAST], context: EvaluationContext) throws(ExcelError) -> FormulaValue {
@@ -674,7 +712,7 @@ extension FormulaEvaluationEngine {
         if let rPos = rPosOpt {
             line.append(contentsOf: rowGroups[rPos].displayKey)
         } else if rowWidth > 0 {
-            var gt = [ScalarValue](repeating: .blank, count: rowWidth); gt[0] = .text("Total")
+            var gt = [ScalarValue](repeating: .text(""), count: rowWidth); gt[0] = .text("Total")
             line.append(contentsOf: gt)
         }
         let colTotalsSlice: [ScalarValue] = (0..<valWidth).map { vCol in
@@ -690,7 +728,7 @@ extension FormulaEvaluationEngine {
             }
             for vCol in 0..<valWidth {
                 if indices.isEmpty {
-                    line.append(.blank)
+                    line.append(.text(""))
                 } else {
                     let sub = indices.map { config.values[$0][vCol] }
                     line.append(applyAggregator(config.aggregator, subset: sub, allValues: allCols[vCol], context: context))
@@ -710,21 +748,21 @@ extension FormulaEvaluationEngine {
             for level in 0..<colWidth {
                 let isBottom = (level == colWidth - 1) && !needValHeaderRow
                 var hRow: [ScalarValue] = isBottom && config.showHeaders
-                    ? config.rowHeaders : Array(repeating: .blank, count: rowWidth)
+                    ? config.rowHeaders : Array(repeating: .text(""), count: rowWidth)
                 if config.colTotalDepth < 0 {
-                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .blank) }
+                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .text("")) }
                 }
                 for grp in colGroups {
-                    for vIdx in 0..<valWidth { hRow.append(vIdx == 0 ? grp.displayKey[level] : .blank) }
+                    for vIdx in 0..<valWidth { hRow.append(vIdx == 0 ? grp.displayKey[level] : .text("")) }
                 }
                 if config.colTotalDepth > 0 {
-                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .blank) }
+                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .text("")) }
                 }
                 output.append(hRow)
             }
         }
         if needValHeaderRow {
-            var vRow: [ScalarValue] = config.showHeaders ? config.rowHeaders : Array(repeating: .blank, count: rowWidth)
+            var vRow: [ScalarValue] = config.showHeaders ? config.rowHeaders : Array(repeating: .text(""), count: rowWidth)
             let slotCount = colGroups.count + (config.colTotalDepth != 0 ? 1 : 0)
             for _ in 0..<slotCount { vRow.append(contentsOf: config.valHeaders) }
             output.append(vRow)

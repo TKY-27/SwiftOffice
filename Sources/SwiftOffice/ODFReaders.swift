@@ -24,28 +24,51 @@ struct ODTContentReader {
         var link: String?
     }
 
+    private struct ReadState {
+        var comments: [WordComment] = []
+        var footnotes: [WordNote] = []
+        var endnotes: [WordNote] = []
+    }
+
+    private struct VerticalSpanTracker {
+        var remainingRows: Int
+        var colSpan: Int
+    }
+
     func read(pkg: LoadedODFPackage) throws(OfficeError) -> WordDocument {
         guard let body = ODFXML.firstChild(pkg.contentRoot, local: "body"),
               let textRoot = ODFXML.firstChild(body, local: "text") else {
             throw .invalidArchive("Missing <office:text> body in .odt content.xml")
         }
-        return WordDocument(blocks: try parseBlocks(in: textRoot, listStack: []), properties: pkg.properties)
+        var state = ReadState()
+        let blocks = try parseBlocks(in: textRoot, listStack: [], state: &state)
+        return WordDocument(
+            blocks: blocks,
+            footnotes: state.footnotes,
+            endnotes: state.endnotes,
+            comments: state.comments,
+            properties: pkg.properties
+        )
     }
 
-    private func parseBlocks(in container: XMLElement, listStack: [ListContext]) throws(OfficeError) -> [WordBlock] {
+    private func parseBlocks(
+        in container: XMLElement,
+        listStack: [ListContext],
+        state: inout ReadState
+    ) throws(OfficeError) -> [WordBlock] {
         var blocks: [WordBlock] = []
         for child in container.elementChildren {
             switch ODFXML.localName(of: child.name) {
             case "h":
-                blocks.append(.paragraph(try parseParagraph(child, isHeading: true, listCtx: listStack.last)))
+                blocks.append(.paragraph(try parseParagraph(child, isHeading: true, listCtx: listStack.last, state: &state)))
             case "p":
-                blocks.append(.paragraph(try parseParagraph(child, isHeading: false, listCtx: listStack.last)))
+                blocks.append(.paragraph(try parseParagraph(child, isHeading: false, listCtx: listStack.last, state: &state)))
             case "list":
-                try parseList(child, listStack: listStack, into: &blocks)
+                try parseList(child, listStack: listStack, state: &state, into: &blocks)
             case "table":
-                blocks.append(.table(try parseTable(child)))
+                blocks.append(.table(try parseTable(child, state: &state)))
             case "section":
-                blocks.append(contentsOf: try parseBlocks(in: child, listStack: listStack))
+                blocks.append(contentsOf: try parseBlocks(in: child, listStack: listStack, state: &state))
             case "soft-page-break":
                 blocks.append(.paragraph(WordParagraph(content: [.pageBreak])))
             case "frame":
@@ -60,6 +83,7 @@ struct ODTContentReader {
     private func parseList(
         _ listElem: XMLElement,
         listStack: [ListContext],
+        state: inout ReadState,
         into blocks: inout [WordBlock]
     ) throws(OfficeError) {
         let styleName = ODFXML.attr(listElem, "text:style-name", local: "style-name") ?? listStack.last?.styleName
@@ -68,7 +92,7 @@ struct ODTContentReader {
         for item in listElem.elementChildren {
             let local = ODFXML.localName(of: item.name)
             if local == "list-item" || local == "list-header" {
-                blocks.append(contentsOf: try parseBlocks(in: item, listStack: nextStack))
+                blocks.append(contentsOf: try parseBlocks(in: item, listStack: nextStack, state: &state))
             }
         }
     }
@@ -76,7 +100,8 @@ struct ODTContentReader {
     private func parseParagraph(
         _ elem: XMLElement,
         isHeading: Bool,
-        listCtx: ListContext?
+        listCtx: ListContext?,
+        state: inout ReadState
     ) throws(OfficeError) -> WordParagraph {
         let resolved = catalog.resolve(
             styleName: ODFXML.attr(elem, "text:style-name", local: "style-name"),
@@ -106,7 +131,7 @@ struct ODTContentReader {
             link: nil
         )
         var inlines: [WordInline] = []
-        try collectInlines(from: elem, scope: scope, into: &inlines)
+        try collectInlines(from: elem, scope: scope, state: &state, into: &inlines)
 
         let listItem: WordListItem?
         if let ctx = listCtx, !isHeading {
@@ -121,13 +146,14 @@ struct ODTContentReader {
     private func collectInlines(
         from element: XMLElement,
         scope: InlineScope,
+        state: inout ReadState,
         into inlines: inout [WordInline]
     ) throws(OfficeError) {
         for node in element.children {
             if case .text(let str) = node {
                 if !str.isEmpty { inlines.append(.text(WordRun(str, format: scope.format, link: scope.link))) }
             } else if case .element(let child) = node {
-                try collectChildInline(child, scope: scope, into: &inlines)
+                try collectChildInline(child, scope: scope, state: &state, into: &inlines)
             }
         }
     }
@@ -135,6 +161,7 @@ struct ODTContentReader {
     private func collectChildInline(
         _ child: XMLElement,
         scope: InlineScope,
+        state: inout ReadState,
         into inlines: inout [WordInline]
     ) throws(OfficeError) {
         switch ODFXML.localName(of: child.name) {
@@ -144,14 +171,14 @@ struct ODTContentReader {
                 family: "text"
             )
             let merged = WordRunFormat(
-                bold: spanRes.isBold || scope.format.bold,
-                italic: spanRes.isItalic || scope.format.italic,
-                underline: spanRes.isUnderline || scope.format.underline,
+                bold: spanRes.explicitBold ?? scope.format.bold,
+                italic: spanRes.explicitItalic ?? scope.format.italic,
+                underline: spanRes.explicitUnderline ?? scope.format.underline,
                 fontName: spanRes.fontName ?? scope.format.fontName,
                 fontSize: spanRes.fontSize ?? scope.format.fontSize,
                 color: spanRes.fontColor ?? scope.format.color
             )
-            try collectInlines(from: child, scope: InlineScope(format: merged, link: scope.link), into: &inlines)
+            try collectInlines(from: child, scope: InlineScope(format: merged, link: scope.link), state: &state, into: &inlines)
         case "s":
             let count = max(1, min(4096, Int(ODFXML.attr(child, "text:c", local: "c") ?? "1") ?? 1))
             let spaces = String(repeating: " ", count: count)
@@ -164,15 +191,46 @@ struct ODTContentReader {
             inlines.append(.pageBreak)
         case "a":
             let href = ODFXML.attr(child, "xlink:href", local: "href") ?? scope.link
-            try collectInlines(from: child, scope: InlineScope(format: scope.format, link: href), into: &inlines)
+            try collectInlines(from: child, scope: InlineScope(format: scope.format, link: href), state: &state, into: &inlines)
+        case "annotation":
+            let author = ODFXML.firstChild(child, local: "creator")?.textContent
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawDate = ODFXML.firstChild(child, local: "date")?.textContent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedDate = (rawDate?.isEmpty == false) ? rawDate : nil
+            var commentState = ReadState()
+            var bodyBlocks = try parseBlocks(in: child, listStack: [], state: &commentState)
+            if bodyBlocks.isEmpty { bodyBlocks = [.paragraph(WordParagraph(content: []))] }
+            let commentID = state.comments.count + 1
+            state.comments.append(WordComment(id: commentID, author: author, date: normalizedDate, blocks: bodyBlocks))
+            inlines.append(.commentReference(commentID))
+        case "annotation-end":
+            break
+        case "note":
+            let noteClass = ODFXML.attr(child, "text:note-class", local: "note-class")?.lowercased() ?? "footnote"
+            var noteBlocks: [WordBlock] = []
+            if let noteBody = ODFXML.firstChild(child, local: "note-body") {
+                var noteState = ReadState()
+                noteBlocks = try parseBlocks(in: noteBody, listStack: [], state: &noteState)
+            }
+            if noteBlocks.isEmpty { noteBlocks = [.paragraph(WordParagraph(content: []))] }
+            if noteClass == "endnote" {
+                let noteID = state.endnotes.count + 1
+                state.endnotes.append(WordNote(id: noteID, blocks: noteBlocks))
+                inlines.append(.endnoteReference(noteID))
+            } else {
+                let noteID = state.footnotes.count + 1
+                state.footnotes.append(WordNote(id: noteID, blocks: noteBlocks))
+                inlines.append(.footnoteReference(noteID))
+            }
         case "frame":
             if let img = try parseFrameImage(child) {
                 inlines.append(img)
             } else if let txbx = ODFXML.firstChild(child, local: "text-box") {
-                try collectInlines(from: txbx, scope: scope, into: &inlines)
+                try collectInlines(from: txbx, scope: scope, state: &state, into: &inlines)
             }
         default:
-            try collectInlines(from: child, scope: scope, into: &inlines)
+            try collectInlines(from: child, scope: scope, state: &state, into: &inlines)
         }
     }
 
@@ -188,32 +246,81 @@ struct ODTContentReader {
         return .image(WordImage(asset: ImageAsset(data: imgData), width: max(1, widthPt), height: max(1, heightPt)))
     }
 
-    private func parseTable(_ tableElem: XMLElement) throws(OfficeError) -> WordTable {
+    private func parseTable(_ tableElem: XMLElement, state: inout ReadState) throws(OfficeError) -> WordTable {
         var rows: [WordTableRow] = []
+        var activeVertical: [Int: VerticalSpanTracker] = [:]
         for child in tableElem.elementChildren {
             let local = ODFXML.localName(of: child.name)
             if local == "table-header-rows" {
                 for hRow in child.elementChildren where ODFXML.hasLocalName(hRow, "table-row") {
-                    rows.append(try parseTableRow(hRow, isHeader: true))
+                    rows.append(try parseTableRow(hRow, isHeader: true, activeVertical: &activeVertical, state: &state))
                 }
             } else if local == "table-row" {
-                rows.append(try parseTableRow(child, isHeader: false))
+                rows.append(try parseTableRow(child, isHeader: false, activeVertical: &activeVertical, state: &state))
             }
         }
         return WordTable(rows: rows)
     }
 
-    private func parseTableRow(_ rowElem: XMLElement, isHeader: Bool) throws(OfficeError) -> WordTableRow {
+    private func parseTableRow(
+        _ rowElem: XMLElement,
+        isHeader: Bool,
+        activeVertical: inout [Int: VerticalSpanTracker],
+        state: inout ReadState
+    ) throws(OfficeError) -> WordTableRow {
         var cells: [WordTableCell] = []
-        for child in rowElem.elementChildren where ODFXML.hasLocalName(child, "table-cell") {
-            let spanRaw = ODFXML.attr(child, "table:number-columns-spanned", local: "number-columns-spanned") ?? "1"
+        var gridCol = 0
+        var horizontalCoverUntil = 0
+
+        for child in rowElem.elementChildren {
+            let local = ODFXML.localName(of: child.name)
             let repRaw = ODFXML.attr(child, "table:number-columns-repeated", local: "number-columns-repeated") ?? "1"
-            let span = max(1, Int(spanRaw) ?? 1)
             let rep = max(1, min(64, Int(repRaw) ?? 1))
-            let parsed = try parseBlocks(in: child, listStack: [])
-            let blocks = parsed.isEmpty ? [.paragraph(WordParagraph(content: []))] : parsed
-            let cell = WordTableCell(blocks: blocks, columnSpan: span)
-            for _ in 0 ..< rep { cells.append(cell) }
+
+            if local == "table-cell" {
+                let cSpanRaw = ODFXML.attr(child, "table:number-columns-spanned", local: "number-columns-spanned") ?? "1"
+                let rSpanRaw = ODFXML.attr(child, "table:number-rows-spanned", local: "number-rows-spanned") ?? "1"
+                let cSpan = max(1, Int(cSpanRaw) ?? 1)
+                let rSpan = max(1, Int(rSpanRaw) ?? 1)
+                let parsed = try parseBlocks(in: child, listStack: [], state: &state)
+                let blocks = parsed.isEmpty ? [.paragraph(WordParagraph(content: []))] : parsed
+                let vMerge: WordVerticalMerge? = rSpan > 1 ? .restart : nil
+                let cell = WordTableCell(blocks: blocks, columnSpan: cSpan, verticalMerge: vMerge)
+                for _ in 0 ..< rep {
+                    if rSpan > 1 {
+                        activeVertical[gridCol] = VerticalSpanTracker(remainingRows: rSpan - 1, colSpan: cSpan)
+                    } else {
+                        activeVertical.removeValue(forKey: gridCol)
+                    }
+                    cells.append(cell)
+                    horizontalCoverUntil = gridCol + cSpan
+                    gridCol += cSpan
+                }
+            } else if local == "covered-table-cell" {
+                for _ in 0 ..< rep {
+                    if gridCol < horizontalCoverUntil {
+                        gridCol += 1
+                    } else if let tracker = activeVertical[gridCol] {
+                        cells.append(WordTableCell(
+                            blocks: [.paragraph(WordParagraph(content: []))],
+                            columnSpan: tracker.colSpan,
+                            verticalMerge: .continue
+                        ))
+                        if tracker.remainingRows > 1 {
+                            activeVertical[gridCol] = VerticalSpanTracker(
+                                remainingRows: tracker.remainingRows - 1,
+                                colSpan: tracker.colSpan
+                            )
+                        } else {
+                            activeVertical.removeValue(forKey: gridCol)
+                        }
+                        horizontalCoverUntil = gridCol + tracker.colSpan
+                        gridCol += 1
+                    } else {
+                        gridCol += 1
+                    }
+                }
+            }
         }
         return WordTableRow(cells: cells, isHeader: isHeader)
     }
@@ -229,6 +336,7 @@ struct ODSContentReader {
         var rowCursor = 1
         var populatedCells = 0
         var maxCells: Int
+        var colDefaultStyles: [(start: Int, end: Int, styleName: String)] = []
     }
 
     private struct RowCellEntry {
@@ -296,8 +404,11 @@ struct ODSContentReader {
         let rawName = ODFXML.attr(tableElem, "table:name", local: "name") ?? "Sheet\(index)"
         let cleanName = rawName.isEmpty ? "Sheet\(index)" : rawName
         var sheet = Worksheet(name: cleanName)
-        if ODFXML.attr(tableElem, "table:display", local: "display")?.lowercased() == "false" {
-            sheet.isHidden = true
+        let tableStyleName = ODFXML.attr(tableElem, "table:style-name", local: "style-name")
+        let tableRes = catalog.resolve(styleName: tableStyleName, family: "table")
+        if ODFXML.attr(tableElem, "table:display", local: "display")?.lowercased() == "false"
+            || tableRes.tableDisplay == false {
+            sheet.visibility = .hidden
         }
         var colCursor = 1
         var scan = TableScanState(maxCells: max(100_000, limits.maxXMLNodeCount * 2))
@@ -305,13 +416,19 @@ struct ODSContentReader {
         for child in tableElem.elementChildren {
             let local = ODFXML.localName(of: child.name)
             if local == "table-column" {
-                try parseColumn(child, colCursor: &colCursor, sheet: &sheet)
+                try parseColumn(child, colCursor: &colCursor, scan: &scan, sheet: &sheet)
+            } else if local == "table-column-group" {
+                for subCol in child.elementChildren where ODFXML.hasLocalName(subCol, "table-column") {
+                    try parseColumn(subCol, colCursor: &colCursor, scan: &scan, sheet: &sheet)
+                }
             } else if local == "table-header-rows" || local == "table-rows" {
                 for subRow in child.elementChildren where ODFXML.hasLocalName(subRow, "table-row") {
                     try parseRow(subRow, sheetName: cleanName, scan: &scan, sheet: &sheet)
                 }
             } else if local == "table-row" {
                 try parseRow(child, sheetName: cleanName, scan: &scan, sheet: &sheet)
+            } else if local == "named-expressions" {
+                parseNamedExpressions(child, into: &sheet.definedNames)
             }
         }
         return sheet
@@ -343,6 +460,7 @@ struct ODSContentReader {
     private func parseColumn(
         _ colElem: XMLElement,
         colCursor: inout Int,
+        scan: inout TableScanState,
         sheet: inout Worksheet
     ) throws(OfficeError) {
         let repRaw = ODFXML.attr(colElem, "table:number-columns-repeated", local: "number-columns-repeated")
@@ -352,6 +470,10 @@ struct ODSContentReader {
             cursor: colCursor,
             attributeName: "table:number-columns-repeated"
         )
+        if let defStyle = ODFXML.attr(colElem, "table:default-cell-style-name", local: "default-cell-style-name"),
+           !defStyle.isEmpty, colCursor <= 16_384 {
+            scan.colDefaultStyles.append((colCursor, min(16_384, colCursor + rep - 1), defStyle))
+        }
         let styleName = ODFXML.attr(colElem, "table:style-name", local: "style-name")
         let resolved = catalog.resolve(styleName: styleName, family: "table-column")
         let vis = ODFXML.attr(colElem, "table:visibility", local: "visibility")
@@ -384,7 +506,7 @@ struct ODSContentReader {
         let styleName = ODFXML.attr(rowElem, "table:style-name", local: "style-name")
         let rowRes = catalog.resolve(styleName: styleName, family: "table-row")
         let rowHidden = ODFXML.attr(rowElem, "table:visibility", local: "visibility") == "collapse"
-        let items = try extractRowEntries(in: rowElem, sheetName: sheetName)
+        let items = try extractRowEntries(in: rowElem, sheetName: sheetName, scan: scan)
 
         if items.isEmpty {
             if (rowHidden || rowRes.rowHeightPoints != nil) && rowRepeat <= 64 {
@@ -446,11 +568,13 @@ struct ODSContentReader {
 
     private func extractRowEntries(
         in rowElem: XMLElement,
-        sheetName: String
+        sheetName: String,
+        scan: TableScanState
     ) throws(OfficeError) -> [RowCellEntry] {
         var colCursor = 1
         var items: [RowCellEntry] = []
         let children = rowElem.elementChildren
+        let rowDefaultStyle = ODFXML.attr(rowElem, "table:default-cell-style-name", local: "default-cell-style-name")
 
         for (idx, child) in children.enumerated() {
             let local = ODFXML.localName(of: child.name)
@@ -466,7 +590,8 @@ struct ODSContentReader {
                 colCursor = nextCol
                 continue
             }
-            let decoded = decodeCell(child, sheetName: sheetName)
+            let colFallback = rowDefaultStyle ?? lookupColumnDefaultStyle(col: colCursor, in: scan.colDefaultStyles)
+            let decoded = decodeCell(child, sheetName: sheetName, fallbackStyleName: colFallback)
             let isTrailing = idx == children.count - 1
             if isBlank(decoded.cell) && decoded.colSpan <= 1 && decoded.rowSpan <= 1 {
                 if decoded.hasVisualStyle && !isTrailing && rep <= 256 {
@@ -496,13 +621,28 @@ struct ODSContentReader {
         return items
     }
 
+    private func lookupColumnDefaultStyle(
+        col: Int,
+        in ranges: [(start: Int, end: Int, styleName: String)]
+    ) -> String? {
+        for entry in ranges where col >= entry.start && col <= entry.end {
+            return entry.styleName
+        }
+        return nil
+    }
+
     private func isBlank(_ cell: Cell) -> Bool {
         if case .blank = cell.value, cell.formula == nil, cell.hyperlink == nil { return true }
         return false
     }
 
-    private func decodeCell(_ elem: XMLElement, sheetName: String) -> DecodedCell {
-        let res = catalog.resolve(styleName: ODFXML.attr(elem, "table:style-name", local: "style-name"), family: "table-cell")
+    private func decodeCell(
+        _ elem: XMLElement,
+        sheetName: String,
+        fallbackStyleName: String?
+    ) -> DecodedCell {
+        let explicitStyle = ODFXML.attr(elem, "table:style-name", local: "style-name")
+        let res = catalog.resolve(styleName: explicitStyle ?? fallbackStyleName, family: "table-cell")
         let colSpan = max(1, Int(ODFXML.attr(elem, "table:number-columns-spanned", local: "number-columns-spanned") ?? "1") ?? 1)
         let rowSpan = max(1, Int(ODFXML.attr(elem, "table:number-rows-spanned", local: "number-rows-spanned") ?? "1") ?? 1)
 
@@ -520,11 +660,20 @@ struct ODSContentReader {
         let valType = ODFXML.attr(elem, "office:value-type", local: "value-type")?.lowercased() ?? ""
         let value = decodeCellValue(elem: elem, valueType: valType, displayText: display, hasFormula: formula != nil)
 
-        let hasStyle = res.fontName != nil || res.fontSize != nil || res.fontColor != nil
-            || res.backgroundColor != nil || res.isBold || res.isItalic || res.numberFormat != nil
+        var numberFormat = res.numberFormat
+        if case .date = value, numberFormat == nil {
+            numberFormat = "yyyy-mm-dd"
+        }
+
+        let hasExplicitVisual = explicitStyle != nil && (
+            res.fontName != nil || res.fontSize != nil || res.fontColor != nil
+                || res.backgroundColor != nil || res.isBold || res.isItalic || numberFormat != nil
+        )
+        let hasAnyStyle = res.fontName != nil || res.fontSize != nil || res.fontColor != nil
+            || res.backgroundColor != nil || res.isBold || res.isItalic || numberFormat != nil
 
         let cell: Cell
-        if hasStyle {
+        if hasAnyStyle {
             let style = CellStyle(
                 fontName: res.fontName,
                 fontSize: res.fontSize,
@@ -532,13 +681,13 @@ struct ODSContentReader {
                 backgroundColor: res.backgroundColor,
                 isBold: res.isBold,
                 isItalic: res.isItalic,
-                numberFormat: res.numberFormat
+                numberFormat: numberFormat
             )
             cell = Cell(value, style: style, formula: formula, hyperlink: link)
         } else {
             cell = Cell(value, formula: formula, hyperlink: link)
         }
-        return DecodedCell(cell: cell, hasVisualStyle: hasStyle, colSpan: colSpan, rowSpan: rowSpan)
+        return DecodedCell(cell: cell, hasVisualStyle: hasExplicitVisual, colSpan: colSpan, rowSpan: rowSpan)
     }
 
     private func decodeCellValue(elem: XMLElement, valueType: String, displayText: String, hasFormula: Bool) -> CellValue {
@@ -557,6 +706,9 @@ struct ODSContentReader {
             return .boolean(displayText.lowercased() == "true")
         case "date":
             let str = ODFXML.attr(elem, "office:date-value", local: "date-value") ?? displayText
+            if let parsedDate = parseODFDateValue(str) {
+                return .date(parsedDate)
+            }
             return str.isEmpty ? .blank : .text(str)
         case "time":
             let str = ODFXML.attr(elem, "office:time-value", local: "time-value") ?? displayText
@@ -570,6 +722,18 @@ struct ODSContentReader {
         }
     }
 
+    private func parseODFDateValue(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count == 10 {
+            return X509CertificateParser.parseISO8601Timestamp(trimmed + "T00:00:00Z")
+        }
+        if let exact = X509CertificateParser.parseISO8601Timestamp(trimmed) {
+            return exact
+        }
+        return X509CertificateParser.parseISO8601Timestamp(trimmed + "Z")
+    }
+
     private func isErrorLiteral(_ text: String) -> Bool {
         switch text {
         case "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#SPILL!", "#CALC!":
@@ -577,213 +741,5 @@ struct ODSContentReader {
         default:
             return false
         }
-    }
-}
-
-// MARK: - .odp Reader
-
-struct ODPContentReader {
-    let archive: ZIPArchive
-    let limits: SecurityLimits
-    let catalog: ODFStyleCatalog
-
-    private struct SlideAccumulator {
-        var title: String?
-        var subtitle: String?
-        var elements: [SlideElement] = []
-        var notes: TextBody?
-    }
-
-    func read(pkg: LoadedODFPackage) throws(OfficeError) -> Presentation {
-        guard let body = ODFXML.firstChild(pkg.contentRoot, local: "body"),
-              let presRoot = ODFXML.firstChild(body, local: "presentation") else {
-            throw .invalidArchive("Missing <office:presentation> body in .odp content.xml")
-        }
-        var slides: [Slide] = []
-        for page in presRoot.elementChildren where ODFXML.hasLocalName(page, "page") {
-            slides.append(try parseSlide(page))
-        }
-        return Presentation(properties: pkg.properties, slides: slides)
-    }
-
-    private func parseSlide(_ pageElem: XMLElement) throws(OfficeError) -> Slide {
-        var acc = SlideAccumulator()
-        for child in pageElem.elementChildren {
-            let local = ODFXML.localName(of: child.name)
-            if local == "notes" {
-                acc.notes = parseNotesContainer(child)
-            } else if local == "frame" {
-                try parseFrame(child, acc: &acc)
-            }
-        }
-        var slide = Slide(
-            layout: .titleAndContent,
-            title: acc.title,
-            subtitle: acc.subtitle,
-            elements: acc.elements,
-            notes: acc.notes.map { SpeakerNotes($0) }
-        )
-        if ODFXML.attr(pageElem, "presentation:visibility", local: "visibility")?.lowercased() == "hidden" {
-            slide.isHidden = true
-        }
-        return slide
-    }
-
-    private func parseFrame(_ frameElem: XMLElement, acc: inout SlideAccumulator) throws(OfficeError) {
-        let presClass = ODFXML.attr(frameElem, "presentation:class", local: "class")?.lowercased() ?? ""
-        let xPt = ODFXML.parseLengthPoints(ODFXML.attr(frameElem, "svg:x", local: "x")) ?? 48.0
-        let yPt = ODFXML.parseLengthPoints(ODFXML.attr(frameElem, "svg:y", local: "y")) ?? 96.0
-        let wPt = max(1, ODFXML.parseLengthPoints(ODFXML.attr(frameElem, "svg:width", local: "width")) ?? 600.0)
-        let hPt = max(1, ODFXML.parseLengthPoints(ODFXML.attr(frameElem, "svg:height", local: "height")) ?? 120.0)
-        let frame = SlideFrame.pt(x: xPt, y: yPt, width: wPt, height: hPt)
-
-        if presClass == "notes", let txbx = ODFXML.firstChild(frameElem, local: "text-box") {
-            acc.notes = parseTextBody(txbx)
-            return
-        }
-        if let txbx = ODFXML.firstChild(frameElem, local: "text-box") {
-            let plain = extractContainerPlainText(txbx).trimmingCharacters(in: .whitespacesAndNewlines)
-            if presClass == "title" && acc.title == nil {
-                acc.title = plain
-            } else if presClass == "subtitle" && acc.subtitle == nil {
-                acc.subtitle = plain
-            } else if !plain.isEmpty {
-                acc.elements.append(.textBox(TextBox(parseTextBody(txbx), frame: frame)))
-            }
-            return
-        }
-        if let imgNode = ODFXML.firstChild(frameElem, local: "image"),
-           let href = ODFXML.attr(imgNode, "xlink:href", local: "href"),
-           let imgData = try ODFArchiveHelper.extractEntry(href, from: archive, limits: limits),
-           !imgData.isEmpty {
-            acc.elements.append(.picture(Picture(ImageAsset(data: imgData), frame: frame)))
-            return
-        }
-        if let tblNode = ODFXML.firstChild(frameElem, local: "table") {
-            let grid = parseTableGrid(tblNode)
-            if !grid.isEmpty {
-                let tbl = SlideTable(
-                    headers: grid.count > 1 ? grid[0] : [],
-                    rows: grid.count > 1 ? Array(grid.dropFirst()) : grid,
-                    totalWidth: frame.size.width
-                )
-                acc.elements.append(.table(TableElement(tbl, frame: frame)))
-            }
-        }
-    }
-
-    private func parseNotesContainer(_ notesElem: XMLElement) -> TextBody? {
-        var paras: [TextParagraph] = []
-        for frame in notesElem.elementChildren where ODFXML.hasLocalName(frame, "frame") {
-            let cls = ODFXML.attr(frame, "presentation:class", local: "class")?.lowercased() ?? ""
-            guard cls == "notes" || cls.isEmpty,
-                  let txbx = ODFXML.firstChild(frame, local: "text-box"),
-                  !extractContainerPlainText(txbx).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
-            }
-            paras.append(contentsOf: parseParagraphs(txbx))
-        }
-        return paras.isEmpty ? nil : TextBody(paragraphs: paras)
-    }
-
-    private func parseTextBody(_ container: XMLElement) -> TextBody {
-        let paras = parseParagraphs(container)
-        return paras.isEmpty
-            ? TextBody(paragraphs: [TextParagraph(runs: [TextRun("", style: TextStyle())])])
-            : TextBody(paragraphs: paras)
-    }
-
-    private func parseParagraphs(_ container: XMLElement) -> [TextParagraph] {
-        var paragraphs: [TextParagraph] = []
-        for child in container.elementChildren {
-            let local = ODFXML.localName(of: child.name)
-            if local == "p" || local == "h" {
-                let pRes = catalog.resolve(
-                    styleName: ODFXML.attr(child, "text:style-name", local: "style-name"),
-                    family: "paragraph"
-                )
-                var runs: [TextRun] = []
-                collectRuns(from: child, base: pRes, hyperlink: nil, into: &runs)
-                if runs.isEmpty {
-                    runs.append(TextRun("", style: TextStyle(fontSize: pRes.fontSize, isBold: pRes.isBold, isItalic: pRes.isItalic)))
-                }
-                paragraphs.append(TextParagraph(runs: runs))
-            } else if local == "list" {
-                for item in child.elementChildren where ODFXML.hasLocalName(item, "list-item") {
-                    paragraphs.append(contentsOf: parseParagraphs(item))
-                }
-            }
-        }
-        return paragraphs
-    }
-
-    private func collectRuns(
-        from elem: XMLElement,
-        base: ODFResolvedStyle,
-        hyperlink: SlideHyperlink?,
-        into runs: inout [TextRun]
-    ) {
-        let style = TextStyle(fontSize: base.fontSize, isBold: base.isBold, isItalic: base.isItalic)
-        for node in elem.children {
-            if case .text(let str) = node {
-                if !str.isEmpty { runs.append(TextRun(str, style: style, hyperlink: hyperlink)) }
-            } else if case .element(let child) = node {
-                switch ODFXML.localName(of: child.name) {
-                case "span":
-                    var merged = catalog.resolve(
-                        styleName: ODFXML.attr(child, "text:style-name", local: "style-name"),
-                        family: "text"
-                    )
-                    merged.fontSize = merged.fontSize ?? base.fontSize
-                    merged.isBold = merged.isBold || base.isBold
-                    merged.isItalic = merged.isItalic || base.isItalic
-                    collectRuns(from: child, base: merged, hyperlink: hyperlink, into: &runs)
-                case "a":
-                    let nextLink = ODFXML.attr(child, "xlink:href", local: "href").map { SlideHyperlink.url($0) } ?? hyperlink
-                    collectRuns(from: child, base: base, hyperlink: nextLink, into: &runs)
-                case "s":
-                    let count = max(1, min(256, Int(ODFXML.attr(child, "text:c", local: "c") ?? "1") ?? 1))
-                    runs.append(TextRun(String(repeating: " ", count: count), style: style, hyperlink: hyperlink))
-                case "tab":
-                    runs.append(TextRun("\t", style: style, hyperlink: hyperlink))
-                case "line-break":
-                    runs.append(TextRun("\n", style: style, hyperlink: hyperlink))
-                default:
-                    collectRuns(from: child, base: base, hyperlink: hyperlink, into: &runs)
-                }
-            }
-        }
-    }
-
-    private func extractContainerPlainText(_ container: XMLElement) -> String {
-        var lines: [String] = []
-        var dummyLink: String?
-        for child in container.elementChildren {
-            let local = ODFXML.localName(of: child.name)
-            if local == "p" || local == "h" {
-                lines.append(ODFXML.extractPlainParagraphText(child, firstLink: &dummyLink))
-            } else if local == "list" {
-                for item in child.elementChildren where ODFXML.hasLocalName(item, "list-item") {
-                    lines.append(extractContainerPlainText(item))
-                }
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func parseTableGrid(_ tableElem: XMLElement) -> [[String]] {
-        var grid: [[String]] = []
-        var dummyLink: String?
-        for rowElem in tableElem.elementChildren where ODFXML.hasLocalName(rowElem, "table-row") {
-            var rowVals: [String] = []
-            for cellElem in rowElem.elementChildren where ODFXML.hasLocalName(cellElem, "table-cell") {
-                let cellLines = cellElem.elementChildren.filter { ODFXML.hasLocalName($0, "p") }.map {
-                    ODFXML.extractPlainParagraphText($0, firstLink: &dummyLink)
-                }
-                rowVals.append(cellLines.joined(separator: "\n"))
-            }
-            if !rowVals.isEmpty { grid.append(rowVals) }
-        }
-        return grid
     }
 }

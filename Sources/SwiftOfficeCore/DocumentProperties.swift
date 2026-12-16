@@ -6,6 +6,7 @@ public struct DocumentProperties: Sendable, Hashable, Codable {
     public enum CustomValue: Sendable, Hashable, Codable {
         case string(String)
         case integer(Int)
+        case unsignedInteger(UInt64)
         case double(Double)
         case boolean(Bool)
         case date(Date)
@@ -131,7 +132,7 @@ extension OPCPackage {
         limits: SecurityLimits = .standard
     ) throws(OfficeError) {
         let rootRels = relationships(for: "/")
-        try writeCorePropertiesPart(props, rootRels: rootRels)
+        try writeCorePropertiesPart(props, rootRels: rootRels, limits: limits)
         try writeExtendedPropertiesPart(
             props,
             rootRels: rootRels,
@@ -224,7 +225,16 @@ extension OPCPackage {
         case "lpwstr", "lpstr", "bstr":
             return .string(text)
         case "i1", "i2", "i4", "i8", "int", "ui1", "ui2", "ui4", "ui8", "uint":
-            return Int(trimmed).map(DocumentProperties.CustomValue.integer)
+            if let intVal = Int(trimmed) {
+                return .integer(intVal)
+            }
+            if let uintVal = UInt64(trimmed) {
+                return .unsignedInteger(uintVal)
+            }
+            if let i64Val = Int64(trimmed) {
+                return .string(String(i64Val))
+            }
+            return nil
         case "r4", "r8", "decimal":
             guard let val = Double(trimmed), val.isFinite else { return nil }
             return .double(val)
@@ -238,14 +248,21 @@ extension OPCPackage {
         }
     }
 
+    private static let modeledCoreLocalNames: Set<String> = [
+        "title", "subject", "creator", "keywords", "description",
+        "lastModifiedBy", "revision", "lastPrinted", "created",
+        "modified", "category", "contentStatus"
+    ]
+
     private mutating func writeCorePropertiesPart(
         _ props: DocumentProperties,
-        rootRels: [OPCRelationship]
+        rootRels: [OPCRelationship],
+        limits: SecurityLimits
     ) throws(OfficeError) {
         let existingRel = rootRels.first {
             !$0.isExternal && !Self.hasURIScheme($0.target) && $0.type.hasSuffix("/core-properties")
         }
-        let children = Self.buildCorePropertyElements(props)
+        var children = Self.buildCorePropertyElements(props)
         guard !children.isEmpty || existingRel != nil else { return }
 
         let corePath = existingRel.map { Self.resolveTarget($0.target, relativeTo: "/") } ?? "/docProps/core.xml"
@@ -257,15 +274,26 @@ extension OPCPackage {
             )
         }
 
+        var rootAttrs: [(String, String)] = [
+            ("xmlns:cp", OPCNamespaces.coreProperties),
+            ("xmlns:dc", OPCNamespaces.dc),
+            ("xmlns:dcterms", OPCNamespaces.dcterms),
+            ("xmlns:dcmitype", "http://purl.org/dc/dcmitype/"),
+            ("xmlns:xsi", OPCNamespaces.xsi)
+        ]
+        if let existingCore = try xmlPart(corePath, limits: limits)?.root {
+            let knownNames = Set(rootAttrs.map(\.0))
+            for attr in existingCore.attributes where !knownNames.contains(attr.name) {
+                rootAttrs.append((attr.name, attr.value))
+            }
+            for child in existingCore.elementChildren where !Self.modeledCoreLocalNames.contains(child.localName) {
+                children.append(child)
+            }
+        }
+
         let root = XMLElement(
             "cp:coreProperties",
-            [
-                ("xmlns:cp", OPCNamespaces.coreProperties),
-                ("xmlns:dc", OPCNamespaces.dc),
-                ("xmlns:dcterms", OPCNamespaces.dcterms),
-                ("xmlns:dcmitype", "http://purl.org/dc/dcmitype/"),
-                ("xmlns:xsi", OPCNamespaces.xsi)
-            ],
+            rootAttrs,
             elements: children
         )
         try setXMLPart(corePath, contentType: OPCContentTypes.coreProperties, document: XMLDocument(root: root))
@@ -412,8 +440,12 @@ extension OPCPackage {
         case .string(let str):
             return XMLElement("vt:lpwstr", text: str)
         case .integer(let intVal):
-            let intTag = (intVal < Int(Int32.min) || intVal > Int(Int32.max)) ? "vt:i8" : "vt:i4"
+            let i64 = Int64(intVal)
+            let intTag = (i64 < Int64(Int32.min) || i64 > Int64(Int32.max)) ? "vt:i8" : "vt:i4"
             return XMLElement(intTag, text: String(intVal))
+        case .unsignedInteger(let uintVal):
+            let uintTag = uintVal > UInt64(UInt32.max) ? "vt:ui8" : "vt:ui4"
+            return XMLElement(uintTag, text: String(uintVal))
         case .double(let dbl):
             return XMLElement("vt:r8", text: dbl.isFinite ? String(dbl) : "0")
         case .boolean(let flag):
@@ -560,8 +592,12 @@ extension OPCPackage {
         if cursor < end {
             if bytes[cursor] == 0x3A {
                 cursor += 1
-            }
-            if cursor < end {
+                guard let parsedMin = parse2Digits(bytes, at: cursor, end: end), (0...59).contains(parsedMin) else {
+                    return nil
+                }
+                tzMin = parsedMin
+                cursor += 2
+            } else {
                 guard let parsedMin = parse2Digits(bytes, at: cursor, end: end), (0...59).contains(parsedMin) else {
                     return nil
                 }

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(WASILibc)
+import WASILibc
+#elseif canImport(WinSDK)
+import ucrt
+#endif
 
 // MARK: - Math, Trig, Rounding, Combinatorics, Aggregates & Matrix Functions
 
@@ -78,8 +83,8 @@ extension FormulaEvaluationEngine {
         case "EXP": return { exp($0) }
         case "LN": return { x throws(ExcelError) in guard x > 0 else { throw .num }; return Foundation.log(x) }
         case "LOG10": return { x throws(ExcelError) in guard x > 0 else { throw .num }; return Foundation.log10(x) }
-        case "ERF.PRECISE": return { Foundation.erf($0) }
-        case "ERFC", "ERFC.PRECISE": return { Foundation.erfc($0) }
+        case "ERF.PRECISE": return { SpecialMath.erf($0) }
+        case "ERFC", "ERFC.PRECISE": return { SpecialMath.erfc($0) }
         default: return nil
         }
     }
@@ -89,25 +94,31 @@ extension FormulaEvaluationEngine {
         case "EVEN":
             return { x in
                 guard x != 0.0 else { return 0.0 }
-                let u = ceil(abs(x) - 1e-14)
-                return (x < 0 ? -1.0 : 1.0) * (Int64(u) % 2 == 0 ? u : u + 1.0)
+                let ax = abs(x)
+                if ax >= 9_007_199_254_740_992.0 { return x }
+                let u = ceil(ax >= 1.0 ? ax * (1.0 - 1e-15) : ax)
+                let evenU = u.truncatingRemainder(dividingBy: 2.0) == 0.0 ? u : u + 1.0
+                return x < 0 ? -evenU : evenU
             }
         case "ODD":
             return { x in
                 guard x != 0.0 else { return 1.0 }
-                let u = ceil(abs(x) - 1e-14)
-                return (x < 0 ? -1.0 : 1.0) * (Int64(u) % 2 == 1 ? u : u + 1.0)
+                let ax = abs(x)
+                if ax >= 9_007_199_254_740_992.0 { return x }
+                let u = ceil(ax >= 1.0 ? ax * (1.0 - 1e-15) : ax)
+                let oddU = u.truncatingRemainder(dividingBy: 2.0) == 1.0 ? u : u + 1.0
+                return x < 0 ? -oddU : oddU
             }
         case "FACT":
             return { x throws(ExcelError) in
-                guard x >= 0 else { throw .num }
-                let n = Int(trunc(x)); guard n <= 170 else { throw .num }
+                guard x >= 0 && x < 171.0 else { throw .num }
+                let n = Int(trunc(x))
                 return n <= 1 ? 1.0 : (2...n).reduce(1.0) { $0 * Double($1) }
             }
         case "FACTDOUBLE":
             return { x throws(ExcelError) in
-                guard x >= -1 else { throw .num }
-                let n = Int(trunc(x)); guard n <= 300 else { throw .num }
+                guard x >= -1.0 && x < 301.0 else { throw .num }
+                let n = Int(trunc(x))
                 if n <= 1 { return 1.0 }
                 var prod = 1.0
                 for k in stride(from: n, through: 2, by: -2) {
@@ -129,9 +140,10 @@ extension FormulaEvaluationEngine {
         case "RAND": try requireArgs(arguments, 0); return .scalar(.number(Double.random(in: 0.0..<1.0)))
         case "RANDBETWEEN":
             return try liftBinaryNumber(arguments, context: context) { loRaw, hiRaw throws(ExcelError) in
-                let lo = Int64(ceil(loRaw)), hi = Int64(floor(hiRaw))
-                guard lo <= hi else { throw .num }
-                return Double(Int64.random(in: lo...hi))
+                let loCeil = ceil(loRaw), hiFloor = floor(hiRaw)
+                guard loCeil.isFinite, hiFloor.isFinite, loCeil <= hiFloor,
+                      loCeil >= -4.611686018427388e18, hiFloor <= 4.611686018427388e18 else { throw .num }
+                return Double(Int64.random(in: Int64(loCeil)...Int64(hiFloor)))
             }
         case "RANDARRAY": return try evalRandArray(arguments: arguments, context: context)
         case "SUM", "PRODUCT", "SUMSQ":
@@ -211,12 +223,16 @@ extension FormulaEvaluationEngine {
         let whole = try argBool(arguments, 4, default: false, context: context)
         guard rows >= 1, cols >= 1, rows * cols <= 1_000_000, lo <= hi else { throw .value }
         if whole {
-            let ilo = Int64(ceil(lo)), ihi = Int64(floor(hi))
+            let loCeil = ceil(lo), hiFloor = floor(hi)
+            guard loCeil.isFinite, hiFloor.isFinite,
+                  loCeil >= -4.611686018427388e18, hiFloor <= 4.611686018427388e18 else { throw .num }
+            let ilo = Int64(loCeil), ihi = Int64(hiFloor)
             guard ilo <= ihi else { throw .value }
             return .array((0..<rows).map { _ in
                 (0..<cols).map { _ in .number(Double(Int64.random(in: ilo...ihi))) }
             })
         }
+        guard (hi - lo).isFinite else { throw .num }
         return .array((0..<rows).map { _ in
             (0..<cols).map { _ in .number(lo == hi ? lo : Double.random(in: lo..<hi)) }
         })
@@ -252,7 +268,8 @@ extension FormulaEvaluationEngine {
         switch name {
         case "ROUND", "ROUNDUP", "ROUNDDOWN", "TRUNC":
             let minA = name == "TRUNC" ? 1 : 2
-            return try liftBinaryNumber(arguments, minArgs: minA, defaultSecond: 0.0, context: context) { x, dRaw in
+            return try liftBinaryNumber(arguments, minArgs: minA, defaultSecond: 0.0, context: context) { x, dRaw throws(ExcelError) in
+                guard abs(dRaw) <= Double(Int32.max / 2) else { throw .num }
                 let d = Int(trunc(dRaw))
                 if name == "ROUND" { return ExcelMathHelpers.roundHalfAwayFromZero(x, digits: d) }
                 if name == "ROUNDUP" { return ExcelMathHelpers.roundAwayFromZero(x, digits: d) }
@@ -307,10 +324,7 @@ extension FormulaEvaluationEngine {
             }
         case "POWER":
             return try liftBinaryNumber(arguments, context: context) { base, exp throws(ExcelError) in
-                if base == 0.0 && exp == 0.0 { throw .num }
-                if base == 0.0 && exp < 0.0 { throw .div0 }
-                if base < 0.0 && floor(exp) != exp { throw .num }
-                return pow(base, exp)
+                try SpecialMath.excelPower(base, exp)
             }
         case "COMBIN", "COMBINA":
             return try evalCombin(withRep: name == "COMBINA", arguments: arguments, context: context)
@@ -344,7 +358,8 @@ extension FormulaEvaluationEngine {
         withRep: Bool, arguments: [FormulaAST], context: EvaluationContext
     ) throws(ExcelError) -> FormulaValue {
         try liftBinaryNumber(arguments, context: context) { nRaw, kRaw throws(ExcelError) in
-            guard nRaw >= 0 && kRaw >= 0 else { throw .num }
+            guard nRaw >= 0, kRaw >= 0,
+                  nRaw < Double(Int32.max / 2), kRaw < Double(Int32.max / 2) else { throw .num }
             let n0 = Int(trunc(nRaw)), k = Int(trunc(kRaw))
             if withRep && n0 == 0 && k == 0 { return 1.0 }
             let n = withRep ? (n0 + k - 1) : n0
@@ -368,21 +383,22 @@ extension FormulaEvaluationEngine {
         case .failure(let e): throw e
         case .success(let nums):
             if nums.isEmpty { return .scalar(.number(0.0)) }
+            let maxExcelInt = 9_007_199_254_740_992.0
             if isGCD {
                 var g: Int64 = 0
                 for d in nums {
-                    guard d >= 0 && d <= Double(Int64.max / 2) else { throw .num }
+                    guard d.isFinite && d >= 0 && d <= maxExcelInt else { throw .num }
                     g = Self.gcd64(g, Int64(trunc(d)))
                 }
                 return .scalar(.number(Double(g)))
             }
             var l = 1.0
             for d in nums {
-                guard d >= 0 && d <= Double(Int64.max / 2) else { throw .num }
+                guard d.isFinite && d >= 0 && d <= maxExcelInt else { throw .num }
                 let v = Int64(trunc(d))
                 if v == 0 { return .scalar(.number(0.0)) }
                 l = (l / Double(Self.gcd64(Int64(l), v))) * Double(v)
-                guard l.isFinite && l <= 9.007199254740992e15 else { throw .num }
+                guard l.isFinite && l <= maxExcelInt else { throw .num }
             }
             return .scalar(.number(l))
         }

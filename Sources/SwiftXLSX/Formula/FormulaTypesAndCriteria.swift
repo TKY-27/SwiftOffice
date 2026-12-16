@@ -1,4 +1,5 @@
 import Foundation
+import SwiftOfficeCore
 
 // MARK: - Evaluation Options, Tables, and Iterative Calculation
 
@@ -13,12 +14,17 @@ public struct IterativeCalculationOptions: Equatable, Sendable {
 }
 
 public struct SpreadsheetTable: Equatable, Hashable, Codable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case name, sheetName, range, columnNames, hasHeaderRow, hasTotalsRow
+    }
+
     public var name: String
     public var sheetName: String
     public var range: CellRange
     public var columnNames: [String]
     public var hasHeaderRow: Bool
     public var hasTotalsRow: Bool
+    var sourceTableElement: SwiftOfficeCore.XMLElement?
 
     public init(
         name: String,
@@ -34,6 +40,25 @@ public struct SpreadsheetTable: Equatable, Hashable, Codable, Sendable {
         self.columnNames = columnNames
         self.hasHeaderRow = hasHeaderRow
         self.hasTotalsRow = hasTotalsRow
+        self.sourceTableElement = nil
+    }
+
+    public static func == (lhs: SpreadsheetTable, rhs: SpreadsheetTable) -> Bool {
+        lhs.name == rhs.name
+            && lhs.sheetName == rhs.sheetName
+            && lhs.range == rhs.range
+            && lhs.columnNames == rhs.columnNames
+            && lhs.hasHeaderRow == rhs.hasHeaderRow
+            && lhs.hasTotalsRow == rhs.hasTotalsRow
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(sheetName)
+        hasher.combine(range)
+        hasher.combine(columnNames)
+        hasher.combine(hasHeaderRow)
+        hasher.combine(hasTotalsRow)
     }
 }
 
@@ -423,6 +448,7 @@ public struct CriteriaMatcher: Sendable {
         case nonEmptyOnly
         case emptyOrEmptyString
         case number(Double)
+        case dateOrText(Double, unescapedLower: String)
         case boolean(Bool)
         case error(ExcelError)
         case text(unescapedLower: String, compiledAtoms: [PatternAtom]?)
@@ -436,15 +462,20 @@ public struct CriteriaMatcher: Sendable {
         matches(.blank)
     }
 
-    var exactLookupKey: LookupKey? {
+    var exactLookupKeys: [LookupKey]? {
         guard op == .equal else { return nil }
         switch target {
         case .number(let n) where n.isFinite:
-            return .number(SpreadsheetFormat.canonical15DigitBits(n))
+            return [.number(SpreadsheetFormat.canonical15DigitBits(n))]
+        case .dateOrText(let n, let unescapedLower) where n.isFinite:
+            return [
+                .number(SpreadsheetFormat.canonical15DigitBits(n)),
+                .text(unescapedLower)
+            ]
         case .boolean(let b):
-            return .boolean(b)
+            return [.boolean(b)]
         case .text(let unescapedLower, nil) where !unescapedLower.isEmpty:
-            return .text(unescapedLower)
+            return [.text(unescapedLower)]
         default:
             return nil
         }
@@ -504,11 +535,17 @@ public struct CriteriaMatcher: Sendable {
         if upperRHS == "TRUE" { return (parsedOp, .boolean(true)) }
         if upperRHS == "FALSE" { return (parsedOp, .boolean(false)) }
         if let err = ExcelError(code: trimmedRHS) { return (parsedOp, .error(err)) }
-        if let num = parseCriteriaNumber(trimmedRHS, uses1904: uses1904) {
+        if let num = parsePureCriteriaNumber(trimmedRHS) {
             return (parsedOp, .number(num))
         }
         let pat = hadExplicitOperator ? rhsRaw : raw
         let hasWC = containsUnescapedWildcard(pat)
+        if !hasWC, let dt = ExcelDateConverter.parseDateString(trimmedRHS, uses1904: uses1904) {
+            if !hadExplicitOperator {
+                return (parsedOp, .dateOrText(dt, unescapedLower: unescapeWildcards(pat).lowercased()))
+            }
+            return (parsedOp, .number(dt))
+        }
         let target = Target.text(
             unescapedLower: unescapeWildcards(pat).lowercased(),
             compiledAtoms: hasWC ? compilePattern(pat) : nil
@@ -548,6 +585,11 @@ public struct CriteriaMatcher: Sendable {
             }
             return op == .notEqual
         case .number(let targetNum):
+            return matchesNumberTarget(targetNum, candidate: candidate)
+        case .dateOrText(let targetNum, let unescapedLower):
+            if case .text(let s) = candidate, s.lowercased() == unescapedLower {
+                return op == .equal
+            }
             return matchesNumberTarget(targetNum, candidate: candidate)
         case .text(let unescapedLower, let compiledAtoms):
             return matchesTextTarget(unescapedLower: unescapedLower, compiledAtoms: compiledAtoms, candidate: candidate)
@@ -598,7 +640,7 @@ public struct CriteriaMatcher: Sendable {
     }
 
     private func compareNumbers(_ a: Double, _ b: Double) -> Bool {
-        let eq = abs(a - b) <= 1e-14 * max(1.0, max(abs(a), abs(b)))
+        let eq = (a == b) || (((a > 0 && b > 0) || (a < 0 && b < 0)) && abs(a - b) <= 1e-14 * max(abs(a), abs(b)))
         switch op {
         case .equal: return eq
         case .notEqual: return !eq
@@ -627,7 +669,7 @@ public struct CriteriaMatcher: Sendable {
         return String(s[idx...])
     }
 
-    private static func parseCriteriaNumber(_ s: String, uses1904: Bool) -> Double? {
+    private static func parsePureCriteriaNumber(_ s: String) -> Double? {
         guard !s.isEmpty else { return nil }
         if s.hasSuffix("%"),
            let pct = Double(s.dropLast().trimmingCharacters(in: .whitespaces)),
@@ -635,7 +677,6 @@ public struct CriteriaMatcher: Sendable {
             return pct / 100.0
         }
         if let n = Double(s), n.isFinite { return n }
-        if let dt = ExcelDateConverter.parseDateString(s, uses1904: uses1904) { return dt }
         return nil
     }
 

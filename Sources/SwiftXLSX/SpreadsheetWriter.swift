@@ -8,30 +8,64 @@ struct SharedStringTable {
         let phonetic: String
     }
 
+    private let sourceItems: [SwiftOfficeCore.XMLElement]
     private var items: [SwiftOfficeCore.XMLElement] = []
     private var indexByEscapedText: [String: Int] = [:]
     private var indexByTextAndPhonetic: [PhoneticKey: Int] = [:]
+    private var remappedSourceIndices: [Int: Int] = [:]
     private(set) var totalReferences: Int = 0
 
     var isEmpty: Bool { items.isEmpty }
 
     init(_ existingRoot: SwiftOfficeCore.XMLElement?) {
-        guard let existingRoot else { return }
-        let siNodes = existingRoot.children(localName: "si")
-        items = siNodes
-        for (idx, si) in siNodes.enumerated() {
-            let children = si.elementChildren
-            if children.count == 1, children[0].localName == "t" {
-                let raw = children[0].textContent
-                if indexByEscapedText[raw] == nil {
-                    indexByEscapedText[raw] = idx
-                }
-            }
-        }
+        sourceItems = existingRoot?.children(localName: "si") ?? []
     }
 
-    mutating func retainExistingReference() {
+    mutating func retainExistingReference(at oldIndex: Int) -> Int? {
+        guard sourceItems.indices.contains(oldIndex) else { return nil }
         totalReferences += 1
+        if let mapped = remappedSourceIndices[oldIndex] {
+            return mapped
+        }
+        var si = sourceItems[oldIndex]
+        if si.name != "si" {
+            si.name = "si"
+        }
+        let children = si.elementChildren
+        if children.count == 1, children[0].localName == "t" {
+            let raw = children[0].textContent
+            if let existing = indexByEscapedText[raw], items[existing] == si {
+                remappedSourceIndices[oldIndex] = existing
+                return existing
+            }
+            let idx = items.count
+            items.append(si)
+            if indexByEscapedText[raw] == nil {
+                indexByEscapedText[raw] = idx
+            }
+            remappedSourceIndices[oldIndex] = idx
+            return idx
+        }
+        if let existing = items.firstIndex(of: si) {
+            remappedSourceIndices[oldIndex] = existing
+            return existing
+        }
+        let idx = items.count
+        items.append(si)
+        remappedSourceIndices[oldIndex] = idx
+        return idx
+    }
+
+    mutating func internRichSI(_ si: SwiftOfficeCore.XMLElement) -> Int {
+        totalReferences += 1
+        var normalized = si
+        normalized.name = "si"
+        if let existing = items.firstIndex(of: normalized) {
+            return existing
+        }
+        let idx = items.count
+        items.append(normalized)
+        return idx
     }
 
     mutating func intern(
@@ -368,23 +402,40 @@ extension Workbook {
             if let expr = definedNames[key], !expr.isEmpty {
                 let clean = expr.hasPrefix("=") ? String(expr.dropFirst()) : expr
                 let xmlExpr = ExcelNameNormalizer.qualifyFormulaForXML(clean)
-                definedNameElements.append(
-                    SwiftOfficeCore.XMLElement("definedName", [("name", key)], text: xmlExpr)
-                )
+                let lookupKey = DefinedNameKey(sheetNameLower: nil, nameLower: key.lowercased())
+                if var preserved = source?.preservedDefinedNameElements[lookupKey] {
+                    preserved[attribute: "name"] = key
+                    preserved[attribute: "localSheetId"] = nil
+                    preserved.children = [.text(xmlExpr)]
+                    definedNameElements.append(preserved)
+                } else {
+                    definedNameElements.append(
+                        SwiftOfficeCore.XMLElement("definedName", [("name", key)], text: xmlExpr)
+                    )
+                }
             }
         }
         for (sheetIdx, sheet) in sheets.enumerated() {
+            let origSheetLower = (sheet.sourcePath.flatMap { source?.originals[$0]?.name } ?? sheet.name).lowercased()
             for key in sheet.definedNames.keys.sorted() {
                 if let expr = sheet.definedNames[key], !expr.isEmpty {
                     let clean = expr.hasPrefix("=") ? String(expr.dropFirst()) : expr
                     let xmlExpr = ExcelNameNormalizer.qualifyFormulaForXML(clean)
-                    definedNameElements.append(
-                        SwiftOfficeCore.XMLElement(
-                            "definedName",
-                            [("name", key), ("localSheetId", String(sheetIdx))],
-                            text: xmlExpr
+                    let lookupKey = DefinedNameKey(sheetNameLower: origSheetLower, nameLower: key.lowercased())
+                    if var preserved = source?.preservedDefinedNameElements[lookupKey] {
+                        preserved[attribute: "name"] = key
+                        preserved[attribute: "localSheetId"] = String(sheetIdx)
+                        preserved.children = [.text(xmlExpr)]
+                        definedNameElements.append(preserved)
+                    } else {
+                        definedNameElements.append(
+                            SwiftOfficeCore.XMLElement(
+                                "definedName",
+                                [("name", key), ("localSheetId", String(sheetIdx))],
+                                text: xmlExpr
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
@@ -435,12 +486,31 @@ extension Workbook {
                 contentType: SpreadsheetXML.content + "sharedStrings+xml",
                 document: sst.document()
             )
+        } else {
+            Self.purgePart(sstPath, from: &package)
+            package.relationshipsByPart[normWorkbookPath]?.removeAll { $0.type.hasSuffix("/sharedStrings") }
         }
 
         let mainContentType = variant.baseFormat == .xlsx
             ? variant.mainContentType
             : (SpreadsheetXML.content + "sheet.main+xml")
-        let pivotsChanged = (source?.originalPivotTables ?? []) != pivotTables
+        let pivotSourceCellsChanged: Bool = {
+            guard !pivotTables.isEmpty, let src = source else { return false }
+            let sourceNames = Set(pivotTables.map { $0.sourceSheetName.lowercased() })
+            return sheets.contains { sheet in
+                guard sourceNames.contains(sheet.name.lowercased()),
+                      let sp = sheet.sourcePath,
+                      let orig = src.originals[sp] else { return true }
+                return orig.cells != sheet.cells
+            }
+        }()
+        let hadPackagePivotParts = package.partPaths.contains {
+            let lower = $0.lowercased()
+            return lower.hasPrefix("/xl/pivottables/") || lower.hasPrefix("/xl/pivotcache/")
+        }
+        let pivotsChanged = (forcePivotPartRebuild && (!pivotTables.isEmpty || hadPackagePivotParts))
+            || (source?.originalPivotTables ?? []) != pivotTables
+            || pivotSourceCellsChanged
         if pivotsChanged && pivotTables.isEmpty {
             root.replaceOrderedChild("pivotCaches", with: nil, order: SpreadsheetSchemaOrder.workbook)
         }
@@ -473,6 +543,52 @@ extension Workbook {
             contentType: SpreadsheetXML.content + "styles+xml",
             document: styles.document()
         )
+        if let src = source, shouldGarbageCollectOrphanParts(source: src, usedPaths: usedPaths) {
+            Self.garbageCollectUnreferencedParts(in: &package)
+        }
+    }
+
+    private func shouldGarbageCollectOrphanParts(source src: SpreadsheetSource, usedPaths: Set<String>) -> Bool {
+        if src.originals.keys.contains(where: { !usedPaths.contains($0) }) {
+            return true
+        }
+        for sheet in sheets {
+            if sheet.drawings.contains(where: \.isAuthored) { return true }
+            if let sp = sheet.sourcePath, let orig = src.originals[sp] {
+                if orig.drawings != sheet.drawings || orig.comments != sheet.comments || orig.tables != sheet.tables {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func garbageCollectUnreferencedParts(in package: inout OPCPackage) {
+        func collectReferenced() -> Set<String> {
+            var refs = Set<String>()
+            for (sourcePart, rels) in package.relationshipsByPart {
+                for rel in rels where !rel.isExternal {
+                    let target = OPCPackage.resolveTarget(rel.target, relativeTo: sourcePart)
+                    refs.insert(OPCPackage.normalizePartPath(target))
+                }
+            }
+            return refs
+        }
+        let stagePrefixes: [[String]] = [
+            ["/xl/drawings/", "/xl/comments", "/xl/tables/"],
+            ["/xl/charts/"],
+            ["/xl/media/"]
+        ]
+        for prefixes in stagePrefixes {
+            let live = collectReferenced()
+            for partPath in Array(package.partPaths) {
+                let norm = OPCPackage.normalizePartPath(partPath)
+                let lower = norm.lowercased()
+                if prefixes.contains(where: { lower.hasPrefix($0) }), !live.contains(norm) {
+                    purgePart(norm, from: &package)
+                }
+            }
+        }
     }
 
     static func purgePart(_ part: String, from package: inout OPCPackage) {

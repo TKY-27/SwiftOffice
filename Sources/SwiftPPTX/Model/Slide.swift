@@ -186,6 +186,7 @@ public struct Slide: Sendable, Hashable, Codable, CustomStringConvertible {
     public var showsMasterShapes: Bool
     var preservedSlideNodes: [SwiftOfficeCore.XMLElement] = []
     var sourcePartPath: String?
+    var preservedNumericSlideID: UInt32?
     var deferredLayout: (@Sendable (SlideSize, Theme) -> [SlideElement])?
 
     private enum CodingKeys: String, CodingKey {

@@ -295,16 +295,34 @@ extension FormulaEvaluationEngine {
         guard arguments.count == 3,
               case .lambda(let closure) = evaluateAST(arguments[2], context: context),
               closure.parameters.count >= 2 else { return .scalar(.error(.value)) }
-        var acc: FormulaValue = arguments[0] == .omitted ? .scalar(.blank) : evaluateAST(arguments[0], context: context)
+        let rawInit = arguments[0] == .omitted ? FormulaValue.omitted : evaluateAST(arguments[0], context: context)
         let mat = valueToMatrix(evaluateAST(arguments[1], context: context))
+        let omitInit: Bool
+        var acc: FormulaValue
+        if case .omitted = rawInit {
+            omitInit = true
+            acc = .scalar(mat[0][0])
+        } else {
+            omitInit = false
+            acc = rawInit
+        }
         if isReduce {
+            var skipFirst = omitInit
             for row in mat {
-                for cell in row { acc = invokeLambda(closure, arguments: [acc, .scalar(cell)], currentAddress: context.currentAddress) }
+                for cell in row {
+                    if skipFirst { skipFirst = false; continue }
+                    acc = invokeLambda(closure, arguments: [acc, .scalar(cell)], currentAddress: context.currentAddress)
+                }
             }
             return acc
         }
+        var skipFirst = omitInit
         return .array(mat.map { row in
             row.map { cell in
+                if skipFirst {
+                    skipFirst = false
+                    return singleScalar(from: acc, context: context)
+                }
                 acc = invokeLambda(closure, arguments: [acc, .scalar(cell)], currentAddress: context.currentAddress)
                 return singleScalar(from: acc, context: context)
             }
@@ -787,7 +805,9 @@ extension FormulaEvaluationEngine {
             let wantEven = (name == "ISEVEN")
             return try liftArgs(arguments, arity: 1...1, context: context) { a throws(ExcelError) in
                 if case .boolean = a.values[0] { throw .value }
-                let isEven = (Int64(trunc(try a.num(0))) % 2 == 0)
+                let x = try a.num(0)
+                guard x.isFinite else { throw .num }
+                let isEven = trunc(x).truncatingRemainder(dividingBy: 2.0) == 0.0
                 return .boolean(wantEven ? isEven : !isEven)
             }
         case "N", "T":

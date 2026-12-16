@@ -42,6 +42,17 @@ enum SpreadsheetSchemaOrder {
         "pane": 10, "selection": 20, "pivotSelection": 30, "extLst": 40
     ]
 
+    static let xf: [String: Int] = [
+        "alignment": 10, "protection": 20, "extLst": 30
+    ]
+
+    static let font: [String: Int] = [
+        "b": 10, "i": 20, "strike": 30, "condense": 40, "extend": 50,
+        "outline": 60, "shadow": 70, "u": 80, "vertAlign": 90,
+        "sz": 100, "color": 110, "name": 120, "family": 130,
+        "charset": 140, "scheme": 150
+    ]
+
     static func effectiveRank(of element: SwiftOfficeCore.XMLElement, in order: [String: Int]) -> Int? {
         if let direct = order[element.localName] {
             return direct
@@ -223,17 +234,18 @@ struct SpreadsheetStyles {
         let borders = root.firstChild(localName: "borders")?.children(localName: "border") ?? []
         let xfs = root.firstChild(localName: "cellXfs")?.children(localName: "xf") ?? []
         guard !xfs.isEmpty else { return [CellStyle()] }
-        return xfs.map { xf in
+        return xfs.enumerated().map { idx, xf in
             var style = CellStyle()
             let format = xf[attribute: "numFmtId"].flatMap(Int.init) ?? 0
             style.numberFormat = codes[format] ?? SpreadsheetFormat.code(for: format)
             let fontID = xf[attribute: "fontId"].flatMap(Int.init) ?? 0
-            if fonts.indices.contains(fontID) {
-                readFont(fonts[fontID], into: &style, theme: themePalette, indexed: indexed)
+            let fontNode = fonts.indices.contains(fontID) ? fonts[fontID] : nil
+            if let fontNode {
+                readFont(fontNode, into: &style, theme: themePalette, indexed: indexed)
             }
             let fillID = xf[attribute: "fillId"].flatMap(Int.init) ?? 0
-            if fills.indices.contains(fillID),
-               let pattern = fills[fillID].firstChild(localName: "patternFill"),
+            let fillNode = fills.indices.contains(fillID) ? fills[fillID] : nil
+            if let pattern = fillNode?.firstChild(localName: "patternFill"),
                pattern[attribute: "patternType"] == "solid" {
                 style.backgroundColor = resolveColor(
                     pattern.firstChild(localName: "fgColor"),
@@ -242,8 +254,9 @@ struct SpreadsheetStyles {
                 )
             }
             let borderID = xf[attribute: "borderId"].flatMap(Int.init) ?? 0
-            if borders.indices.contains(borderID) {
-                let parsedBorders = readBorders(borders[borderID], theme: themePalette, indexed: indexed)
+            let borderNode = borders.indices.contains(borderID) ? borders[borderID] : nil
+            if let borderNode {
+                let parsedBorders = readBorders(borderNode, theme: themePalette, indexed: indexed)
                 if !parsedBorders.isEmpty { style.borders = parsedBorders }
             }
             if let align = xf.firstChild(localName: "alignment") {
@@ -256,6 +269,16 @@ struct SpreadsheetStyles {
                     style.textRotation = decodeTextRotation(rawRot)
                 }
             }
+            if let prot = xf.firstChild(localName: "protection") {
+                let locked = prot[attribute: "locked"].map(SpreadsheetXML.flag) ?? true
+                let hidden = prot[attribute: "hidden"].map(SpreadsheetXML.flag) ?? false
+                style.protection = CellProtection(isLocked: locked, isHidden: hidden)
+            }
+            style.sourceProvenance = StyleProvenance(
+                xfIndex: idx, xfElement: xf,
+                fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
+                baseline: style.snapshot
+            )
             return style
         }
     }
@@ -264,26 +287,38 @@ struct SpreadsheetStyles {
         guard let root else { return [] }
         let indexed = resolvedIndexedPalette(root)
         let dxfNodes = root.firstChild(localName: "dxfs")?.children(localName: "dxf") ?? []
-        return dxfNodes.map { dxf in
+        return dxfNodes.enumerated().map { idx, dxf in
             var style = CellStyle()
-            if let font = dxf.firstChild(localName: "font") {
-                readFont(font, into: &style, theme: themePalette, indexed: indexed)
+            let fontNode = dxf.firstChild(localName: "font")
+            if let fontNode {
+                readFont(fontNode, into: &style, theme: themePalette, indexed: indexed)
             }
-            if let fill = dxf.firstChild(localName: "fill"),
-               let pattern = fill.firstChild(localName: "patternFill") {
+            let fillNode = dxf.firstChild(localName: "fill")
+            if let pattern = fillNode?.firstChild(localName: "patternFill") {
                 style.backgroundColor = resolveColor(
                     pattern.firstChild(localName: "bgColor") ?? pattern.firstChild(localName: "fgColor"),
                     theme: themePalette,
                     indexed: indexed
                 )
             }
-            if let border = dxf.firstChild(localName: "border") {
-                let b = readBorders(border, theme: themePalette, indexed: indexed)
+            let borderNode = dxf.firstChild(localName: "border")
+            if let borderNode {
+                let b = readBorders(borderNode, theme: themePalette, indexed: indexed)
                 if !b.isEmpty { style.borders = b }
             }
             if let numFmt = dxf.firstChild(localName: "numFmt") {
                 style.numberFormat = numFmt[attribute: "formatCode"]
             }
+            if let prot = dxf.firstChild(localName: "protection") {
+                let locked = prot[attribute: "locked"].map(SpreadsheetXML.flag) ?? true
+                let hidden = prot[attribute: "hidden"].map(SpreadsheetXML.flag) ?? false
+                style.protection = CellProtection(isLocked: locked, isHidden: hidden)
+            }
+            style.sourceProvenance = StyleProvenance(
+                xfIndex: idx, xfElement: dxf,
+                fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
+                baseline: style.snapshot
+            )
             return style
         }
     }
@@ -388,7 +423,13 @@ struct SpreadsheetStyles {
             let col = resolveColor(el.firstChild(localName: "color"), theme: theme, indexed: indexed)
             return CellBorderEdge(style: lineStyle, color: col)
         }
-        return CellBorders(top: edge("top"), bottom: edge("bottom"), left: edge("left"), right: edge("right"))
+        return CellBorders(
+            top: edge("top"), bottom: edge("bottom"),
+            left: edge("left"), right: edge("right"),
+            diagonal: edge("diagonal"),
+            diagonalUp: SpreadsheetXML.flag(node[attribute: "diagonalUp"]),
+            diagonalDown: SpreadsheetXML.flag(node[attribute: "diagonalDown"])
+        )
     }
 
     static func argb(_ value: String) throws -> String {
@@ -418,12 +459,27 @@ struct SpreadsheetStyles {
         if xfs.isEmpty { xfs = [Self.baseXF] }
 
         for (i, style) in Self.read(existing, themePalette: themePalette).enumerated() where styleIDs[style] == nil {
-            styleIDs[style] = i
+            let fillID = xfs.indices.contains(i) ? (xfs[i][attribute: "fillId"].flatMap(Int.init) ?? 0) : 0
+            let hasUnmodeledFill: Bool = {
+                guard fillID > 0, fills.indices.contains(fillID) else { return false }
+                if fills[fillID].firstChild(localName: "gradientFill") != nil { return true }
+                let pat = fills[fillID].firstChild(localName: "patternFill")?[attribute: "patternType"] ?? "none"
+                return pat != "none" && pat != "solid"
+            }()
+            if !hasUnmodeledFill {
+                styleIDs[style] = i
+            }
         }
-        styleIDs[CellStyle()] = 0
+        if styleIDs[CellStyle()] == nil { styleIDs[CellStyle()] = 0 }
 
         for (i, dxfStyle) in Self.readDXFs(existing, themePalette: themePalette).enumerated() where dxfIDs[dxfStyle] == nil {
             dxfIDs[dxfStyle] = i
+        }
+        for dxf in dxfs {
+            if let numFmt = dxf.firstChild(localName: "numFmt"),
+               let id = numFmt[attribute: "numFmtId"].flatMap(Int.init), (0...65535).contains(id) {
+                nextID = max(nextID, id + 1)
+            }
         }
 
         let indexed = Self.resolvedIndexedPalette(existing)
@@ -466,85 +522,37 @@ struct SpreadsheetStyles {
         if case .date = cell.value, !SpreadsheetFormat.isDate(style.numberFormat) {
             style.numberFormat = SpreadsheetFormat.dateFormat
         }
+        if let prov = style.sourceProvenance {
+            return try resolveProvenanceXF(for: style, provenance: prov)
+        }
         if let id = styleIDs[style] { return id }
         guard xfs.count < 65_490, nextID <= 65_535 else {
             throw SpreadsheetError.invalidWorkbook("Too many cell formats")
         }
         var xf = Self.baseXF
-        var font = Self.defaultFont
-        if let name = style.fontName { font.children[0] = .element(SwiftOfficeCore.XMLElement("name", [("val", name)])) }
-        if let size = style.fontSize {
-            guard (1...409).contains(size) else { throw SpreadsheetError.invalidCell("Invalid font size") }
-            font.children[1] = .element(SwiftOfficeCore.XMLElement("sz", [("val", String(size))]))
-        }
-        if style.isBold { font.append(SwiftOfficeCore.XMLElement("b")) }
-        if style.isItalic { font.append(SwiftOfficeCore.XMLElement("i")) }
-        if style.isUnderlined { font.append(SwiftOfficeCore.XMLElement("u")) }
-        if style.isStrikethrough { font.append(SwiftOfficeCore.XMLElement("strike")) }
-        if let color = style.fontColor { font.append(SwiftOfficeCore.XMLElement("color", [("rgb", try Self.argb(color))])) }
-        if fontIDs[font] == nil {
-            fontIDs[font] = fonts.count
-            fonts.append(font)
-        }
-        xf[attribute: "fontId"] = String(fontIDs[font] ?? 0)
+        let fontNode = try Self.makeFontElement(for: style, baseFont: nil, baseSnap: nil)
+        xf[attribute: "fontId"] = String(internFont(fontNode))
         xf[attribute: "applyFont"] = "1"
 
         if let color = style.backgroundColor {
-            let rgb = try Self.argb(color)
-            if fillIDs[rgb] == nil {
-                fillIDs[rgb] = fills.count
-                fills.append(SwiftOfficeCore.XMLElement("fill", elements: [
-                    SwiftOfficeCore.XMLElement("patternFill", [("patternType", "solid")], elements: [
-                        SwiftOfficeCore.XMLElement("fgColor", [("rgb", rgb)]),
-                        SwiftOfficeCore.XMLElement("bgColor", [("indexed", "64")])
-                    ])
-                ]))
-            }
-            xf[attribute: "fillId"] = String(fillIDs[rgb] ?? 0)
+            xf[attribute: "fillId"] = String(try internSolidFill(color))
             xf[attribute: "applyFill"] = "1"
         }
-
         if let cellBorders = style.borders, !cellBorders.isEmpty {
-            let bID: Int
-            if let existing = borderIDs[cellBorders] {
-                bID = existing
-            } else {
-                let borderNode = try Self.makeBorderElement(cellBorders)
-                bID = borders.count
-                borderIDs[cellBorders] = bID
-                borders.append(borderNode)
-            }
-            xf[attribute: "borderId"] = String(bID)
+            xf[attribute: "borderId"] = String(try internBorder(cellBorders))
             xf[attribute: "applyBorder"] = "1"
         }
-
         if let code = style.numberFormat, !code.isEmpty {
-            let id: Int
-            if let known = customIDs[code] ?? SpreadsheetFormat.canonicalBuiltInCodeToID[code] {
-                id = known
-            } else {
-                id = nextID
-                nextID += 1
-                customIDs[code] = id
-                formats.append(SwiftOfficeCore.XMLElement("numFmt", [("numFmtId", String(id)), ("formatCode", code)]))
-            }
-            xf[attribute: "numFmtId"] = String(id)
+            xf[attribute: "numFmtId"] = String(internNumberFormat(code))
             xf[attribute: "applyNumberFormat"] = "1"
         }
-
-        if style.wrapsText || style.shrinkToFit || style.alignment != nil || style.verticalAlignment != nil
-            || (style.indent ?? 0) > 0 || (style.textRotation ?? 0) != 0 {
-            var alignment = SwiftOfficeCore.XMLElement("alignment")
-            alignment[attribute: "horizontal"] = style.alignment?.rawValue
-            alignment[attribute: "vertical"] = style.verticalAlignment?.rawValue
-            if style.wrapsText { alignment[attribute: "wrapText"] = "1" }
-            if style.shrinkToFit { alignment[attribute: "shrinkToFit"] = "1" }
-            if let ind = style.indent, ind > 0 { alignment[attribute: "indent"] = String(ind) }
-            if let rot = style.textRotation, rot != 0 {
-                alignment[attribute: "textRotation"] = try Self.encodeTextRotation(rot)
-            }
+        if let alignment = try Self.makeAlignmentElement(style) {
             xf[attribute: "applyAlignment"] = "1"
-            xf.append(alignment)
+            xf.replaceOrderedChild("alignment", with: alignment, order: SpreadsheetSchemaOrder.xf)
+        }
+        if let prot = Self.makeProtectionElement(style.protection) {
+            xf[attribute: "applyProtection"] = "1"
+            xf.replaceOrderedChild("protection", with: prot, order: SpreadsheetSchemaOrder.xf)
         }
 
         let id = xfs.count
@@ -554,6 +562,12 @@ struct SpreadsheetStyles {
     }
 
     mutating func dxfID(for style: CellStyle) throws -> Int {
+        if let prov = style.sourceProvenance,
+           style.snapshot == prov.baseline,
+           dxfs.indices.contains(prov.xfIndex),
+           dxfs[prov.xfIndex] == prov.xfElement {
+            return prov.xfIndex
+        }
         if let existing = dxfIDs[style] { return existing }
         var children: [SwiftOfficeCore.XMLElement] = []
 
@@ -576,10 +590,7 @@ struct SpreadsheetStyles {
         }
 
         if let code = style.numberFormat, !code.isEmpty {
-            let fmtId = customIDs[code] ?? SpreadsheetFormat.canonicalBuiltInCodeToID[code] ?? nextID
-            if customIDs[code] == nil && SpreadsheetFormat.canonicalBuiltInCodeToID[code] == nil {
-                nextID += 1
-            }
+            let fmtId = internNumberFormat(code)
             children.append(SwiftOfficeCore.XMLElement("numFmt", [("numFmtId", String(fmtId)), ("formatCode", code)]))
         }
 
@@ -596,6 +607,9 @@ struct SpreadsheetStyles {
         if let b = style.borders, !b.isEmpty {
             children.append(try Self.makeBorderElement(b))
         }
+        if let prot = Self.makeProtectionElement(style.protection) {
+            children.append(prot)
+        }
 
         let dxfNode = SwiftOfficeCore.XMLElement("dxf", elements: children)
         let id = dxfs.count
@@ -604,7 +618,7 @@ struct SpreadsheetStyles {
         return id
     }
 
-    private static func makeBorderElement(_ cellBorders: CellBorders) throws -> SwiftOfficeCore.XMLElement {
+    static func makeBorderElement(_ cellBorders: CellBorders) throws -> SwiftOfficeCore.XMLElement {
         func makeEdge(_ name: String, _ edge: CellBorderEdge?) throws -> SwiftOfficeCore.XMLElement {
             guard let edge, edge.style != .none else { return SwiftOfficeCore.XMLElement(name) }
             var el = SwiftOfficeCore.XMLElement(name, [("style", edge.style.rawValue)])
@@ -615,12 +629,15 @@ struct SpreadsheetStyles {
             }
             return el
         }
-        return SwiftOfficeCore.XMLElement("border", elements: [
+        var attrs: [(String, String)] = []
+        if cellBorders.diagonalUp { attrs.append(("diagonalUp", "1")) }
+        if cellBorders.diagonalDown { attrs.append(("diagonalDown", "1")) }
+        return SwiftOfficeCore.XMLElement("border", attrs, elements: [
             try makeEdge("left", cellBorders.left),
             try makeEdge("right", cellBorders.right),
             try makeEdge("top", cellBorders.top),
             try makeEdge("bottom", cellBorders.bottom),
-            SwiftOfficeCore.XMLElement("diagonal")
+            try makeEdge("diagonal", cellBorders.diagonal)
         ])
     }
 
@@ -649,5 +666,194 @@ struct SpreadsheetStyles {
             add("dxfs", dxfs)
         }
         return SwiftOfficeCore.XMLDocument(root: result)
+    }
+}
+
+extension SpreadsheetStyles {
+    mutating func internFont(_ font: SwiftOfficeCore.XMLElement) -> Int {
+        if let existing = fontIDs[font] { return existing }
+        let idx = fonts.count
+        fontIDs[font] = idx
+        fonts.append(font)
+        return idx
+    }
+
+    mutating func internRawFill(_ fill: SwiftOfficeCore.XMLElement) -> Int {
+        if let existing = fills.firstIndex(of: fill) { return existing }
+        fills.append(fill)
+        return fills.count - 1
+    }
+
+    mutating func internSolidFill(_ color: String) throws -> Int {
+        let rgb = try Self.argb(color)
+        if let existing = fillIDs[rgb] { return existing }
+        let idx = fills.count
+        fillIDs[rgb] = idx
+        fills.append(SwiftOfficeCore.XMLElement("fill", elements: [
+            SwiftOfficeCore.XMLElement("patternFill", [("patternType", "solid")], elements: [
+                SwiftOfficeCore.XMLElement("fgColor", [("rgb", rgb)]),
+                SwiftOfficeCore.XMLElement("bgColor", [("indexed", "64")])
+            ])
+        ]))
+        return idx
+    }
+
+    mutating func internRawBorder(_ border: SwiftOfficeCore.XMLElement) -> Int {
+        if let existing = borders.firstIndex(of: border) { return existing }
+        borders.append(border)
+        return borders.count - 1
+    }
+
+    mutating func internBorder(_ cellBorders: CellBorders) throws -> Int {
+        if let existing = borderIDs[cellBorders] { return existing }
+        let borderNode = try Self.makeBorderElement(cellBorders)
+        let idx = borders.count
+        borderIDs[cellBorders] = idx
+        borders.append(borderNode)
+        return idx
+    }
+
+    mutating func internNumberFormat(_ code: String) -> Int {
+        if let known = customIDs[code] ?? SpreadsheetFormat.canonicalBuiltInCodeToID[code] {
+            return known
+        }
+        let id = nextID
+        nextID += 1
+        customIDs[code] = id
+        formats.append(SwiftOfficeCore.XMLElement("numFmt", [("numFmtId", String(id)), ("formatCode", code)]))
+        return id
+    }
+
+    mutating func resolveProvenanceXF(for style: CellStyle, provenance prov: StyleProvenance) throws -> Int {
+        let snap = style.snapshot
+        let sameTable = xfs.indices.contains(prov.xfIndex) && xfs[prov.xfIndex] == prov.xfElement
+        if snap == prov.baseline && sameTable {
+            return prov.xfIndex
+        }
+        guard xfs.count < 65_490, nextID <= 65_535 else {
+            throw SpreadsheetError.invalidWorkbook("Too many cell formats")
+        }
+        var xf = prov.xfElement
+        if snap.font == prov.baseline.font {
+            if !sameTable, let fElem = prov.fontElement {
+                xf[attribute: "fontId"] = String(internFont(fElem))
+            }
+        } else {
+            let fontNode = try Self.makeFontElement(for: style, baseFont: prov.fontElement, baseSnap: prov.baseline.font)
+            xf[attribute: "fontId"] = String(internFont(fontNode))
+            xf[attribute: "applyFont"] = "1"
+        }
+
+        if snap.backgroundColor == prov.baseline.backgroundColor {
+            if !sameTable, let flElem = prov.fillElement {
+                xf[attribute: "fillId"] = String(internRawFill(flElem))
+            }
+        } else if let bg = snap.backgroundColor {
+            xf[attribute: "fillId"] = String(try internSolidFill(bg))
+            xf[attribute: "applyFill"] = "1"
+        } else {
+            xf[attribute: "fillId"] = "0"
+            xf[attribute: "applyFill"] = nil
+        }
+
+        if snap.borders == prov.baseline.borders {
+            if !sameTable, let bdElem = prov.borderElement {
+                xf[attribute: "borderId"] = String(internRawBorder(bdElem))
+            }
+        } else if let b = snap.borders, !b.isEmpty {
+            xf[attribute: "borderId"] = String(try internBorder(b))
+            xf[attribute: "applyBorder"] = "1"
+        } else {
+            xf[attribute: "borderId"] = "0"
+            xf[attribute: "applyBorder"] = nil
+        }
+
+        if snap.numberFormat == prov.baseline.numberFormat {
+            if !sameTable, let code = snap.numberFormat, !code.isEmpty {
+                xf[attribute: "numFmtId"] = String(internNumberFormat(code))
+            }
+        } else if let code = snap.numberFormat, !code.isEmpty {
+            xf[attribute: "numFmtId"] = String(internNumberFormat(code))
+            xf[attribute: "applyNumberFormat"] = "1"
+        } else {
+            xf[attribute: "numFmtId"] = "0"
+            xf[attribute: "applyNumberFormat"] = nil
+        }
+
+        if snap.alignment != prov.baseline.alignment {
+            let al = try Self.makeAlignmentElement(style)
+            xf.replaceOrderedChild("alignment", with: al, order: SpreadsheetSchemaOrder.xf)
+            xf[attribute: "applyAlignment"] = al != nil ? "1" : nil
+        }
+        if snap.protection != prov.baseline.protection {
+            let pr = Self.makeProtectionElement(snap.protection)
+            xf.replaceOrderedChild("protection", with: pr, order: SpreadsheetSchemaOrder.xf)
+            xf[attribute: "applyProtection"] = pr != nil ? "1" : nil
+        }
+        if let existing = xfs.firstIndex(of: xf) { return existing }
+        xfs.append(xf)
+        return xfs.count - 1
+    }
+
+    static func makeFontElement(
+        for style: CellStyle,
+        baseFont: SwiftOfficeCore.XMLElement?,
+        baseSnap: CellStyleFontSnapshot?
+    ) throws -> SwiftOfficeCore.XMLElement {
+        if let size = style.fontSize, !(1...409).contains(size) {
+            throw SpreadsheetError.invalidCell("Invalid font size")
+        }
+        let order = SpreadsheetSchemaOrder.font
+        var font = baseFont ?? defaultFont
+        if style.fontName != baseSnap?.fontName {
+            let nameNode = style.fontName.map { SwiftOfficeCore.XMLElement("name", [("val", $0)]) }
+            font.replaceOrderedChild("name", with: nameNode, order: order)
+        }
+        if style.fontSize != baseSnap?.fontSize {
+            let szNode = style.fontSize.map { SwiftOfficeCore.XMLElement("sz", [("val", String($0))]) }
+            font.replaceOrderedChild("sz", with: szNode, order: order)
+        }
+        if style.isBold != (baseSnap?.isBold ?? false) {
+            font.replaceOrderedChild("b", with: style.isBold ? SwiftOfficeCore.XMLElement("b") : nil, order: order)
+        }
+        if style.isItalic != (baseSnap?.isItalic ?? false) {
+            font.replaceOrderedChild("i", with: style.isItalic ? SwiftOfficeCore.XMLElement("i") : nil, order: order)
+        }
+        if style.isUnderlined != (baseSnap?.isUnderlined ?? false) {
+            font.replaceOrderedChild("u", with: style.isUnderlined ? SwiftOfficeCore.XMLElement("u") : nil, order: order)
+        }
+        if style.isStrikethrough != (baseSnap?.isStrikethrough ?? false) {
+            font.replaceOrderedChild("strike", with: style.isStrikethrough ? SwiftOfficeCore.XMLElement("strike") : nil, order: order)
+        }
+        if style.fontColor != baseSnap?.fontColor {
+            let colNode = try style.fontColor.map { SwiftOfficeCore.XMLElement("color", [("rgb", try argb($0))]) }
+            font.replaceOrderedChild("color", with: colNode, order: order)
+        }
+        return font
+    }
+
+    static func makeAlignmentElement(_ style: CellStyle) throws -> SwiftOfficeCore.XMLElement? {
+        guard style.wrapsText || style.shrinkToFit || style.alignment != nil || style.verticalAlignment != nil
+            || (style.indent ?? 0) > 0 || (style.textRotation ?? 0) != 0 else {
+            return nil
+        }
+        var alignment = SwiftOfficeCore.XMLElement("alignment")
+        alignment[attribute: "horizontal"] = style.alignment?.rawValue
+        alignment[attribute: "vertical"] = style.verticalAlignment?.rawValue
+        if style.wrapsText { alignment[attribute: "wrapText"] = "1" }
+        if style.shrinkToFit { alignment[attribute: "shrinkToFit"] = "1" }
+        if let ind = style.indent, ind > 0 { alignment[attribute: "indent"] = String(ind) }
+        if let rot = style.textRotation, rot != 0 {
+            alignment[attribute: "textRotation"] = try encodeTextRotation(rot)
+        }
+        return alignment
+    }
+
+    static func makeProtectionElement(_ protection: CellProtection?) -> SwiftOfficeCore.XMLElement? {
+        guard let protection else { return nil }
+        return SwiftOfficeCore.XMLElement("protection", [
+            ("locked", protection.isLocked ? "1" : "0"),
+            ("hidden", protection.isHidden ? "1" : "0")
+        ])
     }
 }

@@ -89,7 +89,8 @@ extension OfficeFontRegistry {
             if let alias = entry.alias, Self.normalizeKey(alias) == key { return entry.face }
             if Self.normalizeKey(entry.face.familyName) == key
                 || Self.normalizeKey(entry.face.typographicFamilyName) == key
-                || Self.normalizeKey(entry.face.postScriptName) == key {
+                || Self.normalizeKey(entry.face.postScriptName) == key
+                || entry.face.localizedNames.contains(where: { Self.normalizeKey($0) == key }) {
                 return entry.face
             }
             return nil
@@ -281,7 +282,7 @@ extension OfficeFontRegistry {
     }
 
     fileprivate static func normalizeKey(_ name: String) -> String {
-        let scalars = name.lowercased().unicodeScalars.filter {
+        let scalars = name.precomposedStringWithCanonicalMapping.lowercased().unicodeScalars.filter {
             $0.value > 0x20 && $0 != "-" && $0 != "_"
         }
         return String(String.UnicodeScalarView(scalars))
@@ -322,6 +323,9 @@ extension OfficeFontRegistry {
         keys.insert(Self.normalizeKey(face.typographicFamilyName))
         keys.insert(Self.normalizeKey(face.fullName))
         keys.insert(Self.normalizeKey(face.postScriptName))
+        for loc in face.localizedNames {
+            keys.insert(Self.normalizeKey(loc))
+        }
         if let extraAlias, !extraAlias.isEmpty {
             keys.insert(Self.normalizeKey(extraAlias))
         }
@@ -338,6 +342,7 @@ extension OfficeFontRegistry {
         guard !didDiscoverSystem else { return }
         didDiscoverSystem = true
 
+        #if !os(WASI)
         let fm = FileManager.default
         var roots = [URL]()
         let env = ProcessInfo.processInfo.environment
@@ -368,8 +373,10 @@ extension OfficeFontRegistry {
         for root in roots {
             collectFontFiles(in: root, fm: fm, depth: 0, seen: &seenPaths, into: &systemFontPaths)
         }
+        #endif
     }
 
+    #if !os(WASI)
     private func collectFontFiles(
         in dir: URL,
         fm: FileManager,
@@ -377,7 +384,7 @@ extension OfficeFontRegistry {
         seen: inout Set<String>,
         into out: inout [URL]
     ) {
-        guard depth <= 4, out.count < 2_048,
+        guard depth <= 5, out.count < 8_192,
               let items = try? fm.contentsOfDirectory(
                   at: dir,
                   includingPropertiesForKeys: [.isDirectoryKey],
@@ -386,7 +393,7 @@ extension OfficeFontRegistry {
             return
         }
         for item in items {
-            if out.count >= 2_048 { break }
+            if out.count >= 8_192 { break }
             let ext = item.pathExtension.lowercased()
             if Self.supportedExtensions.contains(ext) {
                 let p = item.path
@@ -396,6 +403,7 @@ extension OfficeFontRegistry {
             }
         }
     }
+    #endif
 
     fileprivate func loadFontFileLocked(_ url: URL) -> [SFNTFontFace] {
         let key = url.path
@@ -416,15 +424,39 @@ extension OfficeFontRegistry {
         return faces
     }
 
+    private static func stemAliasPatterns(for key: String) -> [String] {
+        var out = [key]
+        if key.contains("hiragino") || key.contains("ヒラギノ") {
+            out += ["hiragino", "ヒラギノ"]
+        }
+        if key.contains("yugothic") || key.contains("游ゴシック") {
+            out += ["yugoth", "游ゴシック"]
+        }
+        if key.contains("yumincho") || key.contains("游明朝") {
+            out += ["yumin", "游明朝"]
+        }
+        if key.contains("pingfang") || key.contains("苹方") {
+            out += ["pingfang", "苹方"]
+        }
+        if key.contains("applesdgothic") {
+            out.append("applesdgothic")
+        }
+        if key.contains("arialunicode") {
+            out.append("arialunicode")
+        }
+        return out
+    }
+
     fileprivate func loadMatchingSystemFontPathsLocked(matchingKey: String) {
         guard !matchingKey.isEmpty else { return }
+        let patterns = Self.stemAliasPatterns(for: matchingKey)
         var loadedCount = 0
         for url in systemFontPaths {
             let stem = Self.normalizeKey(url.deletingPathExtension().lastPathComponent)
-            if stem.contains(matchingKey) || matchingKey.contains(stem) {
+            if patterns.contains(where: { stem.contains($0) || $0.contains(stem) }) {
                 _ = loadFontFileLocked(url)
                 loadedCount += 1
-                if loadedCount >= 16 { break }
+                if loadedCount >= 24 { break }
             }
         }
     }
@@ -436,14 +468,15 @@ extension OfficeFontRegistry {
         var matchedURLs = [URL]()
         for pattern in Self.preferredFallbackPatterns {
             let normPattern = Self.normalizeKey(pattern)
+            var patCount = 0
             for url in systemFontPaths {
                 let stem = Self.normalizeKey(url.deletingPathExtension().lastPathComponent)
                 if stem.contains(normPattern) && !matchedURLs.contains(url) {
                     matchedURLs.append(url)
-                    if matchedURLs.count >= 24 { break }
+                    patCount += 1
+                    if patCount >= 2 { break }
                 }
             }
-            if matchedURLs.count >= 24 { break }
         }
         if matchedURLs.count < 8 {
             for url in systemFontPaths where !matchedURLs.contains(url) {
@@ -454,7 +487,7 @@ extension OfficeFontRegistry {
 
         for url in matchedURLs {
             let faces = loadFontFileLocked(url)
-            for face in faces where orderedFallbacks.count < 48 {
+            for face in faces.prefix(4) where orderedFallbacks.count < 128 {
                 orderedFallbacks.append(face)
             }
         }

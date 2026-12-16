@@ -12,6 +12,7 @@ export class SwiftOfficeError extends Error {
   }
 }
 
+const PACKAGE_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const EXE = process.platform === "win32" ? "swiftoffice.exe" : "swiftoffice";
 const LIB_NAME =
@@ -23,14 +24,42 @@ const LIB_NAME =
 
 let cachedAddon = undefined;
 
+function pickNewestExisting(candidates) {
+  let bestPath = null;
+  let bestMtime = -1;
+  for (const candidate of candidates) {
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile() && st.mtimeMs > bestMtime) {
+        bestMtime = st.mtimeMs;
+        bestPath = candidate;
+      }
+    } catch {
+      // Ignore missing or unreadable paths
+    }
+  }
+  return bestPath;
+}
+
 function resolveNativeLibraryPath() {
   if (process.env.SWIFTOFFICE_LIB_PATH && fs.existsSync(process.env.SWIFTOFFICE_LIB_PATH)) {
     return process.env.SWIFTOFFICE_LIB_PATH;
   }
+  const bundledCandidates = [
+    path.join(PACKAGE_ROOT, "prebuilds", `${process.platform}-${process.arch}`, "swiftoffice.node"),
+    path.join(PACKAGE_ROOT, "prebuilds", `${process.platform}-${process.arch}`, LIB_NAME),
+    path.join(PACKAGE_ROOT, "native", "swiftoffice.node"),
+    path.join(PACKAGE_ROOT, "native", LIB_NAME),
+  ];
+  for (const bundled of bundledCandidates) {
+    if (fs.existsSync(bundled)) return bundled;
+  }
   for (const root of [process.cwd(), REPO_ROOT]) {
+    const localCandidates = [];
     for (const cfg of ["release", "debug"]) {
-      const direct = path.join(root, ".build", cfg, LIB_NAME);
-      if (fs.existsSync(direct)) return direct;
+      for (const candidateName of ["swiftoffice.node", LIB_NAME]) {
+        localCandidates.push(path.join(root, ".build", cfg, candidateName));
+      }
     }
     const buildDir = path.join(root, ".build");
     if (fs.existsSync(buildDir)) {
@@ -38,14 +67,15 @@ function resolveNativeLibraryPath() {
         for (const entry of fs.readdirSync(buildDir, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
           for (const cfg of ["release", "debug"]) {
-            const nested = path.join(buildDir, entry.name, cfg, LIB_NAME);
-            if (fs.existsSync(nested)) return nested;
+            localCandidates.push(path.join(buildDir, entry.name, cfg, LIB_NAME));
           }
         }
       } catch {
         // Ignore unreadable build subdirectories
       }
     }
+    const newestLocal = pickNewestExisting(localCandidates);
+    if (newestLocal) return newestLocal;
   }
 
   const envPathVars = [
@@ -71,10 +101,10 @@ function resolveNativeLibraryPath() {
 }
 
 function getNativeAddon() {
-  if (process.env.SWIFTOFFICE_FORCE_CLI === "1") {
+  if (process.env.SWIFTOFFICE_FORCE_CLI === "1" || process.env.SWIFTOFFICE_DISABLE_NAPI === "1") {
     if (process.env.SWIFTOFFICE_REQUIRE_NAPI === "1") {
       throw new SwiftOfficeError(
-        "SWIFTOFFICE_REQUIRE_NAPI=1 conflicts with SWIFTOFFICE_FORCE_CLI=1.",
+        "SWIFTOFFICE_REQUIRE_NAPI=1 conflicts with SWIFTOFFICE_FORCE_CLI=1 / SWIFTOFFICE_DISABLE_NAPI=1.",
         null,
         "SWIFTOFFICE_ERR_IO"
       );
@@ -108,10 +138,8 @@ function getNativeAddon() {
 function resolveCli() {
   if (process.env.SWIFTOFFICE_CLI_PATH) return process.env.SWIFTOFFICE_CLI_PATH;
   for (const root of [process.cwd(), REPO_ROOT]) {
-    for (const cfg of ["release", "debug"]) {
-      const p = path.join(root, ".build", cfg, EXE);
-      if (fs.existsSync(p)) return p;
-    }
+    const newest = pickNewestExisting(["release", "debug"].map((cfg) => path.join(root, ".build", cfg, EXE)));
+    if (newest) return newest;
   }
   return EXE;
 }
@@ -205,32 +233,31 @@ export function version() {
   return runCli(["--version"]).toString("utf8").replace(/^swiftoffice\s+/i, "").trim();
 }
 
+const SINGLE_PAGE_FORMATS = new Set(["svg", "png", "jpg", "jpeg", "csv", "tsv"]);
+
 export function detectFormat(input, opts = {}) {
   const buf = toBuffer(input);
   const addon = getNativeAddon();
-  if (addon) return invokeNative(() => addon.detectFormat(buf, opts.password ?? null));
+  const allowMacros = opts.allowMacros !== undefined ? Boolean(opts.allowMacros) : true;
+  if (addon) return invokeNative(() => addon.detectFormat(buf, opts.password ?? null, allowMacros));
   if (opts.password) {
-    const summary = info(buf, opts);
+    const rep = inspect(buf, opts);
+    if (rep?.detectedFormat) return rep.detectedFormat;
+    const summary = info(buf, { ...opts, allowMacros });
     return summary?.summary?.variant ?? summary?.summary?.format ?? "unknown";
   }
   const rep = inspect(buf, opts);
   if (rep?.isEncryptedOOXML) return "encrypted-ooxml";
   if (rep?.detectedFormat) return rep.detectedFormat;
-  const summary = info(buf, { ...opts, allowMacros: true });
+  const summary = info(buf, { ...opts, allowMacros });
   return summary?.summary?.variant ?? summary?.summary?.format ?? "unknown";
 }
 
 export function inspect(input, opts = {}) {
   const buf = toBuffer(input);
   const addon = getNativeAddon();
-  if (addon && !opts.password) {
-    return invokeNative(() => JSON.parse(addon.inspect(buf)));
-  }
-  if (addon && opts.password) {
-    return invokeNative(() => {
-      const plain = addon.decryptDocument(buf, String(opts.password));
-      return JSON.parse(addon.inspect(plain));
-    });
+  if (addon) {
+    return invokeNative(() => JSON.parse(addon.inspect(buf, opts.password ?? null)));
   }
   return JSON.parse(runCli(["inspect", "--json", "-"], { stdinBuffer: buf, opts }).toString("utf8"));
 }
@@ -241,9 +268,13 @@ export function info(input, opts = {}) {
   if (addon) {
     return invokeNative(() => JSON.parse(addon.info(buf, opts.password ?? null, Boolean(opts.allowMacros))));
   }
-  return JSON.parse(
+  const parsed = JSON.parse(
     runCli(["info", "--json", ...macroFlags(opts), "-"], { stdinBuffer: buf, opts }).toString("utf8")
   );
+  if (parsed && typeof parsed === "object" && "path" in parsed) {
+    delete parsed.path;
+  }
+  return parsed;
 }
 
 export function validate(input, opts = {}) {
@@ -286,13 +317,36 @@ export function extractText(input, opts = {}) {
   if (opts.markdown) args.push("--markdown");
   if (opts.includeNotes !== false) args.push("--notes");
   args.push("-");
-  return runCli(args, { stdinBuffer: buf, opts }).toString("utf8");
+  const out = runCli(args, { stdinBuffer: buf, opts }).toString("utf8");
+  return out.endsWith("\n") ? out.slice(0, -1) : out;
 }
 
 export function exportDocument(input, opts = {}) {
   const format = String(opts.format ?? "pdf").toLowerCase();
-  const page = opts.page != null ? Number(opts.page) : -1;
-  const scale = opts.scale != null ? Number(opts.scale) : 2.0;
+  let page;
+  if (opts.page === undefined || opts.page === null) {
+    page = SINGLE_PAGE_FORMATS.has(format) ? 0 : -1;
+  } else {
+    if (typeof opts.page !== "number" || !Number.isInteger(opts.page) || opts.page < 0 || opts.page > 2147483647) {
+      throw new SwiftOfficeError(
+        "page must be a non-negative 32-bit integer.",
+        null,
+        "SWIFTOFFICE_ERR_INVALID_ARG"
+      );
+    }
+    page = opts.page;
+  }
+  let scale = 2.0;
+  if (opts.scale !== undefined && opts.scale !== null) {
+    if (typeof opts.scale !== "number" || !Number.isFinite(opts.scale) || opts.scale <= 0) {
+      throw new SwiftOfficeError(
+        "scale must be a positive finite number.",
+        null,
+        "SWIFTOFFICE_ERR_INVALID_ARG"
+      );
+    }
+    scale = opts.scale;
+  }
   const buf = toBuffer(input);
   const addon = getNativeAddon();
   if (addon) {
@@ -348,7 +402,9 @@ export function encryptDocument(input, password, opts = {}) {
   const buf = toBuffer(input);
   const addon = getNativeAddon();
   if (addon) {
-    return invokeNative(() => Buffer.from(addon.encryptDocument(buf, String(password))));
+    return invokeNative(() =>
+      Buffer.from(addon.encryptDocument(buf, String(password), Boolean(opts.allowMacros)))
+    );
   }
   return Buffer.from(
     runCli(["encrypt", "-", "-o", "-", ...macroFlags(opts)], {
@@ -369,7 +425,9 @@ export function decryptDocument(input, password, opts = {}) {
   const buf = toBuffer(input);
   const addon = getNativeAddon();
   if (addon) {
-    return invokeNative(() => Buffer.from(addon.decryptDocument(buf, String(password))));
+    return invokeNative(() =>
+      Buffer.from(addon.decryptDocument(buf, String(password), Boolean(opts.allowMacros)))
+    );
   }
   return Buffer.from(
     runCli(["decrypt", "-", "-o", "-", ...macroFlags(opts)], {
@@ -455,27 +513,33 @@ export function replaceText(input, replacements, opts = {}) {
   if (!replacements || typeof replacements !== "object" || Array.isArray(replacements)) {
     throw new SwiftOfficeError("replacements must be a key-value object.", null, "SWIFTOFFICE_ERR_INVALID_ARG");
   }
+  for (const [key, val] of Object.entries(replacements)) {
+    if (typeof val !== "string") {
+      throw new SwiftOfficeError(
+        `Replacement value for key '${key}' must be a string.`,
+        null,
+        "SWIFTOFFICE_ERR_INVALID_ARG"
+      );
+    }
+  }
+  const mapJson = JSON.stringify(replacements);
   const buf = toBuffer(input);
   const addon = getNativeAddon();
   if (addon) {
     return invokeNative(() => {
       const res = addon.replaceText(
         buf,
-        JSON.stringify(replacements),
+        mapJson,
         opts.password ?? null,
         Boolean(opts.allowMacros)
       );
       return { data: Buffer.from(res.data), count: Number(res.count) };
     });
   }
-  const setArgs = [];
-  for (const [k, v] of Object.entries(replacements)) {
-    setArgs.push("--set", `${k}=${v}`);
-  }
   return withTempDir((dir) => {
     const outPath = path.join(dir, "replaced.bin");
     const stdout = runCli(
-      ["replace", ...macroFlags(opts), "-", "-o", outPath, ...setArgs],
+      ["replace", ...macroFlags(opts), "-", "-o", outPath, "--map-json", mapJson],
       { stdinBuffer: buf, opts }
     ).toString("utf8");
     const match = stdout.match(/Replaced\s+(\d+)\s+occurrence/i);

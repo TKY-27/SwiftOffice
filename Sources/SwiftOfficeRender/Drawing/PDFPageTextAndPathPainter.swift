@@ -189,6 +189,7 @@ extension PDFPageContext {
         var subFuncIDs: [Int] = []
         var bounds: [String] = []
         var encodes: [String] = []
+        var prevTick = 0
         for idx in 0..<(sorted.count - 1) {
             let (c0, c1) = (resolvedColors[idx], resolvedColors[idx + 1])
             let subDict = "<< /FunctionType 2 /Domain [0 1] "
@@ -197,7 +198,10 @@ extension PDFPageContext {
             subFuncIDs.append(doc.registerFunction(subDict))
             encodes.append("0 1")
             if idx < sorted.count - 2 {
-                bounds.append(PDFNum.fmt(min(max(sorted[idx + 1].position, 0.0001), 0.9999), precision: 4))
+                let maxTick = max(1, 9_999 - ((sorted.count - 3) - idx))
+                let rawTick = Int((sorted[idx + 1].position * 10_000.0).rounded())
+                prevTick = min(max(rawTick, prevTick + 1), maxTick)
+                bounds.append(PDFNum.fmt(Double(prevTick) / 10_000.0, precision: 4))
             }
         }
         let funcsStr = subFuncIDs.map { "\($0) 0 R" }.joined(separator: " ")
@@ -748,19 +752,27 @@ extension PDFPageContext {
             syntheticItalic = needsItalic
             var hex = "<"
             for gl in chunk.glyphs {
-                doc.recordEmbeddedGlyph(fontKey: fontKey, pdfCode: gl.pdfCode, glyphID: gl.glyphID, utf16Units: gl.utf16Units)
-                hex += String(format: "%04X", gl.pdfCode)
+                let code = doc.allocateEmbeddedGlyphCode(
+                    fontKey: fontKey,
+                    glyphID: gl.glyphID,
+                    utf16Units: gl.utf16Units
+                )
+                hex += String(format: "%04X", code)
             }
             hex += ">"
             encodedOperand = hex
 
         case let .cidFallbackCJK(needsBold, needsItalic):
-            fontResName = fontResourceName(for: doc.registerFallbackCJKFont())
+            fontResName = fontResourceName(for: doc.reserveFallbackCJKFont())
             syntheticBold = needsBold
             syntheticItalic = needsItalic
             var hex = "<"
-            for codeUnit in chunk.text.utf16 {
-                hex += String(format: "%04X", codeUnit)
+            for gl in chunk.glyphs {
+                let code = doc.allocateFallbackGlyphCode(
+                    utf16Units: gl.utf16Units,
+                    width1000: gl.fallbackWidth1000
+                )
+                hex += String(format: "%04X", code)
             }
             hex += ">"
             encodedOperand = hex

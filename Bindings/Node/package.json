@@ -12,6 +12,15 @@
       "import": "./src/index.mjs"
     }
   },
+  "files": [
+    "src/",
+    "prebuilds/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TKY-27/SwiftOffice.git",
+    "directory": "Bindings/Node"
+  },
   "scripts": {
     "test": "node --test test/swiftoffice.test.mjs"
   },

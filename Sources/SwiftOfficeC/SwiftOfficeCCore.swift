@@ -1,11 +1,18 @@
-#if canImport(Darwin)
+#if os(WASI)
+import WASILibc
+#elseif canImport(WinSDK)
+import WinSDK
+#if canImport(CRT)
+import CRT
+#elseif canImport(ucrt)
+import ucrt
+#endif
+#elseif canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #elseif canImport(Musl)
 import Musl
-#elseif canImport(CRT)
-import CRT
 #endif
 import Foundation
 import SwiftDOCX
@@ -26,16 +33,22 @@ enum StatusCode {
     static let validationFailure: Int32 = 7
 }
 
-enum ThreadKeys {
-    static let lastError = "swiftoffice.lastError"
-    static let lastErrorBytes = "swiftoffice.lastErrorBytes"
+@inline(__always)
+func withCEntryPoint<T>(_ body: () -> T) -> T {
+    #if canImport(ObjectiveC)
+    return autoreleasepool(invoking: body)
+    #else
+    return body()
+    #endif
 }
 
 final class DocumentBox {
     var document: OfficeDocument
+    var byteSize: Int
 
-    init(_ document: OfficeDocument) {
+    init(_ document: OfficeDocument, byteSize: Int) {
         self.document = document
+        self.byteSize = byteSize
     }
 }
 
@@ -50,16 +63,112 @@ func staticCString(_ literal: StaticString) -> UnsafePointer<CChar> {
     UnsafeRawPointer(literal.utf8Start).assumingMemoryBound(to: CChar.self)
 }
 
+#if canImport(WinSDK) && !os(WASI)
+private let flsErrorDestructor: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ptr in
+    if let ptr { free(ptr) }
+}
+#endif
+
+private enum ThreadErrorStorage {
+    #if os(WASI)
+    nonisolated(unsafe) private static var buffer: UnsafeMutablePointer<CChar>?
+
+    static func set(_ message: String) {
+        if let prev = buffer {
+            buffer = nil
+            free(prev)
+        }
+        buffer = allocateCString(message)
+    }
+
+    static func currentCString() -> UnsafePointer<CChar> {
+        if let ptr = buffer {
+            return UnsafePointer(ptr)
+        }
+        return staticCString("")
+    }
+
+    static func currentMessage() -> String {
+        if let ptr = buffer {
+            return String(cString: ptr)
+        }
+        return ""
+    }
+    #elseif canImport(WinSDK)
+    private static let flsKey: DWORD = FlsAlloc(flsErrorDestructor)
+
+    static func set(_ message: String) {
+        guard flsKey != FLS_OUT_OF_INDEXES else { return }
+        if let prev = FlsGetValue(flsKey) {
+            _ = FlsSetValue(flsKey, nil)
+            free(prev)
+        }
+        if let buf = allocateCString(message) {
+            if !FlsSetValue(flsKey, UnsafeMutableRawPointer(buf)) {
+                free(buf)
+            }
+        }
+    }
+
+    static func currentCString() -> UnsafePointer<CChar> {
+        guard flsKey != FLS_OUT_OF_INDEXES, let raw = FlsGetValue(flsKey) else {
+            return staticCString("")
+        }
+        return UnsafePointer(raw.assumingMemoryBound(to: CChar.self))
+    }
+
+    static func currentMessage() -> String {
+        guard flsKey != FLS_OUT_OF_INDEXES, let raw = FlsGetValue(flsKey) else {
+            return ""
+        }
+        return String(cString: raw.assumingMemoryBound(to: CChar.self))
+    }
+    #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+    private static let tlsState: (key: pthread_key_t, valid: Bool) = {
+        var key = pthread_key_t()
+        let rc = pthread_key_create(&key, { ptr in free(ptr) })
+        return (key, rc == 0)
+    }()
+
+    static func set(_ message: String) {
+        guard tlsState.valid else { return }
+        if let prev = pthread_getspecific(tlsState.key) {
+            _ = pthread_setspecific(tlsState.key, nil)
+            free(prev)
+        }
+        if let buf = allocateCString(message) {
+            if pthread_setspecific(tlsState.key, buf) != 0 {
+                free(buf)
+            }
+        }
+    }
+
+    static func currentCString() -> UnsafePointer<CChar> {
+        guard tlsState.valid, let raw = pthread_getspecific(tlsState.key) else {
+            return staticCString("")
+        }
+        return UnsafePointer(raw.assumingMemoryBound(to: CChar.self))
+    }
+
+    static func currentMessage() -> String {
+        guard tlsState.valid, let raw = pthread_getspecific(tlsState.key) else {
+            return ""
+        }
+        return String(cString: raw.assumingMemoryBound(to: CChar.self))
+    }
+    #endif
+}
+
 func setLastError(_ message: String) {
-    var utf8 = Array(message.utf8)
-    utf8.append(0)
-    let dict = Thread.current.threadDictionary
-    dict[ThreadKeys.lastError] = message
-    dict[ThreadKeys.lastErrorBytes] = NSData(bytes: utf8, length: utf8.count)
+    ThreadErrorStorage.set(message)
+}
+
+func lastErrorCString() -> UnsafePointer<CChar> {
+    ThreadErrorStorage.currentCString()
 }
 
 func lastErrorMessage() -> String {
-    (Thread.current.threadDictionary[ThreadKeys.lastError] as? String) ?? ""
+    ThreadErrorStorage.currentMessage()
 }
 
 func recordFailure(_ err: any Error, fallback: Int32) -> Int32 {
@@ -144,11 +253,11 @@ enum SwiftOfficeCoreOps {
         }
     }
 
-    static func detectFormat(data: Data, password: String?) throws -> String {
+    static func detectFormat(data: Data, password: String?, allowMacros: Bool = true) throws -> String {
         if OOXMLCrypto.isEncryptedOOXML(data) {
             if let pwd = password, !pwd.isEmpty {
                 let decrypted = try OOXMLCrypto.decrypt(data, password: pwd)
-                return try detectFormat(data: decrypted, password: nil)
+                return try detectFormat(data: decrypted, password: nil, allowMacros: allowMacros)
             }
             return "encrypted-ooxml"
         }
@@ -156,7 +265,7 @@ enum SwiftOfficeCoreOps {
         if let detected = report.detectedFormat, !detected.isEmpty {
             return detected
         }
-        let doc = try OfficeDocument(data: data, password: password, allowMacroAndTemplateVariants: true)
+        let doc = try OfficeDocument(data: data, password: password, allowMacroAndTemplateVariants: allowMacros)
         return doc.variant.rawValue
     }
 
@@ -198,23 +307,41 @@ enum SwiftOfficeCoreOps {
         case "csv", "tsv":
             return try exportSpreadsheetTable(doc, isTSV: fmt == "tsv", sheetIndex: pageIndex)
         case "pdf":
+            if pageIndex < -1 {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be >= -1.")
+            }
             if pageIndex >= 0 {
                 return try exportSinglePage(doc, pageIndex: pageIndex, format: .pdf)
             }
             return try doc.export(.pdf)
         case "svg":
-            return try exportSinglePage(doc, pageIndex: max(pageIndex, 0), format: .svg)
+            return try exportSinglePage(doc, pageIndex: pageIndex, format: .svg)
         case "png":
-            return try exportSinglePage(doc, pageIndex: max(pageIndex, 0), format: .png(scale: scale))
+            return try exportSinglePage(doc, pageIndex: pageIndex, format: .png(scale: scale))
         case "jpg", "jpeg":
-            return try exportSinglePage(doc, pageIndex: max(pageIndex, 0), format: .jpeg(scale: scale))
+            return try exportSinglePage(doc, pageIndex: pageIndex, format: .jpeg(scale: scale))
         case "html":
+            if pageIndex < -1 {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be >= -1.")
+            }
+            if pageIndex >= 0 {
+                return try exportSinglePage(doc, pageIndex: pageIndex, format: .html)
+            }
             return try doc.export(.html)
         case "md", "markdown":
+            if pageIndex < -1 {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be >= -1.")
+            }
             return try doc.export(.markdown(includeNotes: true))
         case "txt", "text":
+            if pageIndex < -1 {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be >= -1.")
+            }
             return try doc.export(.plainText(includeNotes: true))
         case "json":
+            if pageIndex < -1 {
+                throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be >= -1.")
+            }
             return try doc.export(.json)
         default:
             throw CStatusError(code: StatusCode.invalidArg, message: "Unsupported export format '\(formatRaw)'.")
@@ -226,17 +353,19 @@ enum SwiftOfficeCoreOps {
         isTSV: Bool,
         sheetIndex: Int
     ) throws -> Data {
+        guard sheetIndex >= 0 else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "Sheet index \(sheetIndex) must be non-negative.")
+        }
         guard case .spreadsheet(let book) = doc else {
             let label = isTSV ? "TSV" : "CSV"
             throw CStatusError(code: StatusCode.invalidArg, message: "\(label) export requires a spreadsheet.")
         }
-        let sIdx = max(sheetIndex, 0)
-        guard book.sheets.indices.contains(sIdx) else {
-            throw CStatusError(code: StatusCode.invalidArg, message: "Sheet index \(sIdx) out of range.")
+        guard book.sheets.indices.contains(sheetIndex) else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "Sheet index \(sheetIndex) out of range.")
         }
         let text = isTSV
-            ? try book.sheets[sIdx].tsv(epoch1904: book.uses1904DateSystem)
-            : try book.sheets[sIdx].csv(epoch1904: book.uses1904DateSystem)
+            ? try book.sheets[sheetIndex].tsv(epoch1904: book.uses1904DateSystem)
+            : try book.sheets[sheetIndex].csv(epoch1904: book.uses1904DateSystem)
         return Data(text.utf8)
     }
 
@@ -245,8 +374,11 @@ enum SwiftOfficeCoreOps {
         pageIndex: Int,
         format: OfficeExportFormat
     ) throws -> Data {
+        guard pageIndex >= 0 else {
+            throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) must be non-negative.")
+        }
         let pages = try doc.pages()
-        guard pageIndex >= 0 && pageIndex < pages.count else {
+        guard pageIndex < pages.count else {
             throw CStatusError(code: StatusCode.invalidArg, message: "Page index \(pageIndex) out of range.")
         }
         return try pages.page(at: pageIndex).export(format)
@@ -315,35 +447,59 @@ func writeJSON<Value: Encodable>(
     }
 }
 
-func readInputSlice(_ bytes: UnsafePointer<UInt8>?, _ len: UInt, label: String = "bytes") -> Data? {
+func readInputSlice(
+    _ bytes: UnsafePointer<UInt8>?,
+    _ len: UInt,
+    label: String = "bytes"
+) throws(CStatusError) -> Data {
     if len == 0 {
         return Data()
     }
-    guard let bytes else {
-        setLastError("NULL pointer passed for non-empty \(label) (len=\(len)).")
-        return nil
+    guard let intLen = Int(exactly: len), intLen >= 0 else {
+        let msg = "Input \(label) length (\(len)) exceeds addressable integer range."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.invalidArg, message: msg)
     }
-    return Data(bytes: bytes, count: Int(len))
+    guard let bytes else {
+        let msg = "NULL pointer passed for non-empty \(label) (len=\(len))."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.invalidArg, message: msg)
+    }
+    let maxBytes = SecurityLimits.standard.maxArchiveSize
+    guard intLen <= maxBytes else {
+        let msg = "Input \(label) (\(intLen) bytes) exceeds maximum archive size (\(maxBytes) bytes)."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.securityFailure, message: msg)
+    }
+    return Data(bytes: bytes, count: intLen)
 }
 
-func decodeCString(_ ptr: UnsafePointer<CChar>?, label: String) -> String? {
+func requireCString(_ ptr: UnsafePointer<CChar>?, label: String) throws(CStatusError) -> String {
     guard let ptr else {
-        setLastError("NULL pointer passed for \(label).")
-        return nil
+        let msg = "NULL pointer passed for \(label)."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.invalidArg, message: msg)
     }
     guard let text = String(validatingCString: ptr) else {
-        setLastError("Invalid UTF-8 string passed for \(label).")
-        return nil
+        let msg = "Invalid UTF-8 string passed for \(label)."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.invalidArg, message: msg)
     }
     return text
 }
 
-func decodeOptionalCString(_ ptr: UnsafePointer<CChar>?, label: String) -> Result<String?, CStatusError> {
-    guard let ptr else { return .success(nil) }
+func optionalCString(_ ptr: UnsafePointer<CChar>?, label: String) throws(CStatusError) -> String? {
+    guard let ptr else { return nil }
     guard let text = String(validatingCString: ptr) else {
-        return .failure(CStatusError(code: StatusCode.invalidArg, message: "Invalid UTF-8 in \(label)."))
+        let msg = "Invalid UTF-8 in \(label)."
+        setLastError(msg)
+        throw CStatusError(code: StatusCode.invalidArg, message: msg)
     }
-    return .success(text.isEmpty ? nil : text)
+    return text.isEmpty ? nil : text
+}
+
+func decodeCString(_ ptr: UnsafePointer<CChar>?, label: String) -> String? {
+    try? requireCString(ptr, label: label)
 }
 
 func unwrapBox(_ doc: UnsafeRawPointer?) -> DocumentBox? {

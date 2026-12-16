@@ -443,7 +443,7 @@ extension FormulaEvaluationEngine {
         return low
     }
 
-    // MARK: - Higher Moments, PercentRank, Frequency & Householder QR OLS (`LINEST` & `TREND`)
+    // MARK: - Higher Moments, PercentRank, Frequency & Householder QR OLS (`LINEST`, `TREND`, `LOGEST`, `GROWTH`)
 
     private mutating func evaluateStatsOrRegression(
         name: String, arguments: [FormulaAST], context: EvaluationContext
@@ -452,8 +452,10 @@ extension FormulaEvaluationEngine {
         switch name {
         case "PROB": return try evalProb(arguments: arguments, context: context)
         case "FREQUENCY": return try evalFrequency(arguments: arguments, context: context)
-        case "LINEST": return try evalLinest(arguments: arguments, context: context)
-        case "TREND": return try evalTrend(arguments: arguments, context: context)
+        case "LINEST", "LOGEST":
+            return try evalLinestOrLogest(isLog: name == "LOGEST", arguments: arguments, context: context)
+        case "TREND", "GROWTH":
+            return try evalTrendOrGrowth(isLog: name == "GROWTH", arguments: arguments, context: context)
         default: return nil
         }
     }
@@ -636,8 +638,8 @@ extension FormulaEvaluationEngine {
         return .array(counts.map { [.number(Double($0))] })
     }
 
-    private mutating func evalLinest(
-        arguments: [FormulaAST], context: EvaluationContext
+    private mutating func evalLinestOrLogest(
+        isLog: Bool, arguments: [FormulaAST], context: EvaluationContext
     ) throws(ExcelError) -> FormulaValue {
         try requireArgs(arguments, 1...4)
         let hasConst = try argBool(arguments, 2, default: true, context: context)
@@ -647,12 +649,27 @@ extension FormulaEvaluationEngine {
             xAst: (arguments.count >= 2 && arguments[1] != .omitted) ? arguments[1] : nil,
             context: context
         )
+        let targetY: [Double]
+        if isLog {
+            guard olsData.yVec.allSatisfy({ $0 > 0.0 }) else { throw .num }
+            targetY = olsData.yVec.map { Foundation.log($0) }
+        } else {
+            targetY = olsData.yVec
+        }
         let fit = try Self.solveHouseholderOLS(
-            yVec: olsData.yVec, xRows: olsData.xRows, numPreds: olsData.numPreds, hasConst: hasConst
+            yVec: targetY, xRows: olsData.xRows, numPreds: olsData.numPreds, hasConst: hasConst
         )
         let width = olsData.numPreds + 1
-        var row1 = stride(from: olsData.numPreds - 1, through: 0, by: -1).map { ScalarValue.number(fit.slopes[$0]) }
-        row1.append(.number(fit.intercept))
+        var row1: [ScalarValue] = []
+        row1.reserveCapacity(width)
+        for idx in stride(from: olsData.numPreds - 1, through: 0, by: -1) {
+            let coef = isLog ? Foundation.exp(fit.slopes[idx]) : fit.slopes[idx]
+            guard coef.isFinite else { throw .num }
+            row1.append(.number(coef))
+        }
+        let bVal = isLog ? Foundation.exp(fit.intercept) : fit.intercept
+        guard bVal.isFinite else { throw .num }
+        row1.append(.number(bVal))
         if !showStats { return .array([row1]) }
 
         let row2: [ScalarValue]
@@ -665,48 +682,62 @@ extension FormulaEvaluationEngine {
         }
         let padNA = Array(repeating: ScalarValue.error(.na), count: max(0, width - 2))
         let row3 = [.number(fit.rSquared), fit.seY.map(ScalarValue.number) ?? .error(.num)] + padNA
-        let row4 = [fit.fStat.map(ScalarValue.number) ?? .error(.num), .number(Double(fit.degFreedom))] + padNA
+        let fCell: ScalarValue = if let f = fit.fStat {
+            .number(f)
+        } else if fit.degFreedom > 0 && fit.ssResid == 0.0 && fit.ssReg > 0.0 {
+            .error(.div0)
+        } else {
+            .error(.num)
+        }
+        let row4 = [fCell, .number(Double(fit.degFreedom))] + padNA
         let row5 = [ScalarValue.number(fit.ssReg), .number(fit.ssResid)] + padNA
         return .array([row1, row2, row3, row4, row5])
     }
 
-    private mutating func evalTrend(
-        arguments: [FormulaAST], context: EvaluationContext
+    private mutating func evalTrendOrGrowth(
+        isLog: Bool, arguments: [FormulaAST], context: EvaluationContext
     ) throws(ExcelError) -> FormulaValue {
         try requireArgs(arguments, 1...4)
         let hasConst = try argBool(arguments, 3, default: true, context: context)
         let xAstOpt: FormulaAST? = (arguments.count >= 2 && arguments[1] != .omitted) ? arguments[1] : nil
         let olsData = try parseOLSInputs(yAst: arguments[0], xAst: xAstOpt, context: context)
+        let targetY: [Double]
+        if isLog {
+            guard olsData.yVec.allSatisfy({ $0 > 0.0 }) else { throw .num }
+            targetY = olsData.yVec.map { Foundation.log($0) }
+        } else {
+            targetY = olsData.yVec
+        }
         let fit = try Self.solveHouseholderOLS(
-            yVec: olsData.yVec, xRows: olsData.xRows, numPreds: olsData.numPreds, hasConst: hasConst
+            yVec: targetY, xRows: olsData.xRows, numPreds: olsData.numPreds, hasConst: hasConst
         )
+        func evalPred(_ xRow: [Double]) -> ScalarValue {
+            let lin = (0..<olsData.numPreds).reduce(fit.intercept) { $0 + fit.slopes[$1] * xRow[$1] }
+            let out = isLog ? Foundation.exp(lin) : lin
+            return out.isFinite ? .number(out) : .error(.num)
+        }
         if arguments.count < 3 || arguments[2] == .omitted {
-            let preds = olsData.xRows.map { row in
-                (0..<olsData.numPreds).reduce(fit.intercept) { $0 + fit.slopes[$1] * row[$1] }
-            }
+            let preds = olsData.xRows.map(evalPred)
             if olsData.rectGrid {
                 let yMat = valueToMatrix(evaluateAST(arguments[0], context: context))
                 let cols = yMat[0].count
-                return .array((0..<yMat.count).map { r in (0..<cols).map { c in .number(preds[r * cols + c]) } })
+                return .array((0..<yMat.count).map { r in (0..<cols).map { c in preds[r * cols + c] } })
             }
-            return olsData.rowOriented
-                ? .array([preds.map(ScalarValue.number)]) : .array(preds.map { [.number($0)] })
+            return olsData.rowOriented ? .array([preds]) : .array(preds.map { [$0] })
         }
         let newMat = try extractNumericMatrix(arguments[2], context: context)
         if olsData.rectGrid {
-            return .array(newMat.map { row in row.map { .number(fit.intercept + fit.slopes[0] * $0) } })
+            return .array(newMat.map { row in row.map { evalPred([$0]) } })
         }
         if olsData.rowOriented {
             guard newMat.count == olsData.numPreds else { throw .ref }
-            let outRow = (0..<newMat[0].count).map { obs -> ScalarValue in
-                .number((0..<olsData.numPreds).reduce(fit.intercept) { $0 + fit.slopes[$1] * newMat[$1][obs] })
+            let outRow = (0..<newMat[0].count).map { obs in
+                evalPred((0..<olsData.numPreds).map { newMat[$0][obs] })
             }
             return .array([outRow])
         }
         guard newMat[0].count == olsData.numPreds else { throw .ref }
-        return .array(newMat.map { row in
-            [.number((0..<olsData.numPreds).reduce(fit.intercept) { $0 + fit.slopes[$1] * row[$1] })]
-        })
+        return .array(newMat.map { row in [evalPred(row)] })
     }
 
     private mutating func parseOLSInputs(

@@ -11,4 +11,8 @@ Package.resolved
 /showcase.pptx
 **/__pycache__/
 *.py[cod]
+**/build/
+**/*.egg-info/
+dist/
+**/dist/
 **/node_modules/

@@ -129,7 +129,7 @@ enum BMPDecoderEngine {
             ? ChannelMasks(rMask: 0x7C00, gMask: 0x03E0, bMask: 0x001F, aMask: 0)
             : ChannelMasks(rMask: 0x00FF_0000, gMask: 0x0000_FF00, bMask: 0x0000_00FF, aMask: 0)
         guard hdr.compression == 3 || hdr.compression == 6 else { return defaults }
-        let mBase = hdr.dibSize >= 56 ? 54 : (14 + hdr.dibSize)
+        let mBase = 54
         guard mBase + 12 <= bytes.count else { throw .unsupportedMediaFormat("Truncated BMP bitfields") }
         let hasAlpha = (hdr.compression == 6 || hdr.dibSize >= 56) && mBase + 16 <= bytes.count
         let aMask = hasAlpha ? u32LE(bytes, mBase + 12) : 0

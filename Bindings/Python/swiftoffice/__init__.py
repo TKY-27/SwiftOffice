@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, byref, c_char_p, c_double, c_int, c_int32, c_size_t, c_uint8, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_double, c_int32, c_size_t, c_uint8, c_void_p
 import ctypes.util
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 __all__ = [
@@ -29,6 +30,8 @@ __all__ = [
     "recalculate_bytes",
 ]
 
+_SINGLE_PAGE_FORMATS = frozenset({"svg", "png", "jpg", "jpeg", "csv", "tsv"})
+
 
 class StatusCode:
     OK = 0
@@ -49,100 +52,189 @@ class SwiftOfficeError(RuntimeError):
 
 _SIGS: dict[str, tuple[list[Any], Any]] = {
     "swiftoffice_version": ([], c_char_p),
+    "swiftoffice_last_error": ([], c_char_p),
     "swiftoffice_copy_last_error": ([], c_void_p),
-    "swiftoffice_doc_open_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_open_bytes_ex": ([POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_open_file": ([c_char_p, c_char_p, POINTER(c_void_p)], c_int),
+    "swiftoffice_doc_open_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_open_bytes_ex": ([POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_open_file": ([c_char_p, c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_open_file_ex": ([c_char_p, c_char_p, c_int32, POINTER(c_void_p)], c_int32),
     "swiftoffice_doc_close": ([c_void_p], None),
     "swiftoffice_doc_format": ([c_void_p], c_char_p),
-    "swiftoffice_detect_format_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_inspect_bytes_json": ([POINTER(c_uint8), c_size_t, POINTER(c_void_p)], c_int),
-    "swiftoffice_inspect_file_json": ([c_char_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_summary_json": ([c_void_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_validate_json": ([c_void_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_validate_bytes_json": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_extract_text": ([c_void_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_extract_text_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, c_int32, c_int32, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_replace_text_json": ([c_void_p, c_char_p, POINTER(c_int32)], c_int),
+    "swiftoffice_detect_format_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_detect_format_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_inspect_bytes_json": ([POINTER(c_uint8), c_size_t, POINTER(c_void_p)], c_int32),
+    "swiftoffice_inspect_bytes_json_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_inspect_file_json": ([c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_inspect_file_json_ex": ([c_char_p, c_char_p, c_int32, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_summary_json": ([c_void_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_validate_json": ([c_void_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_validate_bytes_json": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_validate_bytes_json_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_doc_extract_text": ([c_void_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_extract_text_bytes": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_extract_text_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, c_int32, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_doc_replace_text_json": ([c_void_p, c_char_p, POINTER(c_int32)], c_int32),
     "swiftoffice_replace_text_bytes": (
         [POINTER(c_uint8), c_size_t, c_char_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t), POINTER(c_int32)],
-        c_int,
+        c_int32,
+    ),
+    "swiftoffice_replace_text_bytes_ex": (
+        [
+            POINTER(c_uint8),
+            c_size_t,
+            c_char_p,
+            c_char_p,
+            c_int32,
+            POINTER(c_void_p),
+            POINTER(c_size_t),
+            POINTER(c_int32),
+        ],
+        c_int32,
     ),
     "swiftoffice_doc_page_count": ([c_void_p], c_int32),
-    "swiftoffice_doc_export_pdf": ([c_void_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_doc_export_svg": ([c_void_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_doc_export_png": ([c_void_p, c_int32, c_double, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_doc_export": ([c_void_p, c_char_p, c_int32, c_double, POINTER(c_void_p), POINTER(c_size_t)], c_int),
+    "swiftoffice_doc_export_pdf": ([c_void_p, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_doc_export_svg": ([c_void_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_doc_export_png": ([c_void_p, c_int32, c_double, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_doc_export": ([c_void_p, c_char_p, c_int32, c_double, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
     "swiftoffice_export_bytes": (
         [POINTER(c_uint8), c_size_t, c_char_p, c_char_p, c_int32, c_double, POINTER(c_void_p), POINTER(c_size_t)],
-        c_int,
+        c_int32,
     ),
-    "swiftoffice_doc_convert": ([c_void_p, c_char_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
+    "swiftoffice_export_bytes_ex": (
+        [
+            POINTER(c_uint8),
+            c_size_t,
+            c_char_p,
+            c_char_p,
+            c_int32,
+            c_double,
+            c_int32,
+            POINTER(c_void_p),
+            POINTER(c_size_t),
+        ],
+        c_int32,
+    ),
+    "swiftoffice_doc_convert": ([c_void_p, c_char_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
     "swiftoffice_convert_bytes": (
         [POINTER(c_uint8), c_size_t, c_char_p, c_char_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t)],
-        c_int,
+        c_int32,
     ),
-    "swiftoffice_doc_save_bytes": ([c_void_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_encrypt_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_decrypt_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_doc_sanitize": ([c_void_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_doc_sanitize_profile": ([c_void_p, c_char_p, POINTER(c_void_p)], c_int),
+    "swiftoffice_convert_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_char_p, c_char_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)],
+        c_int32,
+    ),
+    "swiftoffice_doc_save_bytes": ([c_void_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_encrypt_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_encrypt_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)],
+        c_int32,
+    ),
+    "swiftoffice_decrypt_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int32),
+    "swiftoffice_decrypt_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)],
+        c_int32,
+    ),
+    "swiftoffice_doc_sanitize": ([c_void_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_doc_sanitize_profile": ([c_void_p, c_char_p, POINTER(c_void_p)], c_int32),
     "swiftoffice_sanitize_bytes": (
         [POINTER(c_uint8), c_size_t, c_char_p, c_char_p, POINTER(c_void_p), POINTER(c_size_t), POINTER(c_void_p)],
-        c_int,
+        c_int32,
     ),
-    "swiftoffice_doc_diff_json": ([c_void_p, c_void_p, POINTER(c_void_p)], c_int),
+    "swiftoffice_sanitize_bytes_ex": (
+        [
+            POINTER(c_uint8),
+            c_size_t,
+            c_char_p,
+            c_char_p,
+            c_int32,
+            POINTER(c_void_p),
+            POINTER(c_size_t),
+            POINTER(c_void_p),
+        ],
+        c_int32,
+    ),
+    "swiftoffice_doc_diff_json": ([c_void_p, c_void_p, POINTER(c_void_p)], c_int32),
     "swiftoffice_diff_bytes_json": (
         [POINTER(c_uint8), c_size_t, POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p)],
-        c_int,
+        c_int32,
     ),
-    "swiftoffice_xlsx_recalculate": ([c_void_p], c_int),
-    "swiftoffice_recalculate_bytes": ([POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)], c_int),
-    "swiftoffice_xlsx_get_cell_text": ([c_void_p, c_int32, c_char_p, POINTER(c_void_p)], c_int),
-    "swiftoffice_xlsx_set_cell_text": ([c_void_p, c_int32, c_char_p, c_char_p], c_int),
-    "swiftoffice_xlsx_set_cell_number": ([c_void_p, c_int32, c_char_p, c_double], c_int),
-    "swiftoffice_xlsx_set_cell_formula": ([c_void_p, c_int32, c_char_p, c_char_p], c_int),
+    "swiftoffice_diff_bytes_json_ex": (
+        [POINTER(c_uint8), c_size_t, POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p)],
+        c_int32,
+    ),
+    "swiftoffice_xlsx_recalculate": ([c_void_p], c_int32),
+    "swiftoffice_recalculate_bytes": (
+        [POINTER(c_uint8), c_size_t, c_char_p, POINTER(c_void_p), POINTER(c_size_t)],
+        c_int32,
+    ),
+    "swiftoffice_recalculate_bytes_ex": (
+        [POINTER(c_uint8), c_size_t, c_char_p, c_int32, POINTER(c_void_p), POINTER(c_size_t)],
+        c_int32,
+    ),
+    "swiftoffice_xlsx_get_cell_text": ([c_void_p, c_int32, c_char_p, POINTER(c_void_p)], c_int32),
+    "swiftoffice_xlsx_set_cell_text": ([c_void_p, c_int32, c_char_p, c_char_p], c_int32),
+    "swiftoffice_xlsx_set_cell_number": ([c_void_p, c_int32, c_char_p, c_double], c_int32),
+    "swiftoffice_xlsx_set_cell_formula": ([c_void_p, c_int32, c_char_p, c_char_p], c_int32),
     "swiftoffice_buffer_free": ([c_void_p], None),
     "swiftoffice_string_free": ([c_void_p], None),
 }
 _LIB: ctypes.CDLL | None = None
+_LIB_LOCK = threading.Lock()
 
 
 def _get_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
-    name = {"darwin": "libSwiftOfficeC.dylib", "win32": "SwiftOfficeC.dll"}.get(sys.platform, "libSwiftOfficeC.so")
-    roots = [Path.cwd(), Path(__file__).resolve().parents[3]]
-    candidates: list[str] = [os.environ["SWIFTOFFICE_LIB_PATH"]] if os.environ.get("SWIFTOFFICE_LIB_PATH") else []
-    for root in roots:
-        for cfg in ("release", "debug"):
-            candidates.append(str(root / ".build" / cfg / name))
-        build_dir = root / ".build"
-        if build_dir.is_dir():
-            for child in build_dir.iterdir():
-                if child.is_dir():
-                    for cfg in ("release", "debug"):
-                        candidates.append(str(child / cfg / name))
-    for env_key in ("DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "PATH" if sys.platform == "win32" else ""):
-        if env_key and os.environ.get(env_key):
-            for dir_entry in os.environ[env_key].split(os.pathsep):
-                if dir_entry:
-                    candidates.append(str(Path(dir_entry) / name))
-    for sys_dir in ("/opt/homebrew/lib", "/usr/local/lib", "/usr/lib", "/usr/lib64"):
-        candidates.append(str(Path(sys_dir) / name))
-    found = next((p for p in candidates if Path(p).is_file()), None) or ctypes.util.find_library("SwiftOfficeC")
-    if not found:
-        raise SwiftOfficeError(
-            f"Could not locate {name}; set SWIFTOFFICE_LIB_PATH or run `swift build`.",
-            StatusCode.ERR_IO,
-        )
-    lib = ctypes.CDLL(found)
-    for sym, (args, res) in _SIGS.items():
-        fn = getattr(lib, sym)
-        fn.argtypes, fn.restype = args, res
-    _LIB = lib
-    return lib
+    with _LIB_LOCK:
+        if _LIB is not None:
+            return _LIB
+        name = {"darwin": "libSwiftOfficeC.dylib", "win32": "SwiftOfficeC.dll"}.get(sys.platform, "libSwiftOfficeC.so")
+        roots = [Path.cwd(), Path(__file__).resolve().parents[3]]
+        candidates: list[str] = [os.environ["SWIFTOFFICE_LIB_PATH"]] if os.environ.get("SWIFTOFFICE_LIB_PATH") else []
+        for root in roots:
+            for cfg in ("release", "debug"):
+                candidates.append(str(root / ".build" / cfg / name))
+            build_dir = root / ".build"
+            if build_dir.is_dir():
+                for child in build_dir.iterdir():
+                    if child.is_dir():
+                        for cfg in ("release", "debug"):
+                            candidates.append(str(child / cfg / name))
+        for env_key in ("DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "PATH" if sys.platform == "win32" else ""):
+            if env_key and os.environ.get(env_key):
+                for dir_entry in os.environ[env_key].split(os.pathsep):
+                    if dir_entry:
+                        candidates.append(str(Path(dir_entry) / name))
+        for sys_dir in ("/opt/homebrew/lib", "/usr/local/lib", "/usr/lib", "/usr/lib64"):
+            candidates.append(str(Path(sys_dir) / name))
+        found = next((p for p in candidates if Path(p).is_file()), None) or ctypes.util.find_library("SwiftOfficeC")
+        if not found:
+            raise SwiftOfficeError(
+                f"Could not locate {name}; set SWIFTOFFICE_LIB_PATH or run `swift build`.",
+                StatusCode.ERR_IO,
+            )
+        lib = ctypes.CDLL(found)
+        for sym, (args, res) in _SIGS.items():
+            fn = getattr(lib, sym)
+            fn.argtypes, fn.restype = args, res
+        _LIB = lib
+        return lib
 
 
 def _buf(data: bytes | bytearray | memoryview) -> tuple[Any, int]:
@@ -156,6 +248,20 @@ def _opt_str(text: str | None) -> bytes | None:
     return text.encode("utf-8") if text is not None else None
 
 
+def _resolve_page(format_raw: str, page: int | None) -> int:
+    if page is None:
+        return 0 if format_raw.strip().lower() in _SINGLE_PAGE_FORMATS else -1
+    if isinstance(page, bool) or not isinstance(page, int) or page < -(2**31) or page > (2**31 - 1):
+        raise SwiftOfficeError("Page index must be a 32-bit integer.", StatusCode.ERR_INVALID_ARG)
+    return page
+
+
+def _validate_int32(val: int, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < -(2**31) or val > (2**31 - 1):
+        raise SwiftOfficeError(f"{label} must be a 32-bit integer.", StatusCode.ERR_INVALID_ARG)
+    return val
+
+
 def _check(rc: int) -> None:
     if rc == 0:
         return
@@ -167,7 +273,7 @@ def _check(rc: int) -> None:
             msg = ctypes.string_at(err_ptr).decode("utf-8", errors="replace")
         finally:
             lib.swiftoffice_string_free(err_ptr)
-    raise SwiftOfficeError(msg, rc)
+    raise SwiftOfficeError(msg, int(rc))
 
 
 def _take_str(ptr: c_void_p) -> str:
@@ -196,30 +302,66 @@ def version() -> str:
     return raw.decode("utf-8") if raw else ""
 
 
-def detect_format(data: bytes | bytearray | memoryview, password: str | None = None) -> str:
+def detect_format(
+    data: bytes | bytearray | memoryview,
+    password: str | None = None,
+    *,
+    allow_macros: bool = False,
+) -> str:
     arr, n = _buf(data)
     out = c_void_p()
-    _check(_get_lib().swiftoffice_detect_format_bytes(arr, n, _opt_str(password), byref(out)))
+    _check(
+        _get_lib().swiftoffice_detect_format_bytes_ex(
+            arr, n, _opt_str(password), int(bool(allow_macros)), byref(out)
+        )
+    )
     return _take_str(out)
 
 
-def inspect_bytes(data: bytes | bytearray | memoryview) -> dict[str, Any]:
+def inspect_bytes(
+    data: bytes | bytearray | memoryview,
+    *,
+    password: str | None = None,
+    allow_macros: bool = False,
+) -> dict[str, Any]:
     arr, n = _buf(data)
     out = c_void_p()
-    _check(_get_lib().swiftoffice_inspect_bytes_json(arr, n, byref(out)))
+    _check(
+        _get_lib().swiftoffice_inspect_bytes_json_ex(
+            arr, n, _opt_str(password), int(bool(allow_macros)), byref(out)
+        )
+    )
     return json.loads(_take_str(out))
 
 
-def inspect_file(path: str | os.PathLike[str]) -> dict[str, Any]:
+def inspect_file(
+    path: str | os.PathLike[str],
+    *,
+    password: str | None = None,
+    allow_macros: bool = False,
+) -> dict[str, Any]:
     out = c_void_p()
-    _check(_get_lib().swiftoffice_inspect_file_json(os.fsencode(path), byref(out)))
+    _check(
+        _get_lib().swiftoffice_inspect_file_json_ex(
+            os.fsencode(path), _opt_str(password), int(bool(allow_macros)), byref(out)
+        )
+    )
     return json.loads(_take_str(out))
 
 
-def validate_bytes(data: bytes | bytearray | memoryview, password: str | None = None) -> dict[str, Any]:
+def validate_bytes(
+    data: bytes | bytearray | memoryview,
+    password: str | None = None,
+    *,
+    allow_macros: bool = False,
+) -> dict[str, Any]:
     arr, n = _buf(data)
     out = c_void_p()
-    _check(_get_lib().swiftoffice_validate_bytes_json(arr, n, _opt_str(password), byref(out)))
+    _check(
+        _get_lib().swiftoffice_validate_bytes_json_ex(
+            arr, n, _opt_str(password), int(bool(allow_macros)), byref(out)
+        )
+    )
     return json.loads(_take_str(out))
 
 
@@ -229,12 +371,19 @@ def extract_text_bytes(
     password: str | None = None,
     markdown: bool = False,
     include_notes: bool = True,
+    allow_macros: bool = False,
 ) -> str:
     arr, n = _buf(data)
     out = c_void_p()
     _check(
-        _get_lib().swiftoffice_extract_text_bytes(
-            arr, n, _opt_str(password), int(bool(markdown)), int(bool(include_notes)), byref(out)
+        _get_lib().swiftoffice_extract_text_bytes_ex(
+            arr,
+            n,
+            _opt_str(password),
+            int(bool(markdown)),
+            int(bool(include_notes)),
+            int(bool(allow_macros)),
+            byref(out),
         )
     )
     return _take_str(out)
@@ -245,13 +394,21 @@ def replace_text_bytes(
     replacements: dict[str, str],
     *,
     password: str | None = None,
+    allow_macros: bool = False,
 ) -> tuple[bytes, int]:
     arr, n = _buf(data)
     ptr, out_len, count = c_void_p(), c_size_t(), c_int32(0)
     payload = json.dumps(replacements).encode("utf-8")
     _check(
-        _get_lib().swiftoffice_replace_text_bytes(
-            arr, n, _opt_str(password), payload, byref(ptr), byref(out_len), byref(count)
+        _get_lib().swiftoffice_replace_text_bytes_ex(
+            arr,
+            n,
+            _opt_str(password),
+            payload,
+            int(bool(allow_macros)),
+            byref(ptr),
+            byref(out_len),
+            byref(count),
         )
     )
     return _take_bytes(ptr, out_len), int(count.value)
@@ -262,14 +419,24 @@ def export_bytes(
     format: str = "pdf",
     *,
     password: str | None = None,
-    page: int = -1,
+    page: int | None = None,
     scale: float = 2.0,
+    allow_macros: bool = False,
 ) -> bytes:
     arr, n = _buf(data)
+    resolved_page = _resolve_page(format, page)
     ptr, out_len = c_void_p(), c_size_t()
     _check(
-        _get_lib().swiftoffice_export_bytes(
-            arr, n, _opt_str(password), format.encode("utf-8"), int(page), float(scale), byref(ptr), byref(out_len)
+        _get_lib().swiftoffice_export_bytes_ex(
+            arr,
+            n,
+            _opt_str(password),
+            format.encode("utf-8"),
+            resolved_page,
+            float(scale),
+            int(bool(allow_macros)),
+            byref(ptr),
+            byref(out_len),
         )
     )
     return _take_bytes(ptr, out_len)
@@ -281,16 +448,18 @@ def convert_bytes(
     *,
     password: str | None = None,
     output_password: str | None = None,
+    allow_macros: bool = False,
 ) -> bytes:
     arr, n = _buf(data)
     ptr, out_len = c_void_p(), c_size_t()
     _check(
-        _get_lib().swiftoffice_convert_bytes(
+        _get_lib().swiftoffice_convert_bytes_ex(
             arr,
             n,
             target_format.encode("utf-8"),
             _opt_str(password),
             _opt_str(output_password),
+            int(bool(allow_macros)),
             byref(ptr),
             byref(out_len),
         )
@@ -298,17 +467,35 @@ def convert_bytes(
     return _take_bytes(ptr, out_len)
 
 
-def encrypt_bytes(data: bytes | bytearray | memoryview, password: str) -> bytes:
+def encrypt_bytes(
+    data: bytes | bytearray | memoryview,
+    password: str,
+    *,
+    allow_macros: bool = False,
+) -> bytes:
     arr, n = _buf(data)
     ptr, out_len = c_void_p(), c_size_t()
-    _check(_get_lib().swiftoffice_encrypt_bytes(arr, n, password.encode("utf-8"), byref(ptr), byref(out_len)))
+    _check(
+        _get_lib().swiftoffice_encrypt_bytes_ex(
+            arr, n, password.encode("utf-8"), int(bool(allow_macros)), byref(ptr), byref(out_len)
+        )
+    )
     return _take_bytes(ptr, out_len)
 
 
-def decrypt_bytes(data: bytes | bytearray | memoryview, password: str) -> bytes:
+def decrypt_bytes(
+    data: bytes | bytearray | memoryview,
+    password: str,
+    *,
+    allow_macros: bool = False,
+) -> bytes:
     arr, n = _buf(data)
     ptr, out_len = c_void_p(), c_size_t()
-    _check(_get_lib().swiftoffice_decrypt_bytes(arr, n, password.encode("utf-8"), byref(ptr), byref(out_len)))
+    _check(
+        _get_lib().swiftoffice_decrypt_bytes_ex(
+            arr, n, password.encode("utf-8"), int(bool(allow_macros)), byref(ptr), byref(out_len)
+        )
+    )
     return _take_bytes(ptr, out_len)
 
 
@@ -317,15 +504,17 @@ def sanitize_bytes(
     *,
     profile: str = "government",
     password: str | None = None,
+    allow_macros: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     arr, n = _buf(data)
     ptr, out_len, rep_ptr = c_void_p(), c_size_t(), c_void_p()
     _check(
-        _get_lib().swiftoffice_sanitize_bytes(
+        _get_lib().swiftoffice_sanitize_bytes_ex(
             arr,
             n,
             _opt_str(password),
             profile.encode("utf-8"),
+            int(bool(allow_macros)),
             byref(ptr),
             byref(out_len),
             byref(rep_ptr),
@@ -339,18 +528,32 @@ def diff_bytes(
     rhs: bytes | bytearray | memoryview,
     *,
     password: str | None = None,
+    allow_macros: bool = False,
 ) -> dict[str, Any]:
     l_arr, l_n = _buf(lhs)
     r_arr, r_n = _buf(rhs)
     out = c_void_p()
-    _check(_get_lib().swiftoffice_diff_bytes_json(l_arr, l_n, r_arr, r_n, _opt_str(password), byref(out)))
+    _check(
+        _get_lib().swiftoffice_diff_bytes_json_ex(
+            l_arr, l_n, r_arr, r_n, _opt_str(password), int(bool(allow_macros)), byref(out)
+        )
+    )
     return json.loads(_take_str(out))
 
 
-def recalculate_bytes(data: bytes | bytearray | memoryview, *, password: str | None = None) -> bytes:
+def recalculate_bytes(
+    data: bytes | bytearray | memoryview,
+    *,
+    password: str | None = None,
+    allow_macros: bool = False,
+) -> bytes:
     arr, n = _buf(data)
     ptr, out_len = c_void_p(), c_size_t()
-    _check(_get_lib().swiftoffice_recalculate_bytes(arr, n, _opt_str(password), byref(ptr), byref(out_len)))
+    _check(
+        _get_lib().swiftoffice_recalculate_bytes_ex(
+            arr, n, _opt_str(password), int(bool(allow_macros)), byref(ptr), byref(out_len)
+        )
+    )
     return _take_bytes(ptr, out_len)
 
 
@@ -364,9 +567,19 @@ class Document:
         self._handle = handle
 
     @classmethod
-    def from_file(cls, path: str | os.PathLike[str], password: str | None = None) -> Document:
+    def from_file(
+        cls,
+        path: str | os.PathLike[str],
+        password: str | None = None,
+        *,
+        allow_macros: bool = False,
+    ) -> Document:
         out = c_void_p()
-        _check(_get_lib().swiftoffice_doc_open_file(os.fsencode(path), _opt_str(password), byref(out)))
+        _check(
+            _get_lib().swiftoffice_doc_open_file_ex(
+                os.fsencode(path), _opt_str(password), int(bool(allow_macros)), byref(out)
+            )
+        )
         return cls(out)
 
     @classmethod
@@ -439,11 +652,12 @@ class Document:
         _check(_get_lib().swiftoffice_doc_replace_text_json(self._ptr, payload, byref(count)))
         return int(count.value)
 
-    def export(self, format: str = "pdf", *, page: int = -1, scale: float = 2.0) -> bytes:
+    def export(self, format: str = "pdf", *, page: int | None = None, scale: float = 2.0) -> bytes:
+        resolved_page = _resolve_page(format, page)
         ptr, n = c_void_p(), c_size_t()
         _check(
             _get_lib().swiftoffice_doc_export(
-                self._ptr, format.encode("utf-8"), int(page), float(scale), byref(ptr), byref(n)
+                self._ptr, format.encode("utf-8"), resolved_page, float(scale), byref(ptr), byref(n)
             )
         )
         return _take_bytes(ptr, n)
@@ -454,13 +668,15 @@ class Document:
         return _take_bytes(ptr, n)
 
     def export_svg(self, page: int = 0) -> bytes:
+        checked = _validate_int32(page, "page")
         ptr, n = c_void_p(), c_size_t()
-        _check(_get_lib().swiftoffice_doc_export_svg(self._ptr, page, byref(ptr), byref(n)))
+        _check(_get_lib().swiftoffice_doc_export_svg(self._ptr, checked, byref(ptr), byref(n)))
         return _take_bytes(ptr, n)
 
     def export_png(self, page: int = 0, scale: float = 2.0) -> bytes:
+        checked = _validate_int32(page, "page")
         ptr, n = c_void_p(), c_size_t()
-        _check(_get_lib().swiftoffice_doc_export_png(self._ptr, page, float(scale), byref(ptr), byref(n)))
+        _check(_get_lib().swiftoffice_doc_export_png(self._ptr, checked, float(scale), byref(ptr), byref(n)))
         return _take_bytes(ptr, n)
 
     def convert(self, target_format: str, *, output_password: str | None = None) -> bytes:

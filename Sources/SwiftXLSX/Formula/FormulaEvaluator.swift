@@ -201,8 +201,28 @@ struct FormulaEvaluationEngine {
     }
 
     private static func containsSubtotalOrAggregateKeyword(_ formula: String) -> Bool {
-        let upper = formula.uppercased()
-        return upper.contains("SUBTOTAL(") || upper.contains("AGGREGATE(")
+        let bytes = Array(formula.uppercased().utf8)
+        let subBytes = Array("SUBTOTAL".utf8)
+        let aggBytes = Array("AGGREGATE".utf8)
+        func hasCall(_ target: [UInt8]) -> Bool {
+            let n = target.count
+            guard bytes.count > n else { return false }
+            for i in 0...(bytes.count - n - 1) {
+                if i > 0 {
+                    let prev = bytes[i - 1]
+                    let isIdent = (prev >= 65 && prev <= 90) || (prev >= 48 && prev <= 57) || prev == 95
+                    if isIdent { continue }
+                }
+                var match = true
+                for j in 0..<n where bytes[i + j] != target[j] { match = false; break }
+                if !match { continue }
+                var k = i + n
+                while k < bytes.count && (bytes[k] == 32 || bytes[k] == 9) { k += 1 }
+                if k < bytes.count && bytes[k] == 40 { return true }
+            }
+            return false
+        }
+        return hasCall(subBytes) || hasCall(aggBytes)
     }
 
     func usedDimensions(forSheet sheetIndex: Int) -> SheetUsedDimensions {

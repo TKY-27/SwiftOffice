@@ -26,7 +26,7 @@ let package = Package(
         .target(name: "SwiftOfficeC", dependencies: [
             "SwiftOffice", "SwiftOfficeCore", "SwiftOfficeRender", "SwiftPPTX", "SwiftDOCX", "SwiftXLSX"
         ]),
-        .executableTarget(name: "SwiftOfficeCLI", dependencies: ["SwiftOffice"]),
+        .executableTarget(name: "SwiftOfficeCLI", dependencies: ["SwiftOffice", "SwiftOfficeCore"]),
         .testTarget(name: "SwiftPPTXTests", dependencies: ["SwiftPPTX"], resources: [.copy("Fixtures")]),
         .testTarget(name: "SwiftDOCXTests", dependencies: ["SwiftDOCX"]),
         .testTarget(name: "SwiftXLSXTests", dependencies: ["SwiftXLSX"]),

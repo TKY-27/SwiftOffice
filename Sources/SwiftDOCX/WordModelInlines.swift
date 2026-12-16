@@ -182,6 +182,9 @@ public indirect enum WordInline: Sendable, Hashable, Codable {
                 if keep {
                     resolved += resolvingRevisions(in: rev.content, accept: accept)
                 }
+            case .shape(var shape):
+                shape.textBlocks = shape.textBlocks.map { $0.resolvingRevisions(accept: accept) }
+                resolved.append(.shape(shape))
             default:
                 resolved.append(item)
             }

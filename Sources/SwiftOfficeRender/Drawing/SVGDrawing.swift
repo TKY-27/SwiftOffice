@@ -44,7 +44,8 @@ struct SVGDrawing {
         size: SlideSize,
         idPrefix: String = "slide"
     ) throws(OfficeError) -> String {
-        let prefix = idPrefix.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        let rawPfx = idPrefix.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        let prefix = (rawPfx.first?.isLetter == true) ? rawPfx : ("s" + rawPfx)
         let width = number(size.width.points)
         let height = number(size.height.points)
         let root = SwiftOfficeCore.XMLElement(
@@ -316,27 +317,73 @@ struct SVGDrawing {
               ) else { return nil }
         var nodes: [SwiftOfficeCore.XMLElement] = []
         for cmd in commands {
-            if case let .path(subpaths, evenOdd, fill, stroke, strokeWidth, _) = cmd {
+            switch cmd {
+            case let .path(subpaths, evenOdd, fill, stroke, strokeWidth, dash):
                 let pathStr = buildMetafileSVGPath(subpaths)
+                guard !pathStr.isEmpty else { continue }
                 var attrs: [(String, String)] = [("d", pathStr)]
                 if evenOdd { attrs.append(("fill-rule", "evenodd")) }
                 if let fl = fill {
                     attrs.append(("fill", String(format: "#%02X%02X%02X", fl.0, fl.1, fl.2)))
+                    if fl.3 < 255 { attrs.append(("fill-opacity", number(Double(fl.3) / 255.0))) }
                 } else {
                     attrs.append(("fill", "none"))
                 }
                 if let st = stroke, strokeWidth > 0 {
                     attrs.append(("stroke", String(format: "#%02X%02X%02X", st.0, st.1, st.2)))
                     attrs.append(("stroke-width", number(strokeWidth)))
+                    if st.3 < 255 { attrs.append(("stroke-opacity", number(Double(st.3) / 255.0))) }
+                    if !dash.isEmpty {
+                        attrs.append(("stroke-dasharray", dash.map { number($0) }.joined(separator: " ")))
+                    }
                 }
                 nodes.append(SwiftOfficeCore.XMLElement("path", attrs))
+
+            case let .text(str, xPt, yPt, fsPt, family, clr, bold, italic, rotDeg):
+                guard !str.isEmpty else { continue }
+                let fam = resolveSVGFontFamily(family).map { "\($0), sans-serif" } ?? "sans-serif"
+                var attrs: [(String, String)] = [
+                    ("xml:space", "preserve"),
+                    ("font-family", fam),
+                    ("font-size", number(max(1, fsPt))),
+                    ("fill", String(format: "#%02X%02X%02X", clr.0, clr.1, clr.2))
+                ]
+                if clr.3 < 255 { attrs.append(("fill-opacity", number(Double(clr.3) / 255.0))) }
+                if bold { attrs.append(("font-weight", "bold")) }
+                if italic { attrs.append(("font-style", "italic")) }
+                if abs(rotDeg) > 1e-4 {
+                    attrs += [
+                        ("x", "0"), ("y", number(fsPt * 0.80)),
+                        ("transform", "translate(\(number(xPt)) \(number(yPt))) rotate(\(number(rotDeg)))")
+                    ]
+                } else {
+                    attrs += [("x", number(xPt)), ("y", number(yPt + fsPt * 0.80))]
+                }
+                nodes.append(SwiftOfficeCore.XMLElement("text", attrs, text: str))
+
+            case let .bitmap(rgba, pw, ph, xPt, yPt, wPt, hPt):
+                guard let png = try? PNGCodec.encodeRGBA(width: pw, height: ph, rgba: rgba) else { continue }
+                nodes.append(SwiftOfficeCore.XMLElement("image", [
+                    ("x", number(xPt)), ("y", number(yPt)),
+                    ("width", number(wPt)), ("height", number(hPt)),
+                    ("preserveAspectRatio", "none"),
+                    ("href", "data:image/png;base64,\(png.base64EncodedString())")
+                ]))
             }
         }
-        return SwiftOfficeCore.XMLElement(
-            "g",
-            [("transform", "translate(\(number(rect.x)) \(number(rect.y)))")],
-            elements: nodes
-        )
+        nodes = wrapWithHyperlink(picture.hyperlink, elements: nodes)
+        var transform = "translate(\(number(rect.x)) \(number(rect.y)))"
+        if picture.rotation != .zero {
+            transform += " rotate(\(number(picture.rotation.degrees)) \(number(rect.width / 2)) \(number(rect.height / 2)))"
+        }
+        if picture.opacityPercent < 100 {
+            return SwiftOfficeCore.XMLElement(
+                "g",
+                [("transform", transform), ("opacity", number(min(max(picture.opacityPercent / 100.0, 0), 1)))],
+                elements: nodes
+            )
+        }
+        return SwiftOfficeCore.XMLElement("g", [("transform", transform)], elements: nodes)
     }
 
     private func buildMetafileSVGPath(_ subpaths: [[MetafileSegment]]) -> String {
@@ -879,8 +926,9 @@ extension SVGDrawing {
         usesMajor: Bool
     ) -> [(String, String)] {
         let defaults = usesMajor ? theme.fonts.major : theme.fonts.minor
-        let names = [style.fonts.latin ?? defaults.latin, style.fonts.eastAsian ?? defaults.eastAsian]
-        let families = names.compactMap { resolveSVGFontFamily($0) } + ["sans-serif"]
+        let themeEA = theme.fonts.resolvedEastAsian(major: usesMajor, language: style.language)
+        let names = [style.fonts.latin ?? defaults.latin, style.fonts.eastAsian ?? themeEA]
+        let families = names.compactMap { resolveSVGFontFamily($0, language: style.language) } + ["sans-serif"]
 
         let effectiveColor = hasHyperlink ? .scheme(.hlink) : (style.color ?? .scheme(.tx1))
         var attributes = color(effectiveColor, property: "fill")
@@ -900,17 +948,9 @@ extension SVGDrawing {
         return attributes
     }
 
-    private func resolveSVGFontFamily(_ name: String?) -> String? {
-        guard let name, !name.isEmpty else { return nil }
-        let resolved: String?
-        if name.hasPrefix("+mj") {
-            resolved = name.hasSuffix("-ea") ? theme.fonts.major.eastAsian : theme.fonts.major.latin
-        } else if name.hasPrefix("+mn") {
-            resolved = name.hasSuffix("-ea") ? theme.fonts.minor.eastAsian : theme.fonts.minor.latin
-        } else {
-            resolved = name
-        }
-        guard let finalName = resolved, !finalName.isEmpty, !finalName.hasPrefix("+") else { return nil }
+    private func resolveSVGFontFamily(_ name: String?, language: String? = nil) -> String? {
+        guard let finalName = theme.fonts.resolveTypefaceToken(name, language: language),
+              !finalName.isEmpty, !finalName.hasPrefix("+") else { return nil }
         let cleaned = finalName.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
         return cleaned.isEmpty ? nil : "'\(cleaned)'"
     }
