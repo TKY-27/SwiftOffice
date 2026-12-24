@@ -184,6 +184,25 @@ struct ODTParagraphTests {
         #expect(props.firstChild(localName: "tabs")?.firstChild(localName: "tab")?[attribute: "w:val"] == "clear")
     }
 
+    @Test func headingsInListsKeepTheirIndentWithOrWithoutALabel() throws {
+        let styles = """
+        <text:list-style style:name="L"><text:list-level-style-bullet text:level="1" text:bullet-char="•">
+        <style:list-level-properties text:list-level-position-and-space-mode="label-alignment">
+        <style:list-level-label-alignment text:label-followed-by="listtab" fo:margin-left="36pt" fo:text-indent="-18pt"/>
+        </style:list-level-properties></text:list-level-style-bullet></text:list-style>
+        """
+        let body = """
+        <text:list text:style-name="L">
+        <text:list-header><text:h text:outline-level="2">Header</text:h></text:list-header>
+        <text:list-item><text:h text:outline-level="2">Label</text:h><text:p>Continuation</text:p></text:list-item>
+        </text:list>
+        """
+        let ps = paragraphs(try read(styles, body))
+        #expect(ps.map(\.list?.kind) == [nil, .bullet, nil])
+        #expect(ps.map(\.indentLeft) == [36, 36, 36])
+        #expect(ps.map(\.firstLineIndent) == [0, -18, 0])
+    }
+
     @Test func listLevelIndentsAndOverrides() throws {
         let styles = """
         <text:list-style style:name="L"><text:list-level-style-bullet text:level="1" text:bullet-char="*">

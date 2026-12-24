@@ -39,6 +39,11 @@ struct ODTListIndent: Sendable {
             p.indentLeft = margin ?? 0
             p.firstLineIndent = indent ?? 0
         }
+        // Unlabelled headers and continuations start at the text, not in the space reserved for the marker.
+        guard p.list != nil else {
+            p.firstLineIndent = max(0, indent ?? 0)
+            return
+        }
         if let tab, tab != p.indentLeft, !inherited.tabStops.contains(where: { $0.position == tab }) {
             p.tabStops.append(WordTabStop(position: tab))
         }

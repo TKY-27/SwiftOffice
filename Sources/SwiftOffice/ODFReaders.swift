@@ -107,9 +107,8 @@ struct ODTContentReader {
             switch ODFXML.localName(of: child.name) {
             case "h", "p":
                 // Only the first paragraph of a list item receives a number.
-                let list = blocks.isEmpty && !ODFXML.hasLocalName(container, "list-header") ? listStack.last : nil
-                let heading = ODFXML.hasLocalName(child, "h")
-                blocks.append(.paragraph(try parseParagraph(child, isHeading: heading, listCtx: list, state: &state)))
+                let hasLabel = blocks.isEmpty && !ODFXML.hasLocalName(container, "list-header")
+                blocks.append(.paragraph(try parseParagraph(child, hasLabel: hasLabel, listCtx: listStack.last, state: &state)))
             case "list":
                 try parseList(child, listStack: listStack, state: &state, into: &blocks)
             case "table":
@@ -170,7 +169,7 @@ struct ODTContentReader {
 
     private func parseParagraph(
         _ elem: XMLElement,
-        isHeading: Bool,
+        hasLabel: Bool,
         listCtx: ListContext?,
         state: inout ReadState
     ) throws(OfficeError) -> WordParagraph {
@@ -178,7 +177,7 @@ struct ODTContentReader {
         let resolved = catalog.resolve(styleName: name, family: "paragraph")
         if let master = resolved.masterPage { state.masters.insert(master) }
         let before = state.flow.begin(resolved)
-        let heading = isHeading ? Int(elem.attribute(localName: "outline-level") ?? "1") ?? 1 : nil
+        let heading = elem.localName == "h" ? Int(elem.attribute(localName: "outline-level") ?? "1") ?? 1 : nil
         let automatic = name.flatMap { catalog.stylesByKey["paragraph|" + $0] }?.isCommon == false
         var paragraph = automatic ? resolved.paragraph.own : WordParagraph()
         paragraph.style = catalog.paragraphStyle(resolved, heading: heading)
@@ -186,15 +185,14 @@ struct ODTContentReader {
         var inlines: [WordInline] = []
         try collectInlines(from: elem, scope: scope, state: &state, into: &inlines)
 
-        if var ctx = listCtx, !isHeading {
+        if var ctx = listCtx {
             ctx.styleName = ctx.styleName ?? resolved.paragraph.listStyle
-            paragraph.list = nextItem(of: ctx, state: &state)
+            if hasLabel { paragraph.list = nextItem(of: ctx, state: &state) }
             if let list = ctx.styleName, let indent = catalog.listIndents[list]?[ctx.level + 1] {
                 indent.apply(to: &paragraph, inherited: resolved.paragraph.effective)
             }
-        } else {
-            state.listNumbers.endAnonymousLists()
         }
+        if paragraph.list == nil { state.listNumbers.endAnonymousLists() }
         if before == .column { inlines.insert(.columnBreak, at: 0) }
         let bookmarks = elem.elementChildren.compactMap { node -> String? in
             guard ["bookmark", "bookmark-start"].contains(ODFXML.localName(of: node.name)) else { return nil }
