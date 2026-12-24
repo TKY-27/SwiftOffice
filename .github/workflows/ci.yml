@@ -18,13 +18,12 @@ permissions:
 
 jobs:
   windows:
-    name: shard ${{ matrix.shard }}
+    name: deep ${{ matrix.swift }}
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        swift: ["6.3.3"]
-        shard: [0, 1, 2, 3]
+        swift: ["6.0.3", "6.3.3"]
     defaults:
       run:
         shell: pwsh
@@ -52,24 +51,16 @@ jobs:
           Get-ChildItem $include -Directory | Where-Object { $_.Name -match '^10\.' -and [version]$_.Name -gt [version]"10.0.22621.0" } |
             Rename-Item -NewName { "hidden-$($_.Name)" }
           Get-ChildItem $include -Directory | Select-Object -ExpandProperty Name
-      - name: Suites one by one
+      - name: Deep formulas
         shell: bash
         run: |
+          set +e
           swift build --build-tests 2>&1 | tail -2
-          swift test list --skip-build 2>/dev/null | tr -d '\r' | grep / > all.txt
-          sed -E 's#/[^/]*$##' all.txt | sort -u > suites.txt
-          wc -l all.txt suites.txt
-          n=0
-          while read -r suite; do
-            n=$((n + 1)); [ $((n % 4)) = ${{ matrix.shard }} ] || continue
-            timeout 400 swift test --skip-build --filter "^$suite/" > out.txt 2>&1 < /dev/null; code=$?
-            grep -qE "Test run with .* passed" out.txt && continue
-            echo "RESULT $suite exit=$code"
-            grep -aE "recorded an issue|Fatal|0xC|Test run with" out.txt | cut -c1-300 | head -8 || true
-            grep -q "Test run with" out.txt && continue
-            for t in $(grep "^$suite/" all.txt | sed -E 's#^.*/##; s#\(.*##' | sort -u); do
-              timeout 120 swift test --skip-build --filter "$suite/$t" > one.txt 2>&1 < /dev/null || true
-              grep -q "Test run with" one.txt || echo "RESULT   CRASH $suite/$t"
+          for t in longRuns nestedFunctions tooDeep deepest recursiveLambda definedNames; do
+            for kb in 512 1024 2048 4096; do
+              SO_STACK=$kb timeout 200 swift test --skip-build --filter "DeepFormulaTests/$t" > out.txt 2>&1 < /dev/null
+              sed 's/\x1b\[[0-9;]*m//g' out.txt | grep -qE "Test run with .* passed" && r=ok || r=FAIL
+              echo "RESULT $t $kb $r"
             done
-          done < suites.txt
-          echo RESULT done
+          done
+          exit 0

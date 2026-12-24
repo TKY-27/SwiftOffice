@@ -16,7 +16,7 @@ struct DeepFormulaTests {
             result = body()
             done.signal()
         }
-        thread.stackSize = 512 * 1024
+        thread.stackSize = Int(ProcessInfo.processInfo.environment["SO_STACK"] ?? "512")! * 1024
         thread.start()
         done.wait()
         return result!
