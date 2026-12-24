@@ -179,7 +179,7 @@ extension SwiftOfficeCLI {
                 ),
                 .json
             ] + OptionSpec.opening,
-            details: keepsPassword, run: runSanitize
+            details: keepsPassword + "\nWith -o - the file goes to standard output and the JSON report to standard error.", run: runSanitize
         ),
         CLICommand(
             name: "encrypt", summary: "Protect a file with a password", arguments: "<file>", inputs: .one,

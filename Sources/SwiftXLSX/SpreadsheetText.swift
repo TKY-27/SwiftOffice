@@ -121,6 +121,9 @@ extension Worksheet {
         try DelimitedTextCodec.serialize(self, options: options)
     }
 
+    /// Whether `forEachTextRow` gives the cells in their rows and columns.
+    var hasTextGrid: Bool { rectangularBounds != nil }
+
     private var rectangularBounds: (rows: Int, columns: Int)? {
         var maxR = 0
         var maxC = 0
@@ -193,8 +196,8 @@ extension Workbook {
         }.joined(separator: "\n\n")
     }
 
-    /// A web page with one table for each sheet, also hidden ones. It has the content of `plainText()` without cell
-    /// styles.
+    /// A web page with one table for each sheet, also hidden ones. It has the content of `plainText()` and shows conditional
+    /// formats, but no other cell styles.
     public func html() throws -> String {
         var result = """
         <!doctype html><html><head><meta charset="utf-8"><title>Workbook</title>
@@ -202,19 +205,21 @@ extension Workbook {
         border:1px solid #ccc;padding:.25em .5em;white-space:pre-wrap}</style>
         </head><body>
         """
-        let use1904 = uses1904DateSystem
-        for sheet in withMissingResults().sheets {
+        let book = withMissingResults()
+        let conditionalFormats = ConditionalFormatEvaluator(book, palette: appearance.palette)
+        var icons: Set<ConditionalIcon> = []
+        for (index, sheet) in book.sheets.enumerated() {
             result += "<table><caption>" + Self.htmlEscape(sheet.name) + "</caption><tbody>"
-            sheet.forEachTextRow(epoch1904: use1904) { row in
-                let cells: String = row.map { (cell: String) -> String in "<td>" + Self.htmlEscape(cell) + "</td>" }.joined()
-                result += "<tr>" + cells + "</tr>"
-            }
+            result += book.htmlRows(ofSheetAt: index, looks: conditionalFormats.looks(ofSheetAt: index), icons: &icons)
             result += "</tbody></table>"
+        }
+        if !icons.isEmpty {
+            result += "<svg style=\"display:none\">" + icons.map(\.htmlSymbol).sorted().joined() + "</svg>"
         }
         return result + "</body></html>"
     }
 
-    private static func htmlEscape(_ text: String) -> String {
+    static func htmlEscape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")

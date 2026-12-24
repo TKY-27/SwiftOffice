@@ -398,7 +398,7 @@ class PackagingTests(unittest.TestCase):
         package = Path(__file__).resolve().parent.parent
         names = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
         project = (package / "pyproject.toml").read_text("utf-8")
-        self.assertIn('license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]', project)
+        self.assertIn('license-files = ["*LICENSE*", "THIRD_PARTY_NOTICES.md"]', project)
         for name in names:
             self.assertEqual((package / name).read_text("utf-8"), (package.parent.parent / name).read_text("utf-8"))
 

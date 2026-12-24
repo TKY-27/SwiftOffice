@@ -22,7 +22,7 @@ extension SheetLayout {
             if let table = grid.tableFormats[address] {
                 cell.style = cell.style.over(table: table, normalFontColor: appearance.fontColor)
             }
-            cell = Self.styled(cell, override: grid.cfOverrides[address])
+            cell = looks[address]?.applied(to: cell) ?? cell
             func draw(on tile: Tile, x: Double, y: Double) {
                 let room = overflowRoom(
                     of: cell, at: address, end: end, x: x, grid: grid, map: &overflowMap
@@ -88,8 +88,13 @@ extension SheetLayout {
         let cellW = min(grid.page.width - grid.headings.width - x, grid.columns.length(from: address.column, to: end.column))
         let cellH = min(grid.page.height - grid.headings.height - y, grid.rows.length(from: address.row, to: end.row))
         let frame = OfficeFrame.pt(x: cellX, y: cellY, width: cellW, height: cellH)
-        let body = cell.renderedBody(width: cellW, room: room, zoom: grid.zoom, epoch1904: epoch1904, appearance: appearance)
-        var fill = cell.style.fill(palette: appearance.palette)
+        let look = looks[address]
+        let iconSize = ConditionalIcon.size(fontSize: min(409, max(1, cell.style.fontSize ?? 11)) * grid.zoom)
+        let body = cell.renderedBody(
+            width: cellW, room: room, zoom: grid.zoom, epoch1904: epoch1904, appearance: appearance,
+            iconWidth: look?.icon == nil ? 0 : iconSize.column
+        )
+        var fill = look?.fill ?? cell.style.fill(palette: appearance.palette)
         // Grid lines do not cross a merged cell.
         if fill == .none, address != end, sheet.printLayout.showsGridLines { fill = .solid(.white) }
         var box = TextBox(body, frame: frame, fill: fill, name: address.description)
@@ -100,7 +105,15 @@ extension SheetLayout {
             )
             box.frame.width = .pt(cellW + selection)
         }
-        if room != (0, 0) || selection > 0, !body.plainText.isEmpty {
+        var graphics = look?.bar?.elements(in: frame, zoom: grid.zoom, isMirrored: appearance.isRightToLeft) ?? []
+        if let icon = look?.icon {
+            graphics += icon.elements(in: Self.iconFrame(iconSize, in: frame, style: cell.style, isAlone: look?.hidesValue == true))
+        }
+        if !graphics.isEmpty {
+            if fill != .none { layers.cells.append(.shape(AutoShape(.rectangle, frame: frame, fill: fill, stroke: nil))) }
+            box.fill = .none
+            layers.cells += graphics + [.textBox(box)]
+        } else if room != (0, 0) || selection > 0, !body.plainText.isEmpty {
             if fill != .none {
                 layers.cells.append(.shape(AutoShape(.rectangle, frame: frame, fill: fill, stroke: nil)))
                 box.fill = .none
@@ -112,6 +125,26 @@ extension SheetLayout {
         if let borders = cell.style.borders, !borders.isEmpty {
             Self.appendBorderConnectors(borders, x: cellX, y: cellY, width: cellW, height: cellH, into: &layers.borders)
         }
+    }
+
+    /// An icon stands at the start of its cell. Only without the value does it follow the alignment.
+    private static func iconFrame(
+        _ size: (icon: Double, column: Double), in cell: OfficeFrame, style: CellStyle, isAlone: Bool
+    ) -> OfficeFrame {
+        let side = min(size.icon, cell.width.points, cell.height.points)
+        let (width, height) = (cell.width.points - side, cell.height.points - side)
+        let margin = min((size.column - size.icon) / 2, width / 2, height / 2)
+        let x = switch isAlone ? style.alignment : nil {
+        case .center, .centerContinuous, .distributed: width / 2
+        case .right: width - margin
+        default: margin
+        }
+        let y = switch style.verticalAlignment {
+        case .top: margin
+        case .center, .justified, .distributed: height / 2
+        case .bottom, nil: height - margin
+        }
+        return .pt(x: cell.x.points + x, y: cell.y.points + y, width: side, height: side)
     }
 
     /// What decides how far text runs beside its cell, prepared once per sheet.

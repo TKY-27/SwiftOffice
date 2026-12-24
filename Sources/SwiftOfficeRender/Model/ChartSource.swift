@@ -126,25 +126,26 @@ extension OPCPackage {
     private func hasRelationship(to target: String, exceptFrom part: String) -> Bool {
         relationshipsByPart.contains { source, relationships in
             Self.canonicalKey(Self.normalizePartPath(source)) != Self.canonicalKey(Self.normalizePartPath(part))
-                && relationships.contains { !$0.isExternal && Self.resolveTarget($0.target, relativeTo: source) == target }
+                && relationships.contains {
+                    !$0.isExternal && Self.canonicalKey(Self.resolveTarget($0.target, relativeTo: source)) == Self.canonicalKey(target)
+                }
         }
     }
 
-    /// Copies a chart with its workbook, style and pictures into a part of its own.
+    /// Copies a chart with its workbook, style, pictures and links into a part of its own. `repairChartReferences` then
+    /// treats the copy like any other chart.
     package mutating func copyChart(_ source: ChartSource, to path: String, limits: SecurityLimits) throws(OfficeError) {
         var paths = [source.originalPath: Self.normalizePartPath(path)]
         var queue = [source.originalPath]
         while let current = queue.popLast() {
             guard let data = try source.package.partData(current, limits: limits), let target = paths[current] else { continue }
             let ending = URL(fileURLWithPath: current).pathExtension.lowercased()
-            setBinaryPart(target, contentType: source.package.overrideContentTypes[current], data: data)
             if defaultContentTypes[ending] == nil { defaultContentTypes[ending] = source.package.defaultContentTypes[ending] }
+            let type = source.package.contentType(forPart: current)
+            setBinaryPart(target, contentType: type == contentType(forPart: target) ? nil : type, data: data)
             var relationships: [OPCRelationship] = []
             for var relationship in source.package.relationships(for: current) {
-                if relationship.isExternal {
-                    guard let safe = LinkSafety.exportAddress(relationship.target) else { continue }
-                    relationship.target = safe
-                } else {
+                if !relationship.isExternal {
                     let old = Self.resolveTarget(relationship.target, relativeTo: current)
                     guard source.package.hasPart(old) else { continue }
                     if paths[old] == nil {
@@ -168,24 +169,5 @@ extension OPCPackage {
         var number = 1
         while hasPart("\(stem)\(number)\(ending)") || used.contains("\(stem)\(number)\(ending)") { number += 1 }
         return "\(stem)\(number)\(ending)"
-    }
-}
-
-extension XMLElement {
-    /// Replaces the paragraphs of a text body. Each line takes the properties of the paragraph and the first run that
-    /// it replaces.
-    package mutating func replaceParagraphs(with text: String) {
-        let paragraphs = children(localName: "p")
-        let prefix = paragraphs.first.map { $0.prefix.map { $0 + ":" } ?? "" } ?? "a:"
-        children.removeAll { if case .element(let node) = $0 { node.localName == "p" } else { false } }
-        for (number, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let old = paragraphs.isEmpty ? nil : paragraphs[min(number, paragraphs.count - 1)]
-            let look = old?.firstChild(localName: "r")?.firstChild(localName: "rPr")
-            let words = Self(prefix + "t", text: String(line))
-            let run = line.isEmpty ? nil : Self(prefix + "r", [], elements: [look, words].compactMap { $0 })
-            append(Self(prefix + "p", [], elements: [
-                old?.firstChild(localName: "pPr"), run, old?.firstChild(localName: "endParaRPr")
-            ].compactMap { $0 }))
-        }
     }
 }
