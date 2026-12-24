@@ -42,11 +42,12 @@ export SWIFT_BACKTRACE=enable=no
 chmod +x "$home/Fuzz"
 mkdir -p "$home/corpus" "$home/found"
 limits=(-timeout=30 -rss_limit_mb=2560 -malloc_limit_mb=1024 -max_len=400000 -len_control=0)
+if [ "$corpus" = text ]; then limits+=(-dict="$home/seeds/words.dict"); fi
 
 "$home/Fuzz" -runs=1 2>&1 | grep "inline 8-bit counters" || { echo "This build measures no coverage"; exit 1; }
 "$home/Fuzz" "$home/corpus" "$home/seeds/$corpus" "${limits[@]}" -fork="$(nproc)" -ignore_crashes=1 -ignore_ooms=1 \
   -ignore_timeouts=1 -max_total_time=$((minutes * 60)) -artifact_prefix="$home/found/" 2>&1 \
-  | grep -E --line-buffered "^#|ERROR|Fatal error|ORACLE|INFO: (Loaded|seed corpus)" | cut -c1-300 | awk 'NR < 40 || NR % 50 == 0 || !/^#/ { print } { last = $0 } END { print last }'
+  | grep -E --line-buffered "^#|ERROR|Fatal error|ORACLE|INFO: (Loaded|seed corpus)" | cut -c1-300 | awk 'NR < 40 || NR % 50 == 0 || !/^#/ { print } { last = $0 } END { print last }' || true
 
 echo "== Failures"
 cd "$home/found"

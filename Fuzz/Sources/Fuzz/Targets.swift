@@ -38,8 +38,13 @@ func fuzzDocument(_ data: Data) {
     _ = document.summary()
     _ = document.search("a")
     _ = document.validate(limits: limits)
+    if case .spreadsheet(let workbook) = document { checkStreaming(of: data, equals: workbook) }
 
-    if let saved = try? document.data() { checkText(of: open(saved, "saved file"), equals: document) }
+    if let saved = try? document.data() {
+        let again = open(saved, "saved file")
+        // The text of a diagram comes from a drawing that a damaged file may not name any more.
+        if data.range(of: Data("ppt/diagrams/".utf8)) == nil { checkText(of: again, equals: document) }
+    }
 
     // One of the slow operations for each input. The checksum decides, so that a finding can be repeated.
     switch CRC32.checksum(data) % 5 {
@@ -66,6 +71,9 @@ func fuzzDocument(_ data: Data) {
 
 /// What a writer accepts must open again, and with the default limits.
 func open(_ saved: Data, _ what: String) -> OfficeDocument {
+    #if !LIBFUZZER
+    if let path = ProcessInfo.processInfo.environment["FUZZ_KEEP"] { try? saved.write(to: URL(fileURLWithPath: path)) }
+    #endif
     do {
         return try OfficeDocument(data: saved, allowMacros: true)
     } catch {
@@ -81,6 +89,21 @@ func checkText(of saved: OfficeDocument, equals document: OfficeDocument) {
     guard old != new, !isVolatile(document) else { return }
     let from = max(0, zip(old, new).prefix { $0 == $1 }.count - 20)
     fatalError("ORACLE: text of saved file differs: \(old.dropFirst(from).prefix(60)) became \(new.dropFirst(from).prefix(60))")
+}
+
+/// The reader that keeps only one row in memory must see the same values.
+func checkStreaming(of data: Data, equals workbook: Workbook) {
+    guard let reader = try? StreamingXLSXReader(data: data, limits: limits), let name = reader.sheetNames.first,
+          let sheet = workbook.sheets.first(where: { $0.name == name }),
+          let rows = try? reader.rows(ofSheetNamed: name) else { return }
+    while let row = try? rows.nextRow() {
+        for cell in row.cells {
+            let other = sheet[row.rowIndex, cell.column]?.value ?? .blank
+            let isEmpty = [cell.value, other].allSatisfy { $0 == .blank || $0 == .text("") }
+            let place = "row \(row.rowIndex), column \(cell.column)"
+            check(cell.value == other || isEmpty, "streaming gives \(cell.value) in \(place), not \(other)")
+        }
+    }
 }
 
 func isVolatile(_ document: OfficeDocument) -> Bool {
@@ -103,7 +126,9 @@ func checkEdit(of document: OfficeDocument) {
         workbook.sheets[0]["C3"] = Cell("Fuzz")
         guard let saved = try? workbook.data(), case .spreadsheet(let again) = open(saved, "edited file") else { return }
         check(again.sheets[0]["C3"]?.value == .text("Fuzz"), "the edit is lost")
-        check(again.sheets[0].cells.count == workbook.sheets[0].cells.count, "cells appear or vanish")
+        // Cells may appear, because each column of a table needs a header.
+        let lost = Set(workbook.sheets[0].cells.keys).subtracting(again.sheets[0].cells.keys)
+        check(lost.isEmpty, "cells vanish: \(lost.sorted().prefix(5))")
     case .presentation(var deck):
         guard let first = deck.slides.first else { return }
         deck.slides.append(first)
@@ -240,8 +265,15 @@ func fuzzText(_ data: Data) {
     guard text.utf8.count <= 4_096 else { return }
 
     let math = OMMLLaTeXParser.parse(text)
-    _ = OMMLSerializer.serialize(math, isDisplay: true)
+    let markup = OMMLSerializer.serialize(math, isDisplay: true)
+    _ = OMMLSerializer.parse(markup)
     _ = OMMLFormatter.latex(math)
+    _ = OMMLFormatter.mathML(math, display: true)
+    if text.contains("\\") {
+        var word = WordDocument()
+        word.append(.paragraph(WordParagraph(content: [.math(WordMath(latex: text))])))
+        _ = try? word.pages().export(.pdf)
+    }
     for value in [0, -1.5, 45_000.75, 1e300, .nan] as [Double] {
         _ = SpreadsheetFormat.formatValue(value, formatCode: text)
     }

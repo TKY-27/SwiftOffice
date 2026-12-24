@@ -15,6 +15,7 @@ from pathlib import Path
 
 LARGEST = 30_000
 PER_CORPUS = 400
+PER_TEXT = 4_000  # these are tiny
 REPOSITORY = Path(__file__).resolve().parent.parent
 KINDS = {
     "document-word": {".docx", ".docm", ".dotx"},
@@ -51,10 +52,11 @@ def main():
     for name, seeds in corpora.items():
         folder = out / name
         folder.mkdir(parents=True, exist_ok=True)
-        chosen = pick(seeds, PER_CORPUS)
+        chosen = pick(seeds, PER_TEXT if name == "text" else PER_CORPUS)
         for data in chosen:
             (folder / hashlib.sha1(data).hexdigest()).write_bytes(data)
         print(f"{name}: {len(chosen)} files, {sum(map(len, chosen))} bytes")
+    write_dictionary(out / "words.dict")
 
 
 def pick(seeds, count):
@@ -135,7 +137,27 @@ def texts():
             text = match.group(1).replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
             if 2 < len(text) < 500 and re.search(r"[(\\^#,;0]", text) and not text.startswith("<"):
                 made.append(text.encode())
+    arguments = [
+        "", "A1:C3", "A1", "0.3", "-1", '"abc"', "2,3", "0.5,2", "A1:A3,B1:B3", 'A1:C3,">2"', '"a-b","-"', "0.5,2,3", "7,A1:C3,2", "0.5,2,3,TRUE",
+        "45000,46000,4,1", "0.05,10,-100,0,1", "45000,46000,0.05,0.06,100,2", "45000,45100,46000,0.05,0.06,100,2,1", "A1:C3,LAMBDA(x,x+1)",
+    ]
+    for name in function_names():
+        made.append("\n".join(f"{name}({values})" for values in arguments).encode())
     return made
+
+
+def function_names():
+    source = (REPOSITORY / "Sources/SwiftXLSX/Formula/FormulaFunctionDomain.swift").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r'"([A-Z][A-Z0-9.]*)"', source)))
+
+
+def write_dictionary(path):
+    """Words that random changes would hardly ever spell."""
+    commands = set()
+    for source in (REPOSITORY / "Sources/SwiftDOCX/Math").glob("*.swift"):
+        commands.update(re.findall(r'"([a-zA-Z]{2,20})"', source.read_text(encoding="utf-8")))
+    words = [name + "(" for name in function_names()] + ["\\\\" + name for name in sorted(commands)]
+    path.write_text("".join(f'"{word}"\n' for word in words))
 
 
 if __name__ == "__main__":
