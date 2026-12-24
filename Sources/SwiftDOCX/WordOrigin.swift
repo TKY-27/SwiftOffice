@@ -559,7 +559,7 @@ extension WordOpaque {
 }
 
 extension [WordInline] {
-    fileprivate func forEachShape(_ body: (WordShape) -> Void) {
+    func forEachShape(_ body: (WordShape) -> Void) {
         for inline in self {
             if case .shape(let shape) = inline { body(shape) }
             if case .revision(let revision) = inline { revision.content.forEachShape(body) }

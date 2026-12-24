@@ -810,10 +810,16 @@ extension SpreadsheetFormat {
         var scaled = absValue
         for _ in 0..<spec.percentCount { scaled *= 100.0 }
 
-        // Larger numbers have no fraction, and the parts below would not fit into an integer.
-        guard scaled < 1e15 else { return (prependMinus ? "-" : "") + SpreadsheetFormat.canonicalNumberString(scaled) }
-
         let hasIntegerPart = !spec.integerPlaceholders.isEmpty
+        var maxDen = 1
+        for _ in 0..<max(1, min(spec.denominatorPlaceholders.count, 7)) { maxDen *= 10 }
+        maxDen -= 1
+        // Larger numbers have no fraction, and the parts below would not fit into an integer.
+        let largestPart = Double(spec.fixedDenominator ?? maxDen) * (hasIntegerPart ? 1 : max(1, scaled))
+        guard scaled < 1e15, largestPart < 9e18 else {
+            return (prependMinus ? "-" : "") + SpreadsheetFormat.canonicalNumberString(scaled)
+        }
+
         var wholePart: Int64 = 0
         var numerator: Int64 = 0
         var denominator: Int64 = 1
@@ -833,10 +839,6 @@ extension SpreadsheetFormat {
                 numerator = Int64(roundedNumerator)
             }
         } else {
-            let denomDigits = max(1, min(spec.denominatorPlaceholders.count, 7))
-            var maxDen = 1
-            for _ in 0..<denomDigits { maxDen *= 10 }
-            maxDen -= 1
             let w = scaled.rounded(.down)
             let baseWhole = Int64(w)
             let (p, q) = bestRationalApproximation(of: max(0.0, scaled - w), maxDenominator: maxDen)

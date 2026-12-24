@@ -48,8 +48,8 @@ public struct OfficePage: Sendable, Hashable, Codable {
         return [.shape(background)] + (try VisualElements.expand(elements, theme: theme))
     }
 
-    func svg(idPrefix: String) throws -> String {
-        try SVGDrawing(theme: theme).render(drawingElements(), size: size, idPrefix: idPrefix)
+    func svg(idPrefix: String, pageLinks: SVGPageLinks? = nil) throws -> String {
+        try SVGDrawing(theme: theme, pageLinks: pageLinks).render(drawingElements(), size: size, idPrefix: idPrefix)
     }
 
     /// Writes this page only.
@@ -138,9 +138,11 @@ public struct OfficePages: Sendable {
         <style>body{margin:0}svg{width:100%;height:auto;display:block}section{break-inside:avoid}section+section{break-before:page}</style>
         </head><body>
         """
-        for idx in 0..<count {
-            html += "<section aria-label=\"Page \(idx + 1)\">"
-            html += try page(at: idx).svg(idPrefix: "page\(idx + 1)")
+        let pages = try (0..<count).map(page)
+        let slides = Dictionary(pages.enumerated().compactMap { index, page in page.pageID.map { ($0, index) } }) { $1 }
+        for (idx, page) in pages.enumerated() {
+            html += "<section id=\"page\(idx + 1)\" aria-label=\"Page \(idx + 1)\">"
+            html += try page.svg(idPrefix: "page\(idx + 1)", pageLinks: SVGPageLinks(page: idx, count: count, slides: slides))
             html += "</section>"
         }
         return Data((html + "</body></html>").utf8)

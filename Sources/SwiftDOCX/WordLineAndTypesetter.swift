@@ -569,7 +569,14 @@ struct WordTypesetter {
     mutating func take(width: Double) -> (runs: [TextRun], width: Double, height: Double) {
         let (length, advance, height) = breaker.next(width: width)
         let limit = min(offset + length, text.length)
-        let result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        let isBroken = limit < text.length
+        var result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        for index in result.indices where result[index].plainText.contains(KinsokuTextLayout.softHyphen) {
+            var shown = result[index].plainText
+            let endsLine = isBroken && index == result.indices.last && shown.last == KinsokuTextLayout.softHyphen
+            shown.removeAll { $0 == KinsokuTextLayout.softHyphen }
+            result[index].content = .text(endsLine ? shown + "-" : shown)
+        }
         offset = limit
         while index < runs.count, runEnds[index] <= offset { index += 1 }
         return (result, min(width, max(1, advance)), height)
@@ -634,6 +641,8 @@ struct WordLineBreaker {
         let height: Double
         /// A dictionary finds a word starting here, in a script that writes no spaces.
         let startsWord: Bool
+        /// Width of the hyphen that a soft hyphen turns into at the end of a line.
+        let hyphen: Double
     }
 
     private let glyphs: [Glyph]
@@ -667,7 +676,9 @@ struct WordLineBreaker {
                     ? font.advance(character, style: style, fontSize: size, fontScale: 1) : shaped[glyphs.count],
                 height: size * (HeuristicTextMeasurer.isCJKOrFullwidthCharacter(character)
                     ? OfficeTextFont.standardLineHeight : font.lineHeight),
-                startsWord: wordStarts.contains(offset)
+                startsWord: wordStarts.contains(offset),
+                hyphen: character == KinsokuTextLayout.softHyphen
+                    ? font.advance("-", style: style, fontSize: size, fontScale: 1) : 0
             ))
             offset += character.utf16.count
         }
@@ -723,7 +734,10 @@ struct WordLineBreaker {
         while end < glyphs.count, Self.isSpace(glyphs[end].character) { end += 1 }
         if end < glyphs.count {
             var candidate = end
-            while candidate > start, !canBreak(before: candidate) { candidate -= 1 }
+            func fits(_ hyphen: Double) -> Bool {
+                hyphen == 0 || glyphs[start..<candidate].reduce(hyphen) { $0 + $1.advance } <= width
+            }
+            while candidate > start, !canBreak(before: candidate) || !fits(glyphs[candidate - 1].hyphen) { candidate -= 1 }
             if candidate > start { end = candidate }
         }
         cursor = end
@@ -731,13 +745,14 @@ struct WordLineBreaker {
         // The size of spaces does not matter next to other characters.
         var height = line.reduce(0) { Self.isSpace($1.character) ? $0 : max($0, $1.height) }
         if height == 0 { height = line.reduce(0) { max($0, $1.height) } }
-        return (line.reduce(0) { $0 + $1.character.utf16.count }, line.reduce(0) { $0 + $1.advance }, height)
+        let length = line.reduce(0) { $0 + $1.character.utf16.count }
+        return (length, line.reduce(end < glyphs.count ? glyphs[end - 1].hyphen : 0) { $0 + $1.advance }, height)
     }
 
     private func canBreak(before index: Int) -> Bool {
         let previous = glyphs[index - 1].character
         let next = glyphs[index].character
-        if Self.isSpace(next) { return false }
+        if Self.isSpace(next) || next == KinsokuTextLayout.softHyphen { return false }
         if Self.isSpace(previous) { return true }
         if HeuristicTextMeasurer.isLineStartProhibited(next) || HeuristicTextMeasurer.isLineEndProhibited(previous) {
             return false
@@ -746,7 +761,7 @@ struct WordLineBreaker {
         // Long addresses break behind a slash; dates and fractions do not.
         if previous == "/" { return next != "/" && !next.isNumber }
         return glyphs[index].startsWord
-            || "-\u{2010}\u{2013}\u{2014}".contains(previous)
+            || "-\u{00AD}\u{2010}\u{2013}\u{2014}".contains(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(next)
     }

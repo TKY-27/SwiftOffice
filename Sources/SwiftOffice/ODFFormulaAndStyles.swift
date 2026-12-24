@@ -7,8 +7,77 @@ import SwiftXLSX
 
 // MARK: - OpenFormula <-> Excel Formula Converter
 
+/// The names of a spreadsheet as Excel can have them. Two names stay two names.
+struct OpenFormulaNames {
+    private var renamed: [String: String] = [:]
+    private var taken: Set<String> = []
+    /// The last number behind each name, so that many equal ones do not take long.
+    private var numbers: [String: Int] = [:]
+
+    init(_ names: [String]) {
+        var changed: [String: String] = [:]
+        for name in names {
+            let clean = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
+            if clean == name {
+                taken.insert(name.lowercased())
+            } else if changed[name.lowercased()] == nil {
+                changed[name.lowercased()] = clean
+            }
+        }
+        for name in changed.keys.sorted() {
+            guard let clean = changed[name] else { continue }
+            let unique = free(clean)
+            taken.insert(unique.name.lowercased())
+            numbers[clean.lowercased()] = unique.number
+            renamed[name] = unique.name
+        }
+    }
+
+    private func free(_ clean: String) -> (name: String, number: Int) {
+        var (name, number) = (clean, numbers[clean.lowercased()] ?? 1)
+        while taken.contains(name.lowercased()) {
+            number += 1
+            name = "\(clean.prefix(240))_\(number)"
+        }
+        return (name, number)
+    }
+
+    /// A name that the file does not define must not become one that it does.
+    func excelName(_ name: String) -> String {
+        if let known = renamed[name.lowercased()] { return known }
+        let clean = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
+        return clean == name ? name : free(clean).name
+    }
+}
+
+extension OpenFormulaConverter {
+    /// Excel holds 8,192 characters, so it is not worth the time to change a longer part of a formula.
+    private static let longestPart = 3 * 8192
+
+    /// `BETADIST(x;α;β;a;b;cumulative)` is `BETA.DIST(x,α,β,cumulative,a,b)` in Excel, whose own `BETADIST` has five arguments.
+    fileprivate static func moveCumulative(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.function == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= longestPart else { return }
+        func index(_ offset: Int) -> String.Index { output.utf8.index(output.startIndex, offsetBy: offset) }
+        let start = index(call.start), shape = index(call.start + "BETADIST".utf8.count)
+        let bounds = index(call.separators[2]), cumulative = index(call.separators[4])
+        let moved = "BETA.DIST" + output[shape..<bounds] + output[cumulative...] + output[bounds..<cumulative]
+        output.replaceSubrange(start..., with: moved)
+    }
+
+    /// `AREAS([.A1]~[.B2])` has one argument, which Excel writes as `AREAS((A1,B2))`.
+    fileprivate static func closeUnion(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.isUnion, output.utf8.count - call.argument <= longestPart else { return }
+        output.insert("(", at: output.utf8.index(output.startIndex, offsetBy: call.argument))
+        output.append(")")
+    }
+}
+
 package enum OpenFormulaConverter {
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
+        toExcelFormula(raw, currentSheet: currentSheet, names: OpenFormulaNames([]))
+    }
+
+    static func toExcelFormula(_ raw: String, currentSheet: String? = nil, names: OpenFormulaNames) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var namespace = "of:"
         for prefix in ["of:", "oooc:", "msoxl:"] where text.lowercased().hasPrefix(prefix) {
@@ -37,6 +106,9 @@ package enum OpenFormulaConverter {
                 }
                 inQuotes.toggle()
                 idx += 1
+            } else if !inQuotes, chr == "$", let (name, end) = markedName(chars, at: idx) {
+                output += names.excelName(name)
+                idx = end
             } else if !inQuotes && chr == "'" {
                 let start = idx
                 guard quotedName(chars, at: &idx) != nil else { return output + String(chars[start...]) }
@@ -52,8 +124,10 @@ package enum OpenFormulaConverter {
                     calls.begin(token.uppercased(), isTranslated: differs, start: start, argument: output.utf8.count)
                     idx += 1
                 } else {
-                    if FormulaCalls.isNext([";", ","], in: chars, from: end) { calls.name(token) }
-                    output += token
+                    let isParameter = FormulaCalls.isNext([";", ","], in: chars, from: end) && calls.name(token)
+                    // `2E5` is a number. Any other word outside brackets is a name, even if Excel has a cell called so.
+                    let isName = namespace != "msoxl:" && output.last?.isNumber != true && output.last != "."
+                    output += isName && !isParameter && !calls.isName(token) ? names.excelName(token) : token
                 }
             } else if !inQuotes && chr == "(" {
                 let isCall = output.last == ")"
@@ -99,24 +173,12 @@ package enum OpenFormulaConverter {
         return output
     }
 
-    /// Excel holds 8,192 characters, so it is not worth the time to change a longer part of a formula.
-    private static let longestPart = 3 * 8192
-
-    /// `BETADIST(x;α;β;a;b;cumulative)` is `BETA.DIST(x,α,β,cumulative,a,b)` in Excel, whose own `BETADIST` has five arguments.
-    private static func moveCumulative(of call: FormulaCalls.Call, in output: inout String) {
-        guard call.function == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= longestPart else { return }
-        func index(_ offset: Int) -> String.Index { output.utf8.index(output.startIndex, offsetBy: offset) }
-        let start = index(call.start), shape = index(call.start + "BETADIST".utf8.count)
-        let bounds = index(call.separators[2]), cumulative = index(call.separators[4])
-        let moved = "BETA.DIST" + output[shape..<bounds] + output[cumulative...] + output[bounds..<cumulative]
-        output.replaceSubrange(start..., with: moved)
-    }
-
-    /// `AREAS([.A1]~[.B2])` has one argument, which Excel writes as `AREAS((A1,B2))`.
-    private static func closeUnion(of call: FormulaCalls.Call, in output: inout String) {
-        guard call.isUnion, output.utf8.count - call.argument <= longestPart else { return }
-        output.insert("(", at: output.utf8.index(output.startIndex, offsetBy: call.argument))
-        output.append(")")
+    /// `$$name` or `$$'any name'`.
+    private static func markedName(_ chars: [Character], at start: Int) -> (name: String, end: Int)? {
+        var end = start + 2
+        guard end < chars.count, chars[start + 1] == "$" else { return nil }
+        if let name = quotedName(chars, at: &end) { return (name, end) }
+        return scanUnquotedSheetIdent(chars, at: start + 2).map { (String(chars[(start + 2)..<$0]), $0) }
     }
 
     private static func findClosingBracket(_ chars: [Character], from start: Int) -> Int? {
@@ -775,8 +837,7 @@ struct ODFStyleCatalog: Sendable {
                 for face in child.elementChildren where ODFXML.hasLocalName(face, "font-face") {
                     guard let name = ODFXML.attr(face, "style:name", local: "name") else { continue }
                     let fam = ODFXML.attr(face, "svg:font-family", local: "font-family") ?? name
-                    let cleaned = fam.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
-                    if !cleaned.isEmpty { fontFaces[name] = cleaned }
+                    if let family = Self.firstFamily(fam) { fontFaces[name] = family }
                 }
             } else if local == "styles" || local == "automatic-styles" {
                 parseStyleContainer(in: child)
@@ -890,9 +951,14 @@ struct ODFStyleCatalog: Sendable {
         if let logical = ODFXML.attr(prop, "style:font-name", local: "font-name") {
             def.fontName = fontFaces[logical] ?? logical
         } else if let direct = ODFXML.attr(prop, "fo:font-family", local: "font-family") {
-            let cleaned = direct.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
-            if !cleaned.isEmpty { def.fontName = cleaned }
+            if let family = Self.firstFamily(direct) { def.fontName = family }
         }
+    }
+
+    /// `'Liberation Serif', 'Times New Roman'` is a list of fonts to try. Word and Excel store one name.
+    private static func firstFamily(_ list: String) -> String? {
+        list.split(separator: ",").lazy
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\" ")) }.first { !$0.isEmpty }
     }
 
     private func applyParagraphProps(_ prop: SwiftOfficeCore.XMLElement, into def: inout ODFStyleDefinition) {

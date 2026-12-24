@@ -17,7 +17,15 @@ No outside body has certified conformance to any of these standards.
 | PowerPoint | Slides, layouts, masters, notes, comments, tables, charts, pictures, transitions, sections | Animations and SmartArt are kept but not modelled. Replacing text reaches SmartArt. |
 | Digital signatures | Reading and checking. See [Security](SECURITY.md) | Creating signatures |
 
-Saved files are validated against the ECMA-376 schemas with `Scripts/validate-ecma376-xsd.py`.
+Saved files are validated against the ECMA-376 schemas with `Scripts/validate-ecma376-xsd.py`. `Scripts/validate-openxml` checks them with Microsoft's Open XML SDK for Office 2019 and Microsoft 365, and `office-rules.py` in the same folder checks rules that Office enforces and the SDK does not know, such as the characters of a table name.
+
+To judge files that use every feature of the API, .NET 10 is needed:
+
+```bash
+SWIFTOFFICE_SAMPLES=/tmp/samples swift test --filter OfficeSamplesTests
+dotnet run -c Release --project Scripts/validate-openxml -- /tmp/samples
+python3 Scripts/validate-openxml/office-rules.py /tmp/samples
+```
 
 ## OpenDocument (OASIS 1.0 to 1.3)
 
