@@ -156,7 +156,7 @@ struct WordCombiningTests {
 
     // MARK: - Numbers from files
 
-    private static let numbers = [Int.max, Int.max - 1, Int(Int32.max), Int(Int32.max) + 1, 0, -1, -7, Int.min, 5, 5]
+    private static let numbers = [Int.max, Int.max - 1, Int(Int32.max), Int(Int32.max) &+ 1, 0, -1, -7, Int.min, 5]
 
     /// All values of an attribute in the saved parts, which have to fit into 32 bits.
     private static func identifiers(_ document: WordDocument, _ names: Set<String>, _ attribute: String = "id") throws -> [Int] {
