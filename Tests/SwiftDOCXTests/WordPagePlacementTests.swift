@@ -124,6 +124,13 @@ struct WordPagePlacementTests {
         #expect(try isClose(Self.places(outer + Self.paragraph("below"))["below"]?.y, 50 + Self.line))
     }
 
+    @Test func aPageBreakInACellIsIgnored() throws {
+        let table = Self.table(["one"], "").replacingOccurrences(of: "<w:r><w:rPr>", with: "<w:r><w:br w:type=\"page\"/></w:r><w:r><w:rPr>")
+        let places = try Self.places(table + Self.paragraph("below"))
+        #expect(places["one"].map { $0.page == 1 && isClose($0.y, 50) } == true)
+        #expect(isClose(places["below"]?.y, 50 + Self.line))
+    }
+
     // MARK: - Paragraphs
 
     @Test func distancesInLinesCountInLinesOfTheGrid() throws {
@@ -210,6 +217,17 @@ struct WordPagePlacementTests {
         #expect(try isClose(Self.places(drawing + Self.paragraph("below"))["below"]?.y, 50 + 50))
     }
 
+    @Test func aPictureBesideTextStandsOnItsBaseline() throws {
+        let picture = WordInline.image(WordImage(image: ImageAsset(data: WordFixtures.png), width: 40, height: 50))
+        func next(_ content: [WordInline]) throws -> Double {
+            let first = WordParagraph(content: content, spacingAfter: 0, lineSpacing: 1)
+            return try Self.places(WordDocument(blocks: [.paragraph(first), .paragraph("next")]))["next"]?.y ?? 0
+        }
+        let (alone, beside) = (try next([picture]), try next([picture, .text(WordRun("text"))]))
+        #expect(isClose(alone, 72 + 50))
+        #expect(beside > alone + 1.5 && beside < alone + 4, "the letters reach below the picture")
+    }
+
     @Test func aFullStopMayStandInTheMargin() throws {
         // 20 characters of 10 pt fill a line.
         let text = String(repeating: "\u{4E00}", count: 20) + "\u{3002}"
@@ -217,12 +235,10 @@ struct WordPagePlacementTests {
         #expect(places[text] != nil, "all on one line")
     }
 
-    @Test("Large spaces make a line higher only up to Word 2010", arguments: [(14, 22.66), (15, 11.33)])
-    func spaces(version: Int, height: Double) throws {
+    @Test func largeSpacesDoNotMakeALineHigher() throws {
         let large = "<w:r><w:rPr><w:sz w:val=\"40\"/></w:rPr><w:t xml:space=\"preserve\"> </w:t></w:r>"
         let first = Self.paragraph("one").replacingOccurrences(of: "</w:p>", with: large + "</w:p>")
-        let places = try Self.places(first + Self.paragraph("two"), settings: Self.mode(version))
-        #expect(isClose(places["two"]?.y, 50 + height))
+        #expect(try isClose(Self.places(first + Self.paragraph("two"))["two"]?.y, 50 + Self.line))
     }
 
     // MARK: - Page breaks
@@ -272,6 +288,29 @@ struct WordPagePlacementTests {
         #expect(places["two"]?.page == 1)
         #expect(isClose(places["two"]?.x, 20))
         #expect(isClose(places["two"]?.y, 50 + Self.line + 15), "the larger of the two distances, as between other paragraphs")
+    }
+
+    @Test func aContinuousSectionGoesAroundTheObjectsAbove() throws {
+        let position = "<w:tblpPr w:vertAnchor=\"text\" w:horzAnchor=\"margin\" w:tblpY=\"1\"/>"
+        let wide = Self.table(["one", "two"], position).replacingOccurrences(of: "w:w=\"2000\"", with: "w:w=\"3900\"")
+        let places = try Self.places(
+            wide + Self.paragraph("", Self.section()) + Self.paragraph("below"), section: Self.section(type: Self.continuous)
+        )
+        #expect(places["below"].map { $0.page == 1 && isClose($0.y, 50 + 2 * Self.line) } == true)
+    }
+
+    @Test func aContinuousSectionWithANoteStaysOnThePage() throws {
+        let first = WordSection(blocks: [.paragraph("one")], pageSetup: .letter)
+        let reference = WordInline.footnoteReference(WordReference(1))
+        let second = WordSection(
+            blocks: [.paragraph(WordParagraph(content: [.text(WordRun("two")), reference]))], pageSetup: .letter, breakType: .continuous
+        )
+        let document = WordDocument(sections: [first, second], footnotes: [WordNote(id: 1, text: "note")])
+        #expect(try document.pageCount() == 1)
+        let texts = try document.pages().page(at: 0).elements.compactMap { element -> String? in
+            if case .textBox(let box) = element { box.text.plainText } else { nil }
+        }
+        #expect(texts.contains { $0.contains("note") })
     }
 
     @Test func columnsEndLevelBeforeAContinuousSection() throws {

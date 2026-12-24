@@ -20,6 +20,8 @@ struct WordFlow {
     var fieldContext = WordFieldRenderContext()
     /// Distance between lines of the document grid, where the section has one.
     var linePitch: Double?
+    /// Word ignores page and column breaks in tables.
+    var isInCell = false
     /// Whether this is a header or footer, but not a cell in one.
     var isMargin = false
     /// The page this column stands on; `nil` in cells and notes, where objects are placed relative to the text.
@@ -103,6 +105,7 @@ struct WordFlow {
             var column: Int?
             defer { idx += 1 }
             switch blocks[idx] {
+            case .pageBreak where isInCell: break
             case .pageBreak:
                 chain = nil
                 try place(&frames)
@@ -535,6 +538,7 @@ extension WordFlow {
         for (index, inline) in flattened.enumerated() {
             let ownLevels = levels?[index] ?? []
             switch inline {
+            case .columnBreak where isInCell, .pageBreak where isInCell: break
             case .columnBreak:
                 state.flushRuns()
                 if state.hasContent { state.endLine() }

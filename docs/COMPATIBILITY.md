@@ -95,7 +95,7 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Page layout is close to Word and PowerPoint, not identical. Install or register the document's fonts for the best match.
 - Arabic, Hebrew, Thai and Devanagari text is shaped and put in order. Khmer, Burmese and most other Indic scripts lack the reordering they need. See [Rendering](Rendering.md#right-to-left-text--complex-scripts).
 - Thai, Lao, Khmer and Burmese lines break between words on Apple platforms. On Linux and Windows they can break inside a word.
-- Text in Word files flows around pictures, shapes, charts, paragraph frames and drop caps (`w:framePr`). It does not flow around positioned tables (`w:tblpPr`): they stand in the text. Frames in table cells, notes and text boxes stand in the text too.
+- Text in Word files flows around pictures, shapes, charts, positioned tables (`w:tblpPr`), paragraph frames and drop caps (`w:framePr`). Tables and frames inside table cells, notes and text boxes stand in the text.
 - Word pages show VML shapes (`w:pict`), previews of embedded objects, and groups and canvases of DrawingML. Gradients take the color in their middle. Shadows, arcs, polylines, linked text boxes and shapes whose outline needs formulas are left out; if such a shape has text, the text stands in a plain box. WordArt is neither bent nor stretched. Of text boxes inside more than three others, only the text is shown.
 - Excel pages show shapes, lines, groups and text boxes above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not shown.
 - More than 100 preset shapes are drawn with their own geometry.

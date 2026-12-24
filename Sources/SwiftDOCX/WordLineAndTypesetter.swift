@@ -263,7 +263,7 @@ struct WordParagraphLayoutState {
             return
         }
         guard !runs.isEmpty else { return }
-        var text = WordTypesetter(runs, layout: cascade.sheet.layout)
+        var text = WordTypesetter(runs)
         var pStyle = ParagraphStyle()
         pStyle.isRightToLeft = effectiveRTL
         while !text.finished {
@@ -293,7 +293,7 @@ struct WordParagraphLayoutState {
             return
         }
         let fullAvailable = max(1, line.right - line.left)
-        var ts = WordTypesetter(runs, layout: cascade.sheet.layout)
+        var ts = WordTypesetter(runs)
         let piece = ts.take(width: fullAvailable)
         let desiredX: Double
         switch pending.stop.alignment {
@@ -369,6 +369,9 @@ struct WordLine {
     var ascentHeight = 0.0
     var extraDescent = 0.0
     var hasMultiLayerItems = false
+    /// Drawings in the line, by their place among the elements, and the height of the tallest.
+    var drawings: Set<Int> = []
+    var drawingHeight = 0.0
 
     var isEmpty: Bool {
         elements.isEmpty && footnoteIDs.isEmpty
@@ -388,7 +391,12 @@ struct WordLine {
     }
 
     mutating func append(_ element: PageElement, frame: OfficeFrame, isText: Bool = false) {
-        if isText { textHeight = max(textHeight, frame.height.points) }
+        if isText {
+            textHeight = max(textHeight, frame.height.points)
+        } else {
+            drawings.insert(elements.count)
+            drawingHeight = max(drawingHeight, frame.height.points)
+        }
         elements.append(element)
         elementBottomOffsets.append(0)
         elementBlocks.append((frame.x.points, frame.width.points))
@@ -421,7 +429,9 @@ struct WordLine {
     }
 
     func column(in state: WordParagraphLayoutState, justify: Bool, marker: WordListMarker?) -> WordColumn {
-        let contentHeight = max(height, ascentHeight + extraDescent)
+        // Drawings stand on the baseline. About a fifth of a line of text is below it.
+        let textDescent = drawings.isEmpty ? 0 : textHeight / 5
+        let contentHeight = max(height, ascentHeight + extraDescent, drawingHeight + textDescent)
         // Furigana and formulas belong to the text. A line that holds only pictures is at least as high as an empty one.
         // Floating objects are not on the line: it is as high as without them.
         let natural = textHeight == 0 && !hasMultiLayerItems ? state.emptyHeight : max(textHeight, hasMultiLayerItems ? contentHeight : 0)
@@ -470,7 +480,7 @@ struct WordLine {
         }
         for (idx, var element) in elements.enumerated() {
             guard var box = element.frame else { continue }
-            let bottomOffset = idx < elementBottomOffsets.count ? elementBottomOffsets[idx] : 0
+            let bottomOffset = drawings.contains(idx) ? textDescent : elementBottomOffsets[idx]
             var block = idx < elementBlocks.count ? elementBlocks[idx] : (start: box.x.points, width: box.width.points)
             if isSingleText, case .textBox(var text) = element {
                 box.y = .pt(above)
@@ -513,7 +523,7 @@ struct WordTypesetter {
 
     var finished: Bool { offset >= text.length }
 
-    init(_ runs: [TextRun], layout: WordLayoutSettings = WordLayoutSettings()) {
+    init(_ runs: [TextRun]) {
         self.runs = runs
         var end = 0
         runEnds = runs.map { run in
@@ -521,7 +531,7 @@ struct WordTypesetter {
             return end
         }
         text = runs.map(\.plainText).joined() as NSString
-        breaker = WordLineBreaker(runs, spacesRaiseLines: layout.compatibilityMode < 15)
+        breaker = WordLineBreaker(runs)
     }
 
     /// The runs of `range`, cut to it; `first` is a run at or before its start.
@@ -573,11 +583,8 @@ struct WordLineBreaker {
 
     private let glyphs: [Glyph]
     private var cursor = 0
-    /// Since Word 2013 the size of spaces does not matter next to other characters.
-    private let spacesRaiseLines: Bool
 
-    init(_ runs: [TextRun], spacesRaiseLines: Bool = true) {
-        self.spacesRaiseLines = spacesRaiseLines
+    init(_ runs: [TextRun]) {
         var glyphs: [Glyph] = []
         var font = OfficeTextFont.resolve(runs.first?.style ?? TextStyle(), theme: .office)
         var (runIndex, fontRun) = (0, 0)
@@ -664,10 +671,8 @@ struct WordLineBreaker {
         }
         cursor = end
         let line = glyphs[start..<end]
-        var height = 0.0
-        if !spacesRaiseLines {
-            height = line.reduce(0) { Self.isSpace($1.character) ? $0 : max($0, $1.height) }
-        }
+        // The size of spaces does not matter next to other characters.
+        var height = line.reduce(0) { Self.isSpace($1.character) ? $0 : max($0, $1.height) }
         if height == 0 { height = line.reduce(0) { max($0, $1.height) } }
         return (line.reduce(0) { $0 + $1.character.utf16.count }, line.reduce(0) { $0 + $1.advance }, height)
     }

@@ -395,6 +395,18 @@ extension WordFlow {
 
     var currentWrapAreas: [WordWrapArea] { areas(ofColumn: completed.count) }
 
+    /// The areas on the last page of the text, from the corner of that page.
+    func areasOnLastPage(leftMargin: Double) -> [WordWrapArea] {
+        let columns = max(1, fieldContext.columnsPerPage)
+        let first = completed.count - completed.count % columns
+        var result: [WordWrapArea] = []
+        for column in first..<(first + columns) {
+            let (x, y) = (leftMargin + Double(column - first) * columnDistance, top(ofColumn: column))
+            for area in (wrapAreas[column] ?? []).lazy.map({ $0.moved(x: x, y: y) }) where !result.contains(area) { result.append(area) }
+        }
+        return result
+    }
+
     /// Where a column begins on its page.
     private func top(ofColumn index: Int) -> Double {
         let page = index / max(1, fieldContext.columnsPerPage)

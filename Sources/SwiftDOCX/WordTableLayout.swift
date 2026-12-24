@@ -241,9 +241,10 @@ extension WordFlow {
                 header = sub.current
                 counters = sub.counters
                 firstRow = headerCount
-            } else if sub.completed.isEmpty, !isAtTop, sub.current.height > effectiveColumnLimit(adding: []) - current.height - spacing {
-                // Header rows stay together all the same.
-                try nextColumn()
+            } else if sub.completed.isEmpty, !isAtTop {
+                // It stays together with the row below it all the same.
+                let needed = sub.current.height + (table.rows[headerCount].height ?? 0)
+                if current.height + spacing + needed > effectiveColumnLimit(adding: []) { try nextColumn() }
             }
         }
         try composeRows(firstRow..<table.rows.count, of: table, geometry: geometry, header: header)
@@ -555,6 +556,7 @@ extension WordFlow {
             defaultCellTextDirection: content.direction,
             fieldContext: fieldContext,
             linePitch: resolvedStyles.layout.gridAppliesInTables ? linePitch : nil,
+            isInCell: true,
             tableStyle: content.textStyle,
             counters: content.counters
         )
