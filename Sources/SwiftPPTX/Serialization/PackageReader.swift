@@ -231,7 +231,7 @@ enum PackageReader {
         package: OPCPackage,
         limits: SecurityLimits
     ) throws(OfficeError) -> ([SlideEntry], [String: SlideID], [String: SlideID]) {
-        let presRelsById = Dictionary(uniqueKeysWithValues: presRels.map { ($0.id, $0) })
+        let presRelsById = Dictionary(presRels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sldIdElements = presRoot.firstChild(localName: "sldIdLst")?.children(localName: "sldId") ?? []
         if sldIdElements.count > limits.maxSlideCount {
             throw .limitExceeded(

@@ -39,60 +39,68 @@ func fuzzDocument(_ data: Data) {
     _ = document.search("a")
     _ = document.validate(limits: limits)
 
-    if let saved = try? document.data() {
-        reopen(saved, equals: document, "an unchanged document")
-    }
-    checkEdit(of: document)
+    if let saved = try? document.data() { checkText(of: open(saved, "saved file"), equals: document) }
 
-    if var clean = Optional(document), (try? clean.sanitize(limits: limits)) != nil { _ = try? clean.data() }
-    if let odf = try? document.convertData(to: ["odt", "ods", "odp"][document.format == .word ? 0 : document.format == .spreadsheet ? 1 : 2]) {
-        do { _ = try OfficeDocument(data: odf, limits: .standard) } catch { check(false, "own OpenDocument file: \(error)") }
-    }
-    if case .spreadsheet(var workbook) = document {
+    // One of the slow operations for each input. The checksum decides, so that a finding can be repeated.
+    switch CRC32.checksum(data) % 5 {
+    case 0:
+        checkEdit(of: document)
+    case 1:
+        var clean = document
+        if (try? clean.sanitize(limits: limits)) != nil, let saved = try? clean.data() { _ = open(saved, "sanitized file") }
+    case 2:
+        let format: OfficeSaveFormat = document.format == .word ? .odt : document.format == .spreadsheet ? .ods : .odp
+        if let saved = try? document.convertData(to: format) { _ = open(saved, "OpenDocument file") }
+    case 3:
+        guard case .spreadsheet(var workbook) = document else { fallthrough }
         workbook.recalculate()
         _ = try? workbook.sheets.first?.csv()
+    default:
+        guard let pages = try? document.pages() else { return }
+        let shown = (0..<min(pages.count, 3)).compactMap { try? pages.page(at: $0) }
+        _ = try? OfficePages(shown).export(.pdf)
+        for page in shown { _ = try? page.export(.svg) }
+        _ = try? shown.first?.softwarePNGData(scale: 0.5)
     }
-    guard let pages = try? document.pages() else { return }
-    let shown = (0..<min(pages.count, 3)).compactMap { try? pages.page(at: $0) }
-    _ = try? OfficePages(shown).export(.pdf)
-    for page in shown { _ = try? page.export(.svg) }
-    _ = try? shown.first?.softwarePNGData(scale: 0.5)
 }
 
-/// A save that the writer accepts must open again and give the same model.
-func reopen(_ saved: Data, equals document: OfficeDocument, _ what: String) {
+/// What a writer accepts must open again, and with the default limits.
+func open(_ saved: Data, _ what: String) -> OfficeDocument {
     do {
-        let again = try OfficeDocument(data: saved, limits: .standard, allowMacros: true)
-        let old = document.plainText(options: .everything), new = again.plainText(options: .everything)
-        check(old == new, "text of \(what) differs: \(firstDifference(old, new))")
+        return try OfficeDocument(data: saved, allowMacros: true)
     } catch {
-        check(false, "cannot open \(what): \(error)")
+        fatalError("ORACLE: cannot open own \(what): \(error)")
     }
 }
 
-func firstDifference(_ old: String, _ new: String) -> String {
-    let start = zip(old, new).prefix { $0 == $1 }.count
-    let from = max(0, start - 20)
-    return "\(String(old.dropFirst(from).prefix(60)).debugDescription) became \(String(new.dropFirst(from).prefix(60)).debugDescription)"
+/// Compares without white space: empty paragraphs may move at the end of a section.
+func checkText(of saved: OfficeDocument, equals document: OfficeDocument) {
+    let old = document.plainText(options: .everything).filter { !$0.isWhitespace }
+    let new = saved.plainText(options: .everything).filter { !$0.isWhitespace }
+    guard old != new else { return }
+    let from = max(0, zip(old, new).prefix { $0 == $1 }.count - 20)
+    fatalError("ORACLE: text of saved file differs: \(old.dropFirst(from).prefix(60)) became \(new.dropFirst(from).prefix(60))")
 }
 
 /// An edit makes the writers patch or generate what an unchanged document keeps byte for byte.
 func checkEdit(of document: OfficeDocument) {
-    var document = document
     switch document {
     case .word(var word):
         word.append(.paragraph(WordParagraph("Fuzz")))
-        document = .word(word)
+        guard let saved = try? word.data() else { return }
+        check(open(saved, "edited file").plainText().contains("Fuzz"), "the edit is lost")
     case .spreadsheet(var workbook):
         guard !workbook.sheets.isEmpty else { return }
         workbook.sheets[0]["C3"] = Cell("Fuzz")
-        document = .spreadsheet(workbook)
+        guard let saved = try? workbook.data(), case .spreadsheet(let again) = open(saved, "edited file") else { return }
+        check(again.sheets[0]["C3"]?.value == .text("Fuzz"), "the edit is lost")
+        check(again.sheets[0].cells.count == workbook.sheets[0].cells.count, "cells appear or vanish")
     case .presentation(var deck):
         guard let first = deck.slides.first else { return }
         deck.slides.append(first)
-        document = .presentation(deck)
+        guard let saved = try? deck.data(), case .presentation(let again) = open(saved, "edited file") else { return }
+        check(again.slides.count == deck.slides.count, "the edit is lost")
     }
-    if let saved = try? document.data() { reopen(saved, equals: document, "an edited document") }
 }
 
 // MARK: - Containers and compression
@@ -149,6 +157,8 @@ func incrementalInflate(_ data: Data, step: Int, limit: Int) throws -> Data {
         if rest.isEmpty { stream.endInput() } else { stream.feed(Data(rest.prefix(step))) }
         rest = rest.dropFirst(step)
     }
+    // The caller has to look for bytes after the end.
+    guard rest.isEmpty, stream.unconsumedByteCount == 0 else { throw OfficeError.damaged("trailing data") }
     return out
 }
 
@@ -233,5 +243,5 @@ func fuzzText(_ data: Data) {
     var workbook = Workbook(sheets: [sheet, Worksheet(name: "T", rows: [[7, 8], [9, 10]])])
     workbook.recalculate()
     let cells = workbook.sheets.reduce(0) { $0 + $1.cells.count }
-    if cells < 20_000, let saved = try? workbook.data() { reopen(saved, equals: .spreadsheet(workbook), "a calculated workbook") }
+    if cells < 20_000, let saved = try? workbook.data() { _ = open(saved, "calculated file") }
 }

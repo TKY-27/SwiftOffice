@@ -13,7 +13,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-LARGEST = 60_000
+LARGEST = 30_000
 PER_CORPUS = 400
 REPOSITORY = Path(__file__).resolve().parent.parent
 KINDS = {

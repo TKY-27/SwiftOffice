@@ -1,6 +1,7 @@
 #!/bin/bash
 # fuzz.sh build                    builds the fuzzer (Linux only: Apple's toolchain has no libFuzzer)
 # fuzz.sh run <corpus> <minutes>   fuzzes, reports each kind of failure once and fails if there is one
+# fuzz.sh coverage                 replays every folder in corpora/ and prints the lines of the library that each one reaches
 # All files are in $FUZZ_HOME, by default /tmp/fuzz. `run` expects the folder `seeds` there and leaves `corpus` and `found`.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,10 +17,27 @@ if [ "$1" = build ]; then
   exit
 fi
 
+if [ "$1" = coverage ]; then
+  options=(-c release -Xswiftc -enable-testing -Xswiftc -profile-generate -Xswiftc -profile-coverage-mapping --scratch-path "$home/coverage")
+  swift build "${options[@]}"
+  replay=$(swift build "${options[@]}" --show-bin-path)/Fuzz
+  for folder in "$home"/corpora/*/; do
+    name=$(basename "$folder")
+    # In groups, because a run that crashes or takes too long records nothing.
+    find "$folder" -type f -print0 | FUZZ_TARGET=${name%%-*} LLVM_PROFILE_FILE="$home/profiles/$name-%p.profraw" \
+      xargs -0 -n 50 -P "$(nproc)" timeout 300 "$replay" > /dev/null 2>&1 || true
+    llvm-profdata merge -sparse "$home/profiles/$name"-*.profraw -o "$home/profiles/$name.profdata"
+    llvm-cov export -summary-only "$replay" -instr-profile "$home/profiles/$name.profdata" > "$home/profiles/$name.json"
+  done
+  python3 -I coverage.py "$home"/profiles/*.json | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  exit
+fi
+
 corpus=$2
 minutes=$3
 export FUZZ_TARGET=${corpus%%-*}
-export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1
+# With a fake stack, the formula engine could not measure how much of the real one it has used.
+export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:detect_stack_use_after_return=0
 export SWIFT_BACKTRACE=enable=no
 chmod +x "$home/Fuzz"
 mkdir -p "$home/corpus" "$home/found"
@@ -37,7 +55,7 @@ for input in crash-* oom-* timeout-*; do
   log=$("$home/Fuzz" "${limits[@]}" "$input" 2>&1 || true)
   echo "$log" > "$input.log"
   # The message, or else the first frame of our own code.
-  what=$(echo "$log" | grep -m1 -oE "Fatal error: .*|ERROR: libFuzzer: (timeout|out-of-memory).*" | sed 's/ differs: .*/ differs/' || echo "trap or memory error")
+  what=$(echo "$log" | grep -m1 -oE "Fatal error: .*|ERROR: libFuzzer: (timeout|out-of-memory).*" | sed 's/ differs: .*/ differs/; s/Duplicate values for key: .*/Duplicate values for key/' || echo "trap or memory error")
   where=$(echo "$log" | grep -m1 -oE "in \\\$s[0-9A-Za-z_]*(SwiftOffice|SwiftDOCX|SwiftXLSX|SwiftPPTX|OfficeCore|OfficeRender)[^ ]*" || true)
   echo "$(echo "$what $where" | cut -c1-260)|$input"
 done | sort -t'|' -k1,1 | awk -F'|' '{ n[$1]++; if (!($1 in first)) first[$1] = $2 } END { for (k in n) print n[k] "x " first[k] " " k }' \

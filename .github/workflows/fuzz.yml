@@ -111,3 +111,27 @@ jobs:
           name: found-${{ matrix.corpus }}
           path: /tmp/fuzz/found
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: corpus-${{ matrix.corpus }}
+          path: /tmp/fuzz/corpus
+          retention-days: 14
+
+  coverage:
+    name: Coverage of each corpus
+    needs: fuzz
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    container: swift:6.4-noble
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: corpus-*
+          path: /tmp/fuzz/corpora
+      - name: Replay
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3
+          for folder in /tmp/fuzz/corpora/corpus-*; do mv "$folder" "${folder/corpus-/}"; done
+          Fuzz/fuzz.sh coverage
