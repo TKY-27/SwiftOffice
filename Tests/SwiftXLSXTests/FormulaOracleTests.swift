@@ -178,7 +178,10 @@ extension FormulaOracleTests {
         let book = Workbook(sheets: [Worksheet(name: "S")])
         // [MS-OI29500] 2.1.1075(d). The issue date must precede settlement.
         #expect(book.evaluate("YIELDMAT(39522,39755,39522,0.0625,100,1)") == .error(.num))
-        #expect(book.evaluate("SMALL({3,1,2},1.5)") == .number(2))
+        #expect(book.evaluate("SMALL({3,1,2},1.5)") == .number(1))
+        #expect(book.evaluate("AMORDEGRC(1000,39000,39300,0,1E20,1E-25,1)") == .error(.num))
+        #expect(book.evaluate("1234567890123456-1234567890123450") == .number(0))
+        #expect(book.evaluate("CONVERT(1,\"m^3\",\"cm3\")").doubleValue.map { abs($0 - 1e6) < 1e-8 } == true)
         #expect(book.evaluate("MROUND(7.05,0.1)").doubleValue.map { abs($0 - 7.1) < 1e-12 } == true)
         for name in ["SIN", "COS", "TAN", "SEC", "CSC", "COT"] {
             #expect(book.evaluate("\(name)(-134217728)") == .error(.num))

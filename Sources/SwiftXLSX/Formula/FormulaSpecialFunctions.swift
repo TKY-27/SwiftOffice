@@ -496,9 +496,11 @@ extension FormulaEvaluationEngine {
             }
         }
         for (pfx, mult) in siPrefixes where code.hasPrefix(pfx) {
-            if let unit = baseUnits[String(code.dropFirst(pfx.count))], unit.si {
-                return (unit.category, unit.toBase * mult, nil)
-            }
+            let base = String(code.dropFirst(pfx.count))
+            guard let unit = baseUnits[base] else { continue }
+            if base == "m2" { return (.area, unit.toBase * mult * mult, nil) }
+            if base == "m3" { return (.volume, unit.toBase * mult * mult * mult, nil) }
+            if unit.si { return (unit.category, unit.toBase * mult, nil) }
         }
         return nil
     }

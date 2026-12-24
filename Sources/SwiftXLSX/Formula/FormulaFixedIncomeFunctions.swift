@@ -485,7 +485,7 @@ extension FormulaEvaluationEngine {
             return res
         }
 
-        let w = schedule.daysNC / e
+        let w = (e - schedule.daysBS) / e
         let g = 1.0 + yld / f
         guard g > 0.0 else { throw .num }
         var pv = redemption / pow(g, Double(schedule.count - 1) + w)
@@ -515,7 +515,7 @@ extension FormulaEvaluationEngine {
             return y
         }
 
-        let c = 100.0 * rate / f, w = dsc / e
+        let c = 100.0 * rate / f, w = (e - schedule.daysBS) / e
         let dirtyTarget = price + c * (schedule.daysBS / e), n = schedule.count
         let guess = max(0.0001, rate > 0.0 ? rate : 0.05)
 
@@ -585,42 +585,37 @@ extension FormulaEvaluationEngine {
         // [MS-OI29500] §2.1.874(a): calc_method applies only after the first coupon.
         let accrualStart = !calcMethodFromIssue && settlement > firstInterest ? max(issue, firstInterest) : issue
 
-        var totalPeriods = 0.0
-        if accrualStart < firstInterest {
-            var k = 0, qEnd = firstInterest
-            while qEnd > accrualStart {
-                k -= 1
-                if k < -2400 { throw .num }
-                let qStart = try quasiDate(k)
-                if qStart >= accrualStart && qStart < settlement && (basis == 2 || basis == 3) {
-                    // Count whole coupons backwards, subtracting the days after settlement.
-                    let year = basis == 2 ? 360.0 : 365.0
-                    totalPeriods += 1 - Double(max(0, qEnd - settlement) * frequency) / year
-                } else if qStart < settlement {
-                    totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
-                        periodStart: qStart, periodEnd: qEnd,
-                        accrualStart: accrualStart, accrualEnd: settlement,
-                        frequency: frequency, basis: basis, uses1904: uses1904
-                    )
-                }
-                qEnd = qStart
-            }
+        // Excel counts back from the coupon before firstInterest. Settlement can be
+        // earlier than this anchor, giving a negative fraction of the reference period.
+        let referenceStart = try quasiDate(-1)
+        let denominator: Double = switch basis {
+        case 1: Double(firstInterest - referenceStart)
+        case 3: 365 / Double(frequency)
+        default: 360 / Double(frequency)
         }
-        if settlement > firstInterest {
-            var k = 0, qStart = firstInterest
-            while qStart < settlement {
-                k += 1
-                if k > 2400 { throw .num }
-                let qEnd = try quasiDate(k)
-                if qEnd > accrualStart {
-                    totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
-                        periodStart: qStart, periodEnd: qEnd,
-                        accrualStart: accrualStart, accrualEnd: settlement,
-                        frequency: frequency, basis: basis, uses1904: uses1904
-                    )
-                }
-                qStart = qEnd
+        guard denominator > 0 else { throw .num }
+        var k = settlement > firstInterest ? 0 : -1
+        var end = k == 0 ? firstInterest : referenceStart
+        let start = max(accrualStart, end)
+        let days: Int = switch basis {
+        case 0: try FixedIncomeDayCount.days360NASD(startSerial: start, endSerial: settlement, uses1904: uses1904)
+        case 4: try FixedIncomeDayCount.days360(startSerial: start, endSerial: settlement, european: true, uses1904: uses1904)
+        default: settlement - start
+        }
+        var totalPeriods = Double(days) / denominator
+        while end > accrualStart {
+            k -= 1
+            guard k >= -2400 else { throw .num }
+            let previous = try quasiDate(k)
+            if previous >= accrualStart {
+                totalPeriods += 1
+            } else {
+                totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
+                    periodStart: previous, periodEnd: end, accrualStart: accrualStart, accrualEnd: end,
+                    frequency: frequency, basis: basis, uses1904: uses1904
+                )
             }
+            end = previous
         }
         let res = par * (rate / Double(frequency)) * totalPeriods
         guard res.isFinite else { throw .num }

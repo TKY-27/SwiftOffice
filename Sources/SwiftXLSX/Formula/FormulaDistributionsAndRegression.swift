@@ -135,13 +135,9 @@ extension FormulaEvaluationEngine {
                 guard alpha > 0.0, beta > 0.0, lowA < highB, val >= lowA, val <= highB else { throw .num }
                 let width = highB - lowA, unitX = (val - lowA) / width
                 if cum { return .number(try SpecialMath.incompleteBeta(x: unitX, a: alpha, b: beta)) }
-                if unitX == 0.0 {
-                    guard alpha > 1 else { throw .num }
+                if unitX == 0 || unitX == 1 {
+                    guard (unitX == 0 ? alpha : beta) > 1 else { throw .num }
                     return .number(0)
-                }
-                if unitX == 1.0 {
-                    if beta < 1.0 { throw .num }
-                    return .number(beta == 1.0 ? (alpha / width) : 0.0)
                 }
                 let logBeta = (try SpecialMath.logGamma(alpha)) + (try SpecialMath.logGamma(beta))
                     - (try SpecialMath.logGamma(alpha + beta))

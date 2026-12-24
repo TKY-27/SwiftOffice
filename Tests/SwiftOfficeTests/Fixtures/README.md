@@ -2,7 +2,7 @@
 
 | File | Saved by |
 |---|---|
-| `ExcelResults.json` | Excel 16.112 for Mac, Japanese region, 2026. The `excel` blocks include errors decoded from the saved rich values. For known differences, `expected` holds the SwiftOffice result and `reason` explains it. |
+| `ExcelResults.json`, `ExcelBoundaries.json` | Excel 16.112 for Mac, Japanese region, 2026. The `excel` blocks include errors decoded from the saved rich values. For known differences, `expected` holds the SwiftOffice result and `reason` explains it. |
 | `ms_word_mac.docx`, `ms_excel_mac.xlsx` | Word and Excel for Mac, from documents made with SwiftOffice |
 | `iwork_pages.docx`, `iwork_numbers.xlsx`, `iwork_keynote.pptx` | Pages, Numbers and Keynote, from documents made with SwiftOffice |
 | `ms_powerpoint_mac.pptx` | PowerPoint for Mac. This is [`txt-text.pptx`](https://github.com/scanny/python-pptx/blob/master/features/steps/test_files/txt-text.pptx) of python-pptx, see the license below |

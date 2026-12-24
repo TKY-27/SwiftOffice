@@ -221,7 +221,7 @@ extension FormulaEvaluationEngine {
         let jan1 = try FixedIncomeDayCount.serialFromCivil(year: c.year, month: 1, day: 1, uses1904: uses1904)
         let jan1Dow = try FixedIncomeDayCount.civilFromSerial(jan1, uses1904: uses1904).isoWeekday
         let offset = (jan1Dow - startDowISO + 7) % 7
-        return .number(Double((Int(serial) - jan1 + offset) / 7 + 1))
+        return .number(floor((serial - Double(jan1) + Double(offset)) / 7) + 1)
     }
 
     private mutating func evaluateWorkdayFunction(
@@ -751,13 +751,13 @@ extension FormulaEvaluationEngine {
         startPeriod: Double, endPeriod: Double, factor: Double, noSwitch: Bool
     ) throws(ExcelError) -> Double {
         if cost == 0.0 || startPeriod == endPeriod { return 0.0 }
-        // With switching enabled Excel starts a new depreciation period at a fractional start.
-        if !noSwitch, startPeriod != floor(startPeriod) {
-            let before = try computeVDBCore(cost: cost, salvage: salvage, life: life, startPeriod: 0,
-                                            endPeriod: startPeriod, factor: factor, noSwitch: false)
-            let remaining = life - startPeriod
-            return try computeVDBCore(cost: cost - before, salvage: salvage, life: remaining, startPeriod: 0,
-                                      endPeriod: endPeriod - startPeriod, factor: factor * (remaining / life), noSwitch: false)
+        // Excel aligns the switching schedule to the start, with a fractional first period.
+        let stub = noSwitch ? 0 : startPeriod - floor(startPeriod)
+        if stub > 0 {
+            let first = min(max(0, cost - salvage), max(cost * factor, cost - salvage) * (stub / life))
+            let remaining = life - stub
+            return try computeVDBCore(cost: cost - first, salvage: salvage, life: remaining, startPeriod: floor(startPeriod),
+                                      endPeriod: endPeriod - stub, factor: factor * (remaining / life), noSwitch: false)
         }
         let maxIdx = try stepCount(ceil(endPeriod))
         var bookVal = cost, switched = false, slRate = 0.0, totalDep = 0.0

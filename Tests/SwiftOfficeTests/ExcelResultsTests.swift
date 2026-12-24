@@ -41,8 +41,9 @@ struct ExcelResultsTests {
         }
     }
 
-    @Test func recordedExcelResults() throws {
-        let url = try #require(Bundle.module.url(forResource: "ExcelResults", withExtension: "json", subdirectory: "Fixtures"))
+    @Test(arguments: ["ExcelResults", "ExcelBoundaries"])
+    func recordedExcelResults(_ fixture: String) throws {
+        let url = try #require(Bundle.module.url(forResource: fixture, withExtension: "json", subdirectory: "Fixtures"))
         let recording = try JSONDecoder().decode(Recording.self, from: Data(contentsOf: url))
         let table = SpreadsheetTable(name: "Sales", sheetName: "Data", range: try CellRange("G1:J7"),
                                      columnNames: ["Name", "Age", "City", "Pay"])
@@ -57,7 +58,7 @@ struct ExcelResultsTests {
         }
         var book = Workbook(sheets: sheets, definedNames: ["Rate": "0.25"])
         book.recalculate(options: .init(nowProvider: { Date(timeIntervalSince1970: 1_780_272_000) }))
-        #expect(recording.cases.count == 1_670)
+        #expect(recording.cases.count == (fixture == "ExcelResults" ? 1_670 : 346))
         for sample in recording.cases {
             var agrees = true
             let sheet = book.sheets[sample.sheet]
