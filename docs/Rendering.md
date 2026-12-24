@@ -16,7 +16,7 @@ let files = try pages.exportPages(.svg, to: folder)
 | `.pdf` | All pages, with text that can be selected and searched |
 | `.svg` | One page. Text stays text, and pictures are inside the file. |
 | `.png(scale:)`, `.jpeg(scale:quality:)` | One page as a picture. A scale of 1 gives 72 pixels to an inch. |
-| `.html` | Word and Excel as HTML text and tables, presentations as one drawing for each slide |
+| `.html` | Word and Excel as HTML text and tables, presentations as one drawing for each slide. The tables of a workbook show conditional formats, but no other cell styles. |
 
 `exportPages(_:to:)` writes one numbered file for each page. `pageCount()` counts pages, and for workbooks and presentations it does so without building them. `markdown()` and `plainText(options:)` give the text without pages. Apple platforms also have `thumbnail(at:maxPixelSize:)`.
 
@@ -88,6 +88,15 @@ Sheets look as Excel prints them. Paper size, orientation, margins, print areas,
 - Pictures, charts and shapes that cross the edge of a page continue on the next one.
 - Shapes lie above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not drawn.
 - Pattern fills have their average color.
+
+### Conditional formats
+
+Rules follow Excel. The one with the lowest number decides on each part of the look, "Stop If True" ends the list for a cell, and relative references count from the top-left corner of the area around all ranges of a rule. A blank cell compares as 0, and text is greater than any number.
+
+- `TODAY()` and rules about dates use the time of the export, like `&D`.
+- Icons are simple shapes in the colors of recent versions of Excel, not Microsoft's pictures.
+- Empty cells are painted as far as the content or the print area reaches. A rule alone does not add pages. Where a range covers more than 100,000 cells, only cells that the file stores are painted.
+- Functions that give the same for every cell, such as `MAX($A$1:$A$9)`, are calculated once. A rule is left out if the rules of the workbook would then cover more than 50 million cells, or their formulas read about 500 million. `SUM($A$1:$A1)` does that in about 30,000 rows. A sheet shows at most 200,000 painted cells that the file does not store. `validate()` reports `XLSX_CONDITIONAL_FORMATS_NOT_SHOWN` for a sheet where such a limit leaves something out.
 
 ## Slides
 

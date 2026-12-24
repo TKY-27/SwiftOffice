@@ -74,7 +74,7 @@ extension Worksheet {
         styles: [CellStyle],
         isDateStyles: [Bool],
         dxfStyles: [CellStyle],
-        themePalette: [String],
+        home: SpreadsheetImport,
         strings: [String],
         phonetics: [String?],
         richSIs: [SwiftOfficeCore.XMLElement?] = [],
@@ -90,7 +90,7 @@ extension Worksheet {
             styles: styles,
             isDateStyles: isDateStyles,
             dxfStyles: dxfStyles,
-            themePalette: themePalette,
+            themePalette: home.theme,
             strings: strings,
             phonetics: phonetics,
             richSIs: richSIs,
@@ -153,14 +153,14 @@ extension Worksheet {
         }
         result.dataTables = rowState.dataTables
         result.recordArrayResults()
-        try readViewAndColumnProperties(root, themePalette: themePalette, into: &result)
+        try readViewAndColumnProperties(root, themePalette: home.theme, into: &result)
 
         if let merges = root.firstChild(localName: "mergeCells") {
             result.mergedRanges = try merges.children(localName: "mergeCell").map {
                 try CellRange($0[attribute: "ref"] ?? "")
             }
         }
-        result.conditionalFormats = readConditionalFormats(root, dxfStyles: dxfStyles, theme: themePalette)
+        result.conditionalFormats = readConditionalFormats(root, dxfStyles: dxfStyles, home: home)
         result.dataValidations = readDataValidations(root)
         result.pageSetup = readPageSetup(root)
         result.printLayout = WorksheetPrintLayout(root)
@@ -630,57 +630,106 @@ extension Worksheet {
     private static func readConditionalFormats(
         _ root: SwiftOfficeCore.XMLElement,
         dxfStyles: [CellStyle],
-        theme: [String]
+        home: SpreadsheetImport
     ) -> [ConditionalFormatRule] {
         var rules: [ConditionalFormatRule] = []
+        func add(_ rule: ConditionalFormatRule, main: ConditionalFormatElement?, extended: ConditionalFormatElement?) {
+            var rule = rule
+            rule.source.value = ConditionalFormatSource(home: home, main: main, extended: extended, read: rule)
+            rules.append(rule)
+        }
+        let extended = ConditionalFormatExtension.rules(in: root)
+        let additions = extended.filter { !$0.isIndependent }.compactMap { rule in rule.id.map { ($0.lowercased(), rule) } }
+        let additionsByID = Dictionary(additions, uniquingKeysWith: { first, _ in first })
+        let scope = root.scope(in: [:])
         for cfNode in root.children(localName: "conditionalFormatting") {
             let ranges = SpreadsheetXML.parseSqref(cfNode[attribute: "sqref"])
             guard !ranges.isEmpty else { continue }
-            for ruleNode in cfNode.children(localName: "cfRule") {
-                guard let rawType = ruleNode[attribute: "type"],
-                      let rType = parseConditionalRuleType(rawType) else { continue }
-                let priority = ruleNode[attribute: "priority"].flatMap(Int.init) ?? (rules.count + 1)
-                let op = ruleNode[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
-                let formulas = ruleNode.children(localName: "formula").map(\.textContent)
-                let dxfStyle = ruleNode[attribute: "dxfId"].flatMap(Int.init).flatMap {
-                    dxfStyles.indices.contains($0) ? dxfStyles[$0] : nil
+            let container = ConditionalFormatContainer(cfNode, in: scope, isExtended: false)
+            for (position, node) in container.rules.enumerated() {
+                let style = node[attribute: "dxfId"].flatMap(Int.init).flatMap { dxfStyles.indices.contains($0) ? dxfStyles[$0] : nil }
+                guard var rule = readConditionalFormat(
+                    node, ranges: ranges, formulas: node.children(localName: "formula").map(\.textContent),
+                    style: style, standardPriority: rules.count + 1, home: home
+                ) else { continue }
+                var details = rule.details ?? ConditionalFormatDetails()
+                details.isForPivotTable = SpreadsheetXML.flag(cfNode[attribute: "pivot"])
+                details.id = ConditionalFormatExtension.link(of: node)
+                let addition = rule.type == .dataBar ? details.id.flatMap { additionsByID[$0.lowercased()]?.element } : nil
+                if rule.type == .dataBar || rule.type == .iconSet {
+                    details.graphic = node.firstChild(localName: rule.type.rawValue)?.portable(from: home)
+                    details.extendedGraphic = addition?.rule.firstChild(localName: "dataBar")?.portable(from: home)
+                    details.activeFormula = addition?.rule.firstChild(localName: "f")?.textContent
                 }
-                let colors = ruleNode.firstChild(localName: "colorScale")?
-                    .children(localName: "color")
-                    .compactMap { SpreadsheetStyles.resolveColor($0, theme: theme) } ?? []
-                let isBottom: Bool
-                if rType == .aboveAverage, let aboveAttr = ruleNode[attribute: "aboveAverage"] {
-                    isBottom = !SpreadsheetXML.flag(aboveAttr)
-                } else {
-                    isBottom = SpreadsheetXML.flag(ruleNode[attribute: "bottom"])
-                }
-                var rule = ConditionalFormatRule(
-                    ranges: ranges,
-                    type: rType,
-                    priority: priority,
-                    operator: op,
-                    formulas: formulas,
-                    text: ruleNode[attribute: "text"],
-                    rank: ruleNode[attribute: "rank"].flatMap(Int.init),
-                    isPercent: SpreadsheetXML.flag(ruleNode[attribute: "percent"]),
-                    isBottom: isBottom,
-                    style: dxfStyle,
-                    colorScaleColors: colors
-                )
-                let stops = ruleNode.firstChild(localName: "colorScale")?.children(localName: "cfvo").compactMap { node in
-                    node[attribute: "type"].flatMap(ColorScaleStop.Kind.init).map {
-                        ColorScaleStop(kind: $0, value: node[attribute: "val"])
-                    }
-                }
-                if let stops, stops.count == colors.count, stops != ColorScaleStop.standard(count: stops.count) {
-                    rule.colorScaleStops = stops
-                }
-                // Leaving it out lets the formula follow changes of the text and the range.
-                if rule.formulas == [rule.standardFormula] { rule.formulas = [] }
-                rules.append(rule)
+                if details != ConditionalFormatDetails() { rule.details = details }
+                let element = ConditionalFormatElement(rule: node, container: container, position: position)
+                add(rule, main: element, extended: addition)
             }
         }
+        for item in extended where item.isIndependent && !item.ranges.isEmpty {
+            let style = item.node.firstChild(localName: "dxf").map { SpreadsheetStyles.style(ofDXF: $0, index: -1, home: home) }
+            guard var rule = readConditionalFormat(
+                item.node, ranges: item.ranges, formulas: item.node.children(localName: "f").map(\.textContent),
+                style: style, standardPriority: rules.count + 1, home: home
+            ) else { continue }
+            var details = rule.details ?? ConditionalFormatDetails()
+            (details.id, details.isExtended, details.isForPivotTable) = (item.id, true, item.isForPivotTable)
+            if [.colorScale, .dataBar, .iconSet].contains(rule.type) {
+                (details.activeFormula, rule.formulas) = (rule.formulas.first, [])
+            }
+            if rule.type == .dataBar || rule.type == .iconSet {
+                details.extendedGraphic = item.node.firstChild(localName: rule.type.rawValue)?.portable(from: home)
+            }
+            rule.details = details
+            add(rule, main: nil, extended: item.element)
+        }
         return rules
+    }
+
+    /// What rules in both places have in common.
+    private static func readConditionalFormat(
+        _ ruleNode: SwiftOfficeCore.XMLElement, ranges: [CellRange], formulas: [String], style: CellStyle?,
+        standardPriority: Int, home: SpreadsheetImport
+    ) -> ConditionalFormatRule? {
+        guard let rawType = ruleNode[attribute: "type"],
+              let rType = parseConditionalRuleType(rawType) else { return nil }
+        let priority = ruleNode[attribute: "priority"].flatMap(Int.init) ?? standardPriority
+        let op = ruleNode[attribute: "operator"].flatMap(DataValidation.Operator.init(rawValue:))
+        let scale = ruleNode.firstChild(localName: "colorScale")?.children(localName: "color").compactMap {
+            SpreadsheetStyles.resolveColor($0, theme: home.theme, indexed: home.indexed)
+        } ?? []
+        let isBottom: Bool
+        if rType == .aboveAverage, let aboveAttr = ruleNode[attribute: "aboveAverage"] {
+            isBottom = !SpreadsheetXML.flag(aboveAttr)
+        } else {
+            isBottom = SpreadsheetXML.flag(ruleNode[attribute: "bottom"])
+        }
+        var rule = ConditionalFormatRule(
+            ranges: ranges,
+            type: rType,
+            priority: priority,
+            operator: op,
+            formulas: formulas,
+            text: ruleNode[attribute: "text"],
+            rank: ruleNode[attribute: "rank"].flatMap(Int.init),
+            isPercent: SpreadsheetXML.flag(ruleNode[attribute: "percent"]),
+            isBottom: isBottom,
+            style: style,
+            colorScaleColors: scale
+        )
+        let stops = ruleNode.firstChild(localName: "colorScale")?.children(localName: "cfvo").compactMap(ColorScaleStop.init)
+        if let stops, stops.count == scale.count, stops != ColorScaleStop.standard(count: stops.count) {
+            rule.colorScaleStops = stops
+        }
+        var details = ConditionalFormatDetails()
+        for name in ConditionalFormatDetails.attributeNames {
+            guard let value = ruleNode[attribute: name], !["0", "false"].contains(value) else { continue }
+            details.attributes[name] = value
+        }
+        if !details.attributes.isEmpty { rule.details = details }
+        // Leaving it out lets the formula follow changes of the text and the range.
+        if rule.formulas == [rule.standardFormula] { rule.formulas = [] }
+        return rule
     }
 
     private static func cellValue(
