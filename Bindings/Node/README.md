@@ -4,7 +4,11 @@ Read, change, calculate, convert and export Word, Excel and PowerPoint files fro
 
 ## Install
 
-Download the npm package from the [GitHub release](https://github.com/TKY-27/SwiftOffice/releases) and install it with `npm install <tarball>`. It contains the native library for macOS 14 or later and for Linux with glibc 2.35 or later, on arm64 and x86-64.
+Download the npm package from the [GitHub release](https://github.com/TKY-27/SwiftOffice/releases) and install it with `npm install <tarball>`. It contains the native library, so you do not need Swift:
+
+- macOS 14 or later, on arm64 and x86-64.
+- Linux with glibc 2.35 or later, on arm64 and x86-64. It also needs zlib, libgcc and libstdc++ with `GLIBCXX_3.4.30`.
+- Windows on x86-64, checked on Windows Server 2022. It also needs the [Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
 On other systems, or from a checkout, build the library yourself:
 
@@ -14,7 +18,7 @@ npm install ./Bindings/Node
 export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
 ```
 
-The library is called `libSwiftOfficeC.so` on Linux and `SwiftOfficeC.dll` on Windows. On Windows, the DLLs of the Swift runtime must be on `PATH`.
+The library is called `libSwiftOfficeC.so` on Linux and `SwiftOfficeC.dll` on Windows. On Windows, the DLLs of the Swift runtime must be beside a library that you built, or on `PATH`.
 
 ## Open a document, change it and save it
 

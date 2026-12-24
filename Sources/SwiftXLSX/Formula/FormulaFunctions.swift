@@ -259,10 +259,12 @@ extension FormulaEvaluationEngine {
                 guard !clean.isEmpty, seen.insert(clean).inserted else { return .scalar(.error(.value)) }
                 paramNames.append(clean)
             }
-            return .lambda(LambdaClosure(
+            var closure = LambdaClosure(
                 parameters: paramNames, body: arguments[arguments.count - 1],
                 capturedSheetIndex: context.sheetIndex, capturedBindings: context.localBindings
-            ))
+            )
+            closure.capturedOrigin = context.origin
+            return .lambda(closure)
         case "ISOMITTED":
             guard arguments.count == 1 else { return .scalar(.error(.value)) }
             if arguments[0] == .omitted { return .scalar(.boolean(true)) }

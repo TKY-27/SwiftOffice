@@ -48,9 +48,11 @@ extension Cell {
         }
     }
 
-    /// The cell's text as Excel shows it at `width`, given the empty `room` left and right of the cell.
+    /// The cell's text as Excel shows it at `width`, given the empty `room` left and right of the cell. An icon takes
+    /// `iconWidth` at its start.
     func renderedBody(
-        width: Double, room: (left: Double, right: Double), zoom: Double, epoch1904: Bool, appearance: WorkbookAppearance
+        width: Double, room: (left: Double, right: Double), zoom: Double, epoch1904: Bool, appearance: WorkbookAppearance,
+        iconWidth: Double = 0
     ) -> TextBody {
         let verticalAnchor: VerticalTextAnchor
         switch style.verticalAlignment {
@@ -84,7 +86,7 @@ extension Cell {
         // Excel leaves 5 pixels beside the text, so a column made for one digit shows one digit.
         let padding = 5 * 0.75 / 2
         let insets = OfficeInsets(
-            top: .zero, leading: .pt((alignment == .leading ? padding + indent : padding) * zoom),
+            top: .zero, leading: .pt((alignment == .leading ? padding + indent : padding) * zoom + iconWidth),
             bottom: .zero, trailing: .pt((alignment == .trailing ? padding + indent : padding) * zoom)
         )
         // Justified text always wraps; numbers and dates never do.

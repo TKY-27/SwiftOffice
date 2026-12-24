@@ -49,6 +49,13 @@ public struct ExcelError: RawRepresentable, Error, LocalizedError, Hashable, Sen
     /// Python code in a cell failed.
     public static let python = ExcelError(known: "#PYTHON!")
 
+    /// What a cell of a file may hold. Excel wants to repair a workbook with any other error, `#SPILL!` and `#CALC!`
+    /// included, and stores those as `#VALUE!` as well.
+    var savedValue: String {
+        let known: [ExcelError] = [.null, .div0, .value, .ref, .name, .num, .na, .gettingData]
+        return known.contains(self) ? rawValue : ExcelError.value.rawValue
+    }
+
     public var errorDescription: String? {
         "Excel formula error: \(rawValue)"
     }
@@ -668,12 +675,12 @@ package enum ExcelNameNormalizer {
     ) -> String {
         let norm = normalizeFunctionName(rawName)
         let xmlName: String
-        if xlfnXlwsFunctions.contains(norm) {
+        if boundParams.contains(norm) {
+            xmlName = "_xlpm." + norm
+        } else if xlfnXlwsFunctions.contains(norm) {
             xmlName = "_xlfn._xlws." + norm
         } else if xlfnFunctions.contains(norm) {
             xmlName = "_xlfn." + norm
-        } else if boundParams.contains(norm) {
-            xmlName = "_xlpm." + norm
         } else {
             xmlName = norm
         }
