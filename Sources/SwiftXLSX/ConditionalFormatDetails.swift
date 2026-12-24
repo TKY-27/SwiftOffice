@@ -110,6 +110,21 @@ extension ConditionalFormatRule {
     }
 }
 
+extension SwiftOfficeCore.XMLElement {
+    /// With digits instead of references to the theme, so that a sheet keeps its colors in another workbook.
+    func withResolvedColors(theme: [String]) -> Self {
+        var copy = self
+        if self[attribute: "theme"] != nil, let hex = SpreadsheetStyles.resolveColor(self, theme: theme)?.hexString {
+            copy.attributes.removeAll { ["theme", "tint"].contains($0.name) }
+            copy[attribute: "rgb"] = "FF" + hex
+        }
+        copy.children = children.map { child in
+            if case .element(let inner) = child { .element(inner.withResolvedColors(theme: theme)) } else { child }
+        }
+        return copy
+    }
+}
+
 extension ColorScaleStop {
     /// `cfvo`. The extension has the value in an element instead of an attribute.
     init?(_ node: SwiftOfficeCore.XMLElement) {

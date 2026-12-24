@@ -651,10 +651,11 @@ extension Worksheet {
                 if rule.type == .dataBar || rule.type == .iconSet {
                     var details = rule.details ?? ConditionalFormatDetails()
                     details.graphic = ruleNode.firstChild(localName: rule.type.rawValue)?.detached(from: root.scope(in: [:]))
+                        .withResolvedColors(theme: theme)
                     if let id = ConditionalFormatExtension.link(of: ruleNode), let partner = byID[id.lowercased()],
                        let graphic = partner.node.firstChild(localName: rule.type.rawValue) {
                         linked.insert(id.lowercased())
-                        (details.id, details.extendedGraphic) = (id, graphic.detached(from: partner.scope))
+                        (details.id, details.extendedGraphic) = (id, graphic.detached(from: partner.scope).withResolvedColors(theme: theme))
                     }
                     rule.details = details
                 }
@@ -671,6 +672,7 @@ extension Worksheet {
             (details.id, details.isExtended) = (item.id, true)
             if rule.type == .dataBar || rule.type == .iconSet {
                 details.extendedGraphic = item.node.firstChild(localName: rule.type.rawValue)?.detached(from: item.scope)
+                    .withResolvedColors(theme: theme)
             }
             rule.details = details
             rules.append(rule)

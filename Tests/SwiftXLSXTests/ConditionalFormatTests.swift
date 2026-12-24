@@ -341,6 +341,21 @@ struct ConditionalFormatTests {
         #expect(!String(decoding: try #require(xml), as: UTF8.self).contains("cfRule"))
     }
 
+    @Test func barsKeepTheirColorsInAnotherWorkbook() throws {
+        var bar = Self.extendedBar("gradient=\"0\"", ("autoMin", nil), ("autoMax", nil))
+        bar.0 = bar.0.replacingOccurrences(of: "rgb=\"FF638EC6\"", with: "theme=\"4\"")
+        func color(_ book: Workbook) throws -> OfficeFillStyle? {
+            let page = try book.page(at: 0)
+            return try page.shapes(in: #require(page.box("A1")).frame).first?.fill
+        }
+        let book = try Fixture(rows: [[1]], formats: bar.0, extended: bar.1).workbook()
+        #expect(try color(book) == .hex("156082"))
+        var package = try OPCPackage(data: Workbook(sheets: book.sheets).data())
+        let theme = String(decoding: try #require(package.partData("/xl/theme/theme1.xml")), as: UTF8.self)
+        package.setBinaryPart("/xl/theme/theme1.xml", data: Data(theme.replacingOccurrences(of: "156082", with: "ABCDEF").utf8))
+        #expect(try color(Workbook(data: package.serialize())) == .hex("156082"))
+    }
+
     @Test func rulesMadeInCodeHaveTheUsualLook() throws {
         var sheet = Worksheet(name: "Data", rows: [[1, 1], [2, 2], [3, 3]])
         sheet.conditionalFormats = [
