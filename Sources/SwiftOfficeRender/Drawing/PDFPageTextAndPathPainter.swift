@@ -741,7 +741,7 @@ extension PDFPageContext {
     }
 
     @inline(__always)
-    private static func appendHex16(_ code: UInt16, into out: inout [UInt8]) {
+    static func appendHex16(_ code: UInt16, into out: inout [UInt8]) {
         @inline(__always)
         func nibble(_ v: UInt16) -> UInt8 {
             let n = UInt8(v & 0xF)

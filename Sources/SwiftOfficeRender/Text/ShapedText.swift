@@ -79,8 +79,9 @@ extension OfficeTextFont {
             var out: [Double] = []
             out.reserveCapacity(text.utf8.count)
             for ch in text {
-                let factor = advanceFactor(ch)
-                out.append(factor > 0 ? max(0, factor * baseSize * charScale + tracking) : 0)
+                out.append(Self.advanceWidth(
+                    factor: advanceFactor(ch), baseSize: baseSize, charScale: charScale, tracking: tracking
+                ))
             }
             return out
         }
@@ -117,7 +118,9 @@ extension OfficeTextFont {
                 guard b >= 0x20 && b <= 0x7E else { return nil }
                 let factor = latinAdvances[Int(b - 0x20)]
                 guard !factor.isNaN else { return nil }
-                out.append(factor > 0 ? max(0, factor * baseSize * charScale + tracking) : 0)
+                out.append(Self.advanceWidth(
+                    factor: factor, baseSize: baseSize, charScale: charScale, tracking: tracking
+                ))
             }
             return out
         }

@@ -142,7 +142,7 @@ enum PDFNum {
         var out: [UInt8] = []
         out.reserveCapacity(24)
         if value < 0 { out.append(0x2D) }
-        appendDecimal(intPart, into: &out)
+        out.append(contentsOf: String(intPart).utf8)
         out.append(0x2E) // '.'
         var place = scale / 10
         while fraction != 0 {
@@ -151,26 +151,6 @@ enum PDFNum {
             place /= 10
         }
         return String(decoding: out, as: UTF8.self)
-    }
-
-    @inline(__always)
-    private static func appendDecimal(_ value: Int64, into out: inout [UInt8]) {
-        if value == 0 {
-            out.append(0x30)
-            return
-        }
-        var n = value
-        var start = out.count
-        while n > 0 {
-            out.append(UInt8(0x30 + Int(n % 10)))
-            n /= 10
-        }
-        var end = out.count - 1
-        while start < end {
-            out.swapAt(start, end)
-            start += 1
-            end -= 1
-        }
     }
 
     static func escapeLiteralString(_ s: String) -> String {
