@@ -239,37 +239,7 @@ struct WordStyleSheet {
                 resolved.defaultParagraphStyleID = id
             }
         }
-        shortenChains()
-    }
-
-    /// Every paragraph walks up its chain of styles. Real files stay below a dozen; a longer chain ends here.
-    private static let maxChain = 64
-
-    private mutating func shortenChains() {
-        var parents = resolved.stylesByID.compactMapValues(\.basedOn)
-        parents.merge(resolved.tableStylesByID.compactMapValues(\.basedOn)) { own, _ in own }
-        guard parents.count > Self.maxChain else { return }
-        var depths: [String: Int] = [:]
-        for start in parents.keys.sorted() {
-            var path: [String] = []
-            var onPath: Set<String> = []
-            var current: String? = start
-            while let id = current, depths[id] == nil, onPath.insert(id).inserted {
-                path.append(id)
-                current = parents[id]
-            }
-            var depth = current.flatMap { depths[$0] } ?? 0
-            for id in path.reversed() {
-                if depth == Self.maxChain {
-                    resolved.stylesByID[id]?.basedOn = nil
-                    resolved.tableStylesByID[id]?.basedOn = nil
-                    paragraphStyles[id]?.basedOn = nil
-                    depth = 0
-                }
-                depth += 1
-                depths[id] = depth
-            }
-        }
+        for id in resolved.shortenChains() { paragraphStyles[id]?.basedOn = nil }
     }
 
     /// The factor of `w:w`, in percent with or without a sign.
@@ -371,6 +341,7 @@ struct WordStyleSheet {
         if let pb = pPr.firstChild(localName: "pageBreakBefore") { res.startsNewPage = WordXML.isOn(pb) }
         if let shd = pPr.firstChild(localName: "shd") {
             res.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+            res.clearsShading = res.shadingColor == nil && shd.attribute(localName: "fill") == "auto"
         }
         if let pBdr = pPr.firstChild(localName: "pBdr") {
             res.borders = WordPartReader.parseBordersStatic(pBdr, theme: theme)

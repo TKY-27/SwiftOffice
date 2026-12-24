@@ -523,6 +523,7 @@ struct LoadedODFPackage {
     var catalog: ODFStyleCatalog
     var contentRoot: SwiftOfficeCore.XMLElement
     var masterStyles: SwiftOfficeCore.XMLElement?
+    var masterCatalog: ODFStyleCatalog?
     var pageLayouts = ODFPageLayouts()
 }
 
@@ -546,10 +547,18 @@ enum ODFPackageLoader {
             masters = ODFXML.firstChild(stylesDoc.root, local: "master-styles")
             pageLayouts = ODFPageLayouts(stylesDoc.root)
         }
+        if let body = contentDoc.root.firstChild(localName: "body"), body.firstChild(localName: "text") != nil,
+           let data = try ODFArchiveHelper.extractEntry("settings.xml", from: archive, limits: limits) {
+            let settings = try XMLTreeParser.parseODF(data, partName: "settings.xml", limits: limits)
+            catalog.readParagraphSettings(settings.root)
+        }
+        // A header in styles.xml and the body in content.xml can both have an automatic style called P1.
+        let masterCatalog = masters == nil ? nil : catalog
         catalog.absorb(documentRoot: contentDoc.root)
         let props = try parseMeta(from: archive, limits: limits)
         return LoadedODFPackage(
-            properties: props, catalog: catalog, contentRoot: contentDoc.root, masterStyles: masters, pageLayouts: pageLayouts
+            properties: props, catalog: catalog, contentRoot: contentDoc.root, masterStyles: masters,
+            masterCatalog: masterCatalog, pageLayouts: pageLayouts
         )
     }
 

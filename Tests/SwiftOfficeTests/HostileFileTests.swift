@@ -221,6 +221,24 @@ struct HostileFileTests {
         #expect(try pictures.data("Pictures/b.png") == nil)
     }
 
+    @Test("OpenDocument styles in a long chain and with equal names stay cheap")
+    func manyTextStyles() throws {
+        let urn = "urn:oasis:names:tc:opendocument:xmlns"
+        let styles = (0 ..< 10_000).map {
+            "<style:style style:name=\"s\($0)\" style:display-name=\"Same\" style:family=\"paragraph\" style:parent-style-name=\"s\($0 + 1)\"/>"
+        }.joined()
+        let part = "<office:document-styles xmlns:office=\"\(urn):office:1.0\" xmlns:style=\"\(urn):style:1.0\"><office:styles>\(styles)"
+            + "</office:styles></office:document-styles>"
+        let text = (0 ..< 2_000).map { "<text:p text:style-name=\"s\($0)\">x</text:p>" }.joined()
+        let data = try openDocument("text", text, pictures: ["styles.xml": Data(part.utf8)])
+        let saved = try OfficeDocument(data: data).convertData(to: "docx")
+        let names = try #require(OPCPackage(data: saved).xmlPart("/word/styles.xml")).root.children(localName: "style").compactMap {
+            $0.firstChild(localName: "name")?.attribute(localName: "val")
+        }
+        #expect(names.contains("Same") && names.contains("Same (ODF)") && names.contains("Same (ODF 2)"))
+        #expect(Set(names).count == names.count)
+    }
+
     @Test("Default styles of columns apply to the right columns")
     func columnDefaultStyles() throws {
         let columns = "<table:table-column/><table:table-column table:number-columns-repeated=\"2\" table:default-cell-style-name=\"b\"/>"

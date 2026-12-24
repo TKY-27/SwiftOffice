@@ -245,6 +245,9 @@ struct WordWriter {
         self.bookmarkID = used.bookmark
         self.revisionID = used.revision
         self.reservedSDTIDs = used.controls
+        if sourcePackage == nil, let defaults = document.resolvedStyles.defaults {
+            installParagraphStyles(defaults: defaults, definitions: document.resolvedStyles.stylesByID)
+        }
         try findRemovedComments()
     }
 
@@ -893,7 +896,9 @@ extension WordWriter {
         endnoteSeparatorIDs: [Int]?
     ) throws(OfficeError) {
         let rel = package.relationships(for: mainPath).first { !$0.isExternal && $0.type.hasSuffix("/settings") }
-        let needsSettings = rel != nil || document.hasDifferentEvenPages
+        let layout = document.resolvedStyles.layout
+        let writesLayout = sourcePackage == nil && (layout.addsParagraphSpacing || layout.defaultTabStop != 36)
+        let needsSettings = writesLayout || rel != nil || document.hasDifferentEvenPages
             || !document.footnotes.isEmpty || !document.endnotes.isEmpty
         guard needsSettings else { return }
 
@@ -916,6 +921,13 @@ extension WordWriter {
             Self.syncNotePropertiesInSettings(into: &root, separatorIDs: endnoteSeparatorIDs, kind: "endnote")
         }
 
+        if writesLayout {
+            root.append(SwiftOfficeCore.XMLElement("w:defaultTabStop", [("w:val", WordXML.twips(layout.defaultTabStop))]))
+            if layout.addsParagraphSpacing {
+                let setting = SwiftOfficeCore.XMLElement("w:doNotUseHTMLParagraphAutoSpacing")
+                root.append(SwiftOfficeCore.XMLElement("w:compat", elements: [setting]))
+            }
+        }
         WordSchema.normalizeSettingsRoot(&root)
 
         try package.setXMLPart(
