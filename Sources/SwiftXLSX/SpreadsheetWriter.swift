@@ -1022,6 +1022,8 @@ extension Workbook {
     }
 
     private func validateWorkbook() throws {
+        let issues = nonCellFormulaIssues()
+        if !issues.isEmpty { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
         guard sheets.contains(where: { !$0.isHidden }) || source?.tabs.contains(where: \.isVisibleSheet) == true else {
             throw OfficeError.invalidWorkbook("At least one visible worksheet is required")
         }
