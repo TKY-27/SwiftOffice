@@ -76,11 +76,12 @@ extension ConditionalFormatRule {
             let text = ExcelNameNormalizer.stripXMLQualification(formula.trimmingCharacters(in: .whitespacesAndNewlines))
             return text.hasPrefix("=") ? String(text.dropFirst()) : text
         }
-        let own = formulas.map(clean)
+        // Some files have empty formulas before the one that counts.
+        let own = formulas.map(clean).filter { !$0.isEmpty }
         switch type {
         case .expression: return own.first
         case .cellIs:
-            guard let cell = origin?.description, let first = own.first, !first.isEmpty else { return nil }
+            guard let cell = origin?.description, let first = own.first else { return nil }
             func compare(_ sign: String) -> String { "\(cell)\(sign)(\(first))" }
             switch self.operator ?? .equal {
             case .equal: return compare("=")
@@ -90,7 +91,7 @@ extension ConditionalFormatRule {
             case .greaterThan: return compare(">")
             case .greaterThanOrEqual: return compare(">=")
             case .between, .notBetween:
-                guard own.count > 1, !own[1].isEmpty else { return nil }
+                guard own.count > 1 else { return nil }
                 // The limits can stand in any order.
                 let upwards = "AND(\(cell)>=(\(first)),\(cell)<=(\(own[1])))"
                 let downwards = "AND(\(cell)>=(\(own[1])),\(cell)<=(\(first)))"

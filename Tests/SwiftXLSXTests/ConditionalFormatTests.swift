@@ -41,6 +41,7 @@ struct ConditionalFormatTests {
         (rule("cellIs", "A1", on: "A2:A5", attributes: "operator=\"equal\""), "A3"),
         (rule("expression", "$A1=2", on: "A1:B5"), "A2 A3 B2 B3"),
         (rule("expression", "A1", on: "C1:C2"), "C1 C2"),
+        (rule("expression", "", "$A1=2", on: "A1:A5"), "A2 A3"),
         (rule("expression", "SUM((A$1:A$5&gt;5)*1)=ROW()", on: "A1:A5"), "A2"),
         (rule("top10", on: "A1:A5", attributes: "rank=\"2\""), "A4 A5"),
         (rule("top10", on: "A1:A5", attributes: "rank=\"2\" bottom=\"1\""), "A1 A2 A3"),
