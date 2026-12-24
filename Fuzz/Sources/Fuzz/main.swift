@@ -1,22 +1,12 @@
 import CFuzzer
 import Foundation
 
-let targets: [String: (Data) -> Void] = [
-    "document": fuzzDocument, "archive": fuzzArchive, "inflate": fuzzInflate, "xml": fuzzXML,
-    "image": fuzzImage, "font": fuzzFont, "text": fuzzText
-]
-
-let name = ProcessInfo.processInfo.environment["FUZZ_TARGET"] ?? ""
-guard let target = targets[name] else {
-    fatalError("Set FUZZ_TARGET to one of \(targets.keys.sorted().joined(separator: ", "))")
-}
-
+_ = fuzzTarget  // reports a wrong name before libFuzzer starts
 #if LIBFUZZER
-// Names the target by environment, because libFuzzer starts itself again with the same arguments.
 var count = CommandLine.argc
 var arguments: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>? = CommandLine.unsafeArgv
 exit(LLVMFuzzerRunDriver(&count, &arguments) { bytes, size in
-    target(Data(bytes: bytes!, count: size))
+    fuzzTarget(size == 0 ? Data() : Data(bytes: bytes!, count: size))
     return 0
 })
 #else
@@ -28,7 +18,7 @@ for argument in CommandLine.arguments.dropFirst() {
     for file in names?.map({ url.appendingPathComponent($0) }) ?? [url] {
         print("run \(file.path)")
         let start = Date()
-        target(try Data(contentsOf: file))
+        fuzzTarget(try Data(contentsOf: file))
         let seconds = Date().timeIntervalSince(start)
         if seconds > 1 { print("slow \(seconds) s") }
     }

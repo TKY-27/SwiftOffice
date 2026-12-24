@@ -5,6 +5,18 @@ import Foundation
 @testable import SwiftOfficeRender
 @testable import SwiftXLSX
 
+/// Named by the environment, because libFuzzer starts itself again with the same arguments.
+let fuzzTarget: (Data) -> Void = {
+    let targets: [String: (Data) -> Void] = [
+        "document": fuzzDocument, "archive": fuzzArchive, "inflate": fuzzInflate, "xml": fuzzXML,
+        "image": fuzzImage, "font": fuzzFont, "text": fuzzText
+    ]
+    guard let target = targets[ProcessInfo.processInfo.environment["FUZZ_TARGET"] ?? ""] else {
+        fatalError("Set FUZZ_TARGET to one of \(targets.keys.sorted().joined(separator: ", "))")
+    }
+    return target
+}()
+
 /// Small enough that an input at a limit still finishes quickly.
 let limits = SecurityLimits(
     maxArchiveSize: 4 << 20, maxEntryUncompressedSize: 16 << 20, maxTotalUncompressedSize: 64 << 20, maxEntryCount: 2_000,

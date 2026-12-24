@@ -19,6 +19,10 @@ concurrency:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 env:
   # A pull request that changes the fuzzer runs it only for a moment.
   MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '2') || '60' }}
