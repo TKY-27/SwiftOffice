@@ -74,6 +74,34 @@ struct WorksheetDrawingTests {
         #expect(try Workbook(data: saved.serialize()).sheets[1].preservedDrawingAnchors.count == 2)
     }
 
+    /// Excel puts the whole anchor into `mc:AlternateContent` when a text box has a formula, and also for controls.
+    @Test func shapesInAlternativesStay() throws {
+        var package = try fixture()
+        func shape(_ name: String, _ look: String) -> String {
+            """
+            <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice \
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"><xdr:oneCellAnchor>\
+            <xdr:from><xdr:col>1</xdr:col><xdr:row>1</xdr:row></xdr:from><xdr:ext cx="9000" cy="9000"/>\
+            <xdr:sp><xdr:nvSpPr><xdr:cNvPr id="9" name="\(name)"/></xdr:nvSpPr>\(look)</xdr:sp><xdr:clientData/>\
+            </xdr:oneCellAnchor></mc:Choice><mc:Fallback/></mc:AlternateContent>
+            """
+        }
+        let bytes = try #require(package.partData(drawingPath))
+        package.setBinaryPart(drawingPath, data: Data(String(decoding: bytes, as: UTF8.self).replacingOccurrences(
+            of: "</xdr:wsDr>",
+            with: shape("Formula", "<xdr:txBody><a14:m/></xdr:txBody>") + shape("Button", "<a14:compatExt/>") + "</xdr:wsDr>"
+        ).utf8))
+        var book = try Workbook(data: package.serialize())
+        #expect(book.sheets[0].preservedDrawingAnchors.count == 2)
+        var copy = book.sheets[0]
+        copy.name = "Copy"
+        book.sheets.append(copy)
+        book.sheets[0].drawings.removeFirst()
+        let saved = try Workbook(data: book.data())
+        #expect(saved.sheets[0].preservedDrawingAnchors.count == 2)
+        #expect(saved.sheets[2].preservedDrawingAnchors.map(\.belongsToControl) == [false])
+    }
+
     /// The other file has parts of the same names, but with other content.
     @Test func sheetOfAnotherFileBringsItsShapes() throws {
         let other = try Workbook(data: smartArt(text: "theirs").serialize())

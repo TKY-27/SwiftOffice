@@ -189,6 +189,9 @@ extension Workbook {
             let original = copies.first { sheets[$0].name == name } ?? copies[0]
             for index in copies where index != original { sheets[index].sourcePath = nil }
         }
+        for index in sheets.indices where sheets[index].sourcePath == nil {
+            sheets[index].preservedDrawingAnchors.removeAll(where: \.belongsToControl)
+        }
         // The parts of this file are in the package that is written, where names of sheets are up to date.
         for index in sheets.indices where sheets[index].home === source.home { sheets[index].home = nil }
     }

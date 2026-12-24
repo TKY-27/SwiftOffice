@@ -11,7 +11,7 @@ struct PreservedPartRelationship: Sendable, Equatable {
 
     init(_ link: OPCRelationship, from source: String) {
         oldId = link.id
-        type = link.type
+        type = OPCPackage.transitionalAddress(link.type)
         isExternal = link.isExternal
         // A fragment alone targets the drawing itself, even if the writer moves it.
         if link.isExternal || link.target.hasPrefix("#") {
@@ -37,6 +37,14 @@ struct PreservedPartRelationship: Sendable, Equatable {
 struct PreservedDrawingAnchor: Sendable, Equatable {
     var element: SwiftOfficeCore.XMLElement
     var relationships: [PreservedPartRelationship]
+
+    /// Whether this is what Excel keeps beside a form control or an embedded object. A copy of a sheet does not have those.
+    var belongsToControl: Bool {
+        func hasLink(_ element: SwiftOfficeCore.XMLElement) -> Bool {
+            element.localName == "compatExt" || element.elementChildren.contains(where: hasLink)
+        }
+        return hasLink(element)
+    }
 }
 
 /// A picture or chart on a worksheet. It starts in the cell `from` and either has a `size` or ends in the cell `to`.
@@ -159,8 +167,9 @@ extension Worksheet {
             remaining -= bytes.count
             return (part, bytes)
         }
+        // Excel puts the whole anchor of a control or of a shape with a formula into alternatives.
         for anchor in root.elementChildren
-        where ["oneCellAnchor", "twoCellAnchor", "absoluteAnchor"].contains(anchor.localName) {
+        where ["oneCellAnchor", "twoCellAnchor", "absoluteAnchor", "AlternateContent"].contains(anchor.localName) {
             let hasPicOrChart = anchor.firstChild(localName: "pic") != nil
                 || (anchor.firstChild(localName: "graphicFrame")?
                     .firstChild(localName: "graphic")?
@@ -280,7 +289,7 @@ extension Worksheet {
         var element = anchor
         for attribute in root.attributes where element[attribute: attribute.name] == nil {
             if attribute.isNamespaceDeclaration || attribute.name == "mc:Ignorable" {
-                element[attribute: attribute.name] = attribute.value
+                element[attribute: attribute.name] = OPCPackage.transitionalAddress(attribute.value)
             }
         }
         return PreservedDrawingAnchor(
