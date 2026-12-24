@@ -124,25 +124,53 @@ struct PDFFrameMapping {
 // MARK: - PDF 1.4 Object Table and Number Formatting
 
 enum PDFNum {
+    private static let powersOf10: [Int64] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000]
+
     static func fmt(_ value: Double, precision: Int = 3) -> String {
         guard value.isFinite else { return "0" }
-        var scale = 1
-        for _ in 0..<max(0, min(precision, 6)) { scale *= 10 }
+        let prec = max(0, min(precision, 6))
+        let scale = powersOf10[prec]
         let scaled = (abs(value) * Double(scale)).rounded()
         guard scaled < 9e15 else { return String(format: "%.0f", value) }
         let units = Int64(scaled)
         guard units != 0 else { return "0" }
-        var text = (value < 0 ? "-" : "") + String(units / Int64(scale))
-        var fraction = units % Int64(scale)
-        guard fraction != 0 else { return text }
-        text += "."
-        var place = Int64(scale) / 10
+        let intPart = units / scale
+        var fraction = units % scale
+        if fraction == 0 {
+            return value < 0 ? "-\(intPart)" : "\(intPart)"
+        }
+        var out: [UInt8] = []
+        out.reserveCapacity(24)
+        if value < 0 { out.append(0x2D) }
+        appendDecimal(intPart, into: &out)
+        out.append(0x2E) // '.'
+        var place = scale / 10
         while fraction != 0 {
-            text += String(fraction / place)
+            out.append(UInt8(0x30 + Int(fraction / place)))
             fraction %= place
             place /= 10
         }
-        return text
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func appendDecimal(_ value: Int64, into out: inout [UInt8]) {
+        if value == 0 {
+            out.append(0x30)
+            return
+        }
+        var n = value
+        var start = out.count
+        while n > 0 {
+            out.append(UInt8(0x30 + Int(n % 10)))
+            n /= 10
+        }
+        var end = out.count - 1
+        while start < end {
+            out.swapAt(start, end)
+            start += 1
+            end -= 1
+        }
     }
 
     static func escapeLiteralString(_ s: String) -> String {

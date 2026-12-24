@@ -28,7 +28,7 @@ package final class OfficeTextFont: @unchecked Sendable {
     let usesSystemFonts: Bool
     let shapedRuns = ShapedRunCache()
     /// Advances of U+0020...U+017F in em; NaN where the Latin font has no such character.
-    private let latinAdvances: [Double]
+    let latinAdvances: [Double]
     private let lock = NSLock()
     private var otherAdvances: [Character: Double] = [:]
 
