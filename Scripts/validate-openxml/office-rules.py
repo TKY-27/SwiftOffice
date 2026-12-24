@@ -198,7 +198,7 @@ def shown(element):
             yield from shown(child)
 
 
-LIMITED = ("text", "date", "dropDownList", "comboBox", "picture")
+LIMITED = [W + "text", W + "date", W + "dropDownList", W + "comboBox", W14 + "checkbox", W + "picture"]
 
 
 def holds_bookmark(element):
@@ -252,8 +252,14 @@ class Word:
                              ("bookmark-twice", [name.lower() for name in bookmarks])):
             for value in repeated(values):
                 package.add(rule, value)
+        # Measured in Word 16.112: a note with only text may lack its reference, one with a picture or a chart may not.
+        for kind in ("footnote", "endnote"):
+            for note in (e for part in package.targets(main, kind + "s") for e in package.tree(part).iter(W + kind)):
+                if note.get(W + "type", "normal") == "normal" and f"{kind} {note.get(W + 'id')}" not in self.references:
+                    if any(True for name in ("drawing", "pict", "object") for _ in note.iter(W + name)):
+                        package.add("drawing-in-note-without-reference", f"{kind} {note.get(W + 'id')}")
         for value in repeated(self.references):
-            package.add("note-referenced-twice", value)
+            package.add("referenced-twice", value)
         for name in bookmarks:
             if len(name) > 40:
                 package.add("bookmark-too-long", name)
@@ -270,12 +276,18 @@ class Word:
                 if tag not in ("tc", "hdr", "ftr") and any(box.tag == W + "txbxContent" for child in e for box in shown(child)):
                     add("text-box-in-story", f"{part} {tag}")
             # Measured in Word 16.112, which refuses the document: an item without text, a bookmark around content in a
-            # control of these kinds (the last three are treated like the first two), and two references to one note.
+            # control of these kinds (assumed for pictures), a picture control without a picture, a reference to a note or
+            # comment that is missing, and two references to one.
             elif tag == "listItem" and not e.get(W + "displayText", e.get(W + "value")):
                 add("list-item-without-text", part)
-            elif tag == "sdt" and e.find(W + "sdtPr") is not None and any(e.find(f"{W}sdtPr/{W}{kind}") is not None for kind in LIMITED):
-                if holds_bookmark(e.find(W + "sdtContent")):
+            elif tag == "sdt" and e.find(W + "sdtPr") is not None:
+                kinds, content = [child.tag for child in e.find(W + "sdtPr")], e.find(W + "sdtContent")
+                if any(kind in LIMITED for kind in kinds) and holds_bookmark(content):
                     add("bookmark-in-control", part)
+                if W + "picture" in kinds and not any(
+                    True for name in ("drawing", "pict", "object") for _ in (content if content is not None else e).iter(W + name)
+                ):
+                    add("picture-control-without-picture", part)
             elif tag == "tr" and not any(child.tag in (W + "tc", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):
                 add("row-without-cell", part)
             elif tag == "tbl" and not any(child.tag in (W + "tr", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):
@@ -286,8 +298,7 @@ class Word:
                 kind = tag[:-9]
                 if e.get(W + "id") not in self.notes[kind]:
                     add(kind + "-missing", f"{part} {e.get(W + 'id')}")
-                if kind != "comment":
-                    self.references.append(f"{kind} {e.get(W + 'id')}")
+                self.references.append(f"{kind} {e.get(W + 'id')}")
                 if part != main and kind != "comment":
                     add("note-reference-outside-text", part)
             elif tag == "fldChar":

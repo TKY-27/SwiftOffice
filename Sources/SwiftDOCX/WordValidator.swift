@@ -14,7 +14,8 @@ extension WordDocument {
                 severity: .warning,
                 code: "DOCX_UNREFERENCED_NOTE",
                 location: nil,
-                message: "A copied note or comment has no reference in the text, so readers do not see it."
+                message: "A new note or a copied comment has no reference in the text, so readers do not see it. "
+                    + "Saving leaves out such notes."
             ))
         }
         if hasStray {

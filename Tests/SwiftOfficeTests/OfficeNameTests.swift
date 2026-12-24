@@ -119,6 +119,78 @@ struct OfficeNameTests {
         }
     }
 
+    @Test("A note goes with its reference, and its picture with it")
+    func notesWithoutReferences() throws {
+        let picture = WordInline.image(WordImage(image: OfficeSamples.png, width: 10, height: 10))
+        func note(_ id: Int, _ text: String) -> WordNote {
+            WordNote(id: id, blocks: [.paragraph(WordParagraph(content: [.text(WordRun(text)), picture]))])
+        }
+        func reference(_ id: Int, _ format: WordRunFormat = WordRunFormat()) -> WordBlock {
+            .paragraph(WordParagraph(content: [.text(WordRun("Text \(id)", format: format)), .footnoteReference(id)]))
+        }
+        func saved(_ document: WordDocument) throws -> (notes: [String], pictures: Int) {
+            let package = try OPCPackage(data: document.data())
+            let notes = package.partData("/word/footnotes.xml").map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let found = notes.matches(of: /Note \w+/).map { String($0.0) }
+            #expect(try found.count == WordDocument(data: document.data()).footnotes.count)
+            return (found, package.partPaths.filter { $0.contains("/media/") }.count)
+        }
+
+        let file = try WordDocument(data: WordDocument(blocks: [reference(1), reference(2)], footnotes: [note(1, "Note one")]
+            + [WordNote(id: 2, text: "Note two")]).data())
+        #expect(try saved(file) == (["Note one", "Note two"], 1))
+        for index in 0..<2 {
+            var document = file
+            document.sections[0].blocks.remove(at: index)
+            #expect(try saved(document) == ([index == 0 ? "Note two" : "Note one"], index))
+        }
+
+        // A file that has a note without a reference: text stays, a drawing cannot.
+        var package = try OPCPackage(data: file.data())
+        let body = try text(package, "/word/document.xml").replacing(/<w:footnoteReference [^>]*>/, with: "")
+        package.parts["/word/document.xml"] = Data(body.utf8)
+        var alone = try WordDocument(data: package.serialize())
+        #expect(try saved(alone).notes.count == 2)
+        alone.append(.paragraph("New"))
+        #expect(try saved(alone) == (["Note two"], 0))
+
+        // The text with the reference is hidden, so sanitizing removes it.
+        let hidden = WordRunFormat(isHidden: true)
+        let secret = WordParagraph(content: [.revision(WordInlineRevision(
+            type: .deletion, author: "A", content: [.text(WordRun("Gone", format: hidden)), .footnoteReference(1)]
+        ))])
+        let source = WordDocument(blocks: [.paragraph(secret), reference(2)], footnotes: [note(1, "Note one"), note(2, "Note two")])
+        for options in [SanitizeOptions.strict, .maximum] {
+            guard case .word(let clean) = try OfficeDocument(data: source.data()).sanitized(options: options).document else { return }
+            #expect(try saved(clean).notes == ["Note two"])
+        }
+
+        // Notes of another document that came without the text that refers to them.
+        var merged = file
+        let other = try WordDocument(data: source.data())
+        merged.footnotes += other.footnotes
+        merged.append(other.sections[0].blocks[1])
+        #expect(merged.validate().issues.contains { $0.code == "DOCX_UNREFERENCED_NOTE" })
+        #expect(try saved(merged).notes.sorted() == ["Note one", "Note two", "Note two"])
+    }
+
+    @Test("A picture control without a picture becomes one for any content")
+    func pictureControls() throws {
+        let control = "<w:sdt><w:sdtPr><w:id w:val=\"9\"/><w:picture/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>No picture</w:t></w:r></w:p>"
+            + "</w:sdtContent></w:sdt>"
+        var package = try OPCPackage(data: WordDocument(blocks: [.paragraph("End")]).data())
+        for picture in ["", "<w:p><w:r><w:pict/></w:r></w:p>"] {
+            let content = control.replacingOccurrences(of: "<w:sdtContent>", with: "<w:sdtContent>" + picture)
+            let body = try text(OPCPackage(data: WordDocument(blocks: [.paragraph("End")]).data()), "/word/document.xml")
+                .replacingOccurrences(of: "<w:body>", with: "<w:body>" + content)
+            package.parts["/word/document.xml"] = Data(body.utf8)
+            var document = try WordDocument(data: package.serialize())
+            document.append(.paragraph("New"))
+            let saved = try text(OPCPackage(data: document.data()), "/word/document.xml")
+            #expect(saved.contains("<w:id w:val=\"9\"/>") && saved.contains("<w:picture/>") == !picture.isEmpty)
+        }
+    }
+
     @Test("Style names of OpenDocument that differ in a comma stay different")
     func openDocumentStyleNames() throws {
         let styles = ["Big, red", "big; Red", "Big; red 2"].enumerated().map {

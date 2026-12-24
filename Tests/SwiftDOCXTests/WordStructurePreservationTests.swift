@@ -10,7 +10,16 @@ struct WordStructurePreservationTests {
     static let main = "/word/document.xml"
 
     static func open(_ body: String) throws -> WordDocument {
-        try WordDocument(data: WordFixtures.package(document: WordFixtures.wrap(body)))
+        var package = try OPCPackage(data: WordFixtures.package(document: WordFixtures.wrap(body)))
+        // Word refuses a reference to a comment that the file does not have.
+        let ids = Set(body.matches(of: /<w:commentReference w:id="(\d+)"/).map { String($0.1) }).sorted()
+        if !ids.isEmpty {
+            let comments = ids.map { "<w:comment w:id=\"\($0)\" w:author=\"A\"><w:p>\(text("Comment"))</w:p></w:comment>" }
+            let xml = "<w:comments xmlns:w=\"\(WordFixtures.w)\">\(comments.joined())</w:comments>"
+            package.setBinaryPart("/word/comments.xml", contentType: WordContentTypes.comments, data: Data(xml.utf8))
+            package.addRelationship(from: main, type: WordRelationshipTypes.comments, target: "comments.xml")
+        }
+        return try WordDocument(data: package.serialize())
     }
 
     static func body(_ document: WordDocument) throws -> [Element] {

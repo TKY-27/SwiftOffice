@@ -134,7 +134,7 @@ extension OfficeSamples {
         ]
         blocks.append(.paragraph(WordParagraph(content: runs().map { .text($0) })))
         blocks.append(.paragraph(WordParagraph(content: inlines(isInsideText: isInsideText))))
-        // A comment has one reference, so the table repeats blocks without any.
+        // Bookmarks stand once, so the table repeats blocks without any.
         let start = isInsideText ? Array(Self.blocks(isInsideText: false).prefix(6)) : blocks
         blocks += paragraphs(isInsideText: isInsideText)
         blocks += drawings(allowsText: allowsTextBoxes).map { .paragraph(WordParagraph(content: [$0])) }
@@ -201,7 +201,7 @@ extension OfficeSamples {
         }
         if isInsideText {
             inlines += [.footnoteReference(1), .footnoteReference(2), .footnoteReference(7), .endnoteReference(2)]
-            inlines += [.endnoteReference(7), .commentReference(0), .commentReference(5)]
+            inlines += [.endnoteReference(7), .commentReference(0), .commentReference(5), .commentReference(0)]
             inlines.append(.text(WordRun("commented", commentIDs: [0, 1])))
         }
         return inlines

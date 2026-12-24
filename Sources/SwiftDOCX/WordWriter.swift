@@ -211,12 +211,12 @@ struct WordWriter {
         package.overrideContentTypes[mainPath] = mainContentType
 
         var regenerated = ["/image", "/hyperlink", "/header", "/footer", "/chart"]
-        // `document` is the caller's here; the claims above turn an unedited part into itself, or add copies of notes.
+        // `document` is the caller's here; the claims above turn an unedited part into itself, or add copies of notes and comments.
         let imported = document.importedSnapshot?.snapshot
         func isAsRead(_ stories: [[WordBlock]], _ read: [[WordBlock]]?) -> Bool {
             read.map { zip(stories, $0).allSatisfy { $0.hasSameSources(as: $1) } } ?? false
         }
-        if imported?.comments != document.comments
+        if imported?.comments != document.comments || self.document.comments.count != document.comments.count
             || !isAsRead(document.comments.map(\.blocks), imported?.comments.map(\.blocks)) {
             regenerated.append("/comments")
             if document.comments.isEmpty { regenerated += WordCommentThreads.relationshipSuffixes }
@@ -303,8 +303,10 @@ struct WordWriter {
         WordSchema.finalizeRootNamespaces(on: &root, preserving: story?.root)
         try package.setXMLPart(mainPath, contentType: mainContentType, document: SwiftOfficeCore.XMLDocument(root: root))
 
+        let sourceRoot = story?.root
         let fnSepIDs = try writeNotesPart(kind: "footnote", notes: document.footnotes)
         let enSepIDs = try writeNotesPart(kind: "endnote", notes: document.endnotes)
+        try dropUnreferencedNotes(body: root, source: sourceRoot)
         try writeCommentsPart(document.comments)
         try writeSettingsPartIfNeeded(footnoteSeparatorIDs: fnSepIDs, endnoteSeparatorIDs: enSepIDs)
         if !document.properties.isEmpty || document.sourcePackage != nil {
@@ -315,7 +317,7 @@ struct WordWriter {
         try styles.write(into: &package)
         try numbering.write(into: &package, mainPath: mainPath)
         try dropPeopleNobodyMentions()
-        removeOrphans()
+        package.removeUnusedParts(orphanCandidates)
         try WordConformance.repair(&package, mainPath: mainPath, limits: limits)
         package.removeMacros(savingAs: document.variant)
         // Drawings name their content by an address, also in XML that comes from the source.
@@ -336,6 +338,24 @@ struct WordWriter {
             from: mainPath, type: WordRelationshipTypes.base + "theme", target: OPCPackage.relativeTarget(to: path, from: mainPath)
         )
         try package.setXMLPart(path, contentType: ThemePart.contentType, document: ThemePart.document(document.resolvedStyles.theme))
+    }
+
+    /// Notes without a reference go, as in Word. Text that had none in the file already stays.
+    private mutating func dropUnreferencedNotes(
+        body: SwiftOfficeCore.XMLElement, source: SwiftOfficeCore.XMLElement?
+    ) throws(OfficeError) {
+        let referenced = WordUnreferencedNotes.references(in: body)
+        let notes = document.footnotes.map { ("footnote \($0.id)", $0) } + document.endnotes.map { ("endnote \($0.id)", $0) }
+        let unreferenced = notes.filter { !referenced.contains($0.0) }
+        guard !unreferenced.isEmpty else { return }
+        let before = source.map(WordUnreferencedNotes.references) ?? []
+        let old = Set(unreferenced.filter { name, note in
+            note.origin.value.map { $0.token === document.home && $0.id == note.id } == true && !before.contains(name)
+        }.map(\.0))
+        orphanCandidates.formUnion(try WordUnreferencedNotes.drop(
+            from: &package, mainPath: mainPath, referenced: referenced, limits: limits,
+            keeping: { old.contains($0) && !WordUnreferencedNotes.holdsDrawing($1) }
+        ).targets)
     }
 
     private func storyPaths(in package: OPCPackage) -> [String] {
@@ -418,7 +438,7 @@ struct WordWriter {
         }
         WordRangeMarkup.repairPairs(in: &elements)
         bookmarkNames.replace(in: &elements)
-        WordControlBookmarks.release(in: &elements)
+        WordControlRepair.repair(in: &elements)
     }
 
     private static func attachSectPr(
@@ -1011,38 +1031,6 @@ extension WordWriter {
             for rel in package.relationships(for: current) where !rel.isExternal {
                 queue.append(OPCPackage.resolveTarget(rel.target, relativeTo: current))
             }
-        }
-    }
-
-    mutating func removeOrphans() {
-        guard !orphanCandidates.isEmpty else { return }
-        var refCounts: [String: Int] = [:]
-        for (source, rels) in package.relationshipsByPart {
-            for rel in rels where !rel.isExternal {
-                let target = OPCPackage.resolveTarget(rel.target, relativeTo: source)
-                refCounts[target, default: 0] += 1
-            }
-        }
-
-        var queue = orphanCandidates.filter { refCounts[$0, default: 0] == 0 }
-        var processed = Set<String>()
-        while let candidate = queue.popFirst() {
-            guard processed.insert(candidate).inserted,
-                  refCounts[candidate, default: 0] == 0,
-                  package.hasPart(candidate) else {
-                continue
-            }
-            for rel in package.relationships(for: candidate) where !rel.isExternal {
-                let subTarget = OPCPackage.resolveTarget(rel.target, relativeTo: candidate)
-                let updated = max(0, refCounts[subTarget, default: 0] - 1)
-                refCounts[subTarget] = updated
-                if updated == 0 {
-                    queue.insert(subTarget)
-                }
-            }
-            package.removePart(candidate)
-            package.overrideContentTypes[candidate] = nil
-            package.relationshipsByPart[candidate] = nil
         }
     }
 }

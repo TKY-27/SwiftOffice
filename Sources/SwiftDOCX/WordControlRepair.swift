@@ -1,15 +1,15 @@
 import SwiftOfficeCore
 
-/// Word 16.112 refuses a document with a bookmark around content inside a control for plain text or a date. An empty
-/// bookmark may stand there, and controls for rich text may hold any. Measured; the other kinds with one value are
-/// treated in the same way.
-enum WordControlBookmarks {
+/// Word 16.112 refuses a document with a bookmark around content inside a control for plain text, a date, a list or a
+/// checkbox, and one with a picture control that has no picture. An empty bookmark may stand in all of them, and controls
+/// of other kinds may hold any. Measured, except for bookmarks in picture controls.
+enum WordControlRepair {
     private static let kinds: Set<String> = ["text", "date", "dropDownList", "comboBox", "picture", "checkbox"]
 
-    /// Puts such bookmarks around the control.
-    static func release(in elements: inout [SwiftOfficeCore.XMLElement]) {
-        guard elements.contains(where: { mayHold($0, isInside: false) }) else { return }
-        elements = elements.flatMap { mayHold($0, isInside: false) ? released($0) : [$0] }
+    /// Puts such bookmarks around the control, and makes a picture control without a picture one for any content.
+    static func repair(in elements: inout [SwiftOfficeCore.XMLElement]) {
+        guard elements.contains(where: { needsRepair($0, isInside: false) }) else { return }
+        elements = elements.flatMap { needsRepair($0, isInside: false) ? repaired($0) : [$0] }
     }
 
     private static func isLimited(_ element: SwiftOfficeCore.XMLElement) -> Bool {
@@ -17,18 +17,32 @@ enum WordControlBookmarks {
         return properties.elementChildren.contains { kinds.contains($0.localName) }
     }
 
-    private static func mayHold(_ element: SwiftOfficeCore.XMLElement, isInside: Bool) -> Bool {
+    private static func lacksPicture(_ element: SwiftOfficeCore.XMLElement) -> Bool {
+        guard element.localName == "sdt",
+              element.firstChild(localName: "sdtPr")?.firstChild(localName: "picture") != nil else { return false }
+        let content = element.firstChild(localName: "sdtContent")
+        return !["drawing", "pict", "object"].contains { content?.firstDescendant(localName: $0) != nil }
+    }
+
+    private static func needsRepair(_ element: SwiftOfficeCore.XMLElement, isInside: Bool) -> Bool {
         if isInside, element.localName.hasPrefix("bookmark") { return true }
+        if lacksPicture(element) { return true }
         let isInside = isInside || isLimited(element)
-        for case .element(let child) in element.children where mayHold(child, isInside: isInside) { return true }
+        for case .element(let child) in element.children where needsRepair(child, isInside: isInside) { return true }
         return false
     }
 
-    private static func released(_ element: SwiftOfficeCore.XMLElement) -> [SwiftOfficeCore.XMLElement] {
+    private static func repaired(_ element: SwiftOfficeCore.XMLElement) -> [SwiftOfficeCore.XMLElement] {
         var control = element
         control.children = element.children.flatMap { child -> [SwiftOfficeCore.XMLChild] in
             guard case .element(let inner) = child else { return [child] }
-            return released(inner).map { .element($0) }
+            return repaired(inner).map { .element($0) }
+        }
+        if lacksPicture(control) {
+            for case (let index, .element(var properties)) in control.children.enumerated() where properties.localName == "sdtPr" {
+                properties.children.removeAll { if case .element(let child) = $0 { child.localName == "picture" } else { false } }
+                control.children[index] = .element(properties)
+            }
         }
         guard isLimited(control), let index = control.children.firstIndex(where: {
             if case .element(let child) = $0 { child.localName == "sdtContent" } else { false }

@@ -78,6 +78,14 @@ enum DocumentSanitizer {
         } else {
             doc.sections = sections
         }
+        // What referred to a note may have been removed above. Nobody would see the note.
+        if shouldFlattenRevisions, !doc.footnotes.isEmpty || !doc.endnotes.isEmpty,
+           let rest = try WordDocument.withoutUnreferencedNotes(doc.data(limits: limits), limits: limits) {
+            let variant = doc.variant
+            doc = try WordDocument(data: rest.data, limits: limits, allowMacros: true)
+            doc.variant = variant
+            report.removedHiddenItems += rest.count
+        }
         var scrubber = DocumentSanitizerPackageScrubber(options: options, limits: limits, depth: depth)
         if let clean = try scrubber.scrub(doc.data(limits: limits)) {
             let variant = doc.variant
