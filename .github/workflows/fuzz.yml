@@ -10,7 +10,7 @@ on:
         default: "60"
   pull_request:
     branches: [main]
-    paths: [Fuzz/**, .github/workflows/fuzz.yml]
+    paths: [Sources/**, Fuzz/**, .github/workflows/fuzz.yml]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,13 +23,33 @@ defaults:
   run:
     shell: bash
 
-env:
-  # A pull request that changes the fuzzer runs it only for a moment.
-  MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '2') || '60' }}
-
 jobs:
+  # The same inputs each time, so that a pull request does not fail because of an old defect.
+  short:
+    name: Short run
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    container: swift:6.4-noble
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build without optimization, which is faster
+        run: Fuzz/fuzz.sh build debug
+      - name: Run each target
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends fontconfig fonts-dejavu-core fonts-freefont-otf python3-fonttools python3-pil
+          python3 -I Fuzz/seeds.py /tmp/fuzz/seeds
+          Fuzz/fuzz.sh short
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: found
+          path: /tmp/fuzz/found
+          if-no-files-found: ignore
+
   build:
     name: Build and collect the first inputs
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     container: swift:6.4-noble
     steps:
@@ -98,7 +118,7 @@ jobs:
           restore-keys: fuzz-${{ matrix.corpus }}-
 
       - name: Fuzz
-        run: Fuzz/fuzz.sh run ${{ matrix.corpus }} "$MINUTES"
+        run: Fuzz/fuzz.sh run ${{ matrix.corpus }} "${{ inputs.minutes || '60' }}"
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()
@@ -121,7 +141,7 @@ jobs:
   coverage:
     name: Coverage of each corpus
     needs: fuzz
-    if: always() && github.event_name != 'pull_request'
+    if: always() && needs.fuzz.result != 'skipped'
     runs-on: ubuntu-24.04
     container: swift:6.4-noble
     steps:
