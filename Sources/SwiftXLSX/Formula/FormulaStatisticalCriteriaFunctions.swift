@@ -24,6 +24,8 @@ extension FormulaEvaluationEngine {
             case .matrix(let m): return m[0].count
             }
         }
+
+        var cellCount: Int64 { Int64(rows) * Int64(cols) }
     }
 
     private struct MultiCriteriaSetup {
@@ -43,7 +45,7 @@ extension FormulaEvaluationEngine {
     }
 
     private struct CriteriaAccumulator {
-        var matchCount = 0
+        var matchCount: Int64 = 0
         var sum = 0.0
         var numericCount = 0
         var bestMax: Double?
@@ -125,7 +127,7 @@ extension FormulaEvaluationEngine {
     }
 
     mutating func evalCountBlankGrid(_ grid: CriteriaGrid) -> FormulaValue {
-        let totalCells = grid.rows * grid.cols
+        let totalCells = grid.cellCount
         switch grid {
         case .matrix(let mat):
             var cnt = 0
@@ -150,7 +152,7 @@ extension FormulaEvaluationEngine {
                     endCol: c0
                 )
                 let idx = cachedCriteriaIndex(for: key)
-                return .scalar(.number(Double(totalCells - idx.nonBlankAndNonEmptyStringCount)))
+                return .scalar(.number(Double(totalCells - Int64(idx.nonBlankAndNonEmptyStringCount))))
             }
             let nonBlank = countNonBlankCellsOnSheet(
                 grid: grid,
@@ -160,7 +162,7 @@ extension FormulaEvaluationEngine {
                 scanRows: scanRows,
                 scanCols: scanCols
             )
-            return .scalar(.number(Double(totalCells - nonBlank)))
+            return .scalar(.number(Double(totalCells - Int64(nonBlank))))
         }
     }
 
@@ -173,11 +175,11 @@ extension FormulaEvaluationEngine {
         scanCols: Int
     ) -> Int {
         let sheetCells = workbook.sheets[sheetIndex].cells
-        if scanRows * scanCols > sheetCells.count * 2 {
-            let bound = CellRange(
-                uncheckedStart: CellAddress(uncheckedRow: r0, column: c0),
-                end: CellAddress(uncheckedRow: r0 + scanRows - 1, column: c0 + scanCols - 1)
-            )
+        let bound = CellRange(
+            uncheckedStart: CellAddress(uncheckedRow: r0, column: c0),
+            end: CellAddress(uncheckedRow: r0 + scanRows - 1, column: c0 + scanCols - 1)
+        )
+        if bound.cellCount > sheetCells.count * 2 {
             var nonBlank = 0
             for (addr, cell) in sheetCells where bound.contains(addr) {
                 let sv = ScalarValue(cell.value)
@@ -432,8 +434,8 @@ extension FormulaEvaluationEngine {
         colIdx: ColumnCriteriaIndex?,
         usedRows: Int,
         usedCols: Int
-    ) -> Int {
-        var matchCount = 0
+    ) -> Int64 {
+        var matchCount: Int64 = 0
         if let cIdx = colIdx {
             if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
                 for r in cands where matcher.matches(cIdx.scalars[r]) { matchCount += 1 }
@@ -441,7 +443,7 @@ extension FormulaEvaluationEngine {
                 for r in 0..<cIdx.length where matcher.matches(cIdx.scalars[r]) { matchCount += 1 }
             }
             if matcher.canMatchBlank && targetGrid.rows > usedRows {
-                matchCount += (targetGrid.rows - usedRows)
+                matchCount += Int64(targetGrid.rows - usedRows)
             }
             return matchCount
         }
@@ -451,8 +453,8 @@ extension FormulaEvaluationEngine {
             }
         }
         if matcher.canMatchBlank {
-            let scannedCells = usedRows * usedCols
-            let totalCells = targetGrid.rows * targetGrid.cols
+            let scannedCells = Int64(usedRows) * Int64(usedCols)
+            let totalCells = targetGrid.cellCount
             if totalCells > scannedCells { matchCount += (totalCells - scannedCells) }
         }
         return matchCount
@@ -634,7 +636,7 @@ extension FormulaEvaluationEngine {
             }
         }
         if !anyRejectsBlank && setup.rows > setup.scanRows {
-            acc.matchCount += (setup.rows - setup.scanRows)
+            acc.matchCount += Int64(setup.rows - setup.scanRows)
         }
     }
 
@@ -676,8 +678,8 @@ extension FormulaEvaluationEngine {
             }
         }
         if !anyRejectsBlank {
-            let scannedCells = setup.scanRows * setup.scanCols
-            let totalCells = setup.rows * setup.cols
+            let scannedCells = Int64(setup.scanRows) * Int64(setup.scanCols)
+            let totalCells = Int64(setup.rows) * Int64(setup.cols)
             if totalCells > scannedCells { acc.matchCount += (totalCells - scannedCells) }
         }
     }

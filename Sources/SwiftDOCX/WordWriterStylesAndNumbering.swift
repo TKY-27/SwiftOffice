@@ -54,6 +54,18 @@ struct WordStyleIDs {
         isDirty = isNewPart
     }
 
+    mutating func install(_ elements: [SwiftOfficeCore.XMLElement]) {
+        root = SwiftOfficeCore.XMLElement("w:styles", [("xmlns:w", WordNamespaces.w)], elements: elements)
+        existingIDs.removeAll()
+        idByName.removeAll()
+        for element in elements {
+            guard let id = element.attribute(localName: "styleId") else { continue }
+            existingIDs.insert(id)
+            if let name = element.firstChild(localName: "name")?.attribute(localName: "val") { idByName[name.lowercased()] = id }
+        }
+        _ = ensureNormal()
+    }
+
     /// The style sheet of a document that has none.
     private init(newPartAt path: String) {
         self.init(path: path, root: SwiftOfficeCore.XMLElement("w:styles", [("xmlns:w", WordNamespaces.w)], elements: [

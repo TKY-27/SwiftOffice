@@ -195,8 +195,9 @@ struct WorksheetSavingTests {
         })
     ]
 
-    @Test("validate() reports everything that saving refuses", arguments: refused)
-    func validationMatchesSaving(code: String, damage: @Sendable (inout Worksheet) -> Void) throws {
+    @Test("validate() reports everything that saving refuses", arguments: refused.indices)
+    func validationMatchesSaving(index: Int) throws { // Xcode mixes up arguments that are functions.
+        let (code, damage) = Self.refused[index]
         var sheet = Worksheet(name: "Sheet1")
         damage(&sheet)
         let book = Workbook(sheets: [sheet])

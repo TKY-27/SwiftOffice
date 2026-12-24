@@ -9,6 +9,18 @@ import Foundation
 /// workbook. A class, so that nonmutating lookups can record it.
 final class MissingInput {
     var wasNeeded = false
+    /// Cells and operations that the calculation may still use, or `nil` for no limit.
+    private var remainingWork: Int?
+
+    init(workLimit: Int? = nil) {
+        remainingWork = workLimit
+    }
+
+    var isWorkUsedUp: Bool { remainingWork.map { $0 <= 0 } ?? false }
+
+    func spend(_ work: Int) {
+        if let remainingWork, remainingWork > 0 { self.remainingWork = remainingWork - work }
+    }
 
     func recordExternalWorkbook(_ qualifier: SheetQualifier?) {
         func isExternal(_ name: String) -> Bool {
@@ -65,13 +77,14 @@ struct FormulaEvaluationEngine {
     /// The circular cells of an iteration with their saved values.
     private var iteratedCells: [CellCoordinate: CellValue] = [:]
     var didMultiCellSpillInPass: Bool = false
-    let missingInput = MissingInput()
+    let missingInput: MissingInput
     var lambdaCallDepth: Int = 0
     private var stackStart: UInt?
     var stackLimit = Self.defaultStackLimit
     private(set) var ranOutOfStack = false
 
-    init(workbook: Workbook, options: FormulaEvaluationOptions, prepareForFullRecalc: Bool) {
+    init(workbook: Workbook, options: FormulaEvaluationOptions, prepareForFullRecalc: Bool, workLimit: Int? = nil) {
+        missingInput = MissingInput(workLimit: workLimit)
         self.workbook = workbook
         self.options = options
         indexSavedSpills(removingOrphans: prepareForFullRecalc)
@@ -261,6 +274,8 @@ struct FormulaEvaluationEngine {
     }
 
     mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange) {
+        let filled = workbook.sheets[sheetIndex].cells.count
+        missingInput.spend(Int(min(range.cellCount, Int64(filled))) + spillRanges.count)
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
                 guard entry.key.sheetIndex == sheetIndex,
@@ -604,7 +619,7 @@ extension FormulaEvaluationEngine {
         visitStates[coord] = .visiting
         evaluatingCells.append(coord)
         defer { evaluatingCells.removeLast() }
-        guard let formulaStr = workbook.sheets[coord.sheetIndex].cells[coord.address]?.formula else {
+        guard !missingInput.isWorkUsedUp, let formulaStr = workbook.sheets[coord.sheetIndex].cells[coord.address]?.formula else {
             visitStates[coord] = .visited
             return true
         }
@@ -620,6 +635,10 @@ extension FormulaEvaluationEngine {
         let result = ctx.usesImplicitIntersection ? applyImplicitIntersection(on: raw, context: ctx) : raw
         let missedInput = missingInput.wasNeeded
         missingInput.wasNeeded = outerMissedInput
+        guard !missingInput.isWorkUsedUp else {
+            visitStates[coord] = .visited
+            return true
+        }
 
         if activeCycleNodes.contains(coord) || activeCycleNodes.count > cycleCountBefore {
             activeCycleNodes.remove(coord)
@@ -649,7 +668,7 @@ extension FormulaEvaluationEngine {
 
     private mutating func applyEvaluatedResultToCell(_ result: FormulaValue, at origin: CellCoordinate) {
         let fixed = workbook.sheets[origin.sheetIndex].cells[origin.address]?.arrayRange(at: origin.address)
-        if let fixed, fixed.rowCount * fixed.columnCount > 1_048_576 { return }
+        if let fixed, fixed.cellCount > 1_048_576 { return }
         retractSpillForAnchor(origin)
 
         let matrix = valueToMatrix(result)
@@ -841,6 +860,9 @@ extension FormulaEvaluationEngine {
             missingInput.wasNeeded = true
             return .scalar(.error(.num))
         }
+        // An operation takes as long as reading several cells.
+        missingInput.spend(4)
+        guard !missingInput.isWorkUsedUp else { return .scalar(.error(.num)) }
         return evaluateNode(ast, context: context)
     }
 
@@ -967,6 +989,8 @@ extension FormulaEvaluationEngine {
             currentAddress: currentAddress,
             localBindings: bindings
         )
+        // Every call copies the names that the function knows, and looks up the functions in it.
+        missingInput.spend(400 + bindings.count)
         lambdaCallDepth += 1
         defer { lambdaCallDepth -= 1 }
         return evaluateAST(closure.body, context: callCtx)

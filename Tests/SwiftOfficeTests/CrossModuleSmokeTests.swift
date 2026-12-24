@@ -93,14 +93,8 @@ struct CrossModuleSmokeTests {
         let exportedTSV = try tsvSheet.csv(options: .tsv)
         #expect(exportedTSV.contains("Alpha\t42"))
 
-        if let docURL = Bundle.module.url(forResource: "sample", withExtension: "doc", subdirectory: "Fixtures/Interop") {
-            let legacyDoc = try OfficeDocument(contentsOf: docURL)
-            #expect(legacyDoc.plainText().contains("SwiftOffice"))
-        }
-        if let odtURL = Bundle.module.url(forResource: "sample", withExtension: "odt", subdirectory: "Fixtures/Interop") {
-            let extODT = try OfficeDocument(contentsOf: odtURL)
-            #expect(extODT.plainText().contains("SwiftOffice"))
-        }
+        #expect(try OfficeDocument(data: fixtureData("Interop/sample.doc")).plainText().contains("SwiftOffice"))
+        #expect(try OfficeDocument(data: fixtureData("Interop/sample.odt")).plainText().contains("SwiftOffice"))
     }
 
     @Test("300+ Excel 365 functions: distributions, regression, GROUPBY/_XLETA, REGEX, CJK/Thai, database")
@@ -227,16 +221,10 @@ struct CrossModuleSmokeTests {
         let decodedJPG = try JPEGCodec.decodeToRGBA(jpg)
         #expect(decodedJPG.width == decodedPNG.width && decodedJPG.height == decodedPNG.height)
 
-        if let emfURL = Bundle.module.url(
-            forResource: "vector_sample",
-            withExtension: "emf",
-            subdirectory: "Fixtures/Interop"
-        ) {
-            let emfData = try Data(contentsOf: emfURL)
-            #expect(MetafileDecoder.isEMF(emfData))
-            let cmds = try MetafileDecoder.decode(emfData, targetWidthPt: 200, targetHeightPt: 120)
-            #expect(!cmds.isEmpty)
-        }
+        let emfData = try fixtureData("Interop/vector_sample.emf")
+        #expect(MetafileDecoder.isEMF(emfData))
+        let cmds = try MetafileDecoder.decode(emfData, targetWidthPt: 200, targetHeightPt: 120)
+        #expect(!cmds.isEmpty)
     }
 
     @Test("CDR Sanitize, Semantic Diff, Forensic Inspect, OMML LaTeX/MathML, and CLI")
@@ -269,44 +257,31 @@ struct CrossModuleSmokeTests {
 
     @Test("All 10 binary interop fixtures: .doc, .xls, .ppt, .xlsb, .odt, .ods, .odp, Standard v4.2 crypto, EMF & WMF")
     func allTenBinaryInteropFixturesAndStandardV42Crypto() throws {
-        func fixtureURL(_ name: String, _ ext: String) throws -> URL {
-            guard let url = Bundle.module.url(
-                forResource: name,
-                withExtension: ext,
-                subdirectory: "Fixtures/Interop"
-            ) else {
-                Issue.record("Missing interop fixture \(name).\(ext)")
-                throw OfficeError.fileAccess("Missing fixture \(name).\(ext)")
-            }
-            return url
-        }
-
-        let xls = try OfficeDocument(contentsOf: try fixtureURL("sample", "xls"))
+        let xls = try OfficeDocument(data: fixtureData("Interop/sample.xls"))
         #expect(xls.format == .spreadsheet)
         #expect(xls.plainText().contains("SwiftOffice BIFF8 明石市"))
         #expect(xls.plainText().contains("2026.5"))
 
-        let ppt = try OfficeDocument(contentsOf: try fixtureURL("sample", "ppt"))
+        let ppt = try OfficeDocument(data: fixtureData("Interop/sample.ppt"))
         #expect(ppt.format == .presentation)
         #expect(ppt.plainText().contains("SwiftOffice PPT 明石市"))
 
-        let xlsb = try OfficeDocument(contentsOf: try fixtureURL("sample", "xlsb"))
+        let xlsb = try OfficeDocument(data: fixtureData("Interop/sample.xlsb"))
         #expect(xlsb.format == .spreadsheet)
         #expect(xlsb.plainText().contains("SwiftOffice XLSB 明石市"))
         #expect(xlsb.plainText().contains("42.5"))
 
-        var ods = try OfficeDocument(contentsOf: try fixtureURL("sample", "ods"))
+        var ods = try OfficeDocument(data: fixtureData("Interop/sample.ods"))
         #expect(ods.format == .spreadsheet)
         ods.recalculate()
         #expect(ods.plainText().contains("SwiftOffice ODS 明石市"))
         #expect(ods.plainText().contains("768"))
 
-        let odp = try OfficeDocument(contentsOf: try fixtureURL("sample", "odp"))
+        let odp = try OfficeDocument(data: fixtureData("Interop/sample.odp"))
         #expect(odp.format == .presentation)
         #expect(odp.plainText().contains("SwiftOffice ODP 明石市"))
 
-        let stdURL = try fixtureURL("standard_v42_encrypted", "xlsx")
-        let stdBytes = try Data(contentsOf: stdURL)
+        let stdBytes = try fixtureData("Interop/standard_v42_encrypted.xlsx")
         #expect(OOXMLCrypto.isEncryptedOOXML(stdBytes))
         let stdMeta = try OOXMLCrypto.inspect(stdBytes)
         #expect(stdMeta.scheme == .standard)
@@ -318,7 +293,7 @@ struct CrossModuleSmokeTests {
         #expect(stdDecrypted.format == .spreadsheet)
         #expect(!stdDecrypted.plainText().isEmpty)
 
-        let wmfData = try Data(contentsOf: try fixtureURL("vector_sample", "wmf"))
+        let wmfData = try fixtureData("Interop/vector_sample.wmf")
         #expect(MetafileDecoder.isWMF(wmfData))
         let wmfCmds = try MetafileDecoder.decode(wmfData, targetWidthPt: 160, targetHeightPt: 100)
         #expect(!wmfCmds.isEmpty)

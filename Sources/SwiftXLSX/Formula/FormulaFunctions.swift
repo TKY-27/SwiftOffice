@@ -487,7 +487,7 @@ extension FormulaEvaluationEngine {
                 ensureFormulasEvaluated(onSheetAt: sIdx, in: clamped)
                 let sheetCells = workbook.sheets[sIdx].cells
                 let hiddenSet = excludedRows.inSheet(workbook.sheets[sIdx])
-                if !ignoreNestedSubtotal && clamped.rowCount * clamped.columnCount > sheetCells.count * 2 {
+                if !ignoreNestedSubtotal && clamped.cellCount > sheetCells.count * 2 {
                     var addrs = sheetCells.keys.filter {
                         clamped.contains($0) && !hiddenSet.contains($0.row)
                     }
@@ -543,7 +543,7 @@ extension FormulaEvaluationEngine {
                 let sheetCells = workbook.sheets[sIdx].cells
                 let hiddenSet = excludedRows.inSheet(workbook.sheets[sIdx])
                 let sparseFastPath = clampToUsedBounds && !ignoreNestedSubtotal
-                    && clamped.rowCount * clamped.columnCount > sheetCells.count * 2
+                    && clamped.cellCount > sheetCells.count * 2
                 if sparseFastPath {
                     var addrs = sheetCells.keys.filter {
                         clamped.contains($0) && !hiddenSet.contains($0.row)

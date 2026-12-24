@@ -27,14 +27,13 @@ struct ODTContentWriter {
         var registry = ODFWriterRegistry(report: report)
         if hasStray { registry.dropped("References to notes that were not copied") }
         registry.listNumbers = WordListNumbers(document)
+        try registry.registerParagraphStyles(document)
         var notes = NoteMaps()
         for item in document.comments { notes.comments[item.id] = item }
         for item in document.footnotes { notes.footnotes[item.id] = item }
         for item in document.endnotes { notes.endnotes[item.id] = item }
 
         let bodyNodes = body(document, notes: notes, registry: &registry)
-        registry.autoStyles.append(makeListStyle(name: "L_bullet", numbered: false))
-        registry.autoStyles.append(makeListStyle(name: "L_num", numbered: true))
 
         // All master pages currently share a single page layout.
         let page = document.sections.first?.pageSetup ?? .letter
@@ -105,11 +104,17 @@ struct ODTContentWriter {
         while idx < entries.count {
             let rootKind = entries[idx].item.kind
             var items: [XMLElement] = []
+            var indents: [Int: (left: Double, first: Double)] = [:]
             // A new list, also one inside an item, starts at 1.
             var next = 1
             while idx < entries.count, entries[idx].item.kind == rootKind {
-                var nodes = serializeParagraph(entries[idx].paragraph, notes: notes, registry: &registry)
                 let level = max(0, min(8, entries[idx].item.level))
+                let paragraph = entries[idx].paragraph
+                if let indent = registry.wordStyles?.listIndents(paragraph) {
+                    if let previous = indents[level], previous != indent { break }
+                    indents[level] = indent
+                }
+                var nodes = serializeParagraph(paragraph, notes: notes, registry: &registry)
                 var attributes: [String: String] = [:]
                 if rootKind == .numbered {
                     let number = registry.listNumbers.next(for: entries[idx].item)
@@ -126,7 +131,8 @@ struct ODTContentWriter {
                 items.append(XMLElement(odfName: "text:list-item", attributes, elements: nodes))
                 idx += 1
             }
-            let styleName = rootKind == .numbered ? "L_num" : "L_bullet"
+            let styleName = "L\(registry.autoStyles.count + 1)"
+            registry.autoStyles.append(makeListStyle(name: styleName, numbered: rootKind == .numbered, indents: indents))
             result.append(XMLElement(odfName: "text:list", ["text:style-name": styleName], elements: items))
         }
         return result
@@ -362,9 +368,9 @@ struct ODTContentWriter {
         return span
     }
 
-    private func makeListStyle(name: String, numbered: Bool) -> XMLElement {
+    private func makeListStyle(name: String, numbered: Bool, indents: [Int: (left: Double, first: Double)]) -> XMLElement {
         let tag = numbered ? "text:list-level-style-number" : "text:list-level-style-bullet"
-        let levels = (1 ... 9).map { lvl -> XMLElement in
+        let levels = (1 ... ((indents.keys.max() ?? 0) + 1)).map { lvl -> XMLElement in
             var attrs: [String: String] = ["text:level": "\(lvl)"]
             if numbered {
                 attrs["style:num-suffix"] = "."
@@ -372,12 +378,16 @@ struct ODTContentWriter {
             } else {
                 attrs["text:bullet-char"] = "\u{2022}"
             }
+            let left = ODFXML.formatOffset(indents[lvl - 1]?.left ?? Double(lvl * 36))
+            let first = ODFXML.formatOffset(indents[lvl - 1]?.first ?? -18)
+            let alignment = XMLElement(odfName: "style:list-level-label-alignment", [
+                "fo:margin-left": left, "fo:text-indent": first,
+                "text:label-followed-by": "listtab", "text:list-tab-stop-position": left
+            ])
             return XMLElement(odfName: tag, attrs, elements: [
-                XMLElement(
-                    odfName: "style:list-level-properties",
-                    ["text:space-before": "\(lvl * 18)pt", "text:min-label-width": "16pt"],
-                    elements: []
-                )
+                XMLElement(odfName: "style:list-level-properties", [
+                    "text:list-level-position-and-space-mode": "label-alignment"
+                ], elements: [alignment])
             ])
         }
         return XMLElement(odfName: "text:list-style", ["style:name": name], elements: levels)

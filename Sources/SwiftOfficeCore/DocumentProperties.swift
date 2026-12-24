@@ -479,9 +479,7 @@ extension OPCPackage {
         guard properties != old else { return }
         if properties.isEmpty {
             removePart(customPath)
-            if let existingRel, let rootKey = Self.existingCaseInsensitiveKey(for: "/", in: relationshipsByPart) {
-                relationshipsByPart[rootKey]?.removeAll { $0.id == existingRel.id }
-            }
+            if let existingRel { relationshipsByPart["/"]?.removeAll { $0.id == existingRel.id } }
             return
         }
         if existingRel == nil {

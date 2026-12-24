@@ -48,11 +48,13 @@ Parts that SwiftOffice does not model, such as custom XML and macros in files yo
 | `.xls` and `.xlsb` | Values, formulas, names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
 | `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
 | `.ppt` | Slide text, tables, headers, footers, notes and embedded JPEG, PNG, WMF and EMF pictures at their slide anchors | PICT images, picture fills, editable embedded objects, comments, drawn shapes and design |
-| `.odt` | Text, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Spacing and indents of paragraphs, revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |
+| `.odt` | Text, paragraph styles and formatting, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |
 | `.ods` | Values and formulas including cells covered by a merge, cell notes and common styles | Worksheet drawings, charts, data validation, conditional formatting, frozen panes, headers and footers |
 | `.odp` | Slide and speaker text, tables, pictures, groups and common shapes | Comments, editable embedded objects, animation and slide design |
 
 SwiftOffice does not write `.doc`, `.xls`, `.ppt` or `.xlsb`.
+
+ODT and DOCX conversions keep named paragraph styles and their parents, including headings. They carry paragraph spacing, exact, minimum and proportional line heights, left, right, first-line and hanging indents, list indents, tab stops, keep options, contextual spacing, borders and background colours. Relative margins become lengths. Word has one switch for widows and orphans, so separate line counts become a two-line rule. Font metrics, additive line spacing, custom tab leaders and borders without a matching style can look different. Contextual spacing can differ when only one of two adjacent paragraphs requests it.
 
 When reading ODT, SwiftOffice ignores cached soft page boundaries. Explicit page and column breaks come from paragraph or table styles. Changes of master page start a page. When writing ODT, breaks inside a paragraph split it into paragraphs within the same list item. All ODT master pages use the first Word section’s paper size and four page margins. Different fonts, later section layouts and columns can still change pagination.
 

@@ -499,7 +499,10 @@ extension FormulaEvaluationEngine {
     /// A cell keeps its saved value when its formula needs a larger array.
     func allowsArray(rows: Int, columns: Int) -> Bool {
         let (count, overflow) = rows.multipliedReportingOverflow(by: columns)
-        if !overflow, count <= Self.maxArrayCells { return true }
+        if !overflow, count <= Self.maxArrayCells {
+            missingInput.spend(count)
+            return true
+        }
         missingInput.wasNeeded = true
         return false
     }

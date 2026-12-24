@@ -229,14 +229,14 @@ jobs:
             --json /tmp/swiftoffice_pkg_audit
 
   formal-verification:
-    name: Proofs with Z3
+    name: Z3 models and Swift comparisons
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install Z3 and check the proofs
+      - name: Check the models and compare with the package
         run: |
           python -m pip install --quiet z3-solver
           python Scripts/formal-verify.py
@@ -325,14 +325,15 @@ jobs:
             https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
           echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
           tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
-      # Only the tests: WebAssembly has no dynamic libraries, which the C library is.
+      # Only the tests: WebAssembly has no dynamic libraries, which the C library is. Without optimization,
+      # nested formulas need more stack than the 1 MB that docs/COMPATIBILITY.md recommends.
       - name: Build
         run: |
-          swift build --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm \
-            -Xlinker -z -Xlinker stack-size=4194304
+          swift build -c release --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm \
+            -Xswiftc -enable-testing -Xlinker -z -Xlinker stack-size=1048576
       # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
       - name: Test
-        run: python3 Scripts/test-wasm.py "$(swift build --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
+        run: python3 Scripts/test-wasm.py "$(swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
 
   apple-devices:
     name: Apple devices (${{ matrix.platform }})

@@ -12,14 +12,15 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 folder = pathlib.Path(sys.argv[1]).resolve()
-targets = sorted(path.name for path in pathlib.Path(__file__).parent.parent.glob("Tests/*Tests"))
+tests = pathlib.Path(__file__).resolve().parent.parent / "Tests"
+targets = sorted(path.name for path in tests.glob("*Tests"))
 programs = [path for path in sorted(folder.glob("*-test-runner*")) if path.is_file() and path.open("rb").read(4) == b"\0asm"]
 
 
 def run(program):
     with tempfile.TemporaryDirectory() as scratch:
-        # Resources are found by the path that the build wrote down.
-        command = ["wasmtime", "run", "-W", "max-wasm-stack=16777216", "--dir", f"{scratch}::/tmp", "--dir", f"{folder}::{folder}"]
+        # The tests find their files by the path of the source.
+        command = ["wasmtime", "run", "-W", "max-wasm-stack=16777216", "--dir", f"{scratch}::/tmp", "--dir", f"{tests}::{tests}"]
         done = subprocess.run(
             [*command, str(program), "--testing-library", "swift-testing", *(f"--filter={name}" for name in sys.argv[2:])],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"

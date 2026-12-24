@@ -179,7 +179,8 @@ package enum OpenDocumentCodec: Sendable {
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> WordDocument {
         let pkg = try ODFPackageLoader.load(from: archive, limits: limits)
-        var document = try ODTContentReader(archive: archive, limits: limits, catalog: pkg.catalog).read(pkg: pkg)
+        let pictures = ODFPictures(archive: archive, limits: limits)
+        var document = try ODTContentReader(pictures: pictures, limits: limits, catalog: pkg.catalog).read(pkg: pkg)
         document.adoptReferences()
         return document
     }
@@ -200,7 +201,8 @@ package enum OpenDocumentCodec: Sendable {
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Presentation {
         let pkg = try ODFPackageLoader.load(from: archive, limits: limits)
-        return try ODPContentReader(archive: archive, limits: limits, catalog: pkg.catalog).read(pkg: pkg)
+        let pictures = ODFPictures(archive: archive, limits: limits)
+        return try ODPContentReader(pictures: pictures, limits: limits, catalog: pkg.catalog).read(pkg: pkg)
     }
 
     /// Serializes a unified `OfficeDocument` into its corresponding `.odt`, `.ods`, or `.odp` ODF 1.2/1.3 package.
@@ -358,7 +360,7 @@ enum ODFXML {
             } else if case .element(let child) = node {
                 switch localName(of: child.name) {
                 case "s":
-                    let count = max(1, min(4096, Int(attr(child, "text:c", local: "c") ?? "1") ?? 1))
+                    let count = ODFRepeats.count(child, "text:c", local: "c", max: ODFRepeats.maxSpaces)
                     output += String(repeating: " ", count: count)
                 case "tab":
                     output += "\t"
@@ -422,6 +424,59 @@ enum ODFXML {
     }
 }
 
+/// Text and tables can say how often something repeats, and repeated cells can hold tables with repeated cells.
+enum ODFRepeats {
+    static let maxSpaces = 4096
+    static let maxTextCells = 64
+
+    static func count(_ element: SwiftOfficeCore.XMLElement, _ name: String, local: String, max limit: Int) -> Int {
+        max(1, min(limit, Int(ODFXML.attr(element, name, local: local) ?? "1") ?? 1))
+    }
+
+    /// Refuses a part that would hold more than `maxXMLNodeCount` elements if it were written without repeat counts.
+    static func check(_ root: SwiftOfficeCore.XMLElement, isText: Bool, limits: SecurityLimits) throws(OfficeError) {
+        guard writtenOutSize(of: root, isText: isText) <= limits.maxXMLNodeCount else {
+            throw .limitExceeded("Repeated OpenDocument content exceeds maxXMLNodeCount (\(limits.maxXMLNodeCount))")
+        }
+    }
+
+    /// More than any limit, and 64 of them still fit.
+    private static let tooLarge: Int64 = 1 << 40
+
+    /// Worksheets are left out, because `ODSContentReader` counts the cells that it repeats.
+    private static func writtenOutSize(of element: SwiftOfficeCore.XMLElement, isText: Bool) -> Int64 {
+        // 64 spaces take about as much memory as an element.
+        if ODFXML.hasLocalName(element, "s") { return Int64(1 + count(element, "text:c", local: "c", max: maxSpaces) / 64) }
+        var size: Int64 = 1
+        for case .element(let child) in element.children {
+            size += writtenOutSize(of: child, isText: isText)
+            guard size < tooLarge else { return tooLarge }
+        }
+        guard isText, ODFXML.hasLocalName(element, "table-cell") || ODFXML.hasLocalName(element, "covered-table-cell") else { return size }
+        let copies = count(element, "table:number-columns-repeated", local: "number-columns-repeated", max: maxTextCells)
+        return min(tooLarge, size * Int64(copies))
+    }
+}
+
+/// The pictures of a package. Each one is unpacked once, however often the document shows it.
+final class ODFPictures {
+    private let archive: ZIPArchive
+    private let limits: SecurityLimits
+    private var unpacked: [String: Data?] = [:]
+
+    init(archive: ZIPArchive, limits: SecurityLimits) {
+        self.archive = archive
+        self.limits = limits
+    }
+
+    func data(_ path: String) throws(OfficeError) -> Data? {
+        if let known = unpacked[path] { return known }
+        let data = try ODFArchiveHelper.extractEntry(path, from: archive, limits: limits)
+        unpacked[path] = .some(data)
+        return data
+    }
+}
+
 enum ODFArchiveHelper {
     static func extractEntry(
         _ targetPath: String,
@@ -472,6 +527,7 @@ struct LoadedODFPackage {
     var catalog: ODFStyleCatalog
     var contentRoot: SwiftOfficeCore.XMLElement
     var masterStyles: SwiftOfficeCore.XMLElement?
+    var masterCatalog: ODFStyleCatalog?
     var pageLayouts = ODFPageLayouts()
 }
 
@@ -482,20 +538,31 @@ enum ODFPackageLoader {
             throw .damaged("Missing content.xml in OpenDocument package")
         }
         let contentDoc = try XMLTreeParser.parseODF(contentData, partName: "content.xml", limits: limits)
+        let isText = ODFXML.firstChild(contentDoc.root, local: "body").flatMap { ODFXML.firstChild($0, local: "text") } != nil
+        try ODFRepeats.check(contentDoc.root, isText: isText, limits: limits)
 
         var catalog = ODFStyleCatalog()
         var masters: SwiftOfficeCore.XMLElement?
         var pageLayouts = ODFPageLayouts()
         if let stylesData = try ODFArchiveHelper.extractEntry("styles.xml", from: archive, limits: limits) {
             let stylesDoc = try XMLTreeParser.parseODF(stylesData, partName: "styles.xml", limits: limits)
+            try ODFRepeats.check(stylesDoc.root, isText: isText, limits: limits)
             catalog.absorb(documentRoot: stylesDoc.root)
             masters = ODFXML.firstChild(stylesDoc.root, local: "master-styles")
             pageLayouts = ODFPageLayouts(stylesDoc.root)
         }
+        if let body = contentDoc.root.firstChild(localName: "body"), body.firstChild(localName: "text") != nil,
+           let data = try ODFArchiveHelper.extractEntry("settings.xml", from: archive, limits: limits) {
+            let settings = try XMLTreeParser.parseODF(data, partName: "settings.xml", limits: limits)
+            catalog.readParagraphSettings(settings.root)
+        }
+        // A header in styles.xml and the body in content.xml can both have an automatic style called P1.
+        let masterCatalog = masters == nil ? nil : catalog
         catalog.absorb(documentRoot: contentDoc.root)
         let props = try parseMeta(from: archive, limits: limits)
         return LoadedODFPackage(
-            properties: props, catalog: catalog, contentRoot: contentDoc.root, masterStyles: masters, pageLayouts: pageLayouts
+            properties: props, catalog: catalog, contentRoot: contentDoc.root, masterStyles: masters,
+            masterCatalog: masterCatalog, pageLayouts: pageLayouts
         )
     }
 

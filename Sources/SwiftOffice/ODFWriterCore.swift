@@ -47,6 +47,10 @@ struct ODFWriterRegistry {
     var inMaster = false
     var theme: Theme = .office
     var listNumbers = WordListNumbers()
+    var wordStyles: WordParagraphStyles?
+    var paragraphNames: [String: String] = [:]
+    var namedParagraphStyles: [SwiftOfficeCore.XMLElement] = []
+    var paragraphKeys: [SwiftOfficeCore.XMLElement: String] = [:]
     var tooDeep = false
     var autoStyles: [SwiftOfficeCore.XMLElement] = []
     var styleKeys: [String: String] = [:]
@@ -59,36 +63,6 @@ struct ODFWriterRegistry {
         let path = "Pictures/image\(idx).\(info.ext)"
         mediaEntries.append(ODFMediaEntry(path: path, mediaType: info.mime, data: data))
         return path
-    }
-
-    mutating func internParagraphStyle(
-        parent: String,
-        alignment: WordAlignment?,
-        before: ODFBreak
-    ) -> String {
-        var alignVal: String?
-        if let align = alignment {
-            switch align {
-            case .left: alignVal = "start"
-            case .center: alignVal = "center"
-            case .right: alignVal = "end"
-            case .justified: alignVal = "justify"
-            }
-        }
-        let key = "P|\(parent)|\(alignVal ?? "")|\(before.rawValue)"
-        if let existing = styleKeys[key] { return existing }
-
-        let name = "P\(styleKeys.count + 1)"
-        styleKeys[key] = name
-        var props: [String: String] = [:]
-        if let alignStr = alignVal { props["fo:text-align"] = alignStr }
-        if before != .auto { props["fo:break-before"] = before.rawValue }
-        autoStyles.append(XMLElement(
-            odfName: "style:style",
-            ["style:name": name, "style:family": "paragraph", "style:parent-style-name": parent],
-            elements: [XMLElement(odfName: "style:paragraph-properties", props, elements: [])]
-        ))
-        return name
     }
 
     mutating func internTextStyle(_ spec: ODFTextFormatSpec) -> String? {
@@ -338,7 +312,7 @@ struct ODFWriterRegistry {
         ))
     }
 
-    private func buildStyles(format: OpenDocumentCodec.ODFFormat, pageDims: ODFPageDimensions) -> XMLDocument {
+    private static func standardStyles() -> [XMLElement] {
         let titleAttrs = ["style:name": "Title", "style:family": "paragraph", "style:parent-style-name": "Standard"]
         var named: [XMLElement] = [
             XMLElement(odfName: "style:style", ["style:name": "Standard", "style:family": "paragraph"], elements: []),
@@ -359,6 +333,11 @@ struct ODFWriterRegistry {
                 elements: [XMLElement(odfName: "style:text-properties", textProps, elements: [])]
             ))
         }
+        return named
+    }
+
+    private func buildStyles(format: OpenDocumentCodec.ODFFormat, pageDims: ODFPageDimensions) -> XMLDocument {
+        let named = format == .odt ? namedParagraphStyles : Self.standardStyles()
         let margin = format == .odp ? 0.0 : 54.0
         let margins = pageDims.margins ?? WordMargins(top: margin, left: margin, bottom: margin, right: margin)
         let pageLayout = XMLElement(odfName: "style:page-layout", ["style:name": "PM1"], elements: [

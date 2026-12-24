@@ -9,20 +9,6 @@ import Testing
 
 @Suite("Multi-Producer Real Binary Fixtures, Cross-Platform PDF 1.4 & Unified OfficeDocument")
 struct MultiProducerAndCrossPlatformPDFTests {
-    private static func fixtureURL(_ name: String) throws -> URL {
-        if let bundled = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures") {
-            return bundled
-        }
-        let sourceRelative = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-            .appendingPathComponent(name)
-        if FileManager.default.fileExists(atPath: sourceRelative.path) {
-            return sourceRelative
-        }
-        throw OfficeError.fileAccess("Missing test fixture \(name)")
-    }
-
     // MARK: - Files saved by other applications; see Fixtures/README.md
 
     @Test(arguments: [
@@ -42,8 +28,7 @@ struct MultiProducerAndCrossPlatformPDFTests {
         expectedUnits: Int,
         expectedSnippet: String
     ) throws {
-        let url = try Self.fixtureURL(fileName)
-        let raw = try Data(contentsOf: url)
+        let raw = try fixtureData(fileName)
 
         #expect(try OfficeFormat.detect(in: raw) == expectedFormat)
         let doc = try OfficeDocument(data: raw)
@@ -84,7 +69,7 @@ struct MultiProducerAndCrossPlatformPDFTests {
         "python_pptx.pptx"
     ])
     func realProducerFixturesRoundTripAndTemplateEdit(fileName: String) throws {
-        let raw = try Data(contentsOf: Self.fixtureURL(fileName))
+        let raw = try fixtureData(fileName)
         let doc = try OfficeDocument(data: raw)
 
         if doc.format == .word {
@@ -113,7 +98,7 @@ struct MultiProducerAndCrossPlatformPDFTests {
     }
 
     @Test func liveMicrosoftExcelDifferentialOracleFixture() throws {
-        let raw = try Data(contentsOf: Self.fixtureURL("ms_excel_mac.xlsx"))
+        let raw = try fixtureData("ms_excel_mac.xlsx")
         var wb = try Workbook(data: raw)
         let sheet = wb.sheets[0]
 
@@ -151,7 +136,7 @@ struct MultiProducerAndCrossPlatformPDFTests {
     }
 
     @Test func openpyxlFixtureFormulaEvaluationAndCSVExport() throws {
-        let raw = try Data(contentsOf: Self.fixtureURL("openpyxl.xlsx"))
+        let raw = try fixtureData("openpyxl.xlsx")
         var wb = try Workbook(data: raw)
         wb.recalculate()
         #expect(try wb.sheets[0].cell(at: "D2")?.value == .number(260.75))

@@ -27,10 +27,6 @@ struct HugeNumberTests {
         words.reduce(into: Data()) { data, word in withUnsafeBytes(of: word.littleEndian) { data.append(contentsOf: $0) } }
     }
 
-    private static func fixture(_ name: String) throws -> Data {
-        try Data(contentsOf: #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/Interop")))
-    }
-
     // MARK: - Pictures
 
     /// A bitmap of 2 × 2 pixels with 24 bits each: header and pixels.
@@ -45,7 +41,7 @@ struct HugeNumberTests {
         records += record(81, bounds + [0, 0, 0, 0, 2, 2, 80, 40, 120, 16, 0, 0x00CC_0020, 9, 9] + Self.bitmap)
         records += record(76, bounds + [0, 0, 9, 9, 0x00CC_0020, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 40, 140, 16] + Self.bitmap)
         records += record(14, [0, 0, 20])
-        let picture = try Self.fixture("vector_sample.emf").prefix(88) + Self.little(records)
+        let picture = try fixtureData("Interop/vector_sample.emf").prefix(88) + Self.little(records)
         #expect(try MetafileDecoder.decode(picture, targetWidthPt: 90, targetHeightPt: 90).count == 4)
         Self.eachHuge(in: picture, step: 4) { _ = try? MetafileDecoder.decode($0, targetWidthPt: 90, targetHeightPt: 90) }
     }
@@ -54,7 +50,7 @@ struct HugeNumberTests {
         let fields: [UInt16] = [0x0020, 0x00CC, 0, 2, 2, 0, 0, 9, 9, 0, 0]
         var record = Self.little([UInt32(3 + fields.count + Self.bitmap.count * 2)]) + Data([0x43, 0x0F])
         for field in fields { record.append(contentsOf: [UInt8(field & 0xFF), UInt8(field >> 8)]) }
-        let picture = try Self.fixture("vector_sample.wmf").prefix(40) + record + Self.little(Self.bitmap)
+        let picture = try fixtureData("Interop/vector_sample.wmf").prefix(40) + record + Self.little(Self.bitmap)
         #expect(try MetafileDecoder.decode(picture, targetWidthPt: 90, targetHeightPt: 90).count == 1)
         Self.eachHuge(in: picture, step: 2) { _ = try? MetafileDecoder.decode($0, targetWidthPt: 90, targetHeightPt: 90) }
     }
@@ -93,7 +89,7 @@ struct HugeNumberTests {
 
     @Test(arguments: [("sample.xls", 4), ("sample.ppt", 4), ("sample.doc", 20)])
     func binaryDocument(name: String, step: Int) throws {
-        let file = try Self.fixture(name)
+        let file = try fixtureData("Interop/\(name)")
         #expect(throws: Never.self) { try OfficeDocument(data: file) }
         Self.eachHuge(in: file, step: step) { _ = try? OfficeDocument(data: $0) }
     }
@@ -144,6 +140,13 @@ struct HugeNumberTests {
         }
         #expect(try book.evaluate("INDIRECT(\"R[9223372036854775807]C1\",FALSE)", at: CellAddress("B2")) == .error(.ref))
         #expect(book.evaluate("BESSELJ(4E9,100000)") == .error(.num))
+        // A whole sheet has 2^34 cells.
+        for formula in ["COUNTBLANK(A1:XFD1048576)", "COUNTIF(A1:XFD1048576,\"\")", "COUNTIFS(A1:XFD1048576,\"\",A1:XFD1048576,\"\")"] {
+            #expect(book.evaluate(formula) == .number(17_179_869_182), "\(formula)")
+        }
+        for formula in ["SUM(A1:XFD1048576)", "SUBTOTAL(9,A1:XFD1048576)", "AGGREGATE(9,0,A1:XFD1048576)"] {
+            #expect(book.evaluate(formula) == .number(3), "\(formula)")
+        }
         for number in ["2147483647", "1E12"] {
             #expect(book.evaluate("LEN(TEXT(\(number),\"yyyy-mm-dd\"))") != .blank)
         }

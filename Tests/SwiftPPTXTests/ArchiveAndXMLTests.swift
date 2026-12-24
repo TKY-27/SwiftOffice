@@ -7,11 +7,8 @@ import Testing
 @Suite("Archive, Compression, XML, and OPC Engine")
 struct ArchiveAndXMLTests {
 
-    private func fixtureURL(_ name: String) throws -> URL {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "pptx", subdirectory: "Fixtures") else {
-            throw OfficeError.fileAccess("Missing test fixture \(name).pptx")
-        }
-        return url
+    private func fixtureURL(_ name: String) -> URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/\(name).pptx")
     }
 
     @Test("ZIPArchive round-trips compressed, uncompressed, empty, and UTF-8 named entries")
