@@ -9,6 +9,14 @@ struct WordStructurePreservationTests {
 
     static let main = "/word/document.xml"
 
+    /// `w:sym` names a font and a place in it. The letter was missing in the text and on the pages.
+    @Test func lettersOfTheFontSymbolAreText() throws {
+        let symbols = ["F073", "006D", "F0B3", "F0F0"].map { "<w:sym w:font=\"Symbol\" w:char=\"\($0)\"/>" }.joined()
+        let document = try Self.open("<w:p><w:r><w:t>a</w:t>\(symbols)<w:sym w:font=\"Wingdings\" w:char=\"F0FC\"/></w:r></w:p>")
+        #expect(document.plainText() == "aσμ≥✓")
+        #expect(try document.export(.svg).contains(Data("σ".utf8)))
+    }
+
     static func open(_ body: String) throws -> WordDocument {
         try WordDocument(data: WordFixtures.package(document: WordFixtures.wrap(body)))
     }
