@@ -121,18 +121,18 @@ final class WordFootnoteLayout {
     /// Fills the bottom of a page with as many rows as fit below each other in `height`, but at least with one if there is
     /// nothing else on the page, and removes them from `rows`.
     func place(
-        _ rows: inout ArraySlice<Row>, columns: Int, distance: Double, height: Double, isOnlyContent: Bool, width: Double
+        _ rows: inout ArraySlice<Row>, columns: Int, starts: [Double], height: Double, isOnlyContent: Bool, width: Double
     ) -> WordColumn? {
         let level = self.height(of: rows, columns: columns, most: height) ?? height
         var filled = Self.fill(rows, columns: columns, height: level - separatorHeight)
         if filled.count == 0, isOnlyContent { filled = ([1], 1, 0) }
         guard filled.count > 0 else { return nil }
-        let line = OfficeFrame.pt(x: 0, y: separatorHeight / 2, width: min(144, width * 0.35), height: 0.6)
+        let line = OfficeFrame.pt(x: starts[0], y: separatorHeight / 2, width: min(144, width * 0.35), height: 0.6)
         var result = WordColumn(height: separatorHeight)
         result.elements = [.shape(AutoShape(.rectangle, frame: line, fill: .solid(.rgb(100, 100, 100)), stroke: nil))]
         var index = rows.startIndex
         for (column, count) in filled.counts.enumerated() {
-            let (x, start) = (Double(column) * distance, index)
+            let (x, start) = (starts[column], index)
             var y = separatorHeight
             while index < start + count {
                 let row = rows[index]
@@ -234,8 +234,9 @@ extension WordFlow {
     private var bottomsBefore: [Double] { completed[(pageIndex * columnsPerPage)...].map { $0.height - $0.leading } }
     private var bottom: Double { max(bottomsBefore.max() ?? 0, current.height - current.leading) }
 
+    /// shortcut: Word breaks the lines of a note for each column that it stands in; matters once such documents have notes.
     private var noteArea: WordFootnoteLayout.Area {
-        WordFootnoteLayout.Area(width: width, height: height, linePitch: linePitch)
+        WordFootnoteLayout.Area(width: columnWidths.min() ?? width, height: height, linePitch: linePitch)
     }
 
     /// The rows of notes, of the last one only the first. An error shows up again when the line is placed.
@@ -310,11 +311,10 @@ extension WordFlow {
         guard var own = notes, !own.rows.isEmpty, own.byPage[pageIndex] == nil else { return }
         notes = nil // Not to copy what other pages have.
         let columns = ownColumns
-        if var placed = own.layout.place(
-            &own.rows, columns: columns.count, distance: columnDistance, height: activeColumnMaxHeight - bottom,
+        if let placed = own.layout.place(
+            &own.rows, columns: columns.count, starts: columns.map(columnStart), height: activeColumnMaxHeight - bottom,
             isOnlyContent: bottom == 0, width: fullPageTextWidth
         ) {
-            placed.elements = placed.translated(x: Double(columns.lowerBound) * columnDistance, y: 0)
             own.byPage[pageIndex] = placed
         }
         own.floor = 0
