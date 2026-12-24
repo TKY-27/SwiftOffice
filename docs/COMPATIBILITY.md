@@ -17,6 +17,7 @@ How each platform is checked with every change:
 | Platform | Check |
 |---|---|
 | macOS, Linux on Intel, Windows | All tests |
+| Linux on ARM | The library and the command-line tool are built for each release. No tests run. |
 | iOS | All tests in a simulator. The libraries are compiled for devices. |
 | tvOS, watchOS, visionOS | The libraries are compiled for devices, for watchOS also with 32-bit pointers (`arm64_32`). No tests run. |
 | WebAssembly | The tests run in Wasmtime, built with Swift 6.4.4 and its Swift SDK for WebAssembly. Tests that need threads or files are left out. |
@@ -24,6 +25,12 @@ How each platform is checked with every change:
 Minimum versions are macOS 14, iOS 17, tvOS 17, watchOS 10 and visionOS 1.
 
 `Int` has 32 bits on WebAssembly and on Apple Watch Series 4 to 8 and the first two SE models. Sizes in a file that do not fit give an error, as damaged files do. Two results differ from other platforms: an argument of a function that must be a whole number gives `#NUM!` above 1,073,741,823, and a number above 2,146,483,646 with a date format shows `#####`.
+
+A program for WebAssembly needs a stack of 1 MB. The default is much smaller, and an overflow there overwrites other memory instead of stopping the program. Link with:
+
+```bash
+swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm -Xlinker -z -Xlinker stack-size=1048576
+```
 
 WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.registerFontData`. Without them, PDF text falls back to the 14 standard PDF fonts, which have no Japanese, Chinese or Korean characters.
 
