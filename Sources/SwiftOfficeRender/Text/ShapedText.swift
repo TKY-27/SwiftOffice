@@ -69,11 +69,23 @@ extension OfficeTextFont {
     package func advances(
         of text: String, context: TextContext = TextContext(), style: TextStyle, fontSize: Double, fontScale: Double = 1
     ) -> [Double] {
-        guard ShapingScript.isNeeded(in: text) else {
-            return text.map { advance($0, style: style, fontSize: fontSize, fontScale: fontScale) }
-        }
-        let size = ((style.baselineOffsetPercent ?? 0) == 0 ? fontSize : fontSize * Self.raisedTextScale) * (style.characterScale ?? 1)
+        let baseSize = (style.baselineOffsetPercent ?? 0) == 0 ? fontSize : fontSize * Self.raisedTextScale
+        let charScale = style.characterScale ?? 1
         let tracking = (style.characterSpacing ?? 0) * fontScale
+        if let asciiResult = asciiAdvances(of: text, baseSize: baseSize, charScale: charScale, tracking: tracking) {
+            return asciiResult
+        }
+        guard ShapingScript.isNeeded(in: text) else {
+            var out: [Double] = []
+            out.reserveCapacity(text.utf8.count)
+            for ch in text {
+                out.append(Self.advanceWidth(
+                    factor: advanceFactor(ch), baseSize: baseSize, charScale: charScale, tracking: tracking
+                ))
+            }
+            return out
+        }
+        let size = baseSize * charScale
         var result: [Double] = []
         for piece in pieces(of: Array(text), context: context, language: style.language) {
             guard let run = piece.run else {
@@ -91,6 +103,27 @@ extension OfficeTextFont {
             result += widths
         }
         return result
+    }
+
+    private func asciiAdvances(
+        of text: String, baseSize: Double, charScale: Double, tracking: Double
+    ) -> [Double]? {
+        var copy = text
+        return copy.withUTF8 { buf -> [Double]? in
+            let count = buf.count
+            var out: [Double] = []
+            out.reserveCapacity(count)
+            for i in 0..<count {
+                let b = buf[i]
+                guard b >= 0x20 && b <= 0x7E else { return nil }
+                let factor = latinAdvances[Int(b - 0x20)]
+                guard !factor.isNaN else { return nil }
+                out.append(Self.advanceWidth(
+                    factor: factor, baseSize: baseSize, charScale: charScale, tracking: tracking
+                ))
+            }
+            return out
+        }
     }
 
     /// Text cut where another font draws it: the font of each shaped word, or `nil` for the text between them.

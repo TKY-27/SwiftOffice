@@ -590,43 +590,36 @@ extension PackageSerializer {
     }
 
     static func applyTopLevelFrame(_ frame: OfficeFrame, to element: inout SwiftOfficeCore.XMLElement) {
-        func updateXfrm(_ xfrm: inout SwiftOfficeCore.XMLElement) {
-            for idx in xfrm.children.indices {
-                if case .element(var child) = xfrm.children[idx] {
-                    if child.localName == "off" {
-                        child[attribute: "x"] = String(frame.x.emu)
-                        child[attribute: "y"] = String(frame.y.emu)
-                        xfrm.children[idx] = .element(child)
-                    } else if child.localName == "ext" {
-                        child[attribute: "cx"] = String(max(0, frame.width.emu))
-                        child[attribute: "cy"] = String(max(0, frame.height.emu))
-                        xfrm.children[idx] = .element(child)
-                    }
-                }
+        updateTopLevelTransform(of: &element) { child in
+            if child.localName == "off" {
+                child[attribute: "x"] = String(frame.x.emu)
+                child[attribute: "y"] = String(frame.y.emu)
+            } else if child.localName == "ext" {
+                child[attribute: "cx"] = String(max(0, frame.width.emu))
+                child[attribute: "cy"] = String(max(0, frame.height.emu))
             }
         }
+    }
+
+    /// Changes the children of the `xfrm` of a shape, but not those of shapes inside it.
+    static func updateTopLevelTransform(
+        of element: inout SwiftOfficeCore.XMLElement, _ change: (inout SwiftOfficeCore.XMLElement) -> Void
+    ) {
         if element.localName == "AlternateContent" {
-            element.mapElements { branch in branch.mapElements { applyTopLevelFrame(frame, to: &$0) } }
+            element.mapElements { branch in branch.mapElements { updateTopLevelTransform(of: &$0, change) } }
             return
         }
         for idx in element.children.indices {
-            if case .element(var child) = element.children[idx] {
-                if child.localName == "xfrm" {
-                    updateXfrm(&child)
-                    element.children[idx] = .element(child)
-                    return
-                }
-                if child.localName == "spPr" || child.localName == "grpSpPr" {
-                    for subIdx in child.children.indices {
-                        if case .element(var sub) = child.children[subIdx], sub.localName == "xfrm" {
-                            updateXfrm(&sub)
-                            child.children[subIdx] = .element(sub)
-                            element.children[idx] = .element(child)
-                            return
-                        }
-                    }
-                }
+            guard case .element(var child) = element.children[idx] else { continue }
+            if child.localName == "xfrm" {
+                child.mapElements(change)
+                element.children[idx] = .element(child)
+                return
             }
+            guard child.localName == "spPr" || child.localName == "grpSpPr", child.childIndex("xfrm") != nil else { continue }
+            child.mapElements { if $0.localName == "xfrm" { $0.mapElements(change) } }
+            element.children[idx] = .element(child)
+            return
         }
     }
 

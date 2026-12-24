@@ -28,6 +28,8 @@ WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.r
 
 When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
+`appendSlides(of:)` brings the layouts, masters, media, tags, custom XML and sections of the added slides. What belongs to the other presentation as a whole, such as its properties and its own custom XML, stays out. Slides, layouts and masters of another size are scaled to fit the page. Text keeps its size, so long text can need more room than before.
+
 PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays. The link from a chart to its workbook is kept, wherever the workbook is, also in copies of the chart. Other links in a chart to such places, for example from its background to a picture, are dropped. The shapes that someone drew on top of a chart keep theirs. Word saves keep all links of a chart. `sanitize` with the `strict` or `maximum` profile removes links to workbooks too.
 
 If a chart names a link or file that the document does not have, PowerPoint asks to repair the document. Saving a presentation or an edited Word document removes such references from charts, and links to deleted slides from layouts and masters. A Word document without edits is saved byte for byte.

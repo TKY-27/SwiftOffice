@@ -397,7 +397,7 @@ private extension PivotXMLPackageWriter {
 
             if let axisName = axis {
                 let items = snapshot.sharedItemsByField[fldIdx]
-                let selected = filterByIndex[fldIdx]?.selectedValues
+                let selected = filterByIndex[fldIdx]?.selectedKeys
                 let multiAttr = (selected != nil && (selected?.count ?? 0) != 1)
                     ? " multipleItemSelectionAllowed=\"1\""
                     : ""
@@ -407,7 +407,7 @@ private extension PivotXMLPackageWriter {
                     xml += "<pivotField axis=\"\(axisName)\"\(dataAttr) defaultSubtotal=\"0\" showAll=\"0\"\(multiAttr)>"
                     xml += "<items count=\"\(items.count)\">"
                     for (itemIdx, bucket) in items.enumerated() {
-                        if let allowed = selected, !allowed.contains(bucket.filterToken(uses1904: uses1904)) {
+                        if let allowed = selected, !allowed.contains(bucket.filterToken(uses1904: uses1904).lowercased()) {
                             xml += "<item h=\"1\" x=\"\(itemIdx)\"/>"
                         } else {
                             xml += "<item x=\"\(itemIdx)\"/>"
@@ -519,9 +519,9 @@ private extension PivotXMLPackageWriter {
             xml += "<pageFields count=\"\(pivot.filterFields.count)\">"
             for (pos, filterField) in pivot.filterFields.enumerated() {
                 let fldIdx = snapshot.filterFieldIndices[pos]
-                if let allowed = filterField.selectedValues, allowed.count == 1, let single = allowed.first {
+                if let allowed = filterField.selectedKeys, allowed.count == 1, let single = allowed.first {
                     let items = snapshot.sharedItemsByField[fldIdx]
-                    if let matchIdx = items.firstIndex(where: { $0.filterToken(uses1904: uses1904) == single }) {
+                    if let matchIdx = items.firstIndex(where: { $0.filterToken(uses1904: uses1904).lowercased() == single }) {
                         xml += "<pageField fld=\"\(fldIdx)\" item=\"\(matchIdx)\" hier=\"-1\"/>"
                         continue
                     }
