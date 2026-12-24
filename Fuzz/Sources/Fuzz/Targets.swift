@@ -120,7 +120,7 @@ func hasUsualStructure(_ data: Data) -> Bool {
         var names = Set<String>(), last = (row: 0, column: 0)
         for child in element.elementChildren {
             if let allowed = parents[child.localName], !allowed.contains(element.localName) { return false }
-            if ["v", "f", "is", "sheetData"].contains(child.localName), !names.insert(child.localName).inserted { return false }
+            if ["v", "f", "is", "t", "sheetData"].contains(child.localName), !names.insert(child.localName).inserted { return false }
             if child.localName == "row" {
                 guard let row = child[attribute: "r"].flatMap(Int.init), row > last.row else { return false }
                 last.row = row
@@ -128,6 +128,7 @@ func hasUsualStructure(_ data: Data) -> Bool {
                 guard let address = child[attribute: "r"].flatMap(CellAddress.parseA1Cell)?.address, address.column > last.column,
                       String(address.row) == element[attribute: "r"] else { return false }
                 last.column = address.column
+                if child[attribute: "t"] == "e", child.firstChild(localName: "v") == nil { return false }
             }
             guard isUsual(child) else { return false }
         }
@@ -135,8 +136,9 @@ func hasUsualStructure(_ data: Data) -> Bool {
     }
     guard let package = try? OPCPackage(data: data, limits: limits) else { return false }
     return package.partPaths.allSatisfy { path in
-        guard path.contains("/worksheets/sheet") || path.hasSuffix("/sharedStrings.xml"), path.hasSuffix(".xml") else { return true }
-        return (try? package.xmlPart(path, limits: limits)).map { $0.map { isUsual($0.root) } ?? true } ?? false
+        guard path.hasPrefix("/xl/"), path.hasSuffix(".xml") else { return true }
+        guard let root = try? package.xmlPart(path, limits: limits)?.root else { return false }
+        return !["worksheet", "sst"].contains(root.localName) || isUsual(root)
     }
 }
 
@@ -297,6 +299,10 @@ func fuzzText(_ data: Data) {
     if let workbook = try? Workbook(csv: data), let csv = try? workbook.csv() { _ = try? Workbook(csv: csv) }
     let text = String(decoding: data, as: UTF8.self)
     guard text.utf8.count <= 4_096 else { return }
+    #if DEBUG
+    // An array of a whole column takes minutes without optimization.
+    guard !text.contains("1048576") else { return }
+    #endif
 
     let math = OMMLLaTeXParser.parse(text)
     let markup = OMMLSerializer.serialize(math, isDisplay: true)

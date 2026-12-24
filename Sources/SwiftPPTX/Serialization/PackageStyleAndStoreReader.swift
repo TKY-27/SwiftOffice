@@ -276,7 +276,9 @@ extension PackageReader {
             preservedRelationshipsByPart[normSource] = rels
         }
 
-        var contentTypesByPart: [String: String] = [:]
+        var contentTypesByPart = Dictionary(
+            uniqueKeysWithValues: modernComments.intersection(keptNormalizedPaths).map { ($0, ModernComments.contentType) }
+        )
         for (partPath, ct) in package.overrideContentTypes {
             let norm = OPCPackage.normalizePartPath(partPath)
             if keptNormalizedPaths.contains(norm) { contentTypesByPart[norm] = ct }
