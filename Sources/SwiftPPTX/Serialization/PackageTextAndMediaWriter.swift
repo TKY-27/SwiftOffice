@@ -261,9 +261,16 @@ extension PackageSerializer {
         for path in preservedMediaPaths where package.hasPart(path) {
             if let bytes = package.partData(path) {
                 let sha = SHA256Hasher.hashHex(bytes)
-                if preservedMediaPathByHash[sha] == nil {
-                    preservedMediaPathByHash[sha] = path
-                }
+                preservedMediaPathsByHash[sha, default: []].append(path)
+            }
+        }
+        guard let store = presentation.preservedStore else { return }
+        let slides = store.originalSlides.values.map { ($0.part.path, $0.part.relationships) }
+        for (part, relationships) in slides + store.preservedRelationshipsByPart.map({ ($0.key, $0.value) }) {
+            for relationship in relationships where !relationship.isExternal {
+                guard let kind = MediaKind(rawValue: Self.relationshipKind(relationship.type)) else { continue }
+                let path = OPCPackage.resolveTarget(relationship.target, relativeTo: part)
+                preservedMediaKinds[resolveOutputPartPath(path) ?? path] = kind
             }
         }
     }
@@ -292,7 +299,7 @@ extension PackageSerializer {
         }
 
         ensurePreservedMediaHashed()
-        if let preservedPath = preservedMediaPathByHash[normalizedHash], package.hasPart(preservedPath) {
+        if let preservedPath = preservedMediaPathsByHash[normalizedHash]?.first, package.hasPart(preservedPath) {
             let cached = CachedMedia(partPath: preservedPath, metadata: metadata)
             mediaByInputHash[inputHash] = cached
             mediaPartByNormalizedKey[dedupKey] = cached
@@ -318,19 +325,22 @@ extension PackageSerializer {
         contentType: String?,
         kind: MediaKind
     ) -> String {
-        let sha = SHA256Hasher.hashHex(data)
-        if let existing = binaryMediaPartByHash[sha] { return existing }
+        // PowerPoint refuses a file in which one part serves as video and as audio.
+        let hash = SHA256Hasher.hashHex(data), key = "\(kind.rawValue):\(hash)"
+        if let existing = binaryMediaPartByHash[key] { return existing }
 
         ensurePreservedMediaHashed()
         let (ext, mime) = Self.resolveMediaExtensionAndMime(
             suggestedFileName: suggestedFileName, contentType: contentType, kind: kind
         )
-        if let preservedPath = preservedMediaPathByHash[sha], package.hasPart(preservedPath) {
+        if let preservedPath = preservedMediaPathsByHash[hash]?.first(where: { preservedMediaKinds[$0, default: kind] == kind }),
+           package.hasPart(preservedPath) {
+            preservedMediaKinds[preservedPath] = kind
             let pExt = URL(fileURLWithPath: preservedPath).pathExtension.lowercased()
             if !pExt.isEmpty && package.defaultContentTypes[pExt] == nil {
                 package.defaultContentTypes[pExt] = Self.mimeTypeForMediaExtension(pExt, fallback: mime)
             }
-            binaryMediaPartByHash[sha] = preservedPath
+            binaryMediaPartByHash[key] = preservedPath
             return preservedPath
         }
 
@@ -338,7 +348,7 @@ extension PackageSerializer {
             directory: "ppt/media", prefix: "media", ext: ext, counter: &nextMediaIndex
         )
         package.setBinaryPart(mediaPartPath, defaultExtensionType: (ext: ext, mime: mime), data: data)
-        binaryMediaPartByHash[sha] = mediaPartPath
+        binaryMediaPartByHash[key] = mediaPartPath
         return mediaPartPath
     }
 

@@ -8,12 +8,27 @@ struct OfficeSamplesTests {
     @Test("Every sample is written, sanitized, converted and opened again")
     func writesSamples() throws {
         let kept = ProcessInfo.processInfo.environment["SWIFTOFFICE_SAMPLES"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-        for (name, data) in try OfficeSamples.files() {
-            _ = try OfficeDocument(data: data)
-            guard let kept else { continue }
-            try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
-            try data.write(to: kept.appendingPathComponent(name))
+        nonisolated(unsafe) var result: Result<Void, any Error>?
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            result = Result {
+                for (name, data) in try OfficeSamples.files() {
+                    _ = try OfficeDocument(data: data)
+                    guard let kept else { continue }
+                    try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+                    try data.write(to: kept.appendingPathComponent(name))
+                }
+            }
+            done.signal()
         }
+        #if DEBUG
+        thread.stackSize = 4 * 1024 * 1024 // Frames are several times larger without optimization.
+        #else
+        thread.stackSize = 512 * 1024
+        #endif
+        thread.start()
+        done.wait()
+        try result?.get()
     }
 }
 

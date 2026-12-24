@@ -507,6 +507,51 @@ struct OfficeRepairTests {
         #expect(!(try Self.text(saved, path)).contains("externalData"))
     }
 
+    @Test("The same bytes are stored twice when they serve as video and as audio, also in merged, duplicated and edited decks")
+    func mediaKinds() throws {
+        func picture(_ kind: MediaKind) -> PageElement {
+            .picture(Picture(OfficeSamples.png, frame: OfficeSamples.frame, media: PictureMedia(kind: kind, data: Data([1, 2, 3]))))
+        }
+        func check(_ show: Presentation) throws -> Presentation {
+            let data = try show.data()
+            let package = try OPCPackage(data: data)
+            var kinds: [String: Set<String>] = [:]
+            for (part, links) in package.relationshipsByPart {
+                for link in links where link.type.hasSuffix("/video") || link.type.hasSuffix("/audio") {
+                    kinds[OPCPackage.resolveTarget(link.target, relativeTo: part), default: []].insert(link.type)
+                }
+            }
+            #expect(kinds.count == 2 && kinds.values.allSatisfy { $0.count == 1 })
+            #expect(package.partPaths.filter { $0.hasPrefix("/ppt/media/media") }.count == 2)
+            return try Presentation(data: data)
+        }
+        let video = Presentation(slides: [Slide(elements: [picture(.video), picture(.video)])])
+        let audio = Presentation(slides: [Slide(elements: [picture(.audio)])])
+        var show = video
+        show.appendSlides(of: audio)
+        show = try check(show)
+        show.append(show.slides[0])
+        show.append(Slide(elements: [picture(.audio), picture(.video)]))
+        show.slides[0].elements.append(picture(.audio))
+        _ = try check(check(show))
+        // One of the kinds comes from a file.
+        var opened = try Presentation(data: audio.data())
+        opened.appendSlides(of: video)
+        opened.slides[0].elements.insert(picture(.video), at: 0)
+        _ = try check(opened)
+        guard case .presentation(let clean) = try OfficeDocument(opened).sanitized(options: .maximum).document else { return }
+        _ = try check(clean)
+    }
+
+    @Test("A linked video leaves no empty extension when links are removed")
+    func removedVideoLink() throws {
+        let media = PictureMedia(kind: .video, externalTarget: "https://example.com/film")
+        let slide = Slide(elements: [.picture(Picture(OfficeSamples.png, frame: OfficeSamples.frame, media: media))])
+        let clean = try OfficeDocument(Presentation(slides: [slide])).sanitized(options: .strict).document
+        let xml = try Self.text(OPCPackage(data: clean.data()), "/ppt/slides/slide1.xml")
+        #expect(xml.contains("<p:pic>") && !xml.contains("DAA4B4D4") && !xml.contains("videoFile"))
+    }
+
     @Test("New notes use the paragraph properties of the old ones instead of adding their own")
     func notesProperties() throws {
         var package = try OPCPackage(data: Presentation(slides: [Slide(title: "T", notes: "Old")]).data())

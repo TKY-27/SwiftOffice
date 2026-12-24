@@ -184,7 +184,7 @@ struct SanitizerMarkup {
     /// Containers that are invalid once their last entry is gone.
     private static let containers: Set<String> = [
         "hyperlinks", "oleObjects", "externalReferences", "definedNames", "dataValidations", "conditionalFormatting",
-        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "childTnLst"
+        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "childTnLst", "ext", "extLst"
     ]
 
     private static func isEmptied(_ element: CoreXMLElement) -> Bool {

@@ -126,8 +126,10 @@ struct PackageSerializer {
     var mediaByInputHash: [String: CachedMedia] = [:]
     var mediaPartByNormalizedKey: [String: CachedMedia] = [:]
     var binaryMediaPartByHash: [String: String] = [:]
+    /// What the slides, layouts and masters of the source play the media parts as.
+    var preservedMediaKinds: [String: MediaKind] = [:]
     var preservedMediaPaths: [String] = []
-    var preservedMediaPathByHash: [String: String] = [:]
+    var preservedMediaPathsByHash: [String: [String]] = [:]
     var didHashPreservedMedia = false
 
     var nextImageIndex = 1

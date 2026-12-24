@@ -178,6 +178,9 @@ class Package:
             Excel(self, name)
         for name in self.parts("presentation.main+xml") + self.parts("slideshow.main+xml"):
             PowerPoint(self, name)
+        played = {(path, kind) for table in self.relations.values() for kind, path in table.values() if kind in ("video", "audio") and path}
+        for path in repeated([path for path, _ in played]):
+            self.add("media-as-video-and-audio", path)
         return sorted(set(self.found))
 
 
