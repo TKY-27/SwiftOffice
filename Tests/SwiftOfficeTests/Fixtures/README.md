@@ -6,6 +6,7 @@
 | `iwork_pages.docx`, `iwork_numbers.xlsx`, `iwork_keynote.pptx` | Pages, Numbers and Keynote, from documents made with SwiftOffice |
 | `ms_powerpoint_mac.pptx` | PowerPoint for Mac. This is [`txt-text.pptx`](https://github.com/scanny/python-pptx/blob/master/features/steps/test_files/txt-text.pptx) of python-pptx, see the license below |
 | `openpyxl.xlsx`, `python_docx.docx`, `python_pptx.pptx` | The Python packages of the same names |
+| `Wycheproof/` | 91 cases from [Wycheproof](https://github.com/C2SP/wycheproof) `testvectors_v1`, one for each kind of mistake in ECDSA and RSA signatures, unchanged but for the layout of the file. Apache License 2.0, see `Wycheproof/LICENSE` |
 | `Bidi/` | The Unicode Character Database, see [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md) |
 
 ## License of the file from python-pptx
