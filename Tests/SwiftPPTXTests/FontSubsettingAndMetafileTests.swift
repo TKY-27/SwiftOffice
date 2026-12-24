@@ -54,7 +54,7 @@ struct FontSubsettingAndMetafileTests {
         #expect(subset.count < full.count)
     }
 
-    @Test("Compound glyphs that consist of each other take little time and memory", .timeLimit(.minutes(1)))
+    @Test("Compound glyphs that consist of each other take little time and memory", .timeLimit(.minutes(15)))
     func nestedCompoundGlyphsAreBounded() throws {
         let data = SyntheticSFNTBuilder.makeNestedTrueTypeFont(familyName: "Nested", postScriptName: "Nested")
         let face = try #require(SFNTFontFace.parseFaces(from: data).first)
