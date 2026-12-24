@@ -157,7 +157,7 @@ extension FormulaEvaluationEngine {
         if degressive {
             let life = 1 / rate
             // Excel uses the next whole year for a fractional asset life.
-            guard life >= 2 else { throw .num }
+            guard life > 2 else { throw .num }
             coefficient = life <= 4 ? 1.5 : life <= 6 ? 2 : 2.5
         } else {
             coefficient = 1

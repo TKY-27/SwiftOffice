@@ -159,7 +159,7 @@ struct WordFlow {
         try place(&frames)
     }
 
-    private func keepsWithNext(_ block: WordBlock) -> Bool {
+    func keepsWithNext(_ block: WordBlock) -> Bool {
         guard case .paragraph(let paragraph) = block else { return false }
         return paragraph.keepsWithNext
             ?? WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph).inherited(\.keepsWithNext) ?? false
@@ -814,7 +814,8 @@ extension WordFlow {
         }
     }
 
-    /// Puts a drawing into the line, or into the next one if it does not fit behind the text. Larger ones shrink.
+    /// Puts a drawing into the line, or into the next one if it does not fit behind the text. Those that are
+    /// higher than the page or wider than a cell shrink. Wider than the text, they reach into the margin.
     /// A lowered one reaches as far down as the text, others stand on the baseline.
     func placeInline(
         width: Double, height: Double, isLowered: Bool = false, state: inout WordParagraphLayoutState,
@@ -823,7 +824,7 @@ extension WordFlow {
         if state.line.advance > 0 && state.line.advance + width > state.line.right - state.line.left {
             state.finishLine()
         }
-        let factor = min(1, (state.line.right - state.line.left) / width, state.maxColumnHeight / height)
+        let factor = min(1, isInCell ? (state.line.right - state.line.left) / width : 1, state.maxColumnHeight / height)
         let frame = OfficeFrame.pt(x: state.line.advance, y: 0, width: width * factor, height: height * factor)
         guard let element = try element(frame) else { return }
         if !isLowered { state.line.drawings.insert(state.line.elements.count) }
@@ -914,9 +915,7 @@ extension WordFlow {
         case .inline:
             if state.hasContent { state.endLine() }
             let factor = min(
-                1,
-                (state.line.right - state.line.left) / wordChart.width,
-                state.maxColumnHeight / wordChart.height
+                1, isInCell ? (state.line.right - state.line.left) / wordChart.width : 1, state.maxColumnHeight / wordChart.height
             )
             let frame = OfficeFrame.pt(
                 x: state.line.left,

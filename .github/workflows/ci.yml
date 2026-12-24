@@ -336,28 +336,29 @@ jobs:
         timeout-minutes: 30
         run: python3 Scripts/test-wasm.py "$(swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
 
+  # At most five macOS runners work for all pull requests at a time, so these two jobs run after a merge, before a release
+  # and by hand: gh workflow run ci.yml --ref <branch>
   apple-devices:
-    name: Apple devices (${{ matrix.platform }})
+    name: Apple devices
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [iOS, tvOS, watchOS, visionOS]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The C library contains all six Swift libraries.
-      - name: Build every library
+      - name: Build every library for iOS, tvOS, watchOS and visionOS
         run: |
-          xcodebuild build -quiet -scheme SwiftOfficeC -destination 'generic/platform=${{ matrix.platform }}' \
-            -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+          for platform in iOS tvOS watchOS visionOS; do
+            xcodebuild build -quiet -scheme SwiftOfficeC -destination "generic/platform=$platform" \
+              -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+          done
           find .build/xcode/Build/Products -maxdepth 2 -name '*.o' -print0 | xargs -0 -n1 lipo -info
       # Apple Watch Series 4 to 8 use 64-bit instructions with 32-bit pointers.
       - name: Check the architectures of the watch
-        if: matrix.platform == 'watchOS'
         run: lipo .build/xcode/Build/Products/Debug-watchos/SwiftOffice.o -verify_arch arm64_32 arm64
 
   ios-simulator:
     name: iOS simulator
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

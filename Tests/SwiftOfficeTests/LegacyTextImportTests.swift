@@ -85,6 +85,49 @@ struct LegacyTextImportTests {
 }
 
 extension LegacyTextImportTests {
+    /// Word writes a letter of the font Symbol as a parenthesis, with the letter in the formatting of the run.
+    @Test func lettersOfTheFontSymbolBecomeUnicode() throws {
+        func file(identifier: UInt16 = 0xA5EC, font: String, place: UInt16) throws -> Data {
+            let text = "15 (g(\r".utf16.flatMap(Bytes.u16)
+            var word = [UInt8](repeating: 0, count: 1_536)
+            func put(_ offset: Int, _ bytes: [UInt8]) { word.replaceSubrange(offset..<(offset + bytes.count), with: bytes) }
+            put(0, Bytes.u16(identifier))
+            put(32, Bytes.u16(14))
+            put(62, Bytes.u16(22))
+            put(76, Bytes.u32(UInt32(text.count / 2)))
+            put(152, Bytes.u16(93))
+            put(900, text)
+            var table: [UInt8] = []
+            func pair(_ index: Int, _ bytes: [UInt8]) {
+                put(154 + index * 8, Bytes.u32(UInt32(table.count)) + Bytes.u32(UInt32(bytes.count)))
+                table += bytes
+            }
+            // The parenthesis at 906 is a symbol, the one at 910 is not.
+            pair(12, [900, 914, 2].flatMap(Bytes.u32))
+            var names: [UInt8] = []
+            for name in ["Arial", font] {
+                var entry = [UInt8](repeating: 0, count: 40) + (name + "\0").utf16.flatMap(Bytes.u16)
+                entry[0] = UInt8(entry.count - 1)
+                names += entry
+            }
+            pair(15, [2, 0, 0, 0] + names)
+            pair(33, [2] + [16, 0, UInt32(text.count / 2)].flatMap(Bytes.u32) + [0, 0] + Bytes.u32(900) + [0, 0])
+            put(1_024, [900, 906, 908, 914].flatMap(Bytes.u32) + [100, 110, 100])
+            put(1_224, [4, 0x4F, 0x4A, 0, 0])
+            put(1_244, [6, 0x09, 0x6A] + Bytes.u16(1) + Bytes.u16(place))
+            put(1_535, [3])
+            var cfb = CFBContainer()
+            cfb.setStream(Data(word), atPath: "WordDocument")
+            cfb.setStream(Data(table), atPath: "0Table")
+            return try cfb.serialize()
+        }
+        #expect(try OfficeDocument(data: file(font: "Symbol", place: 0xF06D)).plainText() == "15 μg(")
+        #expect(try OfficeDocument(data: file(font: "Wingdings", place: 0xF04A)).plainText() == "15 \u{F04A}g(")
+        #expect { try OfficeDocument(data: file(identifier: 0xA5DC, font: "Symbol", place: 0xF06D)) } throws: { error in
+            if case OfficeError.wrongFileType? = error as? OfficeError { true } else { false }
+        }
+    }
+
     @Test func onlyActiveSlideEffectsGenerateImportWarnings() throws {
         let rec = PPTFixture.rec
         let defaults = rec(0, 0x03F9, [UInt8](repeating: 0, count: 12) + [2, 0, 0, 0])

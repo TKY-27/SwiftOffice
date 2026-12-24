@@ -421,6 +421,8 @@ struct ODSContentWriter {
     func write(_ workbook: Workbook, report: ConversionIssues? = nil) throws(OfficeError) -> Data {
         var registry = ODFWriterRegistry(report: report)
         var children: [XMLElement] = []
+        let (workbook, isComplete) = workbook.withPlainReferences()
+        if !isComplete { registry.dropped("Formulas with links to other workbooks or to missing parts of tables") }
         let names = workbook.allNames
         let workbookDefinedNames = Set(names.keys)
 

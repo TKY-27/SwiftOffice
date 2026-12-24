@@ -125,10 +125,10 @@ Macro-enabled files open only when you allow them. [Compatibility](docs/COMPATIB
 ## Know before you use it
 
 - Page layout is close to Word and PowerPoint but not identical. Line and page breaks can differ, most often when a font is missing.
-- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text and tables. Styles, pictures and slide design are not recovered.
+- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text, tables and most pictures. Styles, slide design and the pictures of `.doc` files are not recovered.
 - Saving loads the whole sheet into memory. Reading with `StreamingXLSXReader` does not.
 - Saved files have not been systematically opened in Microsoft Office. They were checked with LibreOffice, the official schemas and other libraries.
-- The tests run on macOS, Linux (Intel), Windows, WebAssembly and an iOS simulator with every change. For iOS, tvOS, watchOS and visionOS devices the libraries are only compiled. No test has run on a device.
+- The tests run on macOS, Linux (Intel), Windows and WebAssembly with every change, and in an iOS simulator after every merge. For iOS, tvOS, watchOS and visionOS devices the libraries are only compiled. No test has run on a device.
 - On WebAssembly the library reads and writes `Data`, not files, and needs [1 MB of stack](docs/COMPATIBILITY.md#platforms).
 - No independent party has audited the cryptography or the sanitizer. See the [security notes](docs/SECURITY.md).
 

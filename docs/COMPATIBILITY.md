@@ -12,7 +12,7 @@ This page lists what works, what is limited, and how it was checked. If somethin
 | Command-line tool | macOS | Yes | Yes | No |
 | C, Python and Node.js libraries | macOS | Yes | Yes | No |
 
-How each platform is checked with every change:
+How each platform is checked. The checks for iOS, tvOS, watchOS and visionOS run after every merge, the others with every change:
 
 | Platform | Check |
 |---|---|
@@ -107,9 +107,21 @@ Warnings describe the content available to the writer. They cannot detect everyt
 ## Excel calculation
 
 - More than 450 functions are implemented. Unknown functions return `#NAME?`.
-- Excel 16.112 for Mac with Japanese regional settings calculated two sets of formulas. We used the [first set](../Tests/SwiftOfficeTests/Fixtures/ExcelResults.json) to correct the engine. It then matched 1,645 of 1,670 formulas (98.5%). On [346 additional boundary cases](../Tests/SwiftOfficeTests/Fixtures/ExcelBoundaries.json) that the engine had not been tuned against, it matched 295 (85.3%) on the first run. These are targeted samples. Neither percentage estimates agreement across all workbooks.
-- After the second set informed further fixes, 340 of its 346 results matched. SwiftOffice reads `1/1/00` as January 1, 2000 using month/day/year, uses English format names and labels totals in English. With a perfect exponential fit, `LOGEST` treats the residual as zero and returns `#DIV/0!` for the F statistic. Excel's tiny rounding residual produced a finite F statistic in this recording.
-- Both tests include spilled cells and use a relative tolerance of 1e-9 or an absolute tolerance of 1e-12. The fixtures record both results and a reason for each remaining difference.
+Excel 16.112 for Mac calculated the following formulas with Japanese regional settings. The first column of results shows agreement before we used each recording to change the engine. The last column shows regression results after tuning. All cells in a spill must agree, with a relative tolerance of 1e-9 or an absolute tolerance of 1e-12 for numbers.
+
+| Recording | First comparison | Current engine |
+|---|---:|---:|
+| [Initial formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelResults.json) | 1,605/1,670 (96.1%) | 1,643/1,670 (98.4%) |
+| [Boundary cases](../Tests/SwiftOfficeTests/Fixtures/ExcelBoundaries.json) | 295/346 (85.3%) | 339/346 (98.0%) |
+| [Coupon periods, distributions, dates and other boundaries](../Tests/SwiftOfficeTests/Fixtures/ExcelIntervals.json) | 338/398 (84.9%) | 386/398 (97.0%) |
+| [Other boundaries and ordinary formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelCommon.json) | 396/400 (99.0%) | 400/400 (100%) |
+
+We wrote all four sets. The last set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+
+The initial comparison counts the rich error in `SEQUENCE(0)` as `#CALC!`. The first two sets previously reached 1,645 and 340 matches. Three of those matches came from rejecting the English format name `General` on a Japanese installation. SwiftOffice now accepts it. Each fixture records the reason and both results for every remaining difference.
+
+- SwiftOffice uses month/day/year for ambiguous short dates and English format names and totals labels. The Japanese recording interprets some dates as year/month/day. In formats combining dates and elapsed hours, SwiftOffice shows the elapsed hours even when this version of Excel displays 12.
+- With a perfect exponential fit, `LOGEST` treats the residual as zero and returns `#DIV/0!` for the F statistic. Excel's tiny rounding residuals produced finite F statistics. Decimal midpoints in `MROUND` can round differently.
 - Six Bessel results and the roots found by `RATE` and `XIRR` are more accurate in SwiftOffice. For the recorded `XIRR`, the remaining net present value is about 1e-12 in SwiftOffice and 1e-5 in Excel. The last digit printed by `IMSEC` also differs.
 - `DOLLAR` uses US currency formatting, `CODE` uses Unicode and `CHAR(10)` returns a line feed. The recording has yen, Mac character codes and a CRLF line ending. This Excel installation returned `#NAME?` for `ENCODEURL` and `JIS`. Five `GROUPBY` and `PIVOTBY` formulas in the recording had an extra `_xlfn.` before `_xleta.`. New files use Excel's spelling.
 - For bonds with one coupon left, `PRICE` and `YIELD` can use different period lengths on Actual/360 and Actual/365. They need not be exact inverses.

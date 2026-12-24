@@ -28,4 +28,46 @@ struct ExcelTextFormatTests {
         #expect(book.evaluate(#"TEXT(1,"""h""""I""")"#) == .text("hI"))
         #expect(book.evaluate(#"TEXT("L0001","")"#) == .text("L0001"))
     }
+
+    @Test func formatDirectivesNeedContentForTextButNotCells() {
+        let book = Workbook()
+        let colors = "[Red][<=100];[Blue][>100]"
+        let cell = SpreadsheetFormat.formatValue(-12.5, formatCode: colors)
+        #expect(cell.text == "-12.5")
+        #expect(cell.colorHex == "FF0000")
+        #expect(SpreadsheetFormat.formatValue(101, formatCode: colors).text == "101")
+        #expect(SpreadsheetFormat.formatValue(-5, formatCode: "[Red];[Blue]").text == "5")
+        #expect(SpreadsheetFormat.formatValue(5, formatCode: "[<10];0.00").text == "5")
+        #expect(SpreadsheetFormat.formatValue(5, formatCode: #"[Red]"""#).text == "")
+        #expect(book.evaluate(#"TEXT(5,"[Red][<=100];[Blue][>100]")"#) == .error(.value))
+        #expect(book.evaluate(#"TEXT("a","[Red]")"#) == .error(.value))
+        #expect(book.evaluate(#"TEXT(5,"[<10];0.00")"#) == .text("5"))
+        #expect(book.evaluate(#"TEXT(15,"[<10];0.00")"#) == .text("15.00"))
+        #expect(book.evaluate(#"TEXT(5,";;")"#) == .text(""))
+        #expect(book.evaluate(#"TEXT(5,"General")"#) == .text("5"))
+    }
+
+    @Test func calendarAndClockTokensInTheSameSection() {
+        let cases = [
+            ("yyyy-mm-dd [h]:mm:ss", "2024-02-29 1088438:24:00"),
+            ("[h]:mm yyyy-mm-dd", "1088438:24 2024-02-29"),
+            ("[mm]:ss mm", "65306304:00 02"), ("d mm hh:mm mm", "29 02 14:24 02"),
+            ("hh dd mm", "14 29 24"), ("mm dd ss", "02 29 00"), ("mm [ss]", "02 3918378240"),
+            (#"mm "x" ss"#, "24 x 00"), ("[h] mm yyyy", "1088438 24 2024")
+        ]
+        for (code, text) in cases {
+            #expect(SpreadsheetFormat.formatValue(45351.6, formatCode: code).text == text, "\(code)")
+        }
+    }
+
+    @Test func fixedWidthBeforeScientificNotation() {
+        let book = Workbook()
+        #expect(book.evaluate(#"1E-18&"""#) == .text("0.000000000000000001"))
+        #expect(book.evaluate(#"1E-19&"""#) == .text("1E-19"))
+        #expect(book.evaluate("COMPLEX(1E-19,1)") == .text("0.0000000000000000001+i"))
+        #expect(book.evaluate("COMPLEX(1.2E-19,1)") == .text("1.2E-19+i"))
+        #expect(book.evaluate("COMPLEX(1E20,-1)") == .text("100000000000000000000-i"))
+        #expect(book.evaluate(#"1.23456789012345E-9&"""#) == .text("1.23456789012345E-09"))
+        #expect(book.evaluate("LEN(1E17)") == .number(18))
+    }
 }

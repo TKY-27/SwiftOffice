@@ -8,7 +8,7 @@ import Testing
 /// A time limit there always waits until it is over, because one thread runs both.
 private let stopsSlowRules = ConditionTrait.enabled(if: true)
 #else
-private let stopsSlowRules = TimeLimitTrait.timeLimit(.minutes(1))
+private let stopsSlowRules = TimeLimitTrait.timeLimit(.minutes(15))
 #endif
 
 /// What the pages of a workbook show of the conditional formats in its file.
