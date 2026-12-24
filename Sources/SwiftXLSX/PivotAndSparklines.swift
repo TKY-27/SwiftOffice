@@ -238,7 +238,9 @@ enum PivotBucketKey: Sendable, Hashable, Comparable {
         case .number(let num):
             return num.isFinite ? .number(num == 0 ? 0 : num) : .error(.num)
         case .date(let date):
-            return .date(SpreadsheetFormat.serial(date, epoch1904: uses1904))
+            // Excel has no dates outside these years, and shows such a cell as a number.
+            let serial = SpreadsheetFormat.serial(date, epoch1904: uses1904)
+            return (0..<2_958_466).contains(serial) ? .date(serial) : .number(serial)
         case .text(let str):
             return .text(str)
         case .boolean(let flag):

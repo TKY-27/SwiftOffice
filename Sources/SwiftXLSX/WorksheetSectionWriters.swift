@@ -449,7 +449,8 @@ extension Worksheet {
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>
     ) throws {
-        guard original?.tables != tables else { return }
+        let hasNewTotals = tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
+        guard original?.tables != tables || hasNewTotals else { return }
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         let retained = Set(tables.compactMap(\.sourcePath))
         var links = [String: String]()
@@ -495,7 +496,8 @@ extension Worksheet {
                 table: table,
                 uniqueAttrID: uniqueAttrID,
                 finalTableName: finalTableName,
-                colNames: table.columnNames
+                colNames: table.columnNames,
+                totals: table.totals(in: cells)
             )
             try package.setXMLPart(
                 tablePart,
@@ -524,7 +526,8 @@ extension Worksheet {
         table: SpreadsheetTable,
         uniqueAttrID: Int,
         finalTableName: String,
-        colNames: [String]
+        colNames: [String],
+        totals: [CellValue?]
     ) -> SwiftOfficeCore.XMLDocument {
         let normRange = table.range.normalized
         let existingCols = table.sourceTableElement?
@@ -536,15 +539,22 @@ extension Worksheet {
         let byName = Dictionary(existingCols.compactMap { column in
             column[attribute: "name"].map { ($0.lowercased(), column) }
         }, uniquingKeysWith: { first, _ in first })
-        let colElements = colNames.map { name in
-            let encoded = SpreadsheetXML.escape(name).replacingOccurrences(of: "\n", with: "_x000a_")
-            if var column = byName[encoded.lowercased()] {
-                column[attribute: "name"] = encoded
+        func encoded(_ text: String) -> String { SpreadsheetXML.escape(text).replacingOccurrences(of: "\n", with: "_x000a_") }
+        let colElements = colNames.enumerated().map { index, name in
+            let encodedName = encoded(name)
+            if var column = byName[encodedName.lowercased()] {
+                column[attribute: "name"] = encodedName
+                // The label is in the cell as well. Excel refuses a file in which they differ.
+                if column[attribute: "totalsRowLabel"] != nil, index < totals.count {
+                    var label: String?
+                    if case .text(let text)? = totals[index] { label = encoded(text) }
+                    column[attribute: "totalsRowLabel"] = label
+                }
                 return column
             }
             while used.contains(nextID) { nextID += 1 }
             used.insert(nextID)
-            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encoded)])
+            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encodedName)])
         }
 
         let autoFilterEl: SwiftOfficeCore.XMLElement?

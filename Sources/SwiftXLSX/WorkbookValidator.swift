@@ -36,7 +36,7 @@ extension Workbook {
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
         let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")
-        let targets = ReferenceTargets(self)
+        let targets = ReferenceTargets(self), externalLinks = externalLinkCount
         var formulaParseErrors: [String: String?] = [:]
 
         for (sheetIdx, sheet) in sheets.enumerated() {
@@ -61,6 +61,7 @@ extension Workbook {
                 sheetIndex: sheetIdx,
                 targets: targets,
                 formulaParseErrors: &formulaParseErrors,
+                externalLinks: externalLinks,
                 into: &issues
             )
             Self.validateSheetSizes(
@@ -295,6 +296,7 @@ extension Workbook {
         sheetIndex: Int,
         targets: ReferenceTargets,
         formulaParseErrors: inout [String: String?],
+        externalLinks: Int,
         into issues: inout [ValidationIssue]
     ) {
         if let part = sheet.changedArrayPart() {
@@ -336,7 +338,7 @@ extension Workbook {
                 if let cached = formulaParseErrors[formula] {
                     errMessage = cached
                 } else {
-                    errMessage = Cell.formulaProblem(formula)
+                    errMessage = Cell.formulaProblem(formula, externalLinks: externalLinks)
                     formulaParseErrors[formula] = errMessage
                 }
                 if let errMessage {
