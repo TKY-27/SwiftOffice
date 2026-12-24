@@ -390,7 +390,7 @@ extension WordFlow {
         let columns = max(1, fieldContext.columnsPerPage)
         let page = index / columns
         let (x, y) = (-Double(index % columns) * columnDistance, -top(ofColumn: index))
-        return own + marginAreas[page == 0 ? 0 : 2 - page % 2].map { $0.moved(x: x, y: y) }
+        return own + marginAreas[WordPageBody.index(ofPage: page)].map { $0.moved(x: x, y: y) }
     }
 
     var currentWrapAreas: [WordWrapArea] { areas(ofColumn: completed.count) }
@@ -398,7 +398,9 @@ extension WordFlow {
     /// Where a column begins on its page.
     private func top(ofColumn index: Int) -> Double {
         let page = index / max(1, fieldContext.columnsPerPage)
-        return bodyTop + (page < leadingPageHeights.count ? height - leadingPageHeights[page] : 0)
+        guard !bodies.isEmpty else { return marginTop }
+        let body = bodies[WordPageBody.index(ofPage: page)]
+        return body.start + (page < leadingPageHeights.count ? body.height - leadingPageHeights[page] : 0)
     }
 
     private var columnTop: Double { top(ofColumn: completed.count) }

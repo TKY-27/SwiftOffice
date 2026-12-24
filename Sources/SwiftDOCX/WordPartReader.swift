@@ -454,6 +454,7 @@ struct WordPartReader {
         var knownBookmarks: Set<String> = ["", "_GoBack"]
         Self.collectBookmarkNames(in: element, into: &foundBookmarks, known: &knownBookmarks)
         paragraph.bookmarks = foundBookmarks
+        if let mark = pPr?.firstChild(localName: "rPr"), !mark.elementChildren.isEmpty { paragraph.mark.value = runFormat(mark) }
 
         let initialComments = activeComments
         var state = InlineCollectorState(activeComments: activeComments)

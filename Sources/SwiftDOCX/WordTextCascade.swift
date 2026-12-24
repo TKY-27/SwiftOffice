@@ -191,6 +191,9 @@ struct WordParagraphMetrics {
     let lineSpacingRule: WordLineSpacingRule
     let spacingBefore: Double
     let spacingAfter: Double
+    /// The distances are automatic: none at the start and end of the text, nor between the items of a list.
+    let isBeforeAutomatic: Bool
+    let isAfterAutomatic: Bool
     let contextualSpacing: Bool
     let widowControl: Bool
     let snapsToGrid: Bool
@@ -208,8 +211,21 @@ struct WordParagraphMetrics {
             (lineSpacing, lineSpacingRule) = (1, .multiple)
         }
 
-        spacingBefore = max(0, paragraph.spacingBefore ?? cascade.inherited(\.spacingBefore) ?? 0)
-        spacingAfter = max(0, paragraph.spacingAfter ?? cascade.inherited(\.spacingAfter) ?? 0)
+        // A distance that was set after loading replaces the automatic one.
+        let source = paragraph.source.value
+        let spacing = source?.firstChild("pPr")?.firstChild(localName: "spacing")
+        func isAutomatic(_ name: String, _ value: KeyPath<WordParagraph, Double?>, _ style: KeyPath<WordResolvedStyle, Bool?>) -> Bool {
+            if let source, source.original[keyPath: value] != paragraph[keyPath: value] { return false }
+            if source == nil, paragraph[keyPath: value] != nil { return false }
+            return spacing?.attribute(localName: name).map(WordXML.isOn) ?? cascade.inherited(style) ?? false
+        }
+        isBeforeAutomatic = isAutomatic("beforeAutospacing", \.spacingBefore, \.hasAutomaticSpaceBefore)
+        isAfterAutomatic = isAutomatic("afterAutospacing", \.spacingAfter, \.hasAutomaticSpaceAfter)
+        let automatic = cascade.sheet.layout.addsParagraphSpacing ? 5.0 : 14.0
+        spacingBefore = isBeforeAutomatic
+            ? automatic : max(0, paragraph.spacingBefore ?? cascade.inherited(\.spacingBefore) ?? 0)
+        spacingAfter = isAfterAutomatic
+            ? automatic : max(0, paragraph.spacingAfter ?? cascade.inherited(\.spacingAfter) ?? 0)
         contextualSpacing = paragraph.directSwitch("contextualSpacing") ?? cascade.inherited(\.contextualSpacing) ?? false
         widowControl = paragraph.directSwitch("widowControl") ?? cascade.inherited(\.widowControl) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true
