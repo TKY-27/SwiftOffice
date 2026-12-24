@@ -3,25 +3,47 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
-  linux:
-    name: ${{ matrix.linker }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        linker: [default, lld, gold]
-    container:
-      image: swift:6.0.3-jammy
+  windows-runtime:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: compnerd/gha-setup-swift@9ff1ee4c44888c5817fc14d1b257ac8cabb4935f # v0.5.1
+        with:
+          swift-version: swift-6.3.3-release
+          swift-build: 6.3.3-RELEASE
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows-x86_64
+          path: old
+          run-id: 51604617941
+          github-token: ${{ github.token }}
       - run: |
-          apt-get update -qq && apt-get install -y -qq zlib1g-dev python3
-          mkdir -p stage
-          flag=""; [ "${{ matrix.linker }}" = default ] || flag="-Xswiftc -use-ld=${{ matrix.linker }}"
-          swift build -c release --product SwiftOfficeC --static-swift-stdlib -Xswiftc -static-stdlib -Xswiftc -warnings-as-errors $flag \
-            -Xlinker --version-script="$PWD/Scripts/exports/linux.map" 2>&1 | tail -3
-          readelf -p .comment .build/release/libSwiftOfficeC.so | head -8
-          ls -l .build/release/libSwiftOfficeC.so
-          python3 Scripts/exports/check.py .build/release/libSwiftOfficeC.so 2>&1 | cut -c1-300 || true
-          nm -D --defined-only .build/release/libSwiftOfficeC.so | awk '{print $2}' | sort | uniq -c
+          mkdir -p files stage/bin
+          tar -xzf old/*.tar.gz -C files
+          cp files/bin/swiftoffice.exe files/bin/SwiftOfficeC.dll stage/bin/
+          command -v objdump
+          python Scripts/windows-runtime.py stage/bin
+          ls -l stage/bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-bin
+          path: stage/bin
+  run:
+    needs: windows-runtime
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-bin
+      - run: |
+          if command -v swift; then exit 1; fi
+          ./swiftoffice.exe --version
+          ldd swiftoffice.exe | grep -v -i /windows/
