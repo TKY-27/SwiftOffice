@@ -220,6 +220,15 @@ extension Worksheet {
 }
 
 extension SpreadsheetTable {
+    /// The values of the totals row, one for each column, without results of formulas.
+    func totals(in cells: [CellAddress: Cell]) -> [CellValue?] {
+        guard hasTotalsRow else { return [] }
+        let area = range.normalized
+        return (area.start.column...area.end.column).map { column in
+            cells[CellAddress(uncheckedRow: area.end.row, column: column)].flatMap { $0.formula == nil ? $0.value : nil }
+        }
+    }
+
     func syncHeaders(in cells: inout [CellAddress: Cell]) {
         for (offset, value) in columnNames.prefix(range.columnCount).enumerated() {
             let address = CellAddress(uncheckedRow: range.start.row, column: range.start.column + offset)
