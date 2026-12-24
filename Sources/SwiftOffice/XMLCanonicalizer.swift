@@ -29,21 +29,10 @@ package enum XMLCanonicalizer {
         exclusive: Bool = false,
         inclusivePrefixes: Set<String> = []
     ) -> Data {
-        var out = ""
-        var inScope: [String: String] = ["": "", "xml": xmlNS]
-        for (prefix, uri) in inheritedNamespaces where prefix != "xml" {
-            inScope[prefix] = uri
-        }
-        let renderedAtStart: [String: String] = ["": "", "xml": xmlNS]
-        renderElement(
-            element,
-            inScope: inScope,
-            rendered: renderedAtStart,
-            exclusive: exclusive,
-            inclusivePrefixes: inclusivePrefixes,
-            into: &out
-        )
-        return Data(out.utf8)
+        var renderer = Renderer(exclusive: exclusive, inclusivePrefixes: inclusivePrefixes)
+        renderer.inScope.merge(inheritedNamespaces.filter { $0.key != "xml" }) { $1 }
+        renderer.render(element, isApex: true)
+        return Data(renderer.out.utf8)
     }
 
     package static func canonicalizeDocument(
@@ -157,82 +146,77 @@ package enum XMLCanonicalizer {
         }
     }
 
-    private static func renderElement(
-        _ element: XMLElement,
-        inScope parentScope: [String: String],
-        rendered parentRendered: [String: String],
-        exclusive: Bool,
-        inclusivePrefixes: Set<String>,
-        into out: inout String
-    ) {
-        var currentScope = parentScope
-        collectNamespaceBindings(on: element, into: &currentScope)
+    /// Keeps one table of namespaces and undoes the changes of each element, because hostile XML can declare hundreds of
+    /// them around millions of elements.
+    private struct Renderer {
+        let exclusive: Bool
+        let inclusivePrefixes: Set<String>
+        var inScope: [String: String] = ["": "", "xml": xmlNS]
+        var rendered: [String: String] = ["": "", "xml": xmlNS]
+        var out = ""
 
-        var visiblyUsed = Set<String>()
-        if exclusive {
-            visiblyUsed.insert(element.prefix ?? "")
+        mutating func render(_ element: XMLElement, isApex: Bool) {
+            var declared: [String: String] = [:]
+            collectNamespaceBindings(on: element, into: &declared)
+            let outerScope = declared.map { ($0.key, inScope[$0.key]) }
+            for (prefix, uri) in declared { inScope[prefix] = uri }
+
+            // Below the apex, only a declaration can make a prefix differ from what was written.
+            var candidates = isApex ? Set(inScope.keys) : Set(declared.keys)
+            if exclusive {
+                candidates.formIntersection(inclusivePrefixes)
+                candidates.insert(element.prefix ?? "")
+                for attr in element.attributes where !attr.isNamespaceDeclaration {
+                    if let prefix = attr.prefix { candidates.insert(prefix) }
+                }
+            }
+            candidates.remove("xml")
+            var outerRendered: [(String, String?)] = []
+            out.append("<")
+            out.append(element.name)
+            for prefix in candidates.sorted() {
+                guard let uri = inScope[prefix], uri != rendered[prefix] ?? "" else { continue }
+                outerRendered.append((prefix, rendered[prefix]))
+                rendered[prefix] = uri
+                out.append(prefix.isEmpty ? " xmlns=\"" : " xmlns:\(prefix)=\"")
+                appendEscapedAttribute(uri, into: &out)
+                out.append("\"")
+            }
+            renderAttributes(of: element)
+            out.append(">")
+            for child in element.children { renderChild(child) }
+            out.append("</\(element.name)>")
+
+            for (prefix, uri) in outerScope { inScope[prefix] = uri }
+            for (prefix, uri) in outerRendered { rendered[prefix] = uri }
+        }
+
+        private mutating func renderAttributes(of element: XMLElement) {
+            var attributes: [(nsURI: String, local: String, attribute: XMLAttribute)] = []
             for attr in element.attributes where !attr.isNamespaceDeclaration {
-                if let pfx = attr.prefix { visiblyUsed.insert(pfx) }
+                attributes.append((attr.prefix.map { inScope[$0] ?? "" } ?? "", attr.localName, attr))
             }
-            visiblyUsed.formUnion(inclusivePrefixes)
-        }
-
-        var nextRendered = parentRendered
-        var nsDecls: [(prefix: String, uri: String)] = []
-        for (prefix, uri) in currentScope where prefix != "xml" {
-            if exclusive && !visiblyUsed.contains(prefix) { continue }
-            let prevURI = parentRendered[prefix] ?? ""
-            if uri != prevURI && !(prefix.isEmpty && uri.isEmpty && prevURI.isEmpty) {
-                nsDecls.append((prefix, uri))
-                nextRendered[prefix] = uri
+            attributes.sort { lhs, rhs in
+                lhs.nsURI != rhs.nsURI ? lhs.nsURI < rhs.nsURI : lhs.local < rhs.local
+            }
+            for item in attributes {
+                out.append(" \(item.attribute.name)=\"")
+                appendEscapedAttribute(item.attribute.value, into: &out)
+                out.append("\"")
             }
         }
-        nsDecls.sort { lhs, rhs in
-            lhs.prefix.isEmpty != rhs.prefix.isEmpty ? lhs.prefix.isEmpty : lhs.prefix < rhs.prefix
-        }
 
-        var regularAttrs: [(nsURI: String, local: String, qname: String, value: String)] = []
-        for attr in element.attributes where !attr.isNamespaceDeclaration {
-            let nsURI = attr.prefix.map { $0 == "xml" ? xmlNS : (currentScope[$0] ?? "") } ?? ""
-            regularAttrs.append((nsURI, attr.localName, attr.name, attr.value))
-        }
-        regularAttrs.sort { lhs, rhs in
-            lhs.nsURI != rhs.nsURI ? lhs.nsURI < rhs.nsURI : lhs.local < rhs.local
-        }
-
-        out.append("<")
-        out.append(element.name)
-        for decl in nsDecls {
-            out.append(decl.prefix.isEmpty ? " xmlns=\"" : " xmlns:\(decl.prefix)=\"")
-            appendEscapedAttribute(decl.uri, into: &out)
-            out.append("\"")
-        }
-        for attr in regularAttrs {
-            out.append(" \(attr.qname)=\"")
-            appendEscapedAttribute(attr.value, into: &out)
-            out.append("\"")
-        }
-        out.append(">")
-
-        for child in element.children {
+        private mutating func renderChild(_ child: SwiftOfficeCore.XMLChild) {
             switch child {
-            case .text(let str):
+            case .text(let text):
                 // Raw line ends were normalized by the parser; any CR left came from `&#xD;` and stays.
-                appendEscapedText(str, into: &out)
-            case .element(let childEl) where childEl.name == C14NProcessingInstruction.sentinelName:
-                appendProcessingInstruction(childEl, into: &out)
-            case .element(let childEl):
-                renderElement(
-                    childEl,
-                    inScope: currentScope,
-                    rendered: nextRendered,
-                    exclusive: exclusive,
-                    inclusivePrefixes: inclusivePrefixes,
-                    into: &out
-                )
+                appendEscapedText(text, into: &out)
+            case .element(let element) where element.name == C14NProcessingInstruction.sentinelName:
+                appendProcessingInstruction(element, into: &out)
+            case .element(let element):
+                render(element, isApex: false)
             }
         }
-        out.append("</\(element.name)>")
     }
 
     /// C14N 1.0 §2.3: `<?target?>`, or `<?target data?>` when the PI has a string value; data is not escaped.

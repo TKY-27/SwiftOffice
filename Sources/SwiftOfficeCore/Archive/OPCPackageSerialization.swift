@@ -69,7 +69,7 @@ extension OPCPackage {
         entry: ZIPEntry,
         limits: SecurityLimits,
         defaults: inout [String: String],
-        overrides: inout [String: String]
+        overrides: inout PartDictionary<String>
     ) throws(OfficeError) {
         let ctBytes = try entry.decodedData(limits: limits)
         let doc = try XMLTreeParser.parse(ctBytes, partName: "[Content_Types].xml", limits: limits)
@@ -94,12 +94,7 @@ extension OPCPackage {
                       let mime = child.attribute(localName: "ContentType"), !mime.isEmpty else {
                     throw .damaged("Malformed '<Override>' element", part: "[Content_Types].xml")
                 }
-                let normPart = normalizePartPath(percentDecodePath(partName))
-                if let existingKey = existingCaseInsensitiveKey(for: normPart, in: overrides),
-                   existingKey != normPart {
-                    overrides.removeValue(forKey: existingKey)
-                }
-                overrides[normPart] = mime
+                overrides[normalizePartPath(percentDecodePath(partName))] = mime
 
             default:
                 break
@@ -131,54 +126,14 @@ extension OPCPackage {
         return rels
     }
 
-    static func alignOverridesToPartCasing(
-        _ overrides: [String: String],
-        records: [String: PartRecord]
-    ) -> [String: String] {
-        var aligned: [String: String] = [:]
-        aligned.reserveCapacity(overrides.count)
-        for (partPath, mime) in overrides {
-            let displayPath = records[canonicalKey(partPath)]?.originalPath ?? partPath
-            aligned[displayPath] = mime
-        }
-        return aligned
-    }
-
-    static func alignRelationshipsToPartCasing(
-        _ relationships: [String: [OPCRelationship]],
-        records: [String: PartRecord]
-    ) -> [String: [OPCRelationship]] {
-        var aligned: [String: [OPCRelationship]] = [:]
-        aligned.reserveCapacity(relationships.count)
-        for (sourcePath, rels) in relationships {
-            let displayPath = sourcePath == "/"
-                ? "/"
-                : (records[canonicalKey(sourcePath)]?.originalPath ?? sourcePath)
-            aligned[displayPath] = rels
-        }
+    static func alignToPartCasing<Value>(_ values: PartDictionary<Value>, records: [String: PartRecord]) -> PartDictionary<Value> {
+        var aligned: PartDictionary<Value> = [:]
+        for (path, value) in values { aligned[records[canonicalKey(path)]?.originalPath ?? path] = value }
         return aligned
     }
 
     package static func canonicalKey(_ normalizedPath: String) -> String {
         ZIPArchive.asciiLowercased(normalizedPath)
-    }
-
-    package static func existingCaseInsensitiveKey<V>(for norm: String, in dict: [String: V]) -> String? {
-        if dict[norm] != nil {
-            return norm
-        }
-        for key in dict.keys where ZIPArchive.asciiEqualsIgnoreCase(key, norm) {
-            return key
-        }
-        return nil
-    }
-
-    mutating func setOverrideContentType(_ mime: String, for normPath: String) {
-        if let existingKey = Self.existingCaseInsensitiveKey(for: normPath, in: overrideContentTypes),
-           existingKey != normPath {
-            overrideContentTypes.removeValue(forKey: existingKey)
-        }
-        overrideContentTypes[normPath] = mime
     }
 
     package static func stripLeadingDots(_ ext: String) -> String {
@@ -189,31 +144,15 @@ extension OPCPackage {
         return idx == ext.startIndex ? ext : String(ext[idx...])
     }
 
-    static func canonicalizedDict(_ dict: [String: String], stripDots: Bool) -> [String: String] {
+    static func canonicalizedExtensions(_ types: [String: String]) -> [String: String] {
         var out: [String: String] = [:]
-        out.reserveCapacity(dict.count)
-        for (rawKey, val) in dict {
-            let key = stripDots
-                ? stripLeadingDots(rawKey).lowercased()
-                : canonicalKey(normalizePartPath(rawKey))
-            out[key] = val
-        }
-        return out
-    }
-
-    static func canonicalizedRels(_ dict: [String: [OPCRelationship]]) -> [String: [OPCRelationship]] {
-        var out: [String: [OPCRelationship]] = [:]
-        out.reserveCapacity(dict.count)
-        for (rawKey, val) in dict where !val.isEmpty {
-            let key = canonicalKey(normalizePartPath(rawKey))
-            out[key] = val
-        }
+        for (ending, mime) in types { out[stripLeadingDots(ending).lowercased()] = mime }
         return out
     }
 
     private static func serializeContentTypes(
         defaults: [String: String],
-        overrides: [String: String],
+        overrides: PartDictionary<String>,
         partRecords: [String: PartRecord]
     ) throws(OfficeError) -> Data {
         var mergedDefaults: [String: String] = [:]

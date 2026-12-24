@@ -162,6 +162,10 @@ extension DocumentSanitizer {
         var idx = 0
         while idx < chars.count {
             let ch = chars[idx]
+            if ch == "[" {
+                idx = skipBrackets(chars, from: idx)
+                continue
+            }
             if ch == "\"" || ch == "'" {
                 idx = skipQuotedLiteral(chars, from: idx)
                 continue
@@ -213,6 +217,23 @@ extension DocumentSanitizer {
             idx += 1
         }
         return idx + 1
+    }
+
+    /// A structured reference such as `Sales[[#Data],[a'#b]]`, where `'` escapes the next character. Without an end it is none.
+    private static func skipBrackets(_ chars: [Character], from start: Int) -> Int {
+        var idx = start
+        var depth = 0
+        while idx < chars.count {
+            switch chars[idx] {
+            case "'": idx += 1
+            case "[": depth += 1
+            case "]": depth -= 1
+            default: break
+            }
+            idx += 1
+            if depth == 0 { return idx }
+        }
+        return start + 1
     }
 
     private static func hyperlinkCallIsUnsafe(_ chars: [Character], openParen: Int) -> Bool {

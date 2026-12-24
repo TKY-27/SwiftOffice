@@ -179,6 +179,13 @@ struct WordWriter {
             self.tail = t
             self.bytes = data
         }
+
+        /// Without `bytes`: a document can show the same large picture thousands of times.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(count)
+            hasher.combine(head)
+            hasher.combine(tail)
+        }
     }
 
     init(document: WordDocument, limits: SecurityLimits) throws(OfficeError) {

@@ -68,6 +68,7 @@ extension WordDocument {
             resolvedStyles.stylesByID[style.id] = style.resolved
             resolvedStyles.paragraphStyleIDByName[style.name.lowercased()] = style.id
         }
+        resolvedStyles.shortenChains()
     }
 }
 
