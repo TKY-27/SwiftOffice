@@ -415,6 +415,18 @@ struct CLIIntegrationTests {
             #expect(throws: OfficeError.invalidArgument("The file has no password")) {
                 try Self.captureCLI(["decrypt", file.path, "--password", "x", "-o", output])
             }
+            var old = CFBContainer()
+            old.setStream(Data(count: 512), atPath: "WordDocument")
+            let legacy = folder.appendingPathComponent("old.doc")
+            try old.serialize().write(to: legacy)
+            #expect {
+                try Self.captureCLI(["decrypt", legacy.path, "--password", "x", "-o", output])
+            } throws: { "\($0)".contains("convert") }
+            // File systems allow names of 255 bytes.
+            let long = folder.appendingPathComponent(String(repeating: "n", count: 240) + ".txt")
+            #expect(try Self.captureCLI(["export", file.path, "-f", "txt", "-o", long.path]).code == 0)
+            // On Windows, Foundation of Swift 6.0 cannot open a path of this length itself.
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).contains(long.lastPathComponent))
         }
     }
 
