@@ -56,7 +56,7 @@ struct WordFlow {
     var currentFootnoteSet: Set<Int> = []
     /// Where the rows of a footnote end, which pages may break between; `nil` in other text.
     var rowEnds: [WordRowEnd]?
-    private var rowTop: Double?
+    var rowTop: Double?
     var spacing = 0.0
     /// The page whose columns end early, so that they are about equally high.
     var balancedPage: (index: Int, height: Double)?
@@ -202,7 +202,7 @@ struct WordFlow {
         repeat { try endColumn() } while notesFillPage
     }
 
-    private mutating func endColumn() throws {
+    mutating func endColumn() throws {
         let maxCols = SecurityLimits.standard.maxSlideCount * max(1, fieldContext.columnsPerPage)
         guard completed.count + 1 < maxCols else {
             throw OfficeError.sceneTooComplex

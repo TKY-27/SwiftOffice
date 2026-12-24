@@ -147,6 +147,7 @@ struct WordLayoutInvariantTests {
         var found: [String: Int] = [:]
         for (index, page) in try document.allPages().enumerated() {
             let lines = Self.lines(page.elements)
+            #expect(!lines.isEmpty, "page \(index + 1) is blank")
             for line in lines {
                 // The number of a note follows the word that refers to it.
                 for match in line.text.matches(of: /[bcnf]\d+\./) { found[String(match.output), default: 0] += 1 }
@@ -168,5 +169,31 @@ struct WordLayoutInvariantTests {
         }
         let wrong = sample.words.filter { found[$0] != 1 }.map { "\($0) \(found[$0] ?? 0)" }
         #expect(wrong.isEmpty, "\(wrong.count) words are missing or repeated: \(wrong.prefix(12))")
+    }
+
+    /// A page has 26 lines, one of them for the line above the notes.
+    @Test("A note of any length up to three pages is there once, and no page is blank", arguments: [1, 2, 3])
+    func notesOfEveryLength(columns: Int) throws {
+        let style = "<w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/><w:sz w:val=\"20\"/>"
+        for count in 1...(75 * columns) {
+            let note = (1...count).map { "<w:p><w:r><w:t>n\($0).</w:t></w:r></w:p>" }.joined()
+            let document = try WordDocument(data: WordFixtures.package(
+                document: WordFixtures.wrap("""
+                <w:p><w:r><w:t>b0.</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:sectPr><w:pgSz w:w="8000" w:h="8000"/>\
+                <w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000" w:header="0" w:footer="0"/>\
+                <w:cols w:num="\(columns)" w:space="200"/></w:sectPr>
+                """),
+                styles: WordFixtures.wrapStyles("""
+                <w:docDefaults><w:rPrDefault><w:rPr>\(style)</w:rPr></w:rPrDefault></w:docDefaults>\
+                <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+                """),
+                footnotes: "<w:footnotes xmlns:w=\"\(WordFixtures.w)\"><w:footnote w:id=\"1\">\(note)</w:footnote></w:footnotes>"
+            ))
+            let pages = try document.allPages().map { Self.lines($0.elements).map(\.text).joined(separator: " ") }
+            let found = pages.joined(separator: " ").matches(of: /n\d+\./).map { String($0.output) }
+            #expect(found == (1...count).map { "n\($0)." }, "\(count) lines")
+            // The text takes one line of the first page in every column.
+            #expect(pages.count == (count + columns + 25 * columns - 1) / (25 * columns), "\(count) lines")
+        }
     }
 }

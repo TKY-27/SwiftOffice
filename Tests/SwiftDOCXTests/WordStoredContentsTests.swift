@@ -16,7 +16,7 @@ struct WordStoredContentsTests {
 
     private static func character(_ type: String) -> String { "<w:r><w:fldChar w:fldCharType=\"\(type)\"/></w:r>" }
 
-    /// Tabs are written as `|`, and a page number in a field as `{number:bookmark}`.
+    /// Tabs are written as `|`, and a page number in a field as `{number:bookmark}`. Its digits are runs of their own.
     private static func runs(_ entry: String) -> String {
         guard let start = entry.firstIndex(of: "{") else {
             return entry.split(separator: "|", omittingEmptySubsequences: false).map { "<w:r><w:t>\($0)</w:t></w:r>" }
@@ -24,7 +24,7 @@ struct WordStoredContentsTests {
         }
         let field = entry[start...].dropFirst().dropLast().split(separator: ":")
         return runs(String(entry[..<start])) + character("begin") + "<w:r><w:instrText> PAGEREF \(field[1]) \\h </w:instrText></w:r>"
-            + character("separate") + "<w:r><w:t>\(field[0])</w:t></w:r>" + character("end")
+            + character("separate") + field[0].map { "<w:r><w:t>\($0)</w:t></w:r>" }.joined() + character("end")
     }
 
     /// The table on the first page and every heading on a page of its own, with the bookmark behind `#`.
@@ -67,8 +67,14 @@ struct WordStoredContentsTests {
         (["1|Title"], "\\n", ["Title"], ["1|Title"]),
         (["Title|2"], "\\n", ["Title"], ["Title|2"]),
         (["1|Title"], "", ["1", "Title"], ["1|Title"]),
+        (["Title|9"], "\\n \"2-3\"", ["Title"], ["Title|2"]),
+        (["Title|9"], "\\n \"1-2\"", ["Title"], ["Title|9"]),
+        // Letters can be a number or a word.
+        (["1|Mix"], "", ["1"], ["1|Mix"]),
+        (["Title|xii"], "", ["Title"], ["Title|xii"]),
         // The bookmark says where an entry leads, whatever its words are.
-        (["1|Title|{9:_Toc42}"], "", ["1", "Title", "Title#_Toc42"], ["1|Title|4"]),
+        (["Title|{xii:_Toc42}"], "", ["Title#_Toc42"], ["Title|2"]),
+        (["1|Title|{12:_Toc42}"], "", ["1", "Title", "Title#_Toc42"], ["1|Title|4"]),
         (["Title|{9:_Toc42}", "Title|9"], "", ["Title", "Title#_Toc42"], ["Title|3", "Title|2"])
     ])
     func pageNumbers(entries: [String], options: String, headings: [String], expected: [String]) throws {

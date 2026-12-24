@@ -98,14 +98,14 @@ final class WordFootnoteLayout {
     // MARK: Pages
 
     /// How high rows stand in level columns, with the line above them; `nil` if that is more than `most`.
-    func height(of rows: [Row], columns: Int, most: Double) -> Double? {
+    func height(of rows: ArraySlice<Row>, columns: Int, most: Double) -> Double? {
         guard !rows.isEmpty else { return 0 }
         let room = most - separatorHeight + 0.01
         var total = 0.0
-        for (index, row) in rows.enumerated() {
-            total += row.content.height
+        for index in rows.indices {
+            total += rows[index].content.height
             // Only one column has all the distances.
-            if columns == 1 { total += Self.gap(index > 0 ? rows[index - 1] : nil, row, isBelowLine: index == 0) }
+            if columns == 1 { total += Self.gap(above: index, in: rows, isTop: index == rows.startIndex) }
             guard total <= room * Double(columns) else { return nil }
         }
         if columns == 1 { return separatorHeight + total }
@@ -120,7 +120,9 @@ final class WordFootnoteLayout {
 
     /// Fills the bottom of a page with as many rows as fit below each other in `height`, but at least with one if there is
     /// nothing else on the page, and removes them from `rows`.
-    func place(_ rows: inout [Row], columns: Int, distance: Double, height: Double, isOnlyContent: Bool, width: Double) -> WordColumn? {
+    func place(
+        _ rows: inout ArraySlice<Row>, columns: Int, distance: Double, height: Double, isOnlyContent: Bool, width: Double
+    ) -> WordColumn? {
         let level = self.height(of: rows, columns: columns, most: height) ?? height
         var filled = Self.fill(rows, columns: columns, height: level - separatorHeight)
         if filled.count == 0, isOnlyContent { filled = ([1], 1, 0) }
@@ -128,38 +130,37 @@ final class WordFootnoteLayout {
         let line = OfficeFrame.pt(x: 0, y: separatorHeight / 2, width: min(144, width * 0.35), height: 0.6)
         var result = WordColumn(height: separatorHeight)
         result.elements = [.shape(AutoShape(.rectangle, frame: line, fill: .solid(.rgb(100, 100, 100)), stroke: nil))]
-        var index = 0
+        var index = rows.startIndex
         for (column, count) in filled.counts.enumerated() {
             let (x, start) = (Double(column) * distance, index)
             var y = separatorHeight
             while index < start + count {
                 let row = rows[index]
-                y += Self.gap(index > start ? rows[index - 1] : nil, row, isBelowLine: index == 0)
+                y += Self.gap(above: index, in: rows, isTop: index == start)
                 result.elements += row.content.placedBackground(x: x, y: y) + row.content.placed(x: x, y: y)
                 y += row.content.height
                 index += 1
             }
             result.height = max(result.height, y)
         }
-        rows.removeFirst(index)
+        rows = rows[index...]
         return result
     }
 
     /// At the top of a column there is no space, unless the note begins there below the line above all notes.
-    private static func gap(_ above: Row?, _ row: Row, isBelowLine: Bool) -> Double {
-        guard let above else { return isBelowLine && row.startsNote ? row.gap : 0 }
-        return max(above.spacingAfter, row.gap)
+    private static func gap(above index: Int, in rows: ArraySlice<Row>, isTop: Bool) -> Double {
+        if isTop { return index == rows.startIndex && rows[index].startsNote ? rows[index].gap : 0 }
+        return max(rows[index - 1].spacingAfter, rows[index].gap)
     }
 
     /// Fills one column after the other. `nextHeight` is the least height that takes another row in one of them.
-    private static func fill(_ rows: [Row], columns: Int, height: Double) -> (counts: [Int], count: Int, nextHeight: Double) {
-        var (counts, index, next) = ([Int](), 0, Double.infinity)
-        for _ in 0..<columns where index < rows.count {
+    private static func fill(_ rows: ArraySlice<Row>, columns: Int, height: Double) -> (counts: [Int], count: Int, nextHeight: Double) {
+        var (counts, index, next) = ([Int](), rows.startIndex, Double.infinity)
+        for _ in 0..<columns where index < rows.endIndex {
             let start = index
             var used = 0.0
-            while index < rows.count {
-                let row = rows[index]
-                let bottom = used + gap(index > start ? rows[index - 1] : nil, row, isBelowLine: index == 0) + row.content.height
+            while index < rows.endIndex {
+                let bottom = used + gap(above: index, in: rows, isTop: index == start) + rows[index].content.height
                 guard bottom <= height + 0.01 else {
                     next = min(next, bottom)
                     break
@@ -168,7 +169,7 @@ final class WordFootnoteLayout {
             }
             counts.append(index - start)
         }
-        return (counts, index, next)
+        return (counts, index - rows.startIndex, next)
     }
 }
 
@@ -212,7 +213,7 @@ private extension WordColumn {
 struct WordPageNotes {
     let layout: WordFootnoteLayout
     /// What earlier pages have left, and the notes of this one.
-    var rows: [WordFootnoteLayout.Row] = []
+    var rows: ArraySlice<WordFootnoteLayout.Row> = []
     /// Bottom of the last line on the page that refers to a note.
     var floor = 0.0
     /// Notes that are on a page or in `rows`.
@@ -253,7 +254,8 @@ extension WordFlow {
         let end = page - (notes.reserves[pageIndex]?.height ?? 0)
         let new = ids.filter { !notes.known.contains($0) }
         guard !new.isEmpty || !notes.rows.isEmpty else { return end }
-        var rows = notes.rows + firstRows(of: new, in: notes.layout)
+        var rows = notes.rows
+        if !new.isEmpty { rows += firstRows(of: new, in: notes.layout) }
         if floor != nil, let last = new.last, case .success(let own) = notes.layout.rows(of: last, in: noteArea) {
             rows += own.dropFirst()
         }
@@ -265,7 +267,7 @@ extension WordFlow {
     /// The least that notes with these references take from a page.
     func noteHeightOnNextPage(_ ids: [Int]) -> Double {
         guard let notes, !ids.isEmpty else { return 0 }
-        return notes.layout.height(of: firstRows(of: ids, in: notes.layout), columns: columnsPerPage, most: height) ?? 0
+        return notes.layout.height(of: firstRows(of: ids, in: notes.layout)[...], columns: columnsPerPage, most: height) ?? 0
     }
 
     /// The notes leave no line for text on the page that begins here.
@@ -305,7 +307,7 @@ extension WordFlow {
 
     /// Puts notes below the text of the page. Text and notes never cover each other: what does not fit goes to the next page.
     mutating func closeNotes() {
-        guard var own = notes, !own.rows.isEmpty else { return }
+        guard var own = notes, !own.rows.isEmpty, own.byPage[pageIndex] == nil else { return }
         notes = nil // Not to copy what other pages have.
         let columns = ownColumns
         if var placed = own.layout.place(
@@ -319,14 +321,12 @@ extension WordFlow {
         notes = own
     }
 
-    /// Ends the section, with pages for what is left of its notes.
+    /// Ends the section, with pages for what is left of its notes but none behind them.
     mutating func finishNotes() throws {
-        while let notes, !notes.rows.isEmpty {
-            if notes.layout.height(of: notes.rows, columns: ownColumns.count, most: activeColumnMaxHeight - bottom) != nil {
-                closeNotes()
-            } else {
-                try advanceToNextPage()
-            }
+        closeNotes()
+        while notes?.rows.isEmpty == false {
+            repeat { try endColumn() } while completed.count % columnsPerPage != 0
+            closeNotes()
         }
     }
 }
@@ -373,6 +373,8 @@ struct WordPageStarts {
     private var last: [WordFlowRestart] = []
     private var ofPage: [WordFlowRestart] = []
     private var page = -1
+
+    init() {}
 
     /// Remembers the layout above a block.
     mutating func note(_ start: WordFlowRestart, page: Int, isAtTop: Bool) {
