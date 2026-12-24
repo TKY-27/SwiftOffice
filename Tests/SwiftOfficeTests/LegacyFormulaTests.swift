@@ -205,6 +205,13 @@ extension LegacyFormulaTests {
 }
 
 extension LegacyFormulaTests {
+    /// Numbers with the bits where they begin.
+    private func packed(_ fields: [(value: UInt32, shift: UInt32)]) -> [UInt8] {
+        Bytes.u32(fields.reduce(0) { $0 | $1.value << $1.shift })
+    }
+
+    private func words(_ values: [UInt16]) -> [UInt8] { values.flatMap(Bytes.u16) }
+
     private func record(_ id: UInt16, _ payload: [UInt8]) -> [UInt8] {
         Bytes.u16(id) + Bytes.u16(UInt16(payload.count)) + payload
     }
@@ -237,21 +244,21 @@ extension LegacyFormulaTests {
     func cellFormats(version: UInt16) throws {
         let isBIFF8 = version == 0x600
         // Italic and struck through at 11 points, underlined.
-        let font = [220, 0x0A, 0x7FFF, 400, 0].flatMap(Bytes.u16) + [1, 0, 0, 0, 1] + (isBIFF8 ? [0] : []) + [65]
+        let name: [UInt8] = isBIFF8 ? [1, 0, 65] : [1, 65]
+        let font: [UInt8] = words([220, 0x0A, 0x7FFF, 400, 0]) + [1, 0, 0, 0] + name
         // Unlocked, centered both ways, wrapped.
-        let common = Bytes.u16(0) + Bytes.u16(164) + Bytes.u16(0) + [0x1A]
-        let colors: (red: UInt32, blue: UInt32, automatic: UInt32) = (10, 12, 64)
-        let format: [UInt8]
+        var format: [UInt8] = words([0, 164, 0]) + [0x1A]
+        // Colors: 10 is red, 12 blue, 13 yellow and 64 the automatic one.
         if isBIFF8 {
-            let edges: UInt32 = 1 | 2 << 4 | 3 << 8 | 6 << 12 | colors.red << 16 | colors.automatic << 23 | 1 << 30
-            let rest: UInt32 = colors.blue | colors.automatic << 7 | colors.red << 14 | 1 << 21 | 1 << 26
-            format = common + [135, 0x13, 0] + Bytes.u32(edges) + Bytes.u32(rest) + Bytes.u16(13)
+            format += [135, 0x13, 0]
+            format += packed([(1, 0), (2, 4), (3, 8), (6, 12), (10, 16), (64, 23), (1, 30)])
+            format += packed([(12, 0), (64, 7), (10, 14), (1, 21), (1, 26)]) + Bytes.u16(13)
         } else {
-            let area: UInt32 = 13 | 1 << 16 | 6 << 22 | colors.automatic << 25
-            let edges: UInt32 = 3 | 1 << 3 | 2 << 6 | colors.blue << 9 | colors.red << 16 | colors.automatic << 23
-            format = common + [3] + Bytes.u32(area) + Bytes.u32(edges)
+            format += [3] + packed([(13, 0), (1, 16), (6, 22), (64, 25)])
+            format += packed([(3, 0), (1, 3), (2, 6), (12, 9), (10, 16), (64, 23)])
         }
-        let number: [UInt8] = [164, 0, 3] + (isBIFF8 ? [0, 0] : []) + Array("0.0".utf8)
+        let start: [UInt8] = isBIFF8 ? [164, 0, 3, 0, 0] : [164, 0, 3]
+        let number: [UInt8] = start + Array("0.0".utf8)
         let book = try workbook(version: version, format: number, styles: record(0x31, font) + record(0xE0, format))
         let expected = CellStyle(
             fontName: "A", fontSize: 11, backgroundColor: .hex("FFFF00"), isItalic: true, isUnderlined: true, isStrikethrough: true,
@@ -272,22 +279,26 @@ extension LegacyFormulaTests {
     @Test("XLSB cell formats keep lines, places and the colors of the theme")
     func binaryCellFormats() throws {
         func color(_ kind: UInt8, _ index: UInt8, _ rgb: [UInt8]? = nil) -> [UInt8] {
-            [kind << 1 | (rgb == nil ? 0 : 1), index, 0, 0] + (rgb ?? [0, 0, 0]) + [255]
+            let hasColor: UInt8 = rgb == nil ? 0 : 1
+            let start: [UInt8] = [kind * 2 + hasColor, index, 0, 0]
+            return start + (rgb ?? [0, 0, 0]) + [255]
         }
-        let font = [220, 0x0A, 400, 0].flatMap(Bytes.u16) + [1, 0, 0, 0] + color(3, 4, [0x11, 0x22, 0x33]) + [0] + XLSBFixture.wide("A")
+        var font: [UInt8] = words([220, 0x0A, 400, 0]) + [1, 0, 0, 0]
+        font += color(3, 4, [0x11, 0x22, 0x33]) + [0] + XLSBFixture.wide("A")
         let none = [UInt8](repeating: 0, count: 10)
-        let border = [2] + [3, 0] + color(1, 12) + none + [1, 0] + color(1, 64) + none + [7, 0] + color(2, 0, [1, 2, 3])
+        // Rising diagonal; top, bottom, left, right and diagonal line.
+        let lines: [[UInt8]] = [[2], [3, 0], color(1, 12), none, [1, 0], color(1, 64), none, [7, 0], color(2, 0, [1, 2, 3])]
         // To the right, at the top, wrapped, shrunk, not locked, hidden formula.
-        let format = [0xFFFF, 0, 0, 0, 0].flatMap(Bytes.u16) + [135, 2] + Bytes.u16(3 | 0x40 | 0x100 | 0x2000) + [0, 0]
+        let format: [UInt8] = words([0xFFFF, 0, 0, 0, 0]) + [135, 2] + words([0x2143, 0])
+        let records: [(id: Int, bytes: [UInt8])] = [
+            (0x2B, font), (0x2D, Bytes.u32(1) + color(1, 13) + color(0, 0)), (0x2E, Array(lines.joined())),
+            (0x269, []), (0x2F, format), (0x26A, [])
+        ]
         var pkg = OPCPackage()
         pkg.parts = [
             "/xl/workbook.bin": Data(XLSBFixture.bundleSheet(name: "Data", relID: "", hiddenState: 0)),
             "/xl/worksheets/sheet1.bin": Data(XLSBFixture.sheet(text: "x")),
-            "/xl/styles.bin": Data(
-                XLSBFixture.record(0x2B, font) + XLSBFixture.record(0x2D, Bytes.u32(1) + color(1, 13) + color(0, 0))
-                    + XLSBFixture.record(0x2E, border) + XLSBFixture.record(0x269, []) + XLSBFixture.record(0x2F, format)
-                    + XLSBFixture.record(0x26A, [])
-            )
+            "/xl/styles.bin": Data(records.flatMap { XLSBFixture.record($0.id, $0.bytes) })
         ]
         let style = try LegacyBinaryImporter.importXLSB(from: pkg).sheets[0]["A1"]?.style
         #expect(style == CellStyle(
