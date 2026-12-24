@@ -266,14 +266,14 @@ extension PackageReader {
         }
         lazySource.relationshipsByPart.removeAll()
 
-        var preservedRelationshipsByPart: [String: [OPCRelationship]] = [:]
+        var preservedRelationshipsByPart: PartDictionary<[OPCRelationship]> = [:]
         for (sourcePart, rels) in package.relationshipsByPart where !rels.isEmpty {
             let normSource = (sourcePart.isEmpty || sourcePart == "/") ? "" : OPCPackage.normalizePartPath(sourcePart)
             if normSource.isEmpty || !keptNormalizedPaths.contains(normSource) { continue }
             preservedRelationshipsByPart[normSource] = rels
         }
 
-        var contentTypesByPart: [String: String] = [:]
+        var contentTypesByPart: PartDictionary<String> = [:]
         for (partPath, ct) in package.overrideContentTypes {
             let norm = OPCPackage.normalizePartPath(partPath)
             if keptNormalizedPaths.contains(norm) { contentTypesByPart[norm] = ct }
