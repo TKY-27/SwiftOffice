@@ -738,3 +738,23 @@ extension SanitizerSignatureAndDiffTests {
     private static let ecdsaRHex = "b5a104b6caadfa15a6fb9eb3939237284d404e9d9486b706411457a16f12e84a"
     private static let ecdsaKInvHex = "94550a2cead440ff1b8de0d3b279877f295bde0463ed68d1de700a49fac1c9f3"
 }
+
+extension SanitizerSignatureAndDiffTests {
+    @Test func rebuildDropsAnUnreadableImportedRuleAndKeepsItsNeighbours() throws {
+        let ranges = [try CellRange("A1:A3")]
+        var sheet = Worksheet(name: "S", rows: [[1]])
+        sheet.dataValidations = [.init(ranges: ranges, type: .custom, formula1: "ABS(1)")]
+        sheet.conditionalFormats = [.init(ranges: ranges, type: .expression, formulas: ["A1>0"])]
+        var package = try OPCPackage(data: Workbook(sheets: [sheet]).data())
+        let path = "/xl/worksheets/sheet1.xml"
+        let xml = String(decoding: try #require(package.partData(path)), as: UTF8.self)
+        package.setBinaryPart(path, data: Data(xml.replacingOccurrences(of: "ABS(1)", with: "ABS(1,2)").utf8))
+        var document = try OfficeDocument(data: package.serialize())
+        let report = try document.sanitize(options: .maximum)
+        #expect(report.removedUnsupportedItems >= 1)
+        let saved = try Workbook(data: document.data()).sheets[0]
+        #expect(saved.dataValidations.isEmpty)
+        #expect(saved.conditionalFormats.first?.formulas == ["A1>0"])
+        #expect(saved["A1"]?.value == .number(1))
+    }
+}

@@ -265,67 +265,6 @@ extension DocumentSanitizer {
         return UnsafeLinkDetector.isUnsafeOrExternal(literal)
     }
 
-    static func stripSheetLinks(_ sheet: inout Worksheet) -> Int {
-        var removed = 0
-        for (name, expr) in sheet.definedNames where spreadsheetFormulaHasExternalTarget(expr) {
-            sheet.definedNames.removeValue(forKey: name)
-            removed += 1
-        }
-        for addr in Array(sheet.cells.keys) {
-            guard var cell = sheet.cells[addr] else { continue }
-            var changed = false
-            if let link = cell.hyperlink, UnsafeLinkDetector.isUnsafeOrExternal(link) {
-                cell.hyperlink = nil
-                removed += 1
-                changed = true
-            }
-            if let formula = cell.formula, spreadsheetFormulaHasExternalTarget(formula) {
-                cell.formula = nil
-                removed += 1
-                changed = true
-            }
-            if changed {
-                sheet.cells[addr] = cell
-            }
-        }
-        removed += stripSheetValidationAndConditionalLinks(&sheet)
-        return removed
-    }
-
-    private static func stripSheetValidationAndConditionalLinks(_ sheet: inout Worksheet) -> Int {
-        var removed = 0
-        var keptValidations: [DataValidation] = []
-        for validation in sheet.dataValidations {
-            let ext1 = validation.formula1.map(spreadsheetFormulaHasExternalTarget) ?? false
-            let ext2 = validation.formula2.map(spreadsheetFormulaHasExternalTarget) ?? false
-            if ext1 { removed += 1 }
-            if ext2 { removed += 1 }
-            if !ext1 && !ext2 {
-                keptValidations.append(validation)
-            }
-        }
-        sheet.dataValidations = keptValidations
-
-        var keptRules: [ConditionalFormatRule] = []
-        for var rule in sheet.conditionalFormats {
-            let hadFormulas = !rule.formulas.isEmpty
-            var cleanFormulas: [String] = []
-            for expr in rule.formulas {
-                if spreadsheetFormulaHasExternalTarget(expr) {
-                    removed += 1
-                } else {
-                    cleanFormulas.append(expr)
-                }
-            }
-            rule.formulas = cleanFormulas
-            if !hadFormulas || !cleanFormulas.isEmpty {
-                keptRules.append(rule)
-            }
-        }
-        sheet.conditionalFormats = keptRules
-        return removed
-    }
-
     static func stripHiddenSheetRowsAndColumns(_ sheet: inout Worksheet) -> Int {
         let hiddenRows = sheet.hiddenRows.union(sheet.rowHeights.filter { $0.value <= 0 }.map(\.key))
         let hiddenCols = sheet.hiddenColumns.union(sheet.columnWidths.filter { $0.value <= 0 }.map(\.key))
