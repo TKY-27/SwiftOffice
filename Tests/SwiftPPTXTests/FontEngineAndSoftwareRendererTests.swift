@@ -7,6 +7,42 @@ import SwiftOfficeCore
 @Suite("SFNT/CFF Font Engine, PDF CIDFontType0C Embedder & Pure-Swift Software Renderer")
 struct FontEngineAndSoftwareRendererTests {
 
+    /// Pages of a document look the same whatever was opened before, or is at the same time.
+    @Test func aFontDoesNotDependOnEarlierSearches() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fonts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // Two files have the family "Shared". The name "Brand Gras" stands only inside the file of another style.
+        let files = [
+            ("Brand", "Brand", "Brand"), ("Brand-Bold", "Brand", "BrandGras"),
+            ("First-Shared", "Shared", "Shared-1"), ("Shared-Second", "Shared", "Shared-2"), ("Other", "Other", "Other")
+        ]
+        for (file, family, name) in files {
+            try SyntheticSFNTBuilder.makeTrueTypeFont(familyName: family, postScriptName: name)
+                .write(to: folder.appendingPathComponent(file + ".ttf"))
+        }
+        let families = ["Brand Gras", "Brand", "Shared", "Second", "Shared Second", "Other", "Missing", "Brandy"]
+        @Sendable func fonts(of families: [String], in registry: OfficeFontRegistry) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: families.map {
+                ($0, registry.resolveFont(family: $0, bold: false, italic: false)?.postScriptName ?? "")
+            })
+        }
+        // Each name in a registry that has not looked for anything yet.
+        let alone = families.reduce(into: [String: String]()) {
+            $0.merge(fonts(of: [$1], in: OfficeFontRegistry(folders: [folder]))) { $1 }
+        }
+        #expect(alone["Brand Gras"] == "BrandGras" && alone["Shared"] == "Shared-1")
+        #expect(fonts(of: families, in: OfficeFontRegistry(folders: [folder])) == alone)
+        #expect(fonts(of: families.reversed(), in: OfficeFontRegistry(folders: [folder])) == alone)
+        let shared = OfficeFontRegistry(folders: [folder])
+        await withTaskGroup(of: [String: String].self) { group in
+            for index in 0..<16 {
+                group.addTask { fonts(of: Array(families[(index % 8)...] + families[..<(index % 8)]), in: shared) }
+            }
+            for await result in group { #expect(result == alone) }
+        }
+    }
+
     @Test("OfficeFontRegistry registers custom TrueType & OpenType CFF fonts and decodes quadratic & Type 2 outlines")
     func customFontRegistrationAndTrueTypeAndCFFOutlineDecoding() throws {
         let ttfAlias = "SyntheticTTFTestSans"
