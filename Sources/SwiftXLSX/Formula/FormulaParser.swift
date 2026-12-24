@@ -495,17 +495,10 @@ package struct FormulaParser: Sendable {
     func parseExpression(_ formula: String, resolveFunctions: Bool) throws -> ParsedExpression {
         let tokens = try FormulaLexer().tokenize(formula)
         if tokens.count == 1 && tokens[0] == .eof { throw FormulaParseError.emptyFormula }
-        let ast: FormulaAST
-        do {
-            ast = try parse(tokens, stackLimit: FormulaEvaluationEngine.defaultStackLimit)
-        } catch is OutOfStack {
-            #if os(WASI)
-            throw FormulaParseError.nestedTooDeeply
-            #else
-            ast = try FormulaEvaluationEngine.onLargeStack {
-                Result { try parse(tokens, stackLimit: FormulaEvaluationEngine.largeStackLimit) }
-            }.get()
-            #endif
+        var stream = TokenStream(tokens: tokens)
+        let ast = try parseExpression(&stream, minBP: 0, allowUnionComma: true)
+        guard stream.peek() == .eof else {
+            throw FormulaParseError.unexpectedToken(String(describing: stream.peek()))
         }
         var functions: [String: FunctionDomain] = [:]
         if resolveFunctions {
@@ -516,26 +509,10 @@ package struct FormulaParser: Sendable {
         return ParsedExpression(ast: ast, functions: functions)
     }
 
-    /// The formula is nested deeply for this thread, although `maxNesting` allows it. Without optimization, one level
-    /// takes several KB of stack, and threads can be as small as 512 KB.
-    private struct OutOfStack: Error {}
-
-    private func parse(_ tokens: [FormulaToken], stackLimit: UInt) throws -> FormulaAST {
-        var stream = TokenStream(tokens: tokens, stackStart: FormulaEvaluationEngine.stackPosition(), stackLimit: stackLimit)
-        let ast = try parseExpression(&stream, minBP: 0, allowUnionComma: true)
-        guard stream.peek() == .eof else {
-            throw FormulaParseError.unexpectedToken(String(describing: stream.peek()))
-        }
-        return ast
-    }
-
     private struct TokenStream {
         let tokens: [FormulaToken]
-        let stackStart: UInt
-        let stackLimit: UInt
         var index: Int = 0
         var nesting = 0
-        var isShortOfStack: Bool { FormulaEvaluationEngine.stackUse(since: stackStart) > stackLimit }
         func peek() -> FormulaToken { index < tokens.count ? tokens[index] : .eof }
         mutating func advance() -> FormulaToken {
             let tok = peek()
@@ -548,7 +525,6 @@ package struct FormulaParser: Sendable {
         stream.nesting += 1
         defer { stream.nesting -= 1 }
         guard stream.nesting <= Self.maxNesting else { throw FormulaParseError.nestedTooDeeply }
-        guard !stream.isShortOfStack else { throw OutOfStack() }
         var lhs = try parsePrefix(&stream, allowUnionComma: allowUnionComma)
         var postfixCount = 0, operatorCount = 0
         // Kept apart until the end, because adding to the array inside `lhs` would copy it.
