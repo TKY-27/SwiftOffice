@@ -425,18 +425,45 @@ extension Workbook {
         }
     }
 
+    /// The cells of a sheet from top to bottom. A file can have a rule for each cell.
+    private struct SortedCells {
+        private let all: [(address: CellAddress, cell: Cell)]
+
+        init(_ sheet: Worksheet) {
+            all = sheet.cells.map { ($0, $1) }.sorted { $0.0 < $1.0 }
+        }
+
+        private func firstIndex(inRow row: Int) -> Int {
+            var low = 0, high = all.count
+            while low < high {
+                let middle = (low + high) / 2
+                if all[middle].address.row < row { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+
+        func inside(_ ranges: [CellRange]) -> [(address: CellAddress, cell: Cell)] {
+            var found: Set<Int> = []
+            for range in ranges.map(\.normalized) {
+                let rows = firstIndex(inRow: range.start.row)..<firstIndex(inRow: range.end.row + 1)
+                found.formUnion(rows.filter { range.contains(all[$0].address) })
+            }
+            return found.sorted().map { all[$0] }
+        }
+    }
+
     /// Evaluates populated worksheet cells against configured `<dataValidation>` rules.
     package func validateDataValidations() -> [ValidationIssue] {
         var issues: [ValidationIssue] = []
         for (sheetIdx, sheet) in sheets.enumerated() where !sheet.dataValidations.isEmpty {
+            let cells = SortedCells(sheet)
             for dv in sheet.dataValidations where dv.type != .none && dv.type != .custom {
                 let severity: ValidationIssue.Severity = switch dv.errorStyle {
                 case .stop, .warning: .warning
                 case .information: .info
                 }
                 let allowedListItems = resolveValidationList(dv.formula1, on: sheet)
-                for (addr, cell) in sheet.cells.sorted(by: { $0.key < $1.key })
-                where dv.ranges.contains(where: { $0.contains(addr) }) {
+                for (addr, cell) in cells.inside(dv.ranges) {
                     let cellLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name, cell: addr.description)
                     if cell.value == .blank {
                         if !dv.allowsBlank {
