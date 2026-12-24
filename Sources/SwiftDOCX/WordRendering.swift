@@ -45,8 +45,7 @@ struct WordPageBody: Equatable {
 struct WordUnusedColumnSlot {
     let startCol: Int
     let colsCount: Int
-    let colWidth: Double
-    let colGap: Double
+    let columnStarts: [Double]
     let pageStart: Double
     let bodyEnd: Double
 }
@@ -319,8 +318,7 @@ extension WordSection {
 extension WordDocument {
     private struct SectionPageGeometry {
         let colsCount: Int
-        let colWidth: Double
-        let colGap: Double
+        let columnStarts: [Double]
         let bodies: [WordPageBody]
         /// Footnotes by the page of the section.
         let notes: [Int: WordColumn]
@@ -435,11 +433,13 @@ extension WordDocument {
         state.inherited.update(from: section)
         var (bodies, marginAreas) = try pageBodies(of: section, state: state)
 
-        let colsCount = max(1, min(12, section.columnCount))
-        let colGap = colsCount > 1 ? max(0, section.columnSpacing) : 0
-        let colWidth = max(18, (setup.textWidth - colGap * Double(colsCount - 1)) / Double(colsCount))
-
-        let sectionBlocks = blocks(of: section, isLast: next == nil, width: colWidth, state: state)
+        let columns = WordColumnWidths(section)
+        let colsCount = columns.widths.count
+        let sectionBlocks = blocks(of: section, isLast: next == nil, width: columns.widths[0], state: state)
+        if colsCount > 1, let end = state.previousPageEndY {
+            // All columns begin below the space that the paragraph above leaves free.
+            (state.previousPageEndY, state.previousSpacing) = (end + state.previousSpacing, 0)
+        }
         let remainingOnPrevPage = state.previousPageEndY.map { state.previousPageBodyEnd - $0 } ?? 0
         // Margins and columns can change on a page, but not its size.
         let canContinue = secIdx > 0
@@ -453,7 +453,7 @@ extension WordDocument {
             && section.pageNumberStart == nil
             && state.previousPageSetup == setup
             && !state.builtPages.isEmpty
-            && state.previousUnusedColSlot?.colsCount == colsCount
+            && state.previousUnusedColSlot?.columnStarts == columns.starts
 
         if canContinue, !state.previousAreas.isEmpty {
             // Text goes around the objects of the section above on the page that both share.
@@ -475,7 +475,7 @@ extension WordDocument {
         var slot = canFillCol ? state.previousUnusedColSlot : nil
         let makeFlow = { (leadingHeights: [Double], isBelowText: Bool, balancedPage: (index: Int, height: Double)?) in
             var flow = WordFlow(
-                width: colWidth,
+                width: columns.widths[(slot?.startCol ?? 0) % colsCount],
                 fullPageTextWidth: setup.textWidth,
                 height: bodies.map(\.height).min() ?? 0,
                 leadingPageHeights: leadingHeights,
@@ -492,6 +492,7 @@ extension WordDocument {
                 marginAreas: marginAreas,
                 counters: counters
             )
+            if !columns.isEven { (flow.columnWidths, flow.columnStarts) = (columns.widths, columns.starts) }
             if isBelowText { flow.spacingAbove = spacingAbove }
             flow.balancedPage = balancedPage
             flow.completed = Array(repeating: WordColumn(), count: slot?.startCol ?? 0)
@@ -519,8 +520,7 @@ extension WordDocument {
             flow: flow,
             geometry: SectionPageGeometry(
                 colsCount: colsCount,
-                colWidth: colWidth,
-                colGap: colGap,
+                columnStarts: columns.starts,
                 bodies: bodies,
                 notes: flow.notes?.byPage ?? [:]
             ),
@@ -552,8 +552,9 @@ extension WordDocument {
     ) throws -> WordFlow {
         let lastPage = flow.completed.count / columns
         let content = (flow.completed.dropFirst(lastPage * columns) + [flow.current]).map(\.height)
+        let widths = flow.columnWidths.isEmpty ? Array(repeating: 1, count: columns) : flow.columnWidths
         // Lines do not divide evenly, so a few more points than the average are needed.
-        let average = content.reduce(0, +) / Double(max(1, columns - (lastPage == 0 ? taken : 0)))
+        let average = zip(content, widths).reduce(0) { $0 + $1.0 * $1.1 } / widths.dropFirst(lastPage == 0 ? taken : 0).reduce(0, +)
         for height in stride(from: average, to: content.max() ?? 0, by: 6).prefix(12) {
             let attempt = try layOut((lastPage, height))
             if attempt.completed.count < (lastPage + 1) * columns { return attempt }
@@ -603,8 +604,7 @@ extension WordDocument {
             allColumns: allColumns,
             colCursor: &colCursor,
             colsCount: geometry.colsCount,
-            colWidth: geometry.colWidth,
-            colGap: geometry.colGap,
+            columnStarts: geometry.columnStarts,
             notes: geometry.notes[0],
             section: section,
             displayPage: activeStartDisplayPage,
@@ -720,7 +720,7 @@ extension WordDocument {
         }
 
         for (cIdx, col) in pageCols.enumerated() {
-            let colX = left + Double(cIdx) * (geometry.colWidth + geometry.colGap)
+            let colX = left + geometry.columnStarts[cIdx]
             let reevaluated = col.resolvingDynamicPageNumbers(
                 page: section.pageLabel(curPageNum),
                 totalPages: state.knownTotalPages
@@ -745,8 +745,7 @@ extension WordDocument {
             state.previousUnusedColSlot = WordUnusedColumnSlot(
                 startCol: pageCols.count,
                 colsCount: geometry.colsCount,
-                colWidth: geometry.colWidth,
-                colGap: geometry.colGap,
+                columnStarts: geometry.columnStarts,
                 pageStart: pageStart,
                 bodyEnd: bodyEnd
             )
@@ -763,8 +762,7 @@ extension WordDocument {
         allColumns: [WordColumn],
         colCursor: inout Int,
         colsCount: Int,
-        colWidth: Double,
-        colGap: Double,
+        columnStarts: [Double],
         notes: WordColumn?,
         section: WordSection,
         displayPage: Int,
@@ -790,7 +788,7 @@ extension WordDocument {
                     page: pageLabel,
                     totalPages: state.knownTotalPages
                 )
-                let colX = leftMargin + Double(nextSlot) * (slot.colWidth + slot.colGap)
+                let colX = leftMargin + columnStarts[nextSlot]
                 let appended = col.placedBackground(x: colX, y: slot.pageStart) + col.placed(x: colX, y: slot.pageStart)
                 state.remainingBudget -= appended.count
                 guard state.remainingBudget >= 0 else { throw OfficeError.sceneTooComplex }
@@ -803,8 +801,8 @@ extension WordDocument {
             if let notes { place(notes: notes, on: &lastPage) }
             state.builtPages.append(lastPage)
             state.previousUnusedColSlot = nextSlot < colsCount ? WordUnusedColumnSlot(
-                startCol: nextSlot, colsCount: colsCount,
-                colWidth: slot.colWidth, colGap: slot.colGap, pageStart: slot.pageStart, bodyEnd: state.previousPageBodyEnd
+                startCol: nextSlot, colsCount: colsCount, columnStarts: columnStarts,
+                pageStart: slot.pageStart, bodyEnd: state.previousPageBodyEnd
             ) : nil
             return true
         }
@@ -816,7 +814,7 @@ extension WordDocument {
                 var lastPage = state.builtPages.removeLast()
                 var maxPlacedBottom = startY
                 for (cIdx, col) in firstPageCols.enumerated() {
-                    let colX = leftMargin + Double(cIdx) * (colWidth + colGap)
+                    let colX = leftMargin + columnStarts[cIdx]
                     let resolved = col.resolvingDynamicPageNumbers(
                         page: pageLabel,
                         totalPages: state.knownTotalPages
@@ -833,8 +831,8 @@ extension WordDocument {
                 colCursor += firstPageCols.count
                 state.previousPageEndY = maxPlacedBottom
                 state.previousUnusedColSlot = firstPageCols.count < colsCount ? WordUnusedColumnSlot(
-                    startCol: firstPageCols.count, colsCount: colsCount,
-                    colWidth: colWidth, colGap: colGap, pageStart: startY, bodyEnd: state.previousPageBodyEnd
+                    startCol: firstPageCols.count, colsCount: colsCount, columnStarts: columnStarts,
+                    pageStart: startY, bodyEnd: state.previousPageBodyEnd
                 ) : nil
                 return true
             }

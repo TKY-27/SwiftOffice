@@ -81,10 +81,14 @@ struct WordLayoutInvariantTests {
         mutating func section(isFirst: Bool) -> String {
             let type = ["continuous", "continuous", "nextPage", "nextColumn"].randomElement(using: &random) ?? "nextPage"
             let align = ["top", "center", "bottom", "both"].randomElement(using: &random) ?? "top"
+            let count = Int.random(in: 1...3, using: &random)
+            let widths = [1300, 2000, 1000].map { "<w:col w:w=\"\($0)\" w:space=\"300\"/>" }.prefix(count).joined()
+            let columns = count > 1 && chance(2)
+                ? "<w:cols w:num=\"\(count)\" w:equalWidth=\"0\">\(widths)</w:cols>" : "<w:cols w:num=\"\(count)\" w:space=\"200\"/>"
             return """
             <w:sectPr>\(isFirst ? "" : "<w:type w:val=\"\(type)\"/>")<w:pgSz w:w="8000" w:h="8000"/>\
             <w:pgMar w:top="800" w:right="1000" w:bottom="800" w:left="600" w:header="0" w:footer="0"/>\
-            <w:cols w:num="\(Int.random(in: 1...3, using: &random))" w:space="200"/><w:vAlign w:val="\(align)"/></w:sectPr>
+            \(columns)<w:vAlign w:val="\(align)"/></w:sectPr>
             """
         }
 
@@ -140,7 +144,7 @@ struct WordLayoutInvariantTests {
         }
     }
 
-    @Test("Text is on the pages once, in its size, and not below the footnotes", arguments: 0..<200)
+    @Test("Text is on the pages once, in its size, and not below the footnotes", arguments: 0..<300)
     func textIsKept(seed: Int) throws {
         var sample = Sample(seed: UInt64(seed))
         let document = try sample.document()
