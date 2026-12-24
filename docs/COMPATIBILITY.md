@@ -51,7 +51,7 @@ ODT and DOCX conversions keep named paragraph styles and their parents, includin
 
 When reading ODT, SwiftOffice ignores cached soft page boundaries. Explicit page and column breaks come from paragraph or table styles. Changes of master page start a page. When writing ODT, breaks inside a paragraph split it into paragraphs within the same list item. All ODT master pages use the first Word section’s paper size and four page margins. Different fonts, later section layouts and columns can still change pagination.
 
-LibreOffice can refuse a DOCX containing comment references in notes, headers or footers. ODT imports keep the comment texts and anchor them beside the note reference or at the start of the main text for headers and footers. `ODT_COMMENT_MOVED` reports this change.
+LibreOffice can refuse a DOCX containing comment references in notes, headers or footers. ODT imports keep the comment texts and anchor them beside the note reference or at the start of the main text for headers and footers. `ODT_COMMENT_MOVED` reports this change. Word does not open a document with a text box in a note, a comment or another text box. The text of such boxes is put behind their paragraph, which `ODT_TEXT_BOX_UNPACKED` reports.
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
@@ -86,6 +86,7 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Charts in Word and PowerPoint store their values twice: in the chart and in its embedded workbook. If the two disagree, nobody can tell which is right, so saving a changed chart overwrites a cell only if it holds what the chart showed, and puts new values only into empty cells. Otherwise the chart gets the change, the workbook stays as it is, and `validate()` reports `PPTX_CHART_WORKBOOK_NOT_UPDATED` or `DOCX_CHART_WORKBOOK_NOT_UPDATED`. "Edit Data" then shows the data from before the change.
 - LibreOffice Calc 26.8 can omit a named series when its values are stored as chart literals. This includes series whose values you change in SwiftOffice. Editing only a title or color keeps the original data references.
 - In a copied sheet, formulas that name the sheet itself refer to the copy, in the same workbook and in another one. The copy also has the print area and hidden names of the sheet, and charts of its own.
+- SwiftOffice checks new and edited formulas in cells, defined names, validation rules, conditional formats and sparklines before saving. It rejects known errors such as extra arguments to `ABS`. Unchanged formulas from the original XLSX file can still be saved. When importing XLS, XLSB or ODS, SwiftOffice omits names and rules whose formulas Excel cannot read and reports `XLSX_LEGACY_FORMULA_LOST`.
 - An array formula with a fixed range, or a what-if data table, fills several cells. As in Excel, you cannot change only some of them: saving throws an error, and `validate()` reports `XLSX_ARRAY_PART_CHANGED`. Change or remove the formula in the first cell instead. `recalculate()` keeps the values of data tables but does not calculate them anew.
 
 ## Excel calculation

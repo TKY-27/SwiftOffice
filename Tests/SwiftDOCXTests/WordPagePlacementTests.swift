@@ -527,6 +527,56 @@ struct WordPagePlacementTests {
         #expect(try seconds(alternating: true) < 8 * seconds(alternating: false))
     }
 
+    /// 50 and 130 pt with 20 pt between them.
+    private static let uneven = """
+    <w:cols w:num="2" w:equalWidth="0"><w:col w:w="1000" w:space="400"/><w:col w:w="2600"/></w:cols>
+    """
+
+    @Test func columnsHaveTheirOwnWidths() throws {
+        let places = try Self.places(Self.paragraphs("x", 60), section: Self.section(Self.uneven))
+        #expect(places["x26"].map { $0.page == 1 && isClose($0.x, 50) } == true)
+        #expect(places["x27"].map { $0.page == 1 && isClose($0.x, 120) && isClose($0.y, 50) } == true)
+        #expect(places["x53"].map { $0.page == 2 && isClose($0.x, 50) } == true)
+    }
+
+    @Test("A paragraph goes on in lines of the next column", arguments: [false, true])
+    func aParagraphInTwoWidths(hasBreaks: Bool) throws {
+        // One word fits into a line of the first column, four into one of the second.
+        let words = (100..<140).map { "w\($0)" }
+        let text = Self.paragraph(words.joined(separator: " "))
+        let paragraph = hasBreaks
+            ? text.replacingOccurrences(of: " w105 ", with: "</w:t></w:r><w:r><w:br/></w:r><w:r><w:t xml:space=\"preserve\">w105 ") : text
+        let document = try Self.open(Self.paragraphs("x", 24) + paragraph + Self.paragraph("after"), section: Self.section(Self.uneven))
+        let places = try Self.places(document)
+        #expect(isClose(places["w100 "]?.x, 50) && isClose(places["w101 "]?.x, 50))
+        #expect(places[hasBreaks ? "w102 w103 w104" : "w102 w103 w104 w105 "].map { isClose($0.x, 120) && isClose($0.y, 50) } == true)
+        #expect(isClose(places["after"]?.y, 50 + 10 * Self.line))
+        #expect(isClose(places["after"]?.x, 120))
+        let shown = places.keys.flatMap { $0.split(separator: " ").map(String.init) }.filter { $0.hasPrefix("w") }
+        #expect(shown.sorted() == words)
+    }
+
+    @Test func allColumnsBeginBelowTheSpaceAboveTheSection() throws {
+        let above = Self.paragraph("above", "<w:spacing w:after=\"400\"/>" + Self.section())
+        let columns = Self.section(Self.uneven, type: Self.continuous)
+        let places = try Self.places(
+            above + Self.paragraphs("x", 2) + Self.paragraph("", columns) + Self.paragraph("below"),
+            section: Self.section(type: Self.continuous)
+        )
+        #expect(isClose(places["x1"]?.y, 50 + Self.line + 20))
+        #expect(places["x2"].map { isClose($0.x, 120) && isClose($0.y, 50 + Self.line + 20) } == true)
+    }
+
+    @Test func unevenColumnsEndLevelToo() throws {
+        let text = (1...6).map { Self.paragraph("a\($0)aa b\($0)bb") }.joined()
+        let places = try Self.places(
+            text + Self.paragraph("", Self.section(Self.uneven)) + Self.paragraph("below"), section: Self.section(type: Self.continuous)
+        )
+        // Two lines for each paragraph in the first column and one in the second: 4 and 4.
+        #expect(places["a3aa b3bb"].map { isClose($0.x, 120) && isClose($0.y, 50) } == true)
+        #expect(isClose(places["below"]?.y, 50 + 4 * Self.line))
+    }
+
     @Test("Vertical alignment of the page", arguments: [("center", 194.3), ("bottom", 338.7), ("top", 50)])
     func verticalAlignment(value: String, y: Double) throws {
         let section = Self.section("<w:vAlign w:val=\"\(value)\"/>")

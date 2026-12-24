@@ -21,11 +21,11 @@ struct WordListMarker {
 }
 
 struct WordParagraphLayoutState {
-    let usableWidth: Double
-    let fullColumnWidth: Double
+    var usableWidth: Double
+    var fullColumnWidth: Double
     let maxColumnHeight: Double
-    let firstIndent: Double
-    let indent: Double
+    var firstIndent: Double
+    var indent: Double
     let pointSize: Double
     let effectiveAlignment: WordAlignment?
     let effectiveRTL: Bool
@@ -38,10 +38,15 @@ struct WordParagraphLayoutState {
     /// Distance between grid lines the text snaps to (`w:docGrid`).
     let linePitch: Double?
     let tabStops: [WordTabStop]
-    let marker: WordListMarker?
+    var marker: WordListMarker?
     let hangsPunctuation: Bool
 
     var lineColumns: [WordColumn] = []
+    /// Where the text goes on behind each of them.
+    var lineEnds: [WordLinePosition] = []
+    /// The inline behind the last one that is in `runs` or on a line, and what is left of the text before it.
+    var nextInline = 0
+    var unitsLeft = 0
     var line: WordLine
     var firstLine = true
     var pendingTab: WordPendingTabStop?
@@ -178,6 +183,7 @@ struct WordParagraphLayoutState {
     /// Adds something that takes the whole width.
     mutating func appendBlock(_ column: WordColumn) {
         lineColumns.append(column)
+        lineEnds.append(WordLinePosition(inline: nextInline, units: unitsLeft))
         space?.advance(by: column.height)
         startLine()
     }
@@ -269,7 +275,9 @@ struct WordParagraphLayoutState {
         var text = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         var pStyle = ParagraphStyle()
         pStyle.isRightToLeft = effectiveRTL
+        defer { unitsLeft = 0 }
         while !text.finished {
+            unitsLeft = text.unitsLeft
             let space = line.right - line.left - line.advance
             if space < 1 && !line.isEmpty { finishLine(); continue }
             // A word that is too long for the gap beside an object is not cut there.
@@ -287,6 +295,7 @@ struct WordParagraphLayoutState {
             )
             if piece.height > maxColumnHeight { body.autofit = .shrinkText() }
             line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+            unitsLeft = text.unitsLeft
             if !text.finished { finishLine(justified: true) }
         }
         runs.removeAll(keepingCapacity: true)
@@ -335,7 +344,9 @@ struct WordParagraphLayoutState {
             wrapsText: false
         )
         line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+        defer { unitsLeft = 0 }
         if !ts.finished {
+            unitsLeft = ts.unitsLeft
             finishLine(justified: false)
             while !ts.finished {
                 let space = line.right - line.left - line.advance
@@ -348,6 +359,7 @@ struct WordParagraphLayoutState {
                     wrapsText: false
                 )
                 line.append(.textBox(TextBox(nBody, frame: nFrame)), frame: nFrame, isText: true)
+                unitsLeft = ts.unitsLeft
                 if !ts.finished { finishLine(justified: true) }
             }
         }
@@ -527,6 +539,7 @@ struct WordTypesetter {
     private var breaker: WordLineBreaker
 
     var finished: Bool { offset >= text.length }
+    var unitsLeft: Int { text.length - offset }
 
     init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
         self.runs = runs
@@ -569,7 +582,14 @@ struct WordTypesetter {
     mutating func take(width: Double) -> (runs: [TextRun], width: Double, height: Double) {
         let (length, advance, height) = breaker.next(width: width)
         let limit = min(offset + length, text.length)
-        let result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        let isBroken = limit < text.length
+        var result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        for index in result.indices where result[index].plainText.contains(KinsokuTextLayout.softHyphen) {
+            var shown = result[index].plainText
+            let endsLine = isBroken && index == result.indices.last && shown.last == KinsokuTextLayout.softHyphen
+            shown.removeAll { $0 == KinsokuTextLayout.softHyphen }
+            result[index].content = .text(endsLine ? shown + "-" : shown)
+        }
         offset = limit
         while index < runs.count, runEnds[index] <= offset { index += 1 }
         return (result, min(width, max(1, advance)), height)
@@ -634,6 +654,8 @@ struct WordLineBreaker {
         let height: Double
         /// A dictionary finds a word starting here, in a script that writes no spaces.
         let startsWord: Bool
+        /// Width of the hyphen that a soft hyphen turns into at the end of a line.
+        let hyphen: Double
     }
 
     private let glyphs: [Glyph]
@@ -667,7 +689,9 @@ struct WordLineBreaker {
                     ? font.advance(character, style: style, fontSize: size, fontScale: 1) : shaped[glyphs.count],
                 height: size * (HeuristicTextMeasurer.isCJKOrFullwidthCharacter(character)
                     ? OfficeTextFont.standardLineHeight : font.lineHeight),
-                startsWord: wordStarts.contains(offset)
+                startsWord: wordStarts.contains(offset),
+                hyphen: character == KinsokuTextLayout.softHyphen
+                    ? font.advance("-", style: style, fontSize: size, fontScale: 1) : 0
             ))
             offset += character.utf16.count
         }
@@ -723,7 +747,10 @@ struct WordLineBreaker {
         while end < glyphs.count, Self.isSpace(glyphs[end].character) { end += 1 }
         if end < glyphs.count {
             var candidate = end
-            while candidate > start, !canBreak(before: candidate) { candidate -= 1 }
+            func fits(_ hyphen: Double) -> Bool {
+                hyphen == 0 || glyphs[start..<candidate].reduce(hyphen) { $0 + $1.advance } <= width
+            }
+            while candidate > start, !canBreak(before: candidate) || !fits(glyphs[candidate - 1].hyphen) { candidate -= 1 }
             if candidate > start { end = candidate }
         }
         cursor = end
@@ -731,13 +758,14 @@ struct WordLineBreaker {
         // The size of spaces does not matter next to other characters.
         var height = line.reduce(0) { Self.isSpace($1.character) ? $0 : max($0, $1.height) }
         if height == 0 { height = line.reduce(0) { max($0, $1.height) } }
-        return (line.reduce(0) { $0 + $1.character.utf16.count }, line.reduce(0) { $0 + $1.advance }, height)
+        let length = line.reduce(0) { $0 + $1.character.utf16.count }
+        return (length, line.reduce(end < glyphs.count ? glyphs[end - 1].hyphen : 0) { $0 + $1.advance }, height)
     }
 
     private func canBreak(before index: Int) -> Bool {
         let previous = glyphs[index - 1].character
         let next = glyphs[index].character
-        if Self.isSpace(next) { return false }
+        if Self.isSpace(next) || next == KinsokuTextLayout.softHyphen { return false }
         if Self.isSpace(previous) { return true }
         if HeuristicTextMeasurer.isLineStartProhibited(next) || HeuristicTextMeasurer.isLineEndProhibited(previous) {
             return false
@@ -746,7 +774,7 @@ struct WordLineBreaker {
         // Long addresses break behind a slash; dates and fractions do not.
         if previous == "/" { return next != "/" && !next.isNumber }
         return glyphs[index].startsWord
-            || "-\u{2010}\u{2013}\u{2014}".contains(previous)
+            || "-\u{00AD}\u{2010}\u{2013}\u{2014}".contains(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(next)
     }

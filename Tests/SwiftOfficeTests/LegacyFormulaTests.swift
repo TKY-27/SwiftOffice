@@ -26,6 +26,21 @@ struct LegacyFormulaTests {
         #expect(saved["A1"]?.value == .text("Err:508") && saved["A1"]?.formula == nil && saved["B1"]?.formula == "1+1")
     }
 
+    @Test func dropsOnlyTheInvalidNameWhenImportingODS() throws {
+        let rows = """
+        <table:named-expressions>
+          <table:named-expression table:name="BadName" table:expression="of:=ABS(1;2)"/>
+          <table:named-expression table:name="GoodName" table:expression="of:=ABS(2)"/>
+        </table:named-expressions>
+        <table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row>
+        """
+        let document = try OfficeDocument(data: XLSBAndODSTests.odsReplacingTable(rowsXML: rows))
+        #expect(document.conversionIssues(to: .xlsx).contains { $0.code == "XLSX_LEGACY_FORMULA_LOST" })
+        let saved = try Workbook(data: document.convertData(to: .xlsx)).sheets[0]
+        #expect(saved.definedNames == ["GoodName": "ABS(2)"])
+        #expect(saved["A1"]?.value == .number(2))
+    }
+
     @Test func binaryCellNotesFollowObjectIDsAndRelationships() throws {
         let address = try CellAddress("B3")
         let expected = CellComment(author: "Pat", text: "A猫")
@@ -97,6 +112,34 @@ struct LegacyFormulaTests {
         workbook.sheets[0]["A1"] = 1
         workbook.recalculate()
         #expect(workbook.sheets[0]["B2"]?.value == .text("no"))
+    }
+
+    @Test("A name that became a cell gets another name than the ones that the file has")
+    func renamedNames() throws {
+        func parsed(_ tokens: [UInt8]) -> [UInt8] { Bytes.u32(UInt32(tokens.count)) + tokens + Bytes.u32(0) }
+        var globals = XLSBFixture.bundleSheet(name: "Data", relID: "", hiddenState: 0)
+        for (number, name) in ["TAX2024", "_tax2024", "tax2024"].enumerated() {
+            let scope = number == 2 ? Bytes.u32(0) : Bytes.u32(.max)
+            var record: [UInt8] = Bytes.u32(0) + [0]
+            record += scope
+            record += XLSBFixture.wide(name)
+            record += parsed([30, UInt8(number), 0])
+            record += Bytes.u32(.max)
+            globals += XLSBFixture.record(39, record)
+        }
+        var sheet = XLSBFixture.record(0, Array(repeating: 0, count: 12))
+        for number in 0..<2 {
+            let tokens: [UInt8] = [0x23] + Bytes.u32(UInt32(number + 1))
+            var record: [UInt8] = Bytes.u32(UInt32(number)) + Bytes.u32(0)
+            record += [0, 0, 0, 0, 0, 0, 8, 64, 0, 0]
+            record += parsed(tokens)
+            sheet += XLSBFixture.record(9, record)
+        }
+        var package = OPCPackage()
+        package.parts = ["/xl/workbook.bin": Data(globals), "/xl/worksheets/sheet1.bin": Data(sheet)]
+        let book = try LegacyBinaryImporter.importXLSB(from: package)
+        #expect(book.definedNames == ["__TAX2024": "0", "_tax2024": "1"] && book.sheets[0].definedNames == ["__TAX2024": "2"])
+        #expect(["A1", "B1"].map { book.sheets[0][$0]?.formula } == ["__TAX2024", "_tax2024"])
     }
 
     @Test("XLSB expands shared relative references, imports arrays and names, and isolates malformed cells")

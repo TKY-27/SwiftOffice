@@ -195,7 +195,8 @@ extension WordWriter {
     mutating func textBoxContent(_ shape: WordShape, part: String) throws(OfficeError) -> [SwiftOfficeCore.XMLElement] {
         let innerWidth = max(12, shape.width - shape.padding.left - shape.padding.right)
         let content = try blocks(shape.textBlocks, part: part, pageTextWidth: innerWidth)
-        return content.isEmpty ? [SwiftOfficeCore.XMLElement("w:p")] : content
+        // Word cannot open a story that ends with a table.
+        return Self.endsWithParagraph(content) ? content : content + [SwiftOfficeCore.XMLElement("w:p")]
     }
 
     mutating func shapeDrawing(_ shape: WordShape, part: String) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
@@ -440,7 +441,7 @@ extension WordWriter {
         })
 
         var rows: [ControlledElements] = []
-        for row in table.rows {
+        for row in table.rows where !row.isUnwritable {
             let rowSource = row.source.value.flatMap { $0.token === document.importToken ? $0 : nil }
             let rowBlocks = row.cells.flatMap(\.blocks)
             if keepsGrid,
@@ -632,7 +633,7 @@ extension WordWriter {
         )
     }
 
-    private static func endsWithParagraph(_ elements: [SwiftOfficeCore.XMLElement]) -> Bool {
+    static func endsWithParagraph(_ elements: [SwiftOfficeCore.XMLElement]) -> Bool {
         guard let last = elements.last(where: { WordRangeMarkup.classify($0) == nil }) else { return false }
         if last.localName == "sdt" { return endsWithParagraph(last.firstChild(localName: "sdtContent")?.elementChildren ?? []) }
         return last.localName == "p"
@@ -672,4 +673,9 @@ extension WordWriter {
         }
         return properties
     }
+}
+
+extension WordTableRow {
+    /// Made without any cell, unlike a row of a file, which can have cells that the model does not show.
+    var isUnwritable: Bool { cells.isEmpty && source.value == nil }
 }

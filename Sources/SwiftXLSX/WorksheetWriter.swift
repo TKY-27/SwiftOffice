@@ -89,6 +89,7 @@ extension Worksheet {
             normPart: normPart,
             root: &root,
             original: original,
+            limits: limits,
             package: &package,
             nextCommentsID: &nextCommentsID
         )
