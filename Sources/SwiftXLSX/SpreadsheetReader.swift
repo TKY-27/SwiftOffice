@@ -517,6 +517,7 @@ extension Workbook {
         let richSIs: [SwiftOfficeCore.XMLElement?]
         let appearance: WorkbookAppearance
         let dynamicArrayCMIndices: Set<Int>
+        let richErrors: [Int: RichError]
         let relsByID: [String: OPCRelationship]
     }
 
@@ -680,6 +681,7 @@ extension Workbook {
                 phonetics: resources.phonetics,
                 richSIs: resources.richSIs,
                 dynamicArrayCMIndices: resources.dynamicArrayCMIndices,
+                richErrors: resources.richErrors,
                 epoch1904: epoch1904,
                 limits: limits,
                 remaining: &remaining
@@ -735,6 +737,13 @@ extension Workbook {
         }
         let metaRoot = try target("sheetMetadata").flatMap { try? SpreadsheetXML.part(package, $0, limits) }
         let dynamicArrayCMIndices = parseDynamicArrayCMIndices(metaRoot)
+        func richPart(_ kind: String) throws -> SwiftOfficeCore.XMLElement? {
+            guard let path = try target(kind) else { return nil }
+            return try package.xmlPart(path, limits: limits)?.root
+        }
+        let richErrors = try RichError.read(
+            metadata: metaRoot, structures: richPart("rdRichValueStructure"), values: richPart("rdRichValue")
+        )
         var relsByID = [String: OPCRelationship]()
         for rel in relationships {
             guard relsByID.updateValue(rel, forKey: rel.id) == nil else {
@@ -755,6 +764,7 @@ extension Workbook {
                 styles: styleRoot, dxfs: dxfStyles, theme: themeRoot, palette: themePalette
             ),
             dynamicArrayCMIndices: dynamicArrayCMIndices,
+            richErrors: richErrors,
             relsByID: relsByID
         )
     }

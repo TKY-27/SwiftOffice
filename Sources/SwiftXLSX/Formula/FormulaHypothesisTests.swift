@@ -156,8 +156,7 @@ extension FormulaEvaluationEngine {
         let coefficient: Double
         if degressive {
             let life = 1 / rate
-            // As documented: no assets with a life of less than 3 years, or between 4 and 5.
-            guard life >= 3, !(life > 4 && life < 5) else { throw .num }
+            // Excel also applies the first coefficient to fractional lives below three years.
             coefficient = life <= 4 ? 1.5 : life <= 6 ? 2 : 2.5
         } else {
             coefficient = 1

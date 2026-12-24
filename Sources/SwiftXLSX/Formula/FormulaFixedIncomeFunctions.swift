@@ -475,7 +475,7 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> Double {
         let f = Double(frequency), c = 100.0 * rate / f, e = schedule.daysInPeriod
         guard e > 0.0 else { throw .num }
-        let w = schedule.daysNC / e, accrued = c * (schedule.daysBS / e)
+        let w = (e - schedule.daysBS) / e, accrued = c * (schedule.daysBS / e)
 
         if schedule.count == 1 {
             let denom = 1.0 + w * (yld / f)
@@ -498,7 +498,10 @@ extension FormulaEvaluationEngine {
         schedule: FixedIncomeDayCount.CouponSchedule, rate: Double, price: Double,
         redemption: Double, frequency: Int
     ) throws(ExcelError) -> Double {
-        let f = Double(frequency), e = schedule.daysInPeriod, dsc = schedule.daysNC
+        let f = Double(frequency)
+        // For a single coupon YIELD uses the full coupon span, including a leap day.
+        let e = schedule.count == 1 ? schedule.daysBS + schedule.daysNC : schedule.daysInPeriod
+        let dsc = e - schedule.daysBS
         guard e > 0.0, dsc > 0.0 else { throw .num }
 
         if schedule.count == 1 {
@@ -588,7 +591,11 @@ extension FormulaEvaluationEngine {
                 k -= 1
                 if k < -2400 { throw .num }
                 let qStart = try quasiDate(k)
-                if qStart < settlement {
+                if qStart >= accrualStart && qStart < settlement && (basis == 2 || basis == 3) {
+                    // Count whole coupons backwards, subtracting the days after settlement.
+                    let year = basis == 2 ? 360.0 : 365.0
+                    totalPeriods += 1 - Double(max(0, qEnd - settlement) * frequency) / year
+                } else if qStart < settlement {
                     totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
                         periodStart: qStart, periodEnd: qEnd,
                         accrualStart: accrualStart, accrualEnd: settlement,

@@ -136,8 +136,8 @@ extension FormulaEvaluationEngine {
                 let width = highB - lowA, unitX = (val - lowA) / width
                 if cum { return .number(try SpecialMath.incompleteBeta(x: unitX, a: alpha, b: beta)) }
                 if unitX == 0.0 {
-                    if alpha < 1.0 { throw .num }
-                    return .number(alpha == 1.0 ? (beta / width) : 0.0)
+                    guard alpha > 1 else { throw .num }
+                    return .number(0)
                 }
                 if unitX == 1.0 {
                     if beta < 1.0 { throw .num }
@@ -154,7 +154,7 @@ extension FormulaEvaluationEngine {
         return try liftArgs(arguments, arity: 3...5, defaults: opt34, context: context) { a throws(ExcelError) in
             let prob = try a.num(0), alpha = try a.num(1), beta = try a.num(2)
             let lowA = try a.num(3), highB = try a.num(4)
-            guard prob >= 0.0, prob <= 1.0, alpha > 0.0, beta > 0.0, lowA < highB else { throw .num }
+            guard prob > 0.0, prob <= 1.0, alpha > 0.0, beta > 0.0, lowA < highB else { throw .num }
             let unitInv = try SpecialMath.inverseIncompleteBeta(p: prob, a: alpha, b: beta)
             return .number(lowA + (highB - lowA) * unitInv)
         }
@@ -304,10 +304,7 @@ extension FormulaEvaluationEngine {
                 guard val >= 0.0, alpha > 0.0, beta > 0.0 else { throw .num }
                 let scaled = val / beta
                 if cum { return .number(-Foundation.expm1(-Foundation.pow(scaled, alpha))) }
-                if val == 0.0 {
-                    if alpha < 1.0 { throw .num }
-                    return .number(alpha == 1.0 ? (1.0 / beta) : 0.0)
-                }
+                if val == 0 { return .number(0) }
                 let pdf = (alpha / beta) * Foundation.pow(scaled, alpha - 1.0)
                     * Foundation.exp(-Foundation.pow(scaled, alpha))
                 return .number(pdf)
@@ -333,8 +330,8 @@ extension FormulaEvaluationEngine {
                 guard val >= 0.0, alpha > 0.0, beta > 0.0 else { throw .num }
                 if cum { return .number(try SpecialMath.incompleteGammaP(a: alpha, x: val / beta)) }
                 if val == 0.0 {
-                    if alpha < 1.0 { throw .num }
-                    return .number(alpha == 1.0 ? (1.0 / beta) : 0.0)
+                    guard alpha > 1 else { throw .num }
+                    return .number(0)
                 }
                 let lg = try SpecialMath.logGamma(alpha)
                 let logPdf = (alpha - 1.0) * Foundation.log(val) - (val / beta) - alpha * Foundation.log(beta) - lg
@@ -393,7 +390,9 @@ extension FormulaEvaluationEngine {
         let popS = Foundation.trunc(try a.num(2)), numPop = Foundation.trunc(try a.num(3)), cum = try a.bool(4)
         let minK = max(0.0, numSample - numPop + popS), maxK = min(numSample, popS)
         guard numPop >= 1.0, numSample >= 0.0, numSample <= numPop,
-              popS >= 0.0, popS <= numPop, sampleS >= minK, sampleS <= maxK else { throw .num }
+              popS >= 0.0, popS <= numPop, sampleS >= 0 else { throw .num }
+        if sampleS < minK { return .number(0) }
+        if sampleS > maxK { return .number(cum ? 1 : 0) }
         let logDenom = try SpecialMath.logChoose(total: numPop, choose: numSample)
         if !cum {
             let logNum = (try SpecialMath.logChoose(total: popS, choose: sampleS))
@@ -701,7 +700,7 @@ extension FormulaEvaluationEngine {
         let row3 = [.number(fit.rSquared), fit.seY.map(ScalarValue.number) ?? .error(.num)] + padNA
         let fCell: ScalarValue = if let f = fit.fStat {
             .number(f)
-        } else if fit.degFreedom > 0 && fit.ssResid == 0.0 && fit.ssReg > 0.0 {
+        } else if isLog && fit.degFreedom > 0 && fit.ssResid == 0.0 && fit.ssReg > 0.0 {
             .error(.div0)
         } else {
             .error(.num)

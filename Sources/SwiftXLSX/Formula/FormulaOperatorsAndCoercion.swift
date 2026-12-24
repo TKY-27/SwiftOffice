@@ -438,6 +438,15 @@ extension FormulaEvaluationEngine {
         if s.hasPrefix("$") || s.hasPrefix("¥") || s.hasPrefix("€") || s.hasPrefix("£") {
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
+        if s.contains("/") {
+            let parts = s.split(separator: " ")
+            guard parts.count == 2, let whole = UInt(parts[0]) else { return nil }
+            let fraction = parts[1].split(separator: "/", omittingEmptySubsequences: false)
+            guard fraction.count == 2, let numerator = UInt(fraction[0]),
+                  let denominator = UInt(fraction[1]), denominator > 0 else { return nil }
+            let value = Double(whole) + Double(numerator) / Double(denominator)
+            return negative ? -value : value
+        }
         if s.contains(",") {
             let parts = s.split(separator: ".", omittingEmptySubsequences: false)
             guard parts.count <= 2 else { return nil }
@@ -484,6 +493,7 @@ extension FormulaEvaluationEngine {
         case .number(let n):
             guard n.isFinite else { return .failure(.num) }
             if abs(n) >= 1e-9 && abs(n) < 1e-4 { return .success(SpreadsheetFormat.formatGeneralNumber(n)) }
+            if abs(n) >= 1e15 && abs(n) < 1e16 { return .success(String(Int64(n))) }
             return .success(SpreadsheetFormat.canonicalNumberString(n))
         case .date(let d):
             let serial = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)

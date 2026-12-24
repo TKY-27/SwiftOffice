@@ -105,15 +105,13 @@ extension FormulaEvaluationEngine {
             ))
             return (dim / 360.0, acc / 360.0, (dim - acc) / 360.0)
         case 1:
-            let yfDIM = try FixedIncomeDayCount.yearFrac(
-                startSerial: issue, endSerial: maturity, basis: 1, uses1904: uses1904
+            let end = settlement == issue ? maturity : settlement
+            let years = try FixedIncomeDayCount.yearFrac(
+                startSerial: issue, endSerial: end, basis: 1, uses1904: uses1904
             )
-            let dimActual = Double(maturity - issue)
-            guard yfDIM > 0.0, dimActual > 0.0 else { throw .num }
-            let annualBasis = dimActual / yfDIM
-            let fA = Double(settlement - issue) / annualBasis
-            let fDSM = Double(maturity - settlement) / annualBasis
-            return (yfDIM, fA, fDSM)
+            let annualBasis = Double(end - issue) / years
+            return (Double(maturity - issue) / annualBasis, Double(settlement - issue) / annualBasis,
+                    Double(maturity - settlement) / annualBasis)
         case 2:
             let dim = Double(maturity - issue)
             let acc = Double(settlement - issue)
@@ -201,6 +199,8 @@ extension FormulaEvaluationEngine {
         let eom = FixedIncomeDayCount.isEndOfMonth(year: liCivil.year, month: liCivil.month, day: liCivil.day)
         let stepMonths = 12 / frequency
 
+        // Odd last coupons use the actual length of each quasi-coupon for all actual-day bases.
+        let periodBasis = (1...3).contains(basis) ? 1 : basis
         var x1 = 0.0
         var x2 = 0.0
         var x3 = 0.0
@@ -219,15 +219,15 @@ extension FormulaEvaluationEngine {
             )
             x1 += try FixedIncomeDayCount.quasiPeriodFraction(
                 periodStart: qStart, periodEnd: qEnd, accrualStart: lastInterest, accrualEnd: maturity,
-                frequency: frequency, basis: basis, uses1904: uses1904
+                frequency: frequency, basis: periodBasis, uses1904: uses1904
             )
             x2 += try FixedIncomeDayCount.quasiPeriodFraction(
                 periodStart: qStart, periodEnd: qEnd, accrualStart: settlement, accrualEnd: maturity,
-                frequency: frequency, basis: basis, uses1904: uses1904
+                frequency: frequency, basis: periodBasis, uses1904: uses1904
             )
             x3 += try FixedIncomeDayCount.quasiPeriodFraction(
                 periodStart: qStart, periodEnd: qEnd, accrualStart: lastInterest, accrualEnd: settlement,
-                frequency: frequency, basis: basis, uses1904: uses1904
+                frequency: frequency, basis: periodBasis, uses1904: uses1904
             )
             qStart = qEnd
         }

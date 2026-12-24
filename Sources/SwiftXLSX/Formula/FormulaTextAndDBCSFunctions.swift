@@ -35,9 +35,14 @@ extension FormulaEvaluationEngine {
         case "LEN":
             return try liftUnaryString(arguments, context: context) { .number(Double(textUnit.count($0))) }
         case "LOWER":
-            return try liftUnaryString(arguments, context: context) { .text($0.lowercased()) }
+            return try liftUnaryString(arguments, context: context) { text in
+                let finalSigma = text.replacingOccurrences(of: #"Σ(?!\p{L})"#, with: "ς", options: .regularExpression)
+                return .text(finalSigma.lowercased())
+            }
         case "UPPER":
-            return try liftUnaryString(arguments, context: context) { .text($0.uppercased()) }
+            return try liftUnaryString(arguments, context: context) {
+                .text($0.components(separatedBy: "ß").map { $0.uppercased() }.joined(separator: "ß"))
+            }
         case "PROPER":
             return try liftUnaryString(arguments, context: context) { .text(Self.toProperCase($0)) }
         case "TRIM":
@@ -96,7 +101,7 @@ extension FormulaEvaluationEngine {
     private static func cleanControlChars(_ str: String) -> String {
         var views = String.UnicodeScalarView()
         for s in str.unicodeScalars
-            where s.value >= 32 && s.value != 127 && !(s.value >= 128 && s.value <= 159) {
+            where s.value >= 32 && !(128...159).contains(s.value) {
             views.append(s)
         }
         return String(views)

@@ -112,6 +112,7 @@ public struct StreamingXLSXReader: Sendable {
     public let uses1904DateSystem: Bool
     private let sharedStrings: [String]
     private let dateStyleFlags: [Bool]
+    private let richErrors: [Int: RichError]
 
     public var sheetCount: Int {
         sheetNames.count
@@ -144,6 +145,7 @@ public struct StreamingXLSXReader: Sendable {
         self.uses1904DateSystem = metadata.uses1904DateSystem
         self.sharedStrings = metadata.sharedStrings
         self.dateStyleFlags = metadata.dateStyleFlags
+        self.richErrors = metadata.richErrors
     }
 
     /// The rows of the sheet with this zero-based index. Throws `OfficeError.invalidArgument` when there is none.
@@ -156,7 +158,7 @@ public struct StreamingXLSXReader: Sendable {
         let context = StreamingSheetContext(
             uses1904DateSystem: uses1904DateSystem,
             sharedStrings: sharedStrings,
-            dateStyleFlags: dateStyleFlags
+            dateStyleFlags: dateStyleFlags, richErrors: richErrors
         )
         let scanner = IncrementalWorksheetRowScanner(
             context: context,
@@ -348,6 +350,7 @@ private struct LoadedStreamingMetadata: Sendable {
     let uses1904DateSystem: Bool
     let sharedStrings: [String]
     let dateStyleFlags: [Bool]
+    let richErrors: [Int: RichError]
 }
 
 private enum StreamingPackageMetadataLoader {
@@ -406,12 +409,19 @@ private enum StreamingPackageMetadataLoader {
         }
 
         let dateStyleFlags = try loadDateStyleFlags(from: archive, path: stylesPath)
+        func part(_ suffix: String) throws(OfficeError) -> XMLElement? {
+            guard let path = findPartPath(relationships: wbRels, relativeTo: workbookPath, typeSuffix: suffix) else { return nil }
+            return try archive.readSmallXMLDocument(path)?.root
+        }
+        let richErrors = try RichError.read(
+            metadata: part("/sheetMetadata"), structures: part("/rdRichValueStructure"), values: part("/rdRichValue")
+        )
         return LoadedStreamingMetadata(
             sheetNames: workbookInfo.names,
             sheetPartPaths: workbookInfo.paths,
             uses1904DateSystem: workbookInfo.uses1904,
             sharedStrings: sharedStrings,
-            dateStyleFlags: dateStyleFlags
+            dateStyleFlags: dateStyleFlags, richErrors: richErrors
         )
     }
 
