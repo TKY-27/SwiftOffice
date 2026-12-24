@@ -318,15 +318,20 @@ package struct ResolvedTableGrid: Sendable {
     package let colCount: Int
     package let slots: [[Slot]]
 
-    package init(table: SlideTable, maxColumns: Int = 256) {
-        let rowCount = table.rows.count
-        let maxRowSpanSum = table.rows.reduce(0) { best, row in
+    /// Without the grid itself, which one wide cell can make much larger than its file.
+    package static func columnCount(of table: SlideTable, maxColumns: Int = 256) -> Int {
+        let widestRow = table.rows.reduce(0) { best, row in
             let sum = row.cells.reduce(0) { acc, cell in
                 min(maxColumns + 1, acc + max(1, min(cell.columnSpan, maxColumns + 1)))
             }
             return max(best, sum)
         }
-        let colCount = min(maxColumns, max(table.columnWidths.count, maxRowSpanSum))
+        return min(maxColumns, max(table.columnWidths.count, widestRow))
+    }
+
+    package init(table: SlideTable, maxColumns: Int = 256) {
+        let rowCount = table.rows.count
+        let colCount = Self.columnCount(of: table, maxColumns: maxColumns)
         self.rowCount = rowCount
         self.colCount = colCount
 
