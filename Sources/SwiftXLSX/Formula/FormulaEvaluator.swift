@@ -796,12 +796,8 @@ extension FormulaEvaluationEngine {
     /// Functions need very different amounts of stack for each level, so this measures it instead of counting levels.
     private func usesTooMuchStack() -> Bool {
         guard let stackStart else { return false }
-        return Self.stackUse(since: stackStart) > stackLimit
-    }
-
-    static func stackUse(since start: UInt) -> UInt {
-        let position = stackPosition()
-        return max(position, start) - min(position, start)
+        let position = Self.stackPosition()
+        return max(position, stackStart) - min(position, stackStart) > stackLimit
     }
 
     /// Threads other than the main one often have only 512 KB in total.
@@ -829,7 +825,7 @@ extension FormulaEvaluationEngine {
     #endif
 
     @inline(never)
-    static func stackPosition() -> UInt {
+    private static func stackPosition() -> UInt {
         var marker: UInt8 = 0
         return withUnsafeMutablePointer(to: &marker) { UInt(bitPattern: $0) }
     }

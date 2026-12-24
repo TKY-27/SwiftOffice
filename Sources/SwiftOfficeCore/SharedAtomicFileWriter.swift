@@ -91,7 +91,13 @@ package enum SharedAtomicFileWriter {
             try data.write(to: tempURL)
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
-            guard FileManager.default.fileExists(atPath: dirURL.path) else {
+            // A folder that this process may not look into exists, and fails with another code.
+            let isMissing = windowsWidePath(for: dirURL).withUnsafeBufferPointer { path -> Bool in
+                guard GetFileAttributesW(path.baseAddress) == INVALID_FILE_ATTRIBUTES else { return false }
+                let code = GetLastError()
+                return code == DWORD(ERROR_FILE_NOT_FOUND) || code == DWORD(ERROR_PATH_NOT_FOUND)
+            }
+            if isMissing {
                 throw .fileAccess("The folder '\(dirURL.path)' does not exist", code: .fileReadNoSuchFile)
             }
             throw .fileAccess("Cannot write '\(destinationURL.path)'", error)
