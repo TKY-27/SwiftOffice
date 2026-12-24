@@ -54,6 +54,11 @@ public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomString
         (lhs.row, lhs.column) < (rhs.row, rhs.column)
     }
 
+    public func hash(into hasher: inout Hasher) {
+        // 1 <= column <= 16_384 fits in 15 bits (2^15 = 32_768) and UInt64(bitPattern:) never traps for any Int.
+        hasher.combine((UInt64(bitPattern: Int64(row)) << 15) | UInt64(bitPattern: Int64(column)))
+    }
+
     public var description: String {
         formattedA1(isColumnAbsolute: false, isRowAbsolute: false)
     }

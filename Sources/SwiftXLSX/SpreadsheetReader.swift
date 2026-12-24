@@ -14,6 +14,7 @@ struct SpreadsheetSource: Sendable {
     let themePalette: [String]
     var renames = SheetRenames()
     var originals: [String: Worksheet]
+    var originalRoots: [String: SwiftOfficeCore.XMLElement] = [:]
     var originalPivots: [ImportedPivot]
     var originalNames: [String: String]
     let originalProperties: DocumentProperties
@@ -101,10 +102,25 @@ enum SpreadsheetXML {
         in parent: [String],
         _ body: (SwiftOfficeCore.XMLElement) throws -> Void
     ) throws -> SwiftOfficeCore.XMLElement? {
+        guard let data = try package.partData(path, limits: limits) else { return nil }
+        return try streamData(
+            data, package: package, path: path, limits: limits, element: element, in: parent, body
+        )
+    }
+
+    static func streamData(
+        _ data: Data,
+        package: OPCPackage,
+        path: String,
+        limits: SecurityLimits,
+        element: String,
+        in parent: [String],
+        _ body: (SwiftOfficeCore.XMLElement) throws -> Void
+    ) throws -> SwiftOfficeCore.XMLElement {
         var failure: (any Error)?
         do {
             return try package.xmlPart(
-                path, limits: limits, streaming: element, in: parent
+                data: data, path: path, limits: limits, streaming: element, in: parent
             ) { (node: SwiftOfficeCore.XMLElement) throws(OfficeError) in
                 do {
                     try body(node)
@@ -112,7 +128,7 @@ enum SpreadsheetXML {
                     failure = error
                     throw (error as? OfficeError) ?? .damaged("Invalid <\(element)>", part: path)
                 }
-            }?.root
+            }.root
         } catch {
             throw failure ?? error
         }
@@ -207,7 +223,18 @@ enum SpreadsheetXML {
 
     // SpreadsheetML uses literal _xHHHH_ escapes for characters XML cannot represent.
     static func unescape(_ text: String) -> String {
-        guard text.contains("_x") else { return text }
+        var copy = text
+        let hasEscapePrefix = copy.withUTF8 { buf -> Bool in
+            guard buf.count >= 7 else { return false }
+            let limit = buf.count - 6
+            var i = 0
+            while i < limit {
+                if buf[i] == 0x5F && buf[i + 1] == 0x78 { return true }
+                i += 1
+            }
+            return false
+        }
+        guard hasEscapePrefix else { return text }
         var utf16 = [UInt16]()
         utf16.reserveCapacity(text.utf16.count)
         var input = text.utf16[...]
@@ -529,8 +556,8 @@ extension Workbook {
         let isDateStyles: [Bool]
         let dxfStyles: [CellStyle]
         let strings: [String]
-        let phonetics: [String?]
-        let richSIs: [SwiftOfficeCore.XMLElement?]
+        let phonetics: [Int: String]
+        let richSIs: [Int: SwiftOfficeCore.XMLElement]
         let appearance: WorkbookAppearance
         let dynamicArrayCMIndices: Set<Int>
         let relsByID: [String: OPCRelationship]
@@ -596,7 +623,7 @@ extension Workbook {
         let resources = try Self.loadWorkbookResources(
             package: package, workbookPath: path, limits: limits, remaining: &remaining
         )
-        var (loadedSheets, originals, drawingIDs, tabs) = try Self.loadWorksheetsAndDrawings(
+        let loaded = try Self.loadWorksheetsAndDrawings(
             sheetNodes: list.children(localName: "sheet"),
             workbookPath: path,
             package: package,
@@ -606,6 +633,11 @@ extension Workbook {
             limits: limits,
             remaining: &remaining
         )
+        var loadedSheets = loaded.sheets
+        var originals = loaded.originals
+        let originalRoots = loaded.originalRoots
+        let drawingIDs = loaded.drawingIDs
+        let tabs = loaded.tabs
         let parsedNames = Self.parseDefinedNames(
             from: root, tabs: tabs, sheets: &loadedSheets, workbookDefinedNames: &definedNames, workbookKeptNames: &keptNames
         )
@@ -633,6 +665,7 @@ extension Workbook {
             sharedStringsPath: resources.sharedStringsPath,
             themePalette: resources.themePalette,
             originals: originals,
+            originalRoots: originalRoots,
             originalPivots: readPivots,
             originalNames: definedNames,
             originalProperties: properties,
@@ -646,6 +679,14 @@ extension Workbook {
         )
     }
 
+    private struct LoadedWorksheetsResult {
+        var sheets: [Worksheet]
+        var originals: [String: Worksheet]
+        var originalRoots: [String: SwiftOfficeCore.XMLElement]
+        var drawingIDs: [Int: String]
+        var tabs: [WorkbookTab]
+    }
+
     private static func loadWorksheetsAndDrawings(
         sheetNodes: [SwiftOfficeCore.XMLElement],
         workbookPath: String,
@@ -655,9 +696,10 @@ extension Workbook {
         allowMacroSheets: Bool,
         limits: SecurityLimits,
         remaining: inout Int
-    ) throws -> (sheets: [Worksheet], originals: [String: Worksheet], drawingIDs: [Int: String], tabs: [WorkbookTab]) {
+    ) throws -> LoadedWorksheetsResult {
         var loadedSheets: [Worksheet] = []
         var originals: [String: Worksheet] = [:]
+        var originalRoots: [String: SwiftOfficeCore.XMLElement] = [:]
         var drawingIDs: [Int: String] = [:]
         var tabs: [WorkbookTab] = []
 
@@ -707,6 +749,7 @@ extension Workbook {
             sheet.visibility = node[attribute: "state"].flatMap(WorksheetVisibility.init) ?? .visible
             sheet.sourcePath = sheetPath
             originals[sheetPath] = sheet
+            originalRoots[sheetPath] = sheetRoot
             if let drawID = sheetRoot.firstChild(localName: "drawing")?.attribute(localName: "id") {
                 drawingIDs[loadedSheets.count] = drawID
             }
@@ -716,7 +759,13 @@ extension Workbook {
         guard !loadedSheets.isEmpty || tabs.contains(where: \.isVisibleSheet) else {
             throw OfficeError.invalidWorkbook("No worksheets")
         }
-        return (loadedSheets, originals, drawingIDs, tabs)
+        return LoadedWorksheetsResult(
+            sheets: loadedSheets,
+            originals: originals,
+            originalRoots: originalRoots,
+            drawingIDs: drawingIDs,
+            tabs: tabs
+        )
     }
 
     private static func loadWorkbookResources(
@@ -740,15 +789,30 @@ extension Workbook {
 
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
-        var phonetics = [String?]()
-        var richSIs = [SwiftOfficeCore.XMLElement?]()
+        var phonetics = [Int: String]()
+        var richSIs = [Int: SwiftOfficeCore.XMLElement]()
         if let stringPath = sharedStringsPath {
             let found = try SpreadsheetXML.forEachSharedString(package, stringPath, limits) { si in
+                let idx = strings.count
+                if si.children.count == 1, case .element(let t) = si.children[0], t.name == "t" {
+                    let raw: String
+                    if t.children.count == 1, case .text(let s) = t.children[0] {
+                        raw = s
+                    } else if t.children.isEmpty {
+                        raw = ""
+                    } else {
+                        raw = t.textContent
+                    }
+                    let text = SpreadsheetXML.unescape(raw)
+                    try SpreadsheetXML.chargeMemory(text.utf8.count, to: &remaining)
+                    strings.append(text)
+                    return
+                }
                 let parsed = SpreadsheetXML.richStringWithPhonetic(si)
                 try SpreadsheetXML.chargeMemory(parsed.text.utf8.count, to: &remaining)
                 strings.append(parsed.text)
-                phonetics.append(parsed.phonetic)
-                richSIs.append(si.firstChild(localName: "r") != nil ? si : nil)
+                if let ph = parsed.phonetic { phonetics[idx] = ph }
+                if si.firstChild(localName: "r") != nil { richSIs[idx] = si }
             }
             guard found else { throw OfficeError.missingPart(stringPath) }
         }
