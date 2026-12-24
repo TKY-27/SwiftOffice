@@ -135,19 +135,37 @@ extension OPCPackage {
     /// Copies a chart with its workbook, style, pictures and links into a part of its own. `repairChartReferences` then
     /// treats the copy like any other chart.
     package mutating func copyChart(_ source: ChartSource, to path: String, limits: SecurityLimits) throws(OfficeError) {
-        var paths = [source.originalPath: Self.normalizePartPath(path)]
-        var queue = [source.originalPath]
+        var copies = [source.originalPath: Self.normalizePartPath(path)]
+        try copyParts([source.originalPath], of: source.package, copies: &copies, limits: limits)
+    }
+
+    /// Copies a part, with all parts that it uses, under free names. `copies` has the new names by the old ones, so that
+    /// what several parts use is copied once. Returns the new name.
+    package mutating func copyPart(
+        _ path: String, of source: OPCPackage, copies: inout [String: String], limits: SecurityLimits
+    ) throws(OfficeError) -> String {
+        if let known = copies[path] { return known }
+        let copy = freePath(like: path, excluding: Set(copies.values))
+        copies[path] = copy
+        try copyParts([path], of: source, copies: &copies, limits: limits)
+        return copy
+    }
+
+    private mutating func copyParts(
+        _ parts: [String], of source: OPCPackage, copies paths: inout [String: String], limits: SecurityLimits
+    ) throws(OfficeError) {
+        var queue = parts
         while let current = queue.popLast() {
-            guard let data = try source.package.partData(current, limits: limits), let target = paths[current] else { continue }
+            guard let data = try source.partData(current, limits: limits), let target = paths[current] else { continue }
             let ending = URL(fileURLWithPath: current).pathExtension.lowercased()
-            if defaultContentTypes[ending] == nil { defaultContentTypes[ending] = source.package.defaultContentTypes[ending] }
-            let type = source.package.contentType(forPart: current)
+            if defaultContentTypes[ending] == nil { defaultContentTypes[ending] = source.defaultContentTypes[ending] }
+            let type = source.contentType(forPart: current)
             setBinaryPart(target, contentType: type == contentType(forPart: target) ? nil : type, data: data)
             var relationships: [OPCRelationship] = []
-            for var relationship in source.package.relationships(for: current) {
+            for var relationship in source.relationships(for: current) {
                 if !relationship.isExternal {
                     let old = Self.resolveTarget(relationship.target, relativeTo: current)
-                    guard source.package.hasPart(old) else { continue }
+                    guard source.hasPart(old) else { continue }
                     if paths[old] == nil {
                         paths[old] = freePath(like: old, excluding: Set(paths.values))
                         queue.append(old)

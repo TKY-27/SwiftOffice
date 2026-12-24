@@ -111,7 +111,7 @@ extension Workbook: OfficeDocumentModel {
     }
 
     private func headerFooterPictures(of sheet: Worksheet) -> [String: SheetHeaderFooterPicture] {
-        guard let source, let path = sheet.sourcePath,
+        guard let source, let path = source.path(of: sheet),
               let relationship = sheet.printLayout.headerFooter?.pictureRelationship else { return [:] }
         return SheetHeaderFooterPicture.read(source.package, sheetPath: path, relationship: relationship, limits: source.limits)
     }

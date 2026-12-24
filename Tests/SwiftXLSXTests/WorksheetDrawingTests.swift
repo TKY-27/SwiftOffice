@@ -1,11 +1,99 @@
 import Foundation
-import SwiftXLSX
+@testable import SwiftXLSX
 import Testing
 
 @Suite("Anchored worksheet drawings")
 struct WorksheetDrawingTests {
     private let drawingPath = "/xl/drawings/drawing1.xml"
     private let chartPath = "/xl/charts/chart1.xml"
+
+    /// A sheet with a SmartArt and a group that holds a picture, all with namespaces that only the root declares.
+    private func smartArt(text: String) throws -> OPCPackage {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "Plan", rows: [["Step"]])]).data())
+        let sheet = "/xl/worksheets/sheet1.xml", rel = OPCNamespaces.relationships
+        let dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+        package.addRelationship(from: sheet, type: rel + "/drawing", target: "../drawings/drawing1.xml", preferredId: "draw")
+        package.setBinaryPart(sheet, data: Data("""
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="\(rel)"><sheetData>\
+        <row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="draw"/></worksheet>
+        """.utf8))
+        let parts = [("rId1", "/diagramData", "data"), ("rId2", "/diagramLayout", "layout"), ("rId3", "/diagramQuickStyle", "quickStyle"),
+                     ("rId4", "/diagramColors", "colors"), ("rId5", "/diagramDrawing", "drawing")]
+        for (id, type, name) in parts {
+            package.addRelationship(from: drawingPath, type: rel + type, target: "../diagrams/\(name)1.xml", preferredId: id)
+            package.setBinaryPart("/xl/diagrams/\(name)1.xml", contentType: "application/x-\(name)+xml", data: Data("""
+            <dgm:\(name) xmlns:dgm="\(dgm)" xmlns:a="\(OPCNamespaces.drawingML)"><dgm:t>\(text)</dgm:t><dgm:extLst><a:ext uri="u">\
+            <dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="rId5"/></a:ext></dgm:extLst>\
+            </dgm:\(name)>
+            """.utf8))
+        }
+        package.addRelationship(from: drawingPath, type: rel + "/image", target: "../media/image1.png", preferredId: "rId6")
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"
+        package.setBinaryPart("/xl/media/image1.png", contentType: "image/png", data: try #require(Data(base64Encoded: png)))
+        let place = """
+        <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\
+        <xdr:ext cx="900000" cy="900000"/>
+        """
+        package.setBinaryPart(drawingPath, contentType: "application/vnd.openxmlformats-officedocument.drawing+xml", data: Data("""
+        <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:r="\(rel)" \
+        xmlns:a="\(OPCNamespaces.drawingML)" xmlns:dgm="\(dgm)"><xdr:oneCellAnchor>\(place)<xdr:graphicFrame macro=""><a:graphic>\
+        <a:graphicData uri="\(dgm)"><dgm:relIds r:dm="rId1" r:lo="rId2" r:qs="rId3" r:cs="rId4"/></a:graphicData></a:graphic>\
+        </xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor><xdr:oneCellAnchor>\(place)<xdr:grpSp><xdr:pic><xdr:blipFill>\
+        <a:blip r:embed="rId6"/></xdr:blipFill></xdr:pic></xdr:grpSp><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>
+        """.utf8))
+        return package
+    }
+
+    private func diagramText(of drawing: String, in package: OPCPackage) throws -> [String: String] {
+        var texts: [String: String] = [:]
+        for link in package.relationships(for: drawing) where link.type.contains("/diagram") {
+            let part = try #require(try package.xmlPart(OPCPackage.resolveTarget(link.target, relativeTo: drawing)))
+            texts[link.id] = part.root.firstChild(localName: "t")?.textContent
+        }
+        return texts
+    }
+
+    /// Excel refuses a workbook in which two sheets share the parts of a SmartArt.
+    @Test func copyOfASheetHasItsOwnSmartArt() throws {
+        var book = try Workbook(data: smartArt(text: "plan").serialize())
+        var copy = book.sheets[0]
+        copy.name = "Copy"
+        book.sheets.append(copy)
+        let saved = try OPCPackage(data: book.data())
+        let copied = "/xl/drawings/drawing2.xml"
+        let diagrams = saved.partPaths.filter { $0.hasPrefix("/xl/diagrams/") }
+        #expect(diagrams.count == 10)
+        #expect(try diagramText(of: copied, in: saved) == ["rId1": "plan", "rId2": "plan", "rId3": "plan", "rId4": "plan", "rId5": "plan"])
+        let targets = [drawingPath, copied].map { path in
+            Set(saved.relationships(for: path).map { OPCPackage.resolveTarget($0.target, relativeTo: path) })
+        }
+        #expect(targets[0].intersection(targets[1]) == ["/xl/media/image1.png"])
+        for path in diagrams { #expect(saved.contentType(forPart: path)?.hasPrefix("application/x-") == true) }
+        let root = try #require(try saved.xmlPart(copied)?.root)
+        #expect(root.elementChildren.count == 2)
+        #expect(try Workbook(data: saved.serialize()).sheets[1].preservedDrawingAnchors.count == 2)
+    }
+
+    /// The other file has parts of the same names, but with other content.
+    @Test func sheetOfAnotherFileBringsItsShapes() throws {
+        let other = try Workbook(data: smartArt(text: "theirs").serialize())
+        for removesOwnSheet in [false, true] {
+            var book = try Workbook(data: smartArt(text: "ours").serialize())
+            var sheet = other.sheets[0]
+            sheet.name = removesOwnSheet ? "Plan" : "Theirs"
+            if removesOwnSheet { book.sheets = [sheet] } else { book.sheets.append(sheet) }
+            let saved = try OPCPackage(data: book.data())
+            let drawings = saved.partPaths.filter { $0.hasPrefix("/xl/drawings/") }
+            let texts = try drawings.map { try diagramText(of: $0, in: saved)["rId5"] ?? "" }.sorted()
+            #expect(texts == (removesOwnSheet ? ["theirs"] : ["ours", "theirs"]))
+            #expect(saved.partPaths.count { $0.hasPrefix("/xl/diagrams/") } == (removesOwnSheet ? 5 : 10))
+        }
+        var fresh = Workbook(sheets: other.sheets)
+        fresh.sheets[0].name = "New"
+        let saved = try OPCPackage(data: fresh.data())
+        #expect(try diagramText(of: drawingPath, in: saved).count == 5)
+        #expect(saved.hasPart("/xl/media/image1.png"))
+    }
 
     private func fixture(formula: String = "'R&D''s data'!$B$2:$B$3") throws -> OPCPackage {
         let book = Workbook(sheets: [

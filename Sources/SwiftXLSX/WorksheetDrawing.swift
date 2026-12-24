@@ -5,7 +5,7 @@ import SwiftOfficeRender
 struct PreservedPartRelationship: Sendable, Equatable {
     let oldId: String
     let type: String
-    let part: String?
+    var part: String?
     private var suffix: String
     let isExternal: Bool
 
@@ -33,6 +33,7 @@ struct PreservedPartRelationship: Sendable, Equatable {
     }
 }
 
+/// A shape, group, SmartArt or other drawing that the model does not show. `element` declares all its namespaces.
 struct PreservedDrawingAnchor: Sendable, Equatable {
     var element: SwiftOfficeCore.XMLElement
     var relationships: [PreservedPartRelationship]
@@ -167,7 +168,7 @@ extension Worksheet {
                     .firstChild(localName: "chart") != nil)
             guard hasPicOrChart else {
                 preservedDrawingAnchors.append(
-                    Self.collectPreservedDrawingAnchor(anchor, links: links, basePath: path)
+                    try Self.preserved(anchor, of: root, links: links, path: path, package: package, limits: limits)
                 )
                 continue
             }
@@ -254,23 +255,37 @@ extension Worksheet {
         return (start, nil, OfficeSize(width: .emu(width), height: .emu(height)), false)
     }
 
-    private static func collectPreservedDrawingAnchor(
+    private static func preserved(
         _ anchor: SwiftOfficeCore.XMLElement,
+        of root: SwiftOfficeCore.XMLElement,
         links: [String: OPCRelationship],
-        basePath: String
-    ) -> PreservedDrawingAnchor {
-        var seen = Set<String>()
-        var rels: [PreservedPartRelationship] = []
-        func visit(_ el: SwiftOfficeCore.XMLElement) {
-            for attr in el.attributes where attr.name.hasPrefix("r:") {
-                if seen.insert(attr.value).inserted, let rel = links[attr.value] {
-                    rels.append(PreservedPartRelationship(rel, from: basePath))
-                }
-            }
-            for child in el.elementChildren { visit(child) }
+        path: String,
+        package: OPCPackage,
+        limits: SecurityLimits
+    ) throws -> PreservedDrawingAnchor {
+        var ids = Set<String>()
+        func visit(_ element: SwiftOfficeCore.XMLElement) {
+            for attribute in element.attributes where attribute.name.hasPrefix("r:") { ids.insert(attribute.value) }
+            element.elementChildren.forEach(visit)
         }
         visit(anchor)
-        return PreservedDrawingAnchor(element: anchor, relationships: rels)
+        // Only the data of a SmartArt names the relationship of the drawing that Excel made of it.
+        for id in ids {
+            guard let link = links[id], !link.isExternal, link.type.hasSuffix("/diagramData") else { continue }
+            let data = try package.xmlPart(OPCPackage.resolveTarget(link.target, relativeTo: path), limits: limits)?.root
+            for item in data?.firstChild(localName: "extLst")?.elementChildren ?? [] {
+                if let id = item.firstChild(localName: "dataModelExt")?[attribute: "relId"] { ids.insert(id) }
+            }
+        }
+        var element = anchor
+        for attribute in root.attributes where element[attribute: attribute.name] == nil {
+            if attribute.isNamespaceDeclaration || attribute.name == "mc:Ignorable" {
+                element[attribute: attribute.name] = attribute.value
+            }
+        }
+        return PreservedDrawingAnchor(
+            element: element, relationships: ids.sorted().compactMap { links[$0] }.map { PreservedPartRelationship($0, from: path) }
+        )
     }
 
     private static func marker(_ node: SwiftOfficeCore.XMLElement?) throws -> (CellAddress, OfficePoint) {
