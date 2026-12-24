@@ -471,7 +471,8 @@ extension Workbook {
         let usedTableNumericIDs = Self.collectExistingTableIDs(in: package, limits: limits)
         var usedTableNamesLower = Set<String>()
         for (sIdx, s) in sheets.enumerated() {
-            guard let sp = s.sourcePath, source?.originals[sp]?.tables == s.tables else { continue }
+            // Tables that are written again bring their names themselves.
+            guard let path = s.sourcePath, let original = source?.originals[path], !s.rewritesTables(of: original) else { continue }
             for t in s.tables {
                 usedTableNamesLower.insert(
                     Self.sanitizeTableIdentifier(t.name, fallbackIndex: sIdx + 1).lowercased()

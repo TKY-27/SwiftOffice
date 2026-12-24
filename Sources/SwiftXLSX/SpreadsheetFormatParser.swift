@@ -275,6 +275,11 @@ struct FormatSection: Sendable, Equatable {
     let isDirectiveOnly: Bool
 }
 
+extension SpreadsheetFormat {
+    /// The parts of a format for positive and negative numbers, zero and text, as they are written.
+    package static func sections(of code: String) -> [String] { ParsedFormat.splitSections(code) }
+}
+
 struct ParsedFormat: Sendable, Equatable {
     let sections: [FormatSection]
 

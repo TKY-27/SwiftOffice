@@ -153,6 +153,10 @@ struct ODFWriterRegistry {
         if let existing = styleKeys[key] { return existing }
         let name = "N\(styleKeys.count + 1)"
         styleKeys[key] = name
+        if let styles = ODFNumberFormats.dataStyles(for: formatCode, name: name) {
+            autoStyles += styles
+            return name
+        }
         let lower = formatCode.lowercased()
         let dec = lower.contains(".00") ? "2" : (lower.contains(".0") ? "1" : "0")
 
