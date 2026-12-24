@@ -30,8 +30,8 @@ These are exhaustive tests of these specific conversions.
 ## Mutation testing
 
 Run `python3 Scripts/mutation-test.py --dry-run` to see the fixed sample. Use `--output results.jsonl` to record the run
-or `--only 1,2` to reproduce particular IDs on the same source revision. The monthly and manual workflow divides the sample
-across six jobs. Each copies the package into a temporary directory, compiles alternate expressions together and selects
+or `--only 1,2` to reproduce particular IDs on the same source revision. The workflow divides the sample
+across six jobs. It takes a seed when started by hand, and a new one every month. Each copies the package into a temporary directory, compiles alternate expressions together and selects
 one per fresh process. An unmutated pass must succeed for each filter. A build failure stops the job.
 Only a failing test or a test crash counts as a kill. Timeouts and runner errors fail the job and are excluded from the score.
 
