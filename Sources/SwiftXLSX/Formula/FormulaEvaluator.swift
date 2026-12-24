@@ -57,8 +57,6 @@ struct FormulaEvaluationEngine {
     var tablesBySheetIndex: [Int: [SpreadsheetTable]] = [:]
     var columnLookupCache: [VectorSliceKey: ColumnLookupIndex] = [:]
     var columnCriteriaCache: [VectorSliceKey: ColumnCriteriaIndex] = [:]
-    /// Slices that were read once without an index. See `columnIndexFor1DGrid`.
-    var unindexedSlices: Set<VectorSliceKey> = []
     /// Formula cells keep the value they have, even if it is out of date.
     var usesSavedResults = false
     /// How many cells formulas went through in ranges.
@@ -493,7 +491,6 @@ extension FormulaEvaluationEngine {
         activeCycleNodes.removeAll(keepingCapacity: true)
         columnLookupCache.removeAll(keepingCapacity: true)
         columnCriteriaCache.removeAll(keepingCapacity: true)
-        unindexedSlices.removeAll(keepingCapacity: true)
     }
 
     private mutating func calculateRemaining() {

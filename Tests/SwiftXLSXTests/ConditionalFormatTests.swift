@@ -100,6 +100,18 @@ struct ConditionalFormatTests {
         #expect(try saved.page(at: 0).cells(filled: "00FF00") == "A1")
     }
 
+    @Test("Ranges that move with the cell", arguments: [
+        ("COUNTIF($A$1:$A1,$A1)&gt;1", "A3 A4 A5"), ("COUNTIF(A2:A3,A1)&gt;0", "A1 A2 A3"),
+        ("COUNTIF(A1:A$5,&quot;&gt;1&quot;)=1", "A3 A4"),
+        ("COUNTIFS($A$1:$A1,$A1,$B$1:$B1,$B1)&gt;1", "A4 A5"),
+        ("SUMIF(A2:A3,A1,B2:B3)=30", "A1 A3"), ("SUM(A$1:A1)=4", "A3")
+    ])
+    func movingRanges(formula: String, expected: String) throws {
+        let rows: [[CellValue]] = [[1, 10], [2, 20], [1, 30], [2, 20], [1, 30]]
+        let page = try Fixture(rows: rows, formats: Self.rule("expression", formula, on: "A1:A5")).page()
+        #expect(page.cells(filled: "00FF00") == expected)
+    }
+
     @Test func emptyCellsArePaintedAsFarAsTheContentReaches() throws {
         let fixture = Fixture(rows: [[1, .blank, 3], [], [], [4]], formats: Self.rule("expression", "MOD(ROW(),2)=0", on: "A1:Z1000"))
         #expect(try fixture.page().cells(filled: "00FF00") == "A2 A4 B2 B4 C2 C4")
@@ -176,6 +188,10 @@ struct ConditionalFormatTests {
         (extendedBar("", ("percentile", "0"), ("formula", "$A$3*2")), [0, 25, 50, 100], ["", "0-25", "0-50", "0-100"]),
         (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [-25, 0, 25, 75], ["x0-25", "", "25-50", "25-100"]),
         (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [-100, -50, -25, 0], ["x0-100", "x50-100", "x75-100", ""]),
+        // Above two equal ends, bars are full.
+        (extendedBar("", ("num", "0"), ("num", "0")), [-1, 0, 1, 3], ["", "", "0-100", "0-100"]),
+        // Without its value in the extension, a threshold comes from the element for Excel 2007.
+        (extendedBar("", ("num", nil), ("percent", nil)), [0, 25, 50, 100], ["", "0-25", "0-50", "0-100"]),
         (extendedBar("axisPosition=\"middle\"", ("autoMin", nil), ("autoMax", nil)),
          [-20, -10, 40, 80], ["x0-50", "x25-50", "50-75", "50-100"]),
         (extendedBar("axisPosition=\"none\"", ("min", nil), ("max", nil)), [-50, 0, 25, 50], ["", "0-50", "0-75", "0-100"]),
@@ -274,6 +290,14 @@ struct ConditionalFormatTests {
         #expect(page.box("A1")?.text.plainText.isEmpty == true)
     }
 
+    @Test func iconWithoutItsValueDoesNotShowTheFormula() throws {
+        let limits = [("num", "0", true), ("num", "20", true), ("num", "50", true)]
+        var book = try Fixture(rows: [[1]], formats: Self.icons("3Signs", limits, attributes: "showValue=\"0\"")).workbook()
+        book.sheets[0][1, 1]?.formula = "1+1"
+        book.sheets[0][1, 1]?.value = 2
+        #expect(try book.page(at: 0).box("A1")?.text.plainText.isEmpty == true)
+    }
+
     @Test func valueMakesRoomForAnIcon() throws {
         let limits = [("num", "0", true), ("num", "20", true), ("num", "50", true)]
         var fixture = Fixture(rows: [[1], [1], [1], [1], [1]], formats: Self.icons("3Signs", limits))
@@ -345,6 +369,7 @@ struct ConditionalFormatTests {
 
     /// Each formula names all cells. Going through them for every cell would take minutes.
     @Test("Rules for many cells are fast", .timeLimit(.minutes(1)), arguments: [
+        "SUMIF($A$1:$A1,$A1)&gt;25000", "COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)*A1&gt;25000",
         "A1&gt;AVERAGE($A$1:$A$50000)", "A1&gt;SUM(Data!$A:$A)/COUNT(All)", "COUNTIF($A$1:$A$50000,A1)+(A1&gt;25000)&gt;1"
     ])
     func largeSheet(formula: String) throws {

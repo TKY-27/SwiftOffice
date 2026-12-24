@@ -497,13 +497,32 @@ struct ColumnLookupIndex: Sendable {
 /// Vectorized 1D column/row slice index enabling `O(N)` construction and `O(K)` exact criteria queries
 /// across 50,000+ row `SUMIF`/`SUMIFS`/`COUNTIF`/`COUNTIFS`/`AVERAGEIFS`/`MAXIFS`/`MINIFS` workloads.
 struct ColumnCriteriaIndex: Sendable {
-    let length: Int
+    var length: Int
+    /// Where the slice starts in `scalars`. All rows below count from there.
+    var offset = 0
     let scalars: [ScalarValue]
     let numericValues: [Double]
     let exactBuckets: [LookupKey: [Int]]
     let emptyOnlyRows: [Int]
     let emptyOrEmptyStringRows: [Int]
     let nonBlankAndNonEmptyStringCount: Int
+
+    func scalar(at row: Int) -> ScalarValue { scalars[offset + row] }
+    func number(at row: Int) -> Double { numericValues[offset + row] }
+
+    /// Those of `rows`, which are in order, that belong to the slice.
+    func rowsInSlice(_ rows: [Int]) -> [Int] {
+        guard length < scalars.count else { return rows }
+        func firstIndex(from row: Int) -> Int {
+            var (low, high) = (0, rows.count)
+            while low < high {
+                let middle = (low + high) / 2
+                if rows[middle] < row { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        return rows[firstIndex(from: offset)..<firstIndex(from: offset + length)].map { $0 - offset }
+    }
 }
 
 struct ParsedExpression: Sendable {

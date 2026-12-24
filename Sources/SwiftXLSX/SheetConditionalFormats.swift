@@ -76,7 +76,10 @@ struct ConditionalLook {
             style.borders = borders
         }
         cell.style = style
-        if hidesValue { (cell.value, cell.richTextSI) = (.blank, nil) }
+        if hidesValue {
+            // Without a value, a cell would show its formula.
+            (cell.value, cell.formula, cell.richTextSI) = (.blank, nil, nil)
+        }
         return cell
     }
 }
