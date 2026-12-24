@@ -14,16 +14,37 @@ extension Workbook {
 
 extension Worksheet {
     fileprivate var usesThemeColors: Bool {
-        func check(_ colors: [OfficeColor?]) -> Bool { colors.contains { $0?.needsTheme == true } }
-        return check([tabColor]) || cells.values.contains { check($0.style.colors) }
-            || conditionalFormats.contains { check($0.colorScaleColors) || check($0.style?.colors ?? []) }
-            || sparklineGroups.contains { group in SparklineGroup.colors.contains { group[keyPath: $0].needsTheme } }
+        if tabColor?.needsTheme == true { return true }
+        var checkedCleanStyles: Set<ObjectIdentifier> = []
+        for cell in cells.values {
+            let style = cell.style
+            if style.isDefaultStorage { continue }
+            let id = style.storageIdentity
+            if checkedCleanStyles.contains(id) { continue }
+            if style.hasThemeColor { return true }
+            checkedCleanStyles.insert(id)
+        }
+        if conditionalFormats.contains(where: { rule in
+            rule.colorScaleColors.contains { $0.needsTheme } || rule.style?.hasThemeColor == true
+        }) {
+            return true
+        }
+        return sparklineGroups.contains { group in SparklineGroup.colors.contains { group[keyPath: $0].needsTheme } }
     }
 
     fileprivate mutating func mapColors(_ change: (OfficeColor) -> OfficeColor) {
         tabColor = tabColor.map(change)
-        for (address, cell) in cells where cell.style.colors.contains(where: { $0?.needsTheme == true }) {
-            cells[address]?.style.mapColors(change)
+        var cleanStyles: Set<ObjectIdentifier> = []
+        for (address, cell) in cells {
+            let style = cell.style
+            if style.isDefaultStorage { continue }
+            let id = style.storageIdentity
+            if cleanStyles.contains(id) { continue }
+            if style.hasThemeColor {
+                cells[address]?.style.mapColors(change)
+            } else {
+                cleanStyles.insert(id)
+            }
         }
         for index in conditionalFormats.indices {
             conditionalFormats[index].colorScaleColors = conditionalFormats[index].colorScaleColors.map(change)

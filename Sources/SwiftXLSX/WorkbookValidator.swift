@@ -649,17 +649,52 @@ extension Workbook {
 extension Worksheet {
     /// The first color that saving refuses, with the cell if it belongs to one.
     func invalidColor(sheetIndex: Int) -> ValidationIssue? {
-        var colors: [OfficeColor?] = [tabColor]
-        for rule in conditionalFormats { colors += (rule.style?.colors ?? []) + rule.colorScaleColors }
-        for group in sparklineGroups { colors += SparklineGroup.colors.map { group[keyPath: $0] } }
-        for drawing in drawings {
-            if case .chart(let chart) = drawing.content { colors += chart.series.map(\.color) }
+        var value = tabColor?.invalidValue
+        if value == nil {
+            for rule in conditionalFormats {
+                if let bad = rule.style?.firstInvalidColorValue
+                    ?? rule.colorScaleColors.lazy.compactMap(\.invalidValue).first {
+                    value = bad
+                    break
+                }
+            }
         }
-        var value = colors.lazy.compactMap { $0?.invalidValue }.first
+        if value == nil {
+            for group in sparklineGroups {
+                if let bad = SparklineGroup.colors.lazy.compactMap({ group[keyPath: $0].invalidValue }).first {
+                    value = bad
+                    break
+                }
+            }
+        }
+        if value == nil {
+            for drawing in drawings {
+                if case .chart(let chart) = drawing.content,
+                   let bad = chart.series.lazy.compactMap({ $0.color?.invalidValue }).first {
+                    value = bad
+                    break
+                }
+            }
+        }
         var address: CellAddress?
         if value == nil {
-            address = cells.filter { $0.value.style.colors.contains { $0?.hasInvalidRGB == true } }.keys.min()
-            value = address.flatMap { cells[$0]?.style.colors.lazy.compactMap { $0?.invalidValue }.first }
+            var validStyles: Set<ObjectIdentifier> = []
+            for (addr, cell) in cells {
+                let style = cell.style
+                if style.isDefaultStorage { continue }
+                let id = style.storageIdentity
+                if validStyles.contains(id) { continue }
+                if style.firstInvalidColorValue != nil {
+                    if let current = address {
+                        if addr < current { address = addr }
+                    } else {
+                        address = addr
+                    }
+                } else {
+                    validStyles.insert(id)
+                }
+            }
+            value = address.flatMap { cells[$0]?.style.firstInvalidColorValue }
         }
         return value.map {
             ValidationIssue(
