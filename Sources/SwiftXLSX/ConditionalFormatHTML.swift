@@ -94,7 +94,10 @@ extension Workbook {
                     icons.insert(icon)
                     result += "<svg width=\"1em\" height=\"1em\"><use href=\"#\(icon.htmlID)\"/></svg> "
                 }
-                result += Self.htmlEscape(text) + "</td>"
+                let escaped = Self.htmlEscape(text)
+                let link = text.isEmpty ? nil : address.flatMap { sheet.cells[$0]?.webAddress }
+                result += link.map { "<a href=\"\(Self.htmlEscape($0))\">\(escaped)</a>" } ?? escaped
+                result += "</td>"
             }
             result += "</tr>"
         }
