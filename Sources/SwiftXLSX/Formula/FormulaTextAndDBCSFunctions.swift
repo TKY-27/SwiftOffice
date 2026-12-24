@@ -35,9 +35,24 @@ extension FormulaEvaluationEngine {
         case "LEN":
             return try liftUnaryString(arguments, context: context) { .number(Double(textUnit.count($0))) }
         case "LOWER":
-            return try liftUnaryString(arguments, context: context) { .text($0.lowercased()) }
+            return try liftUnaryString(arguments, context: context) { text in
+                let simple = text.replacingOccurrences(of: "İ", with: "i")
+                guard simple.contains("Σ") else { return .text(simple.lowercased()) }
+                let finalSigma = simple.replacingOccurrences(of: #"Σ(?!\p{L})"#, with: "ς", options: .regularExpression)
+                return .text(finalSigma.lowercased())
+            }
         case "UPPER":
-            return try liftUnaryString(arguments, context: context) { .text($0.uppercased()) }
+            return try liftUnaryString(arguments, context: context) { text in
+                // Excel uses one-to-one case mappings, so ligatures and ß do not expand.
+                let upper = text.uppercased()
+                guard upper.unicodeScalars.count != text.unicodeScalars.count else { return .text(upper) }
+                var result = String.UnicodeScalarView()
+                for scalar in text.unicodeScalars {
+                    let mapped = scalar.properties.uppercaseMapping.unicodeScalars
+                    result.append(mapped.count == 1 ? mapped.first ?? scalar : scalar)
+                }
+                return .text(String(result))
+            }
         case "PROPER":
             return try liftUnaryString(arguments, context: context) { .text(Self.toProperCase($0)) }
         case "TRIM":
@@ -96,7 +111,7 @@ extension FormulaEvaluationEngine {
     private static func cleanControlChars(_ str: String) -> String {
         var views = String.UnicodeScalarView()
         for s in str.unicodeScalars
-            where s.value >= 32 && s.value != 127 && !(s.value >= 128 && s.value <= 159) {
+            where s.value >= 32 && !(128...159).contains(s.value) {
             views.append(s)
         }
         return String(views)

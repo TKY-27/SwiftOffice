@@ -485,8 +485,8 @@ extension FormulaEvaluationEngine {
     }
 
     static func computeLargeOrSmall(_ nums: [Double], kRaw: Double, largest: Bool) -> ScalarValue {
-        guard kRaw >= 1.0, kRaw < Double(nums.count) + 1 else { return .error(.num) }
-        let k = Int(trunc(kRaw))
+        guard kRaw >= 1, kRaw <= Double(nums.count) else { return .error(.num) }
+        let k = Int(largest ? ceil(kRaw) : floor(kRaw))
         let sorted = largest ? nums.sorted(by: >) : nums.sorted(by: <)
         return .number(sorted[k - 1])
     }

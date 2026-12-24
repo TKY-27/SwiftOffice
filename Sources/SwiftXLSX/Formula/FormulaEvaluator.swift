@@ -698,7 +698,7 @@ extension FormulaEvaluationEngine {
 
         let endRow = origin.address.row + rows - 1, endCol = origin.address.column + cols - 1
         if endRow > CellAddress.maxRow || endCol > CellAddress.maxColumn {
-            setSpillError(at: origin)
+            setSpillError(at: origin, rows: rows, columns: cols)
             return
         }
 
@@ -706,7 +706,7 @@ extension FormulaEvaluationEngine {
         let targetRange = CellRange(uncheckedStart: origin.address, end: endAddr)
 
         if fixed == nil && isSpillRangeBlocked(origin: origin, rows: rows, cols: cols, targetRange: targetRange) {
-            setSpillError(at: origin)
+            setSpillError(at: origin, rows: rows, columns: cols)
             return
         }
 
@@ -794,9 +794,12 @@ extension FormulaEvaluationEngine {
         invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: targetRange)
     }
 
-    private mutating func setSpillError(at origin: CellCoordinate) {
+    private mutating func setSpillError(at origin: CellCoordinate, rows: Int, columns: Int) {
         let singleRange = CellRange(uncheckedStart: origin.address, end: origin.address)
         workbook.sheets[origin.sheetIndex].cells[origin.address]?.value = .error(.spill)
+        workbook.sheets[origin.sheetIndex].cells[origin.address]?.richError = RichError(
+            error: .spill, column: columns - 1, row: rows - 1, subtype: 1
+        )
         workbook.sheets[origin.sheetIndex].cells[origin.address]?.spillTargetRange = nil
         invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: singleRange)
     }
