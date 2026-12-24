@@ -1,0 +1,745 @@
+import Foundation
+import SwiftDOCX
+import SwiftOfficeCore
+import SwiftOfficeRender
+import SwiftPPTX
+import SwiftXLSX
+
+private typealias XMLElement = SwiftOfficeCore.XMLElement
+
+// MARK: - .odt Writer
+
+struct ODTContentWriter {
+    private struct ListEntry {
+        var item: WordListItem
+        var paragraph: WordParagraph
+    }
+
+    struct NoteMaps {
+        var comments: [Int: WordComment] = [:]
+        var footnotes: [Int: WordNote] = [:]
+        var endnotes: [Int: WordNote] = [:]
+    }
+
+    func write(_ original: WordDocument, report: ConversionIssues? = nil) throws(OfficeError) -> Data {
+        // Text that was copied from another document may refer to its notes by numbers that are taken here.
+        let (document, hasStray, _) = original.resolvingReferences(keepsOrphans: true)
+        var registry = ODFWriterRegistry(report: report)
+        if hasStray { registry.dropped("References to notes that were not copied") }
+        registry.listNumbers = WordListNumbers(document)
+        var notes = NoteMaps()
+        for item in document.comments { notes.comments[item.id] = item }
+        for item in document.footnotes { notes.footnotes[item.id] = item }
+        for item in document.endnotes { notes.endnotes[item.id] = item }
+
+        let bodyNodes = body(document, notes: notes, registry: &registry)
+        registry.autoStyles.append(makeListStyle(name: "L_bullet", numbered: false))
+        registry.autoStyles.append(makeListStyle(name: "L_num", numbered: true))
+
+        // All master pages currently share a single page layout.
+        let page = document.sections.first?.pageSetup ?? .letter
+        var dims = ODFPageDimensions(widthPt: 612, heightPt: 792)
+        if page.width.isFinite, page.height.isFinite, page.width > 0, page.height > 0 {
+            dims = ODFPageDimensions(widthPt: page.width, heightPt: page.height, margins: page.margins)
+        }
+        return try registry.finalizePackage(
+            format: .odt,
+            properties: document.properties,
+            pageDims: dims,
+            bodyChild: XMLElement(odfName: "office:text", [:], elements: bodyNodes)
+        )
+    }
+
+    func serializeBlocks(
+        _ blocks: [WordBlock],
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> [SwiftOfficeCore.XMLElement] {
+        guard registry.depth < 64 else { registry.tooDeep = true; return [] }
+        registry.depth += 1
+        defer { registry.depth -= 1 }
+        var out: [XMLElement] = []
+        var pendingList: [ListEntry] = []
+        for block in blocks {
+            if case .paragraph(let para) = block, let list = para.list {
+                pendingList.append(ListEntry(item: list, paragraph: para))
+                continue
+            }
+            if !pendingList.isEmpty {
+                out += buildLists(pendingList, notes: notes, registry: &registry)
+                pendingList.removeAll()
+            }
+            registry.listNumbers.endAnonymousLists()
+            switch block {
+            case .paragraph(let para):
+                out += serializeParagraph(para, notes: notes, registry: &registry)
+            case .table(let table):
+                out.append(serializeTable(table, notes: notes, registry: &registry))
+            case .pageBreak:
+                out += serializeParagraph(WordParagraph(content: [.pageBreak]), notes: notes, registry: &registry)
+            case .preserved(let node):
+                out.append(XMLElement(odfName: "text:p", [:], elements: registry.preservedText(node)))
+            }
+        }
+        if !pendingList.isEmpty { out += buildLists(pendingList, notes: notes, registry: &registry) }
+        return out
+    }
+
+    /// Text beside the body, which counts its lists on its own.
+    func serializeStory(
+        _ blocks: [WordBlock], notes: NoteMaps, registry: inout ODFWriterRegistry
+    ) -> [SwiftOfficeCore.XMLElement] {
+        let outer = registry.listNumbers
+        registry.listNumbers.startStory()
+        defer { registry.listNumbers = outer }
+        return serializeBlocks(blocks, notes: notes, registry: &registry)
+    }
+
+    private func buildLists(
+        _ entries: [ListEntry],
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> [XMLElement] {
+        var result: [XMLElement] = []
+        var idx = 0
+        while idx < entries.count {
+            let rootKind = entries[idx].item.kind
+            var items: [XMLElement] = []
+            // A new list, also one inside an item, starts at 1.
+            var next = 1
+            while idx < entries.count, entries[idx].item.kind == rootKind {
+                var nodes = serializeParagraph(entries[idx].paragraph, notes: notes, registry: &registry)
+                let level = max(0, min(8, entries[idx].item.level))
+                var attributes: [String: String] = [:]
+                if rootKind == .numbered {
+                    let number = registry.listNumbers.next(for: entries[idx].item)
+                    if number != (level == 0 ? next : 1), (0...Int(Int32.max)).contains(number) {
+                        attributes["text:start-value"] = String(number)
+                    }
+                    if level == 0 { next = number &+ 1 }
+                }
+                for _ in 0 ..< level {
+                    let item = XMLElement(odfName: "text:list-item", attributes, elements: nodes)
+                    nodes = [XMLElement(odfName: "text:list", [:], elements: [item])]
+                    attributes = [:]
+                }
+                items.append(XMLElement(odfName: "text:list-item", attributes, elements: nodes))
+                idx += 1
+            }
+            let styleName = rootKind == .numbered ? "L_num" : "L_bullet"
+            result.append(XMLElement(odfName: "text:list", ["text:style-name": styleName], elements: items))
+        }
+        return result
+    }
+
+    private func pictureFrame(
+        _ asset: ImageAsset, width: Double, height: Double, registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        XMLElement(odfName: "draw:frame", [
+            "text:anchor-type": "as-char",
+            "svg:width": ODFXML.formatPoints(width),
+            "svg:height": ODFXML.formatPoints(height)
+        ], elements: [
+            XMLElement(odfName: "draw:image", [
+                "xlink:href": registry.registerImage(asset.data), "xlink:type": "simple",
+                "xlink:show": "embed", "xlink:actuate": "onLoad"
+            ], elements: [])
+        ])
+    }
+
+    private func appendRun(_ run: WordRun, registry: inout ODFWriterRegistry, into children: inout [XMLElement]) {
+        if run.contentControl != nil { registry.flattenControl() }
+        guard !run.text.isEmpty else { return }
+        let fmt = run.format
+        let styleName = registry.internTextStyle(ODFTextFormatSpec(
+            hidden: fmt.isHidden == true, bold: fmt.isBold == true, italic: fmt.isItalic == true, underline: fmt.isUnderlined == true,
+            fontSize: fmt.fontSize, fontName: fmt.fontName, color: fmt.color?.hexString
+        ))
+        let segs = ODFXML.encodeTextSegments(run.text, spanStyleName: styleName)
+        if let href = run.hyperlink, !href.isEmpty {
+            children.append(XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: segs))
+        } else {
+            children.append(contentsOf: segs)
+        }
+    }
+
+    func appendInline(
+        _ inline: WordInline,
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry,
+        into children: inout [SwiftOfficeCore.XMLElement]
+    ) {
+        guard registry.depth < 64 else { registry.tooDeep = true; return }
+        registry.depth += 1
+        defer { registry.depth -= 1 }
+        switch inline {
+        case .text(let run):
+            startComments(run.commentIDs, notes: notes, registry: &registry, into: &children)
+            appendRun(run, registry: &registry, into: &children)
+        case .lineBreak:
+            children.append(XMLElement(odfName: "text:line-break", [:], elements: []))
+        case .tab:
+            children.append(XMLElement(odfName: "text:tab", [:], elements: []))
+        case .pageBreak, .columnBreak:
+            // Visible breaks are handled by serializeParagraph before serializing the runs.
+            registry.dropped("Breaks in deleted text")
+        case .image(let wordImg):
+            guard !wordImg.image.data.isEmpty else { registry.dropped("Empty picture"); return }
+            children.append(pictureFrame(wordImg.image, width: wordImg.width, height: wordImg.height, registry: &registry))
+        case .shape(let shape):
+            // ODF frames have no picture fill of their own, so the picture goes in front of the text.
+            if let fill = shape.fillImage, !fill.data.isEmpty {
+                children.append(pictureFrame(fill, width: shape.width, height: shape.height, registry: &registry))
+            }
+            registry.report?.warn("ODF_SHAPE_SIMPLIFIED", "Word shapes keep their picture fill and text only.")
+            guard !shape.textBlocks.isEmpty else { break }
+            children.append(XMLElement(odfName: "draw:frame", [
+                "text:anchor-type": "as-char", "svg:width": ODFXML.formatPoints(max(1, shape.width))
+            ], elements: [
+                XMLElement(odfName: "draw:text-box", [
+                    "fo:min-height": ODFXML.formatPoints(max(1, shape.height))
+                ], elements: serializeStory(shape.textBlocks, notes: notes, registry: &registry))
+            ]))
+        case .commentReference(let reference):
+            if registry.openComments.remove(reference.id) != nil {
+                children.append(XMLElement(odfName: "office:annotation-end", ["office:name": "comment\(reference.id)"]))
+            } else if let comment = notes.comments[reference.id] {
+                children.append(serializeAnnotation(comment, registry: &registry))
+            } else {
+                registry.dropped("Comment references without a matching body")
+            }
+        case .footnoteReference(let reference):
+            if let note = notes.footnotes[reference.id] {
+                children.append(serializeNote(note, comments: notes.comments, noteClass: "footnote", prefix: "ftn", registry: &registry))
+            } else {
+                registry.dropped("Footnote references without a matching body")
+            }
+        case .endnoteReference(let reference):
+            if let note = notes.endnotes[reference.id] {
+                children.append(serializeNote(note, comments: notes.comments, noteClass: "endnote", prefix: "edn", registry: &registry))
+            } else {
+                registry.dropped("Endnote references without a matching body")
+            }
+        case .field(let field):
+            children += fieldNodes(field, report: registry.report)
+        case .ruby(let ruby):
+            children.append(XMLElement(odfName: "text:ruby", [:], elements: [
+                .odfText("text:ruby-base", [:], ruby.base), .odfText("text:ruby-text", [:], ruby.phonetic)
+            ]))
+        case .revision(let change):
+            appendRevision(change, notes: notes, registry: &registry, into: &children)
+        case .math(let math):
+            registry.report?.warn("ODF_MATH_AS_TEXT", "Equations become plain text.")
+            children += ODFXML.encodeTextSegments(math.text, spanStyleName: nil)
+        case .preserved(let element):
+            children += registry.preservedText(element)
+        case .chart(let item):
+            if let frame = registry.chartFrame(item.chart, width: item.width, height: item.height,
+                                               name: item.altText, attributes: ["text:anchor-type": "as-char"]) {
+                children.append(frame)
+            }
+        }
+    }
+
+    func startComments(
+        _ ids: [Int], notes: NoteMaps, registry: inout ODFWriterRegistry, into children: inout [SwiftOfficeCore.XMLElement]
+    ) {
+        for id in ids {
+            guard let comment = notes.comments[id], registry.openComments.insert(id).inserted else { continue }
+            var node = serializeAnnotation(comment, registry: &registry)
+            node.attributes.append(XMLAttribute("office:name", "comment\(id)"))
+            children.append(node)
+        }
+    }
+
+    private func serializeAnnotation(_ comment: WordComment, registry: inout ODFWriterRegistry) -> XMLElement {
+        var elems: [XMLElement] = []
+        if !comment.author.isEmpty {
+            elems.append(XMLElement.odfText("dc:creator", [:], comment.author))
+        }
+        if let date = comment.date {
+            elems.append(XMLElement.odfText("dc:date", [:], OPCPackage.formatW3CDTF(date)))
+        }
+        let bodyBlocks = serializeStory(comment.blocks, notes: NoteMaps(), registry: &registry).map { block in
+            if block.localName == "p" || block.localName == "list" { return block }
+            registry.report?.warn("ODF_ANNOTATION_AS_TEXT", "Headings and tables in comments become plain text.")
+            return XMLElement.odfText("text:p", [:], block.textContent)
+        }
+        if bodyBlocks.isEmpty {
+            elems.append(XMLElement(odfName: "text:p", [:], elements: []))
+        } else {
+            elems.append(contentsOf: bodyBlocks)
+        }
+        return XMLElement(odfName: "office:annotation", [:], elements: elems)
+    }
+
+    private func serializeNote(
+        _ note: WordNote,
+        comments: [Int: WordComment],
+        noteClass: String,
+        prefix: String,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        var bodyBlocks = serializeStory(note.blocks, notes: NoteMaps(comments: comments), registry: &registry)
+        if bodyBlocks.isEmpty {
+            bodyBlocks = [XMLElement(odfName: "text:p", [:], elements: [])]
+        }
+        return XMLElement(
+            odfName: "text:note",
+            ["text:id": "\(prefix)\(note.id)", "text:note-class": noteClass],
+            elements: [
+                XMLElement.odfText("text:note-citation", [:], "\(note.id)"),
+                XMLElement(odfName: "text:note-body", [:], elements: bodyBlocks)
+            ]
+        )
+    }
+
+    private func serializeTable(
+        _ table: WordTable,
+        notes: NoteMaps,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        if table.contentControl != nil { registry.flattenControl() }
+        let maxCols = table.rows.reduce(1) { cur, row in
+            max(cur, row.cells.reduce(0) { $0 + $1.columnSpan })
+        }
+        var children: [XMLElement] = [
+            XMLElement(odfName: "table:table-column", maxCols > 1 ? ["table:number-columns-repeated": "\(maxCols)"] : [:], elements: [])
+        ]
+        var headerRows: [XMLElement] = []
+        var bodyRows: [XMLElement] = []
+
+        for (rIdx, row) in table.rows.enumerated() {
+            var cellNodes: [XMLElement] = []
+            var gridCol = 0
+            for cell in row.cells {
+                let cSpan = cell.columnSpan
+                if cell.verticalMerge == .continue {
+                    for _ in 0 ..< cSpan {
+                        cellNodes.append(XMLElement(odfName: "table:covered-table-cell", [:], elements: []))
+                    }
+                    gridCol += cSpan
+                    continue
+                }
+                var attrs: [String: String] = [:]
+                if cSpan > 1 { attrs["table:number-columns-spanned"] = "\(cSpan)" }
+                if cell.verticalMerge == .restart {
+                    let rSpan = computeVerticalRowSpan(in: table.rows, startRow: rIdx, targetGridCol: gridCol)
+                    if rSpan > 1 { attrs["table:number-rows-spanned"] = "\(rSpan)" }
+                }
+                var blocks = serializeBlocks(cell.blocks, notes: notes, registry: &registry)
+                if blocks.isEmpty { blocks.append(XMLElement(odfName: "text:p", [:], elements: [])) }
+                cellNodes.append(XMLElement(odfName: "table:table-cell", attrs, elements: blocks))
+                for _ in 1 ..< cSpan { cellNodes.append(XMLElement(odfName: "table:covered-table-cell", [:], elements: [])) }
+                gridCol += cSpan
+            }
+            let rowElem = XMLElement(odfName: "table:table-row", [:], elements: cellNodes)
+            if row.isHeader && bodyRows.isEmpty { headerRows.append(rowElem) } else { bodyRows.append(rowElem) }
+        }
+        if !headerRows.isEmpty { children.append(XMLElement(odfName: "table:table-header-rows", [:], elements: headerRows)) }
+        children.append(contentsOf: bodyRows)
+        return XMLElement(odfName: "table:table", [:], elements: children)
+    }
+
+    private func computeVerticalRowSpan(in rows: [WordTableRow], startRow: Int, targetGridCol: Int) -> Int {
+        var span = 1
+        var rIdx = startRow + 1
+        while rIdx < rows.count {
+            var col = 0
+            var matchedContinue = false
+            for cell in rows[rIdx].cells {
+                let cSpan = cell.columnSpan
+                if col == targetGridCol {
+                    matchedContinue = (cell.verticalMerge == .continue)
+                    break
+                }
+                col += cSpan
+            }
+            guard matchedContinue else { break }
+            span += 1
+            rIdx += 1
+        }
+        return span
+    }
+
+    private func makeListStyle(name: String, numbered: Bool) -> XMLElement {
+        let tag = numbered ? "text:list-level-style-number" : "text:list-level-style-bullet"
+        let levels = (1 ... 9).map { lvl -> XMLElement in
+            var attrs: [String: String] = ["text:level": "\(lvl)"]
+            if numbered {
+                attrs["style:num-suffix"] = "."
+                attrs["style:num-format"] = "1"
+            } else {
+                attrs["text:bullet-char"] = "\u{2022}"
+            }
+            return XMLElement(odfName: tag, attrs, elements: [
+                XMLElement(
+                    odfName: "style:list-level-properties",
+                    ["text:space-before": "\(lvl * 18)pt", "text:min-label-width": "16pt"],
+                    elements: []
+                )
+            ])
+        }
+        return XMLElement(odfName: "text:list-style", ["style:name": name], elements: levels)
+    }
+}
+
+// MARK: - Sparse .ods Writer
+
+struct ODSContentWriter {
+    private struct MergeSpan {
+        var colSpan: Int
+        var rowSpan: Int
+    }
+
+    private func calculationSettings(_ workbook: Workbook) -> XMLElement? {
+        var settings: [XMLElement] = []
+        if workbook.uses1904DateSystem {
+            settings.append(XMLElement(odfName: "table:null-date", ["table:date-value": "1904-01-01"], elements: []))
+        }
+        if let iteration = workbook.iteration {
+            settings.append(XMLElement(odfName: "table:iteration", [
+                "table:status": "enable", "table:steps": String(iteration.maxIterations),
+                "table:maximum-difference": String(iteration.maxChange)
+            ], elements: []))
+        }
+        guard !settings.isEmpty || workbook.precisionAsShown else { return nil }
+        let precision = workbook.precisionAsShown ? ["table:precision-as-shown": "true"] : [:]
+        return XMLElement(odfName: "table:calculation-settings", precision, elements: settings)
+    }
+
+    func write(_ workbook: Workbook, report: ConversionIssues? = nil) throws(OfficeError) -> Data {
+        var registry = ODFWriterRegistry(report: report)
+        var children: [XMLElement] = []
+        let names = workbook.allNames
+        let workbookDefinedNames = Set(names.keys)
+
+        if let settings = calculationSettings(workbook) { children.append(settings) }
+        // The XLSX writer resolves linked ranges, including charts created without a cached series.
+        let hasCharts = workbook.sheets.contains { sheet in
+            sheet.drawings.contains { if case .chart = $0.content { true } else { false } }
+        }
+        let resolved = hasCharts ? (try? workbook.data()).flatMap { try? Workbook(data: $0, allowMacros: true) } : nil
+        if hasCharts && resolved == nil { report?.warn("ODF_CHART_CACHE", "Linked charts may use their last saved values.") }
+        let pivots = Set(workbook.pivotTables.map(\.targetSheetName))
+        if workbook.interleavedLogicalTabNames.count > workbook.sheets.count { registry.dropped("Non-worksheet tabs") }
+        for (index, sheet) in workbook.sheets.enumerated() {
+            report?.location = .sheet(index, name: sheet.name)
+            if pivots.contains(sheet.name) { registry.dropped("Interactive pivot tables") }
+            if !sheet.dataValidations.isEmpty { registry.dropped("Data validation") }
+            if !sheet.conditionalFormats.isEmpty { registry.dropped("Conditional formatting") }
+            if !sheet.sparklineGroups.isEmpty { registry.dropped("Sparklines") }
+            if sheet.hasDataTables { registry.dropped("The calculation of what-if data tables") }
+            if !sheet.tables.isEmpty { registry.dropped("Structured table definitions") }
+            if sheet.autoFilterRange != nil { registry.dropped("AutoFilter settings") }
+            if sheet.freezePane != nil { registry.dropped("Frozen panes") }
+            if sheet.tabColor != nil { registry.dropped("Sheet tab colors") }
+            if sheet.pageSetup != nil { registry.dropped("Worksheet print settings") }
+            if sheet.hasPrintedHeaderOrFooter { registry.dropped("Worksheet headers and footers") }
+            let knownNames = workbookDefinedNames.union(sheet.allNames.keys)
+            var table = try serializeSheet(sheet, definedNames: knownNames, registry: &registry)
+            let drawings = resolved?[sheet: sheet.name]?.drawings ?? sheet.drawings
+            let shapes = registry.sheetDrawings(drawings, on: sheet)
+            table.children.insert(contentsOf: shapes.map(XMLChild.element), at: 0)
+            children.append(table)
+        }
+        if !names.isEmpty {
+            let named = names.keys.sorted().compactMap { key -> XMLElement? in
+                guard let expr = names[key], !expr.isEmpty else { return nil }
+                return XMLElement(odfName: "table:named-expression", [
+                    "table:name": key,
+                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, definedNames: workbookDefinedNames)
+                ], elements: [])
+            }
+            if !named.isEmpty { children.append(XMLElement(odfName: "table:named-expressions", [:], elements: named)) }
+        }
+
+        return try registry.finalizePackage(
+            format: .ods,
+            properties: workbook.properties,
+            pageDims: ODFPageDimensions(widthPt: 595, heightPt: 842),
+            bodyChild: XMLElement(odfName: "office:spreadsheet", [:], elements: children)
+        )
+    }
+
+    private func serializeSheet(
+        _ sheet: Worksheet,
+        definedNames: Set<String>,
+        registry: inout ODFWriterRegistry
+    ) throws(OfficeError) -> XMLElement {
+        var cellsByRow: [Int: [Int: Cell]] = [:]
+        var activeRowSet: Set<Int> = []
+        var maxCol = 0
+
+        for (addr, cell) in sheet.cells {
+            if case .date(let date) = cell.value, !(-62_135_596_800.0..<253_402_300_800.0).contains(date.timeIntervalSince1970) {
+                throw .unsupportedConversion("Date outside the supported calendar at \(addr)")
+            }
+            cellsByRow[addr.row, default: [:]][addr.column] = cell
+            activeRowSet.insert(addr.row)
+            if addr.column > maxCol { maxCol = addr.column }
+        }
+        // A comment on an empty address still needs a `<table:table-cell>` to carry its annotation.
+        for addr in sheet.comments.keys where cellsByRow[addr.row]?[addr.column] == nil {
+            cellsByRow[addr.row, default: [:]][addr.column] = Cell(.blank)
+            activeRowSet.insert(addr.row)
+            if addr.column > maxCol { maxCol = addr.column }
+        }
+        for (row, _) in sheet.rowHeights where row >= 1 && row <= CellAddress.maxRow {
+            activeRowSet.insert(row)
+        }
+        for row in sheet.hiddenRows where row >= 1 && row <= CellAddress.maxRow {
+            activeRowSet.insert(row)
+        }
+        for col in sheet.columnWidths.keys where col > maxCol && col <= CellAddress.maxColumn {
+            maxCol = col
+        }
+        for col in sheet.hiddenColumns where col > maxCol && col <= CellAddress.maxColumn {
+            maxCol = col
+        }
+
+        var originsByRow: [Int: [Int: MergeSpan]] = [:]
+        var coveredByRow: [Int: Set<Int>] = [:]
+        for range in sheet.mergedRanges {
+            let norm = range.normalized
+            let rSpan = max(1, norm.end.row - norm.start.row + 1)
+            let cSpan = max(1, norm.end.column - norm.start.column + 1)
+            if norm.end.column > maxCol { maxCol = norm.end.column }
+            guard rSpan > 1 || cSpan > 1 else { continue }
+            originsByRow[norm.start.row, default: [:]][norm.start.column] = MergeSpan(colSpan: cSpan, rowSpan: rSpan)
+            for row in norm.start.row ... norm.end.row {
+                activeRowSet.insert(row)
+                for col in norm.start.column ... norm.end.column where row != norm.start.row || col != norm.start.column {
+                    coveredByRow[row, default: []].insert(col)
+                }
+            }
+        }
+
+        var nodes = buildSparseColumnNodes(sheet: sheet, maxCol: max(1, maxCol), registry: &registry)
+        let activeRows = activeRowSet.sorted()
+        if activeRows.isEmpty {
+            nodes.append(XMLElement(odfName: "table:table-row", [:], elements: [
+                XMLElement(odfName: "table:table-cell", [:], elements: [])
+            ]))
+        } else {
+            var rowCursor = 1
+            for activeRow in activeRows {
+                if activeRow > rowCursor {
+                    let gap = activeRow - rowCursor
+                    let gapAttrs = gap > 1 ? ["table:number-rows-repeated": "\(gap)"] : [:]
+                    nodes.append(XMLElement(odfName: "table:table-row", gapAttrs, elements: [
+                        XMLElement(odfName: "table:table-cell", [:], elements: [])
+                    ]))
+                }
+                nodes.append(serializeSparseRow(
+                    row: activeRow,
+                    sheet: sheet,
+                    rowCells: cellsByRow[activeRow] ?? [:],
+                    rowOrigins: originsByRow[activeRow] ?? [:],
+                    rowCovered: coveredByRow[activeRow] ?? [],
+                    definedNames: definedNames,
+                    registry: &registry
+                ))
+                rowCursor = activeRow + 1
+            }
+        }
+
+        let names = sheet.allNames
+        if !names.isEmpty {
+            let localNamed = names.keys.sorted().compactMap { key -> XMLElement? in
+                guard let expr = names[key], !expr.isEmpty else { return nil }
+                return XMLElement(odfName: "table:named-expression", [
+                    "table:name": key,
+                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, definedNames: definedNames)
+                ], elements: [])
+            }
+            if !localNamed.isEmpty {
+                nodes.append(XMLElement(odfName: "table:named-expressions", [:], elements: localNamed))
+            }
+        }
+
+        var tableAttrs: [String: String] = ["table:name": sheet.name]
+        if sheet.isHidden || sheet.visibility != .visible {
+            tableAttrs["table:style-name"] = registry.internTableStyle(display: false)
+        }
+        return XMLElement(odfName: "table:table", tableAttrs, elements: nodes)
+    }
+
+    private func buildSparseColumnNodes(
+        sheet: Worksheet,
+        maxCol: Int,
+        registry: inout ODFWriterRegistry
+    ) -> [XMLElement] {
+        let specialCols = Set(sheet.columnWidths.keys).union(sheet.hiddenColumns)
+            .filter { $0 >= 1 && $0 <= maxCol }
+            .sorted()
+        if specialCols.isEmpty {
+            let attrs = maxCol > 1 ? ["table:number-columns-repeated": "\(maxCol)"] : [:]
+            return [XMLElement(odfName: "table:table-column", attrs, elements: [])]
+        }
+
+        var nodes: [XMLElement] = []
+        var cursor = 1
+        for col in specialCols {
+            if col > cursor {
+                let gap = col - cursor
+                let gapAttrs = gap > 1 ? ["table:number-columns-repeated": "\(gap)"] : [:]
+                nodes.append(XMLElement(odfName: "table:table-column", gapAttrs, elements: []))
+            }
+            var attrs: [String: String] = [:]
+            if sheet.hiddenColumns.contains(col) || (sheet.columnWidths[col] ?? 1) <= 0 {
+                attrs["table:visibility"] = "collapse"
+            } else if let chars = sheet.columnWidths[col], chars > 0 {
+                attrs["table:style-name"] = registry.internColumnStyle(widthPt: chars * 7.0)
+            }
+            nodes.append(XMLElement(odfName: "table:table-column", attrs, elements: []))
+            cursor = col + 1
+        }
+        if cursor <= maxCol {
+            let tail = maxCol - cursor + 1
+            let tailAttrs = tail > 1 ? ["table:number-columns-repeated": "\(tail)"] : [:]
+            nodes.append(XMLElement(odfName: "table:table-column", tailAttrs, elements: []))
+        }
+        return nodes
+    }
+
+    private func serializeSparseRow(
+        row: Int,
+        sheet: Worksheet,
+        rowCells: [Int: Cell],
+        rowOrigins: [Int: MergeSpan],
+        rowCovered: Set<Int>,
+        definedNames: Set<String>,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        var rowAttrs: [String: String] = [:]
+        if sheet.hiddenRows.contains(row) || (sheet.rowHeights[row] ?? 1) <= 0 {
+            rowAttrs["table:visibility"] = "collapse"
+        } else if let height = sheet.rowHeights[row], height > 0 {
+            rowAttrs["table:style-name"] = registry.internRowStyle(heightPt: height)
+        }
+
+        let commentCols = Set(sheet.comments.keys.compactMap { $0.row == row ? $0.column : nil })
+        let activeCols = Set(rowCells.keys).union(rowOrigins.keys).union(rowCovered).union(commentCols).sorted()
+        guard !activeCols.isEmpty else {
+            return XMLElement(odfName: "table:table-row", rowAttrs, elements: [
+                XMLElement(odfName: "table:table-cell", [:], elements: [])
+            ])
+        }
+
+        var cells: [XMLElement] = []
+        var colCursor = 1
+        for activeCol in activeCols {
+            if activeCol > colCursor {
+                let gap = activeCol - colCursor
+                let gapAttrs = gap > 1 ? ["table:number-columns-repeated": "\(gap)"] : [:]
+                cells.append(XMLElement(odfName: "table:table-cell", gapAttrs, elements: []))
+            }
+            let comment = (try? CellAddress(row: row, column: activeCol)).flatMap { sheet.comments[$0] }
+            var node = serializeCell(
+                rowCells[activeCol] ?? Cell(.blank), span: rowOrigins[activeCol], comment: comment,
+                definedNames: definedNames, registry: &registry
+            )
+            if rowCovered.contains(activeCol) { node.name = "table:covered-table-cell" }
+            cells.append(node)
+            colCursor = activeCol + 1
+        }
+        return XMLElement(odfName: "table:table-row", rowAttrs, elements: cells)
+    }
+
+    private func serializeCell(
+        _ cell: Cell,
+        span: MergeSpan?,
+        comment: CellComment?,
+        definedNames: Set<String>,
+        registry: inout ODFWriterRegistry
+    ) -> XMLElement {
+        var attrs: [String: String] = [:]
+        if let spanInfo = span {
+            if spanInfo.colSpan > 1 { attrs["table:number-columns-spanned"] = "\(spanInfo.colSpan)" }
+            if spanInfo.rowSpan > 1 { attrs["table:number-rows-spanned"] = "\(spanInfo.rowSpan)" }
+        }
+        if registry.report != nil {
+            if cell.richTextSI != nil { registry.dropped("Formatting within individual cells") }
+            if cell.phoneticText != nil { registry.dropped("Cell phonetic guides") }
+            if cell.legacyArrayRange != nil || cell.spillTargetRange != nil { registry.dropped("Array formula ranges") }
+        }
+        if let formula = cell.formula, !formula.isEmpty {
+            attrs["table:formula"] = OpenFormulaConverter.toOpenFormula(formula, definedNames: definedNames)
+        } else if case .error(let error) = cell.value {
+            attrs["table:formula"] = "of:=" + error.rawValue
+        }
+        if let styleName = registry.internCellStyle(cell.style) {
+            attrs["table:style-name"] = styleName
+        }
+
+        let displayStr = applyCellValueAttributes(cell.value, into: &attrs)
+        var children: [XMLElement] = []
+        if let text = displayStr {
+            children = buildCellParagraphs(text: text, hyperlink: cell.hyperlink)
+        } else if let href = cell.hyperlink, !href.isEmpty {
+            children = buildCellParagraphs(text: href, hyperlink: href)
+        }
+        if let comment {
+            // ODF 1.2 §9.1.4: <office:annotation> precedes the cell's <text:p> content.
+            children.insert(serializeCellAnnotation(comment), at: 0)
+        }
+        return XMLElement(odfName: "table:table-cell", attrs, elements: children)
+    }
+
+    private func serializeCellAnnotation(_ comment: CellComment) -> XMLElement {
+        var elems: [XMLElement] = []
+        if !comment.author.isEmpty {
+            elems.append(XMLElement.odfText("dc:creator", [:], comment.author))
+        }
+        for line in comment.text.split(separator: "\n", omittingEmptySubsequences: false) {
+            elems.append(XMLElement(
+                odfName: "text:p",
+                [:],
+                elements: ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
+            ))
+        }
+        return XMLElement(odfName: "office:annotation", [:], elements: elems)
+    }
+
+    private func applyCellValueAttributes(_ value: CellValue, into attrs: inout [String: String]) -> String? {
+        switch value {
+        case .blank:
+            return nil
+        case .number(let num):
+            attrs["office:value-type"] = "float"
+            let clean = (num.isFinite && num == num.rounded() && abs(num) < 1e15) ? String(Int64(num)) : String(num)
+            attrs["office:value"] = clean
+            return clean
+        case .boolean(let flag):
+            attrs["office:value-type"] = "boolean"
+            attrs["office:boolean-value"] = flag ? "true" : "false"
+            return flag ? "TRUE" : "FALSE"
+        case .error(let err):
+            attrs["office:value-type"] = "string"
+            return err.rawValue
+        case .text(let str):
+            attrs["office:value-type"] = "string"
+            return str
+        case .date(let date):
+            let iso = ExcelDateEngine.formatISO8601UTC(date)
+            let value = iso.hasSuffix("T00:00:00Z") ? String(iso.prefix(10)) : iso
+            attrs["office:value-type"] = "date"
+            attrs["office:date-value"] = value
+            return value
+        }
+    }
+
+    private func buildCellParagraphs(text: String, hyperlink: String?) -> [XMLElement] {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            let segs = ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
+            if let href = hyperlink, !href.isEmpty {
+                let inner = segs.isEmpty ? [XMLElement.odfText("text:span", [:], href)] : segs
+                return XMLElement(odfName: "text:p", [:], elements: [
+                    XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: inner)
+                ])
+            }
+            return XMLElement(odfName: "text:p", [:], elements: segs)
+        }
+    }
+}

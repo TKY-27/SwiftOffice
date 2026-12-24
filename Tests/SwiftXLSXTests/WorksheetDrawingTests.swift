@@ -1,0 +1,260 @@
+import Foundation
+import SwiftXLSX
+import Testing
+
+@Suite("Anchored worksheet drawings")
+struct WorksheetDrawingTests {
+    private let drawingPath = "/xl/drawings/drawing1.xml"
+    private let chartPath = "/xl/charts/chart1.xml"
+
+    private func fixture(formula: String = "'R&D''s data'!$B$2:$B$3") throws -> OPCPackage {
+        let book = Workbook(sheets: [
+            Worksheet(name: "Dashboard"),
+            Worksheet(name: "R&D's data", rows: [["City", "Sales"], ["London", 10], ["Tokyo", 20]])
+        ])
+        var package = try OPCPackage(data: book.data())
+        let rel = OPCNamespaces.relationships
+        let sheetPath = "/xl/worksheets/sheet1.xml"
+        package.addRelationship(from: sheetPath, type: rel + "/drawing", target: "../drawings/drawing1.xml",
+                                preferredId: "draw")
+        package.setBinaryPart(sheetPath, data: Data("""
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="\(rel)">
+          <cols><col min="1" max="1" width="13"/></cols><sheetData/><drawing r:id="draw"/>
+        </worksheet>
+        """.utf8))
+        package.addRelationship(from: drawingPath, type: rel + "/image", target: "../media/image1.png", preferredId: "img")
+        package.addRelationship(from: drawingPath, type: rel + "/chart", target: "../charts/chart1.xml", preferredId: "plot")
+        package.setBinaryPart(drawingPath, contentType: "application/vnd.openxmlformats-officedocument.drawing+xml", data: Data("""
+        <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+                  xmlns:r="\(rel)" xmlns:a="\(OPCNamespaces.drawingML)" xmlns:c="\(OPCNamespaces.chartML)">
+          <xdr:oneCellAnchor>
+            <xdr:from><xdr:col>1</xdr:col><xdr:colOff>25400</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>12700</xdr:rowOff></xdr:from>
+            <xdr:ext cx="508000" cy="254000"/>
+            <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Icon" descr="Green"/></xdr:nvPicPr>
+              <xdr:blipFill><a:blip r:embed="img"/></xdr:blipFill>
+            </xdr:pic><xdr:clientData/>
+          </xdr:oneCellAnchor>
+          <xdr:twoCellAnchor>
+            <xdr:from><xdr:col>0</xdr:col><xdr:row>3</xdr:row></xdr:from>
+            <xdr:to><xdr:col>6</xdr:col><xdr:colOff>12700</xdr:colOff><xdr:row>16</xdr:row></xdr:to>
+            <xdr:graphicFrame><a:graphic><a:graphicData><c:chart r:id="plot"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            <xdr:clientData/>
+          </xdr:twoCellAnchor>
+        </xdr:wsDr>
+        """.utf8))
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"
+        let png = try #require(Data(base64Encoded: pngBase64))
+        package.setBinaryPart("/xl/media/image1.png", contentType: "image/png", data: png)
+        package.setBinaryPart(chartPath, contentType: OPCContentTypes.chart, data: Data("""
+        <c:chartSpace xmlns:c="\(OPCNamespaces.chartML)"><c:chart><c:plotArea><c:barChart>
+          <c:barDir val="col"/><c:ser>
+            <c:tx><c:strRef><c:f>'R&amp;D''s data'!$B$1</c:f></c:strRef></c:tx>
+            <c:cat><c:strRef><c:f>'R&amp;D''s data'!$A$2:$A$3</c:f></c:strRef></c:cat>
+            <c:val><c:numRef><c:f>\(formula.replacingOccurrences(of: "&", with: "&amp;"))</c:f>
+              <c:numCache><c:pt idx="0" formatCode="0.00"><c:v>99</c:v></c:pt></c:numCache>
+            </c:numRef></c:val>
+          </c:ser>
+        </c:barChart></c:plotArea></c:chart></c:chartSpace>
+        """.utf8))
+        return package
+    }
+
+    @Test func importEditAndRender() throws {
+        let original = try fixture()
+        var book = try Workbook(data: original.serialize())
+        #expect(book.sheets[0].drawings.count == 2)
+        guard case .chart(let source) = book.sheets[0].drawings.last?.content else {
+            Issue.record("Missing embedded chart")
+            return
+        }
+        #expect(source.categories == ["London", "Tokyo"])
+        #expect(source.series.first?.name == "Sales")
+        #expect(source.series.first?.values == [10, 20])
+
+        try book.sheets[1].set(38, at: "B3")
+        let page = try book.page(at: 0)
+        // The chart of the file has no fill of its own, so its area is white.
+        guard page.elements.count == 3, case .picture(let image) = page.elements[0], case .shape(let area) = page.elements[1],
+              case .chart(let chart) = page.elements[2] else {
+            Issue.record("Expected a picture and a chart")
+            return
+        }
+        #expect(image.frame == .pt(x: 120.65, y: 55, width: 40, height: 20))
+        #expect(image.altText == "Green")
+        #expect(chart.frame == .pt(x: 50.4, y: 99, width: 309.25, height: 195))
+        #expect(area.frame == chart.frame && area.fill == .solid(.white))
+        #expect(chart.chart.series.first?.values == [10, 38])
+        let svg = String(decoding: try page.export(.svg), as: UTF8.self)
+        #expect(svg.contains("data:image/png;base64,") && svg.contains("Tokyo"))
+        let bytes = try book.data()
+        let saved = try OPCPackage(data: bytes)
+        #expect(saved.partData(drawingPath) == original.partData(drawingPath))
+        let updated = String(decoding: try #require(saved.partData(chartPath)), as: UTF8.self)
+        #expect(updated.contains("<c:v>38</c:v>"))
+        #expect(!updated.contains("<c:v>99</c:v>"))
+        #expect(updated.contains("formatCode=\"0.00\""))
+        var unrelated = try Workbook(data: original.serialize())
+        unrelated.sheets[1]["G9"] = 42
+        #expect(try OPCPackage(data: unrelated.data()).partData(chartPath) == original.partData(chartPath))
+        #expect(saved.relationships(for: drawingPath) == original.relationships(for: drawingPath))
+        let reloaded = try Workbook(data: bytes)
+        #expect(reloaded.sheets[0].drawings.count == 2)
+        #expect(try reloaded.page(at: 0) == page)
+    }
+
+    @Test func addedDrawingKeepsInternalLinkFragments() throws {
+        var package = try fixture()
+        let xml = try #require(package.partData(drawingPath))
+        let anchor = """
+        <xdr:oneCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="7" name="Links">
+        <a:hlinkClick r:id="jump"/><a:hlinkHover r:id="other"/>
+        </xdr:cNvPr></xdr:nvSpPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>
+        """
+        let patched = String(decoding: xml, as: UTF8.self).replacingOccurrences(of: "</xdr:wsDr>", with: anchor + "</xdr:wsDr>")
+        package.setBinaryPart(drawingPath, data: Data(patched.utf8))
+        package.addRelationship(from: drawingPath, type: OPCRelationshipTypes.hyperlink, target: "#Dashboard!A1", preferredId: "jump")
+        package.addRelationship(from: drawingPath, type: OPCRelationshipTypes.hyperlink,
+                                target: "../worksheets/sheet1.xml#A2", preferredId: "other")
+        var book = try Workbook(data: package.serialize())
+        book.sheets[0].addChart(OfficeChart(.line, series: [.init(name: "New", values: [1])]),
+                                at: try CellAddress("C1"), size: .init(width: .pt(50), height: .pt(50)))
+        book.sheets[0].drawings.removeFirst() // Force the writer to remap the remaining anchors.
+        let saved = try OPCPackage(data: book.data())
+        let links = saved.partPaths.flatMap { saved.relationships(for: $0) }.filter { $0.type == OPCRelationshipTypes.hyperlink }
+        #expect(Set(links.map(\.target)) == ["#Dashboard!A1", "../worksheets/sheet1.xml#A2"])
+    }
+
+    @Test func appendingAChartKeepsPictureLinksAndChartRelationships() throws {
+        var package = try fixture()
+        let xml = String(decoding: try #require(package.partData(drawingPath)), as: UTF8.self)
+            .replacingOccurrences(of: "descr=\"Green\"/>", with: "descr=\"Green\"><a:hlinkClick r:id=\"picLink\"/></xdr:cNvPr>")
+        package.setBinaryPart(drawingPath, data: Data(xml.utf8))
+        package.addRelationship(from: drawingPath, type: OPCRelationshipTypes.hyperlink, target: "#Dashboard!B3", preferredId: "picLink")
+        var book = try Workbook(data: package.serialize())
+        book.sheets[0].addChart(OfficeChart(.line, series: [.init(name: "New", values: [1])]),
+                                at: try CellAddress("C1"), size: .init(width: .pt(50), height: .pt(50)))
+        let saved = try OPCPackage(data: book.data())
+        let updated = String(decoding: try #require(saved.partData(drawingPath)), as: UTF8.self)
+        #expect(updated.contains("<a:hlinkClick r:id=\"picLink\""))
+        #expect(saved.relationships(for: drawingPath).contains { $0.id == "picLink" && $0.target == "#Dashboard!B3" })
+        #expect(saved.partData(chartPath) == package.partData(chartPath))
+        #expect(try Workbook(data: saved.serialize()).sheets[0].drawings.count == 3)
+    }
+
+    @Test(arguments: ["Sheet1", "Budget"])
+    func selfContainedChartDoesNotLinkToCells(sheetName: String) throws {
+        var sheet = Worksheet(name: sheetName, rows: [["A", "B"], [1, 2], [3, 4]])
+        let chart = OfficeChart(.columnClustered, categories: ["a", "b", "c"],
+                                series: [.init(name: "Total", values: [99, 98, 97])])
+        sheet.addChart(chart, at: try CellAddress("C3"), size: .init(width: .pt(160), height: .pt(100)))
+        let data = try Workbook(sheets: [sheet]).data()
+        let package = try OPCPackage(data: data)
+        let xml = String(decoding: try #require(package.partData(chartPath)), as: UTF8.self)
+        #expect(xml.contains("<c:numLit>"))
+        #expect(xml.contains("<c:strLit>"))
+        #expect(xml.contains("<c:tx><c:v>Total</c:v>"))
+        #expect(!xml.contains("<c:f>"))
+        let saved = try Workbook(data: data)
+        guard case .chart(let restored) = saved.sheets[0].drawings.first?.content else {
+            Issue.record("Expected a chart")
+            return
+        }
+        #expect(restored.series.first?.values == [99, 98, 97])
+        #expect(restored.series.first?.name == "Total")
+        #expect(restored.categories == chart.categories)
+    }
+
+    @Test func editingStrictChartKeepsItsDrawingNamespaces() throws {
+        var package = try fixture()
+        let strict = "http://purl.oclc.org/ooxml/drawingml/"
+        let xml = String(decoding: try #require(package.partData(chartPath)), as: UTF8.self)
+            .replacingOccurrences(of: OPCNamespaces.chartML, with: strict + "chart")
+        package.setBinaryPart(chartPath, data: Data(xml.utf8))
+        var book = try Workbook(data: package.serialize())
+        guard case .chart(var chart) = book.sheets[0].drawings[1].content else {
+            Issue.record("Missing strict chart")
+            return
+        }
+        chart.title = "Updated"
+        chart.series[0].color = .rgb(0, 120, 255)
+        chart.series[0].values = [42, 66]
+        book.sheets[0].drawings[1].content = .chart(chart)
+        let saved = try OPCPackage(data: book.data())
+        let root = try #require(saved.xmlPart(chartPath)?.root)
+        #expect(root[attribute: "xmlns:c"] == strict + "chart")
+        #expect(root[attribute: "xmlns:a"] == strict + "main")
+        #expect(root.textContent.contains("Updated"))
+    }
+
+    @Test func editingLinkedChartPreservesOtherSeriesAndParts() throws {
+        var package = try fixture()
+        let second = """
+        <c:ser><c:idx val="8"/><c:order val="1"/><c:val><c:numRef>
+        <c:f>'R&amp;D''s data'!$B$2:$B$3</c:f></c:numRef></c:val></c:ser>
+        """
+        let original = String(decoding: try #require(package.partData(chartPath)), as: UTF8.self)
+            .replacingOccurrences(of: "</c:barChart>", with: second + "</c:barChart><c:valAx><c:axId val=\"12\"/></c:valAx>")
+            .replacingOccurrences(of: "</c:chartSpace>", with: "<c:extLst><c:ext uri=\"keep\"/></c:extLst></c:chartSpace>")
+        package.setBinaryPart(chartPath, data: Data(original.utf8))
+        var book = try Workbook(data: package.serialize())
+        guard case .chart(var model) = book.sheets[0].drawings[1].content else {
+            Issue.record("Expected a chart")
+            return
+        }
+        #expect(model.series.map(\.values) == [[10, 20], [10, 20]])
+        model.title = "Revenue"
+        model.series[0].color = .rgb(0, 120, 255)
+        book.sheets[0].drawings[1].content = .chart(model)
+        let styled = try OPCPackage(data: book.data())
+        let colored = String(decoding: try #require(styled.partData(chartPath)), as: UTF8.self)
+        #expect(colored.components(separatedBy: "<c:f>").count == 5)
+        #expect(colored.contains("Revenue") && colored.contains("0078FF"))
+        #expect(styled.partData(drawingPath) == package.partData(drawingPath))
+        for part in package.partPaths where part != chartPath { #expect(package.partData(part) == styled.partData(part)) }
+        book.sheets[1].name = "Data"
+        model.series[0].values = [42, 66]
+        book.sheets[0].drawings[1].content = .chart(model)
+        book.sheets[1]["B3"] = 25
+        let bytes = try book.data()
+        let saved = try OPCPackage(data: bytes)
+        let xml = String(decoding: try #require(saved.partData(chartPath)), as: UTF8.self)
+        #expect(xml.contains("<c:val><c:numLit>"))
+        #expect(xml.components(separatedBy: "Data!$B$2:$B$3").count == 2)
+        #expect(xml.contains("uri=\"keep\"") && xml.contains("<c:axId val=\"12\""))
+        let result = try Workbook(data: bytes)
+        guard case .chart(let edited) = result.sheets[0].drawings[1].content else {
+            Issue.record("Expected the edited chart")
+            return
+        }
+        #expect(edited.title == "Revenue")
+        #expect(edited.series.map(\.values) == [[42, 66], [10, 25]])
+    }
+
+    @Test func missingCellsUseChartCache() throws {
+        let bytes = try fixture(formula: "Dashboard!$Z$1:$Z$2").serialize()
+        let sheet = try Workbook(data: bytes).sheets[0]
+        guard case .chart(let chart) = sheet.drawings.last?.content else {
+            Issue.record("Expected chart with cached data")
+            return
+        }
+        #expect(chart.series.first?.values == [99])
+    }
+
+    @Test func externalMediaAndRangeLimits() throws {
+        var package = try fixture()
+        package.relationshipsByPart[drawingPath]?[0].isExternal = true
+        let external = try package.serialize()
+        #expect(throws: OfficeError.self) { try Workbook(data: external) }
+        let huge = try fixture(formula: "A1:XFD1048576").serialize()
+        #expect(throws: OfficeError.limitExceeded("Chart reference budget exceeded")) {
+            try Workbook(data: huge)
+        }
+        let expression = try fixture(formula: "SUM(B2:B3)").serialize()
+        let loaded = try Workbook(data: expression)
+        guard case .chart(let chart) = loaded.sheets[0].drawings.last?.content else {
+            Issue.record("Missing cached chart")
+            return
+        }
+        #expect(chart.series.first?.values == [99])
+    }
+}

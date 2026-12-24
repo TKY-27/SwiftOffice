@@ -1,0 +1,128 @@
+# Compatibility
+
+This page lists what works, what is limited, and how it was checked. If something here is wrong, please [open an issue](https://github.com/TKY-27/SwiftOffice/issues).
+
+## Platforms
+
+| | Apple platforms | Linux | Windows | WebAssembly (WASI) |
+|---|---|---|---|---|
+| Read, edit and save | Yes | Yes | Yes | Yes |
+| Calculate workbooks | Yes | Yes | Yes | Yes |
+| Export to PDF, SVG and images | Yes | Yes | Yes | Yes, with registered fonts |
+| Command-line tool | macOS | Yes | Yes | No |
+| C, Python and Node.js libraries | macOS | Yes | Yes | No |
+
+Windows and Intel Linux last passed all tests on 23 December 2026 (commit `11030be`). The code has changed a lot since then. macOS and Linux on ARM are tested with every change. WASI is compiled, but the tests do not run there.
+
+Minimum versions are macOS 14, iOS 17, tvOS 17, watchOS 10 and visionOS 1.
+
+WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.registerFontData`. Without them, PDF text falls back to the 14 standard PDF fonts, which have no Japanese, Chinese or Korean characters.
+
+## What a save preserves
+
+| | You change nothing | You change something |
+|---|---|---|
+| Word | The original document parts are kept | Replacing text keeps all other formatting. Structural edits rebuild `document.xml` from the model, and unknown run and paragraph properties are carried over. |
+| Excel | The original parts are kept | A sheet rename updates the parts that refer to it. Other edits can rewrite sheets. Unchanged cells keep their original XML, and untouched pivot tables keep their original parts. |
+| PowerPoint | Slides, notes, masters and layouts keep their original XML | Only the shapes and text you edit change. The rest of the slide keeps its original XML. |
+
+When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
+
+PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays.
+
+Parts that SwiftOffice does not model, such as custom XML and macros in files you allow, are copied unchanged.
+
+## Older and other formats
+
+| Format | What is read | What is not |
+|---|---|---|
+| `.xls` and `.xlsb` | Values, formulas, names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
+| `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
+| `.ppt` | Slide text, tables, headers, footers, notes and embedded JPEG, PNG, WMF and EMF pictures at their slide anchors | PICT images, picture fills, editable embedded objects, comments, drawn shapes and design |
+| `.odt` | Text, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Spacing and indents of paragraphs, revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |
+| `.ods` | Values and formulas including cells covered by a merge, cell notes and common styles | Worksheet drawings, charts, data validation, conditional formatting, frozen panes, headers and footers |
+| `.odp` | Slide and speaker text, tables, pictures, groups and common shapes | Comments, editable embedded objects, animation and slide design |
+
+SwiftOffice does not write `.doc`, `.xls`, `.ppt` or `.xlsb`.
+
+When reading ODT, SwiftOffice ignores cached soft page boundaries. Explicit page and column breaks come from paragraph or table styles. Changes of master page start a page. When writing ODT, breaks inside a paragraph split it into paragraphs within the same list item. All ODT master pages use the first Word section’s paper size and four page margins. Different fonts, later section layouts and columns can still change pagination.
+
+LibreOffice can refuse a DOCX containing comment references in notes, headers or footers. ODT imports keep the comment texts and anchor them beside the note reference or at the start of the main text for headers and footers. `ODT_COMMENT_MOVED` reports this change.
+
+OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
+
+## Conversion warnings
+
+Call `document.conversionIssues(to: .odt)` before converting. This runs the writer and discards the bytes. A warning identifies a kind of loss and its section, sheet, slide or package part when known. The command `swiftoffice convert` prints the same warnings to standard error. Warnings alone leave the exit status at zero. If writing fails, the query returns the error `CONVERSION_FAILED` with the reason, and `convertData` throws it.
+
+When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
+
+The table above describes **reading**. When writing OpenDocument, the following limits apply.
+
+- Word headers and footers go in the master pages in `styles.xml`. Page numbers, page counts, dates and some document properties become fields. Other fields keep their displayed text (`ODF_FIELD_AS_TEXT`), including locked page numbers and dates. Dated insertions and deletions in the body become tracked changes. Undated changes and changes in headers and footers keep the final text (`ODF_REVISION_FLATTENED`). Content controls and equations keep their text. Ruby keeps both the base and the pronunciation.
+- Charts in Word, Excel and PowerPoint become PNG pictures (`ODF_CHART_AS_PICTURE`). The picture has no editable series, formulas or embedded workbook. Chart dimensions and worksheet placement are approximate.
+- `ODF_CONTENT_DROPPED` covers omissions such as Excel validation rules, conditional formatting, frozen panes, print settings, worksheet headers and footers, interactive pivot tables, table definitions and sparklines. On slides it covers comments, transitions, animations, gradients, dashed lines, arrows and media playback. Slide objects keep their place, rotation and solid colors. Unsupported objects can have a visible fallback.
+- CSV and TSV keep the first worksheet only and write formula results. Warnings include `CSV_FIRST_SHEET_ONLY`, `CSV_FORMULAS_AS_VALUES` and `CSV_CONTENT_DROPPED`.
+- Converting a macro-enabled file to a format that cannot store macros produces `MACROS_DROPPED`. Saving without an output password produces an unencrypted file. The command warns when it opened the input with a password. The in-memory model does not remember the input password.
+
+Warnings describe the content available to the writer. They cannot detect everything omitted when reading the original file or differences in page layout. Keep the original for later editing.
+
+## Excel references and charts
+
+- Assigning a new name to `workbook.sheets[index].name` updates references before calculation and saving. This includes 3D ranges, local and hidden names, print ranges, chart series, pivot sources, data validation, conditional formats, sparklines and internal links. External workbook references and text in quotes, including `INDIRECT("Data!A1")`, stay as written.
+- Deleting a sheet drops its local names. References elsewhere keep the old name so that adding a sheet with that name restores them. `validate()` reports `XLSX_MISSING_SHEET_REFERENCE` while a sheet is missing. Check these warnings before saving.
+- Renaming a table or editing a column name or header cell updates structured references such as `Sales[Amount]` and `[@Amount]`. Header cells become unique text. Tables without headers keep their first data row. External pivot sources stay in the package and are excluded from local refresh.
+- When a table or column is removed, `validate()` warns about structured references that still name it (`XLSX_MISSING_TABLE_REFERENCE` or `XLSX_MISSING_TABLE_COLUMN`). An unqualified reference such as `[@Amount]` outside a single identifiable table stays unchanged and produces `XLSX_AMBIGUOUS_TABLE_REFERENCE`.
+- Charts created from a cell range follow the cells. Saving refreshes the caches of direct A1 references when their cells change. A newly added range chart needs its source sheet when saving or drawing. Passing an `OfficeChart` instead stores literal values. When opening a linked chart, SwiftOffice reads the cells if available and falls back to the cache. Rendering reads the cells again. Assign `.chart(editedChart)` to `sheet.drawings[index].content` to edit the title, series colors, names or values. Changed data becomes literal and unchanged ranges stay linked. Changing the chart type, series structure or other chart settings can rebuild the chart with literal data.
+- Pages do not show conditional formats with a formula of their own, data bars and icon sets. The file keeps them.
+- New range charts plot visible cells only. Empty cells leave gaps in lines. In a value range, a number with the text format `@` keeps its value, while a string such as `"42"` plots as zero.
+- Charts in Word and PowerPoint store their values twice: in the chart and in its embedded workbook. If the two disagree, nobody can tell which is right, so saving a changed chart overwrites a cell only if it holds what the chart showed, and puts new values only into empty cells. Otherwise the chart gets the change, the workbook stays as it is, and `validate()` reports `PPTX_CHART_WORKBOOK_NOT_UPDATED` or `DOCX_CHART_WORKBOOK_NOT_UPDATED`. "Edit Data" then shows the data from before the change.
+- LibreOffice Calc 26.8 can omit a named series when its values are stored as chart literals. This includes series whose values you change in SwiftOffice. Editing only a title or color keeps the original data references.
+- In a copied sheet, formulas that name the sheet itself refer to the copy, in the same workbook and in another one. The copy also has the print area and hidden names of the sheet, and charts of its own.
+- An array formula with a fixed range, or a what-if data table, fills several cells. As in Excel, you cannot change only some of them: saving throws an error, and `validate()` reports `XLSX_ARRAY_PART_CHANGED`. Change or remove the formula in the first cell instead. `recalculate()` keeps the values of data tables but does not calculate them anew.
+
+## Excel calculation
+
+- More than 450 functions are implemented. Unknown functions return `#NAME?`.
+- Results were compared with SciPy, the Python `formulas` package and values saved by other applications. Not every function has been checked against Excel itself.
+- A formula from a file without dynamic arrays is calculated with implicit intersection, as Excel does. Formulas that you assign are dynamic. If one can fill several cells, it is saved as a dynamic array, even while it gives one value. LibreOffice shows such formulas in braces.
+- In about 66,000 formulas of real `.xlsx` files, all but 140 results match the saved ones, not counting one file whose saved values are not consistent. The known causes of the rest are missing sheets or names, and values that were never calculated. OpenDocument files and some bond functions differ more often.
+- One array holds at most about four million cells. A formula that needs more gives `#NUM!`, or keeps its saved value.
+- `RTD`, cube functions and web requests are not supported. Nothing in a workbook can start a network request.
+
+## Rendering
+
+- Page layout is close to Word and PowerPoint, not identical. Install or register the document's fonts for the best match.
+- Arabic, Hebrew, Thai and Devanagari text is shaped and put in order. Khmer, Burmese and most other Indic scripts lack the reordering they need. See [Rendering](Rendering.md#right-to-left-text--complex-scripts).
+- Thai, Lao, Khmer and Burmese lines break between words on Apple platforms. On Linux and Windows they can break inside a word.
+- Text in Word files flows around pictures, shapes, charts, paragraph frames and drop caps (`w:framePr`). It does not flow around positioned tables (`w:tblpPr`): they stand in the text. Frames in table cells, notes and text boxes stand in the text too.
+- Word pages show VML shapes (`w:pict`), previews of embedded objects, and groups and canvases of DrawingML. Gradients take the color in their middle. Shadows, arcs, polylines, linked text boxes and shapes whose outline needs formulas are left out; if such a shape has text, the text stands in a plain box. WordArt is neither bent nor stretched. Of text boxes inside more than three others, only the text is shown.
+- Excel pages show shapes, lines, groups and text boxes above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not shown.
+- More than 100 preset shapes are drawn with their own geometry.
+- Windows metafiles (`.wmf`, `.emf`) are drawn from their classic GDI records. EMF+ records are ignored.
+- SmartArt is drawn from the drawing that Office caches in the file. If there is none, it is not shown, but its text is found and replaced.
+
+## Limits
+
+The defaults protect servers from hostile files. Raise them with `SecurityLimits` if you trust the source.
+
+| Limit | Default |
+|---|---|
+| Compressed file size | 512 MB |
+| One part, uncompressed | 256 MB |
+| Whole package, uncompressed, and memory for workbook contents | 1 GB |
+| Elements held in memory for one part | 2,000,000 |
+| Slides | 5,000 |
+
+Worksheet rows are read one at a time, so the element limit does not cap the number of rows.
+
+XML with a `DOCTYPE` is rejected in Office files. OpenDocument files may contain a public `DOCTYPE` without entities, and it is ignored.
+
+## How this was checked
+
+- Saved files are validated against the official ECMA-376 and OpenDocument schemas as part of the Linux checks.
+- In December 2026, about 6,200 real files from the Apache POI, LibreOffice, Open XML SDK, ClosedXML, python-docx and python-pptx projects were opened, converted, validated and exported to PDF, again before every larger change. The scripts and files are not part of this repository.
+- Real files were opened and saved without changes, and every element, attribute and text that disappeared was reviewed.
+- About 450 real Word, Excel and PowerPoint files were saved and then rendered with LibreOffice 26.8, next to the originals. The remaining differences come from random numbers, the current time and file paths.
+
+Saved files have not been systematically opened in Microsoft Office or Apple iWork.

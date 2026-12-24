@@ -1,0 +1,578 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+extension Worksheet {
+    func writeWorksheetParts(
+        part: String,
+        original: Worksheet?,
+        package: inout OPCPackage,
+        styles: inout SpreadsheetStyles,
+        sst: inout SharedStringTable,
+        epoch1904: Bool,
+        sameEpoch: Bool,
+        limits: SecurityLimits,
+        dynamicArrayCellMetaIndex: Int,
+        nextTableFileID: inout Int,
+        usedTableNumericIDs: inout Set<Int>,
+        usedTableNamesLower: inout Set<String>,
+        nextMediaID: inout Int,
+        nextChartID: inout Int,
+        nextDrawingID: inout Int,
+        nextCommentsID: inout Int,
+        formulas: DynamicFormulas,
+        hasDynamicArray: inout Bool
+    ) throws -> Data {
+        try checkArrayParts()
+        let normPart = OPCPackage.normalizePartPath(part)
+        var effectiveCells = cells
+        // Some imported query tables have names in the definition but empty header cells.
+        for table in tables where table.hasHeaderRow { table.syncHeaders(in: &effectiveCells) }
+        effectiveCells = withDynamicFormulas(effectiveCells, formulas: formulas)
+        let sourceRoot: SwiftOfficeCore.XMLElement?
+        var rows: Data
+        let end: CellAddress
+        (sourceRoot, rows, end) = try writeSheetRows(
+            package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
+            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch,
+            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, hasDynamicArray: &hasDynamicArray
+        )
+        var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
+        if root[attribute: "xmlns"] == nil { root[attribute: "xmlns"] = SpreadsheetXML.namespace }
+        if root[attribute: "xmlns:r"] == nil { root[attribute: "xmlns:r"] = OPCNamespaces.relationships }
+        try writeSheetTabColor(root: &root, original: original)
+        writeSheetFreezePane(root: &root, original: original)
+
+        // A vendor extension can contain a nested <sheetData/>. Only splice into our own slot.
+        let marker = rows.isEmpty ? "" : UUID().uuidString
+        let content: [XMLChild] = rows.isEmpty ? [] : [.text(marker)]
+        root.replaceOrderedChild(
+            "sheetData", with: SwiftOfficeCore.XMLElement("sheetData", children: content), order: SpreadsheetSchemaOrder.worksheet
+        )
+        root.replaceOrderedChild(
+            "dimension", with: SwiftOfficeCore.XMLElement("dimension", [("ref", "A1:\(end)")]), order: SpreadsheetSchemaOrder.worksheet
+        )
+
+        // 4. cols, 5. autoFilter, 6. mergeCells, 7. conditionalFormatting, 8. dataValidations
+        try writeColsElement(root: &root, original: original)
+        try writeFilterMergesFormattingAndValidations(root: &root, original: original, styles: &styles)
+
+        // 9. hyperlinks & 10. pageMargins / pageSetup
+        writeHyperlinksSection(
+            part: part,
+            normPart: normPart,
+            root: &root,
+            original: original,
+            effectiveCells: effectiveCells,
+            package: &package
+        )
+        writePageMarginsAndSetup(root: &root, original: original)
+
+        // 11. drawings (pictures & charts) & 12. comments + VML legacyDrawing
+        try writeDrawingSection(
+            part: part,
+            normPart: normPart,
+            root: &root,
+            original: original,
+            limits: limits,
+            package: &package,
+            nextMediaID: &nextMediaID,
+            nextChartID: &nextChartID,
+            nextDrawingID: &nextDrawingID
+        )
+        try writeCommentsAndVMLSection(
+            part: part,
+            normPart: normPart,
+            root: &root,
+            original: original,
+            package: &package,
+            nextCommentsID: &nextCommentsID
+        )
+
+        // 13. tables (tableParts) & 14. sparklineGroups (extLst)
+        try writeTablesSection(
+            part: part,
+            normPart: normPart,
+            root: &root,
+            original: original,
+            package: &package,
+            nextTableFileID: &nextTableFileID,
+            usedTableNumericIDs: &usedTableNumericIDs,
+            usedTableNamesLower: &usedTableNamesLower
+        )
+        try writeSparklinesSection(root: &root, original: original)
+
+        let xml = try XMLWriter.serialize(SwiftOfficeCore.XMLDocument(root: root))
+        if !rows.isEmpty {
+            guard let slot = xml.range(of: Data(marker.utf8)) else {
+                throw OfficeError.invalidWorkbook("Missing sheetData in worksheet")
+            }
+            rows.insert(contentsOf: xml[..<slot.lowerBound], at: rows.startIndex)
+            rows.append(xml[slot.upperBound...])
+            return rows
+        }
+        return xml
+    }
+
+    private struct SheetRowWriteState {
+        let original: Worksheet?
+        let effectiveCells: [CellAddress: Cell]
+        let epoch1904: Bool
+        let sameEpoch: Bool
+        let dynamicArrayCellMetaIndex: Int
+        let cmTargetString: String
+        let hasRowHeights: Bool
+        let hasHiddenRows: Bool
+        /// `si` of shared-formula groups whose master `<c>` is written verbatim, so members may be too.
+        let retainedSharedFormulaGroups: Set<String>
+    }
+
+    private static func isUnchanged(_ cell: Cell, from old: Cell?, sameEpoch: Bool) -> Bool {
+        sameEpoch && cell.isUnchanged(from: old)
+    }
+
+    /// A shared-formula member is kept verbatim only while its group's master is kept verbatim too.
+    private static func canRetainFormulaNode(_ node: SwiftOfficeCore.XMLElement, groups: Set<String>) -> Bool {
+        guard let formula = node.firstChild(localName: "f"), formula[attribute: "t"] == "shared" else { return true }
+        return formula[attribute: "si"].map(groups.contains) ?? false
+    }
+
+    private func writeSheetRows(
+        package: OPCPackage,
+        part: String,
+        limits: SecurityLimits,
+        original: Worksheet?,
+        effectiveCells: [CellAddress: Cell],
+        styles: inout SpreadsheetStyles,
+        sst: inout SharedStringTable,
+        epoch1904: Bool,
+        sameEpoch: Bool,
+        dynamicArrayCellMetaIndex: Int,
+        hasDynamicArray: inout Bool
+    ) throws -> (SwiftOfficeCore.XMLElement?, Data, CellAddress) {
+        var rowBuckets: [Int: [CellAddress]] = [:]
+        var rowMax = 1
+        var colMax = 1
+        for addr in effectiveCells.keys {
+            rowBuckets[addr.row, default: []].append(addr)
+            if addr.row > rowMax { rowMax = addr.row }
+            if addr.column > colMax { colMax = addr.column }
+        }
+        for merge in mergedRanges {
+            let norm = merge.normalized
+            if norm.end.row > rowMax { rowMax = norm.end.row }
+            if norm.end.column > colMax { colMax = norm.end.column }
+        }
+
+        let modelRows = Set(rowBuckets.keys).union(rowHeights.keys).union(hiddenRows).sorted()
+        var retainedGroups = Set<String>()
+        if let original {
+            for (address, group) in original.sourceSharedMasters.values.joined() {
+                let old = original.cells[address]
+                if let cell = effectiveCells[address]?.looking(like: old), Self.isUnchanged(cell, from: old, sameEpoch: sameEpoch) {
+                    retainedGroups.insert(group)
+                }
+            }
+        }
+        let state = SheetRowWriteState(
+            original: original,
+            effectiveCells: effectiveCells,
+            epoch1904: epoch1904,
+            sameEpoch: sameEpoch,
+            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex,
+            cmTargetString: String(dynamicArrayCellMetaIndex),
+            hasRowHeights: !rowHeights.isEmpty,
+            hasHiddenRows: !hiddenRows.isEmpty,
+            retainedSharedFormulaGroups: retainedGroups
+        )
+        var rows = Data()
+        rows.reserveCapacity(min(effectiveCells.count, 2_000_000) * 32)
+        func emit(_ index: Int, oldRow: SwiftOfficeCore.XMLElement?) throws {
+            guard (1...CellAddress.maxRow).contains(index) else {
+                throw OfficeError.invalidAddress(String(index))
+            }
+            let xml: String
+            if original == nil {
+                xml = try freshRowXML(
+                    index: index,
+                    rowAddrs: rowBuckets[index],
+                    state: state,
+                    styles: &styles,
+                    sst: &sst,
+                    hasDynamicArray: &hasDynamicArray
+                )
+            } else {
+                let rowEl = try buildMergedRowElement(
+                    index: index,
+                    oldRow: oldRow,
+                    rowAddrs: rowBuckets[index],
+                    state: state,
+                    styles: &styles,
+                    sst: &sst,
+                    hasDynamicArray: &hasDynamicArray
+                )
+                xml = try XMLWriter.serializeElement(rowEl)
+            }
+            rows.append(contentsOf: xml.utf8)
+        }
+        var next = 0
+        func merge(_ index: Int, _ row: SwiftOfficeCore.XMLElement) throws {
+            while next < modelRows.count, modelRows[next] < index {
+                try emit(modelRows[next], oldRow: nil)
+                next += 1
+            }
+            if next < modelRows.count, modelRows[next] == index {
+                try emit(index, oldRow: row)
+                next += 1
+            } else if row[attribute: "s"] != nil {
+                try emit(index, oldRow: row)
+            }
+        }
+        var previous = 0
+        var unordered: [Int: SwiftOfficeCore.XMLElement] = [:]
+        let root = try SpreadsheetXML.streamPart(package, part, limits, element: "row", in: ["worksheet", "sheetData"]) { row in
+            previous = row[attribute: "r"].flatMap(Int.init) ?? previous + 1
+            if original?.sourceRowsAscending == false {
+                unordered[previous] = row
+            } else {
+                try merge(previous, row)
+            }
+        }
+        for (index, row) in unordered.sorted(by: { $0.key < $1.key }) { try merge(index, row) }
+        for index in modelRows[next...] { try emit(index, oldRow: nil) }
+        return (root, rows, try CellAddress(row: rowMax, column: colMax))
+    }
+
+    private func freshRowXML(
+        index: Int,
+        rowAddrs: [CellAddress]?,
+        state: SheetRowWriteState,
+        styles: inout SpreadsheetStyles,
+        sst: inout SharedStringTable,
+        hasDynamicArray: inout Bool
+    ) throws -> String {
+        var xml = "<row r=\"\(index)\""
+        if state.hasHiddenRows && hiddenRows.contains(index) { xml += " hidden=\"1\"" }
+        if state.hasRowHeights, let height = rowHeights[index] {
+            guard (0...409.5).contains(height) else {
+                throw OfficeError.invalidCell("Invalid row height")
+            }
+            xml += " ht=\"\(height)\" customHeight=\"1\""
+        }
+        guard let rowAddrs, !rowAddrs.isEmpty else { return xml + "/>" }
+        xml.reserveCapacity(rowAddrs.count * 36)
+        xml += ">"
+        for address in rowAddrs.sorted() {
+            guard let cell = state.effectiveCells[address] else { continue }
+            if dataTable(at: address) == nil, let simple = cell.simpleXML(address, sst: &sst) {
+                xml += simple
+            } else {
+                if let formula = cell.formula { try Cell.checkFormula(formula, at: address) }
+                let node = try cell.xml(
+                    address, styles: &styles, sst: &sst, epoch1904: state.epoch1904, previousStyle: nil,
+                    dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, dataTable: dataTable(at: address),
+                    hasDynamicArray: &hasDynamicArray
+                )
+                xml += try XMLWriter.serializeElement(node)
+            }
+        }
+        xml += "</row>"
+        return xml
+    }
+
+    private func buildMergedRowElement(
+        index: Int,
+        oldRow: SwiftOfficeCore.XMLElement?,
+        rowAddrs: [CellAddress]?,
+        state: SheetRowWriteState,
+        styles: inout SpreadsheetStyles,
+        sst: inout SharedStringTable,
+        hasDynamicArray: inout Bool
+    ) throws -> SwiftOfficeCore.XMLElement {
+        var row = oldRow ?? SwiftOfficeCore.XMLElement("row")
+        row[attribute: "r"] = String(index)
+        row[attribute: "spans"] = nil
+        row[attribute: "hidden"] = (state.hasHiddenRows && hiddenRows.contains(index)) ? "1" : nil
+        if state.hasRowHeights, let height = rowHeights[index] {
+            // An unchanged height keeps its own flag, so automatically sized rows stay automatic.
+            if state.original?.rowHeights[index] != height || oldRow == nil {
+                guard (0...409.5).contains(height) else {
+                    throw OfficeError.invalidCell("Invalid row height")
+                }
+                row[attribute: "ht"] = String(height)
+                row[attribute: "customHeight"] = "1"
+            }
+        } else if row.attributes.count > 1 {
+            row[attribute: "ht"] = nil
+            row[attribute: "customHeight"] = nil
+        }
+        var oldCells = [CellAddress: SwiftOfficeCore.XMLElement]()
+        var last = 0
+        for cell in row.children(localName: "c") {
+            let address = try cell[attribute: "r"].map { try CellAddress($0) }
+                ?? CellAddress(row: index, column: last + 1)
+            oldCells[address] = cell
+            last = address.column
+        }
+        let extra = row.elementChildren.filter { $0.localName != "c" }
+        row.children = []
+        if var sortedAddrs = rowAddrs {
+            sortedAddrs.sort()
+            for address in sortedAddrs {
+                guard let cell = state.effectiveCells[address] else { continue }
+                let old = state.original?.cells[address]
+                let sameContent = Self.isUnchanged(cell.looking(like: old), from: old, sameEpoch: state.sameEpoch)
+                if var node = oldCells[address], sameContent,
+                   Self.canRetainFormulaNode(node, groups: state.retainedSharedFormulaGroups),
+                   Self.retainAndRemapSharedStringIndexIfNeeded(&node, sst: &sst) {
+                    node[attribute: "r"] = address.description
+                    // Everything else that the file says about the cell stays, such as its data table or rich value.
+                    if let old, cell != old {
+                        node[attribute: "s"] = try cell.styleReference(styles: &styles, previous: nil)
+                    }
+                    if cell.spillTargetRange != nil {
+                        hasDynamicArray = true
+                    }
+                    row.append(node)
+                } else {
+                    let oldStyle = old?.style == cell.style && old?.style.sourceProvenance?.xfIndex == cell.style.sourceProvenance?.xfIndex
+                        ? oldCells[address]?[attribute: "s"]
+                        : nil
+                    if let formula = cell.formula, formula != old?.formula { try Cell.checkFormula(formula, at: address) }
+                    var cellNode = try cell.xml(
+                        address,
+                        styles: &styles,
+                        sst: &sst,
+                        epoch1904: state.epoch1904,
+                        previousStyle: oldStyle,
+                        dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex,
+                        dataTable: dataTable(at: address),
+                        hasDynamicArray: &hasDynamicArray
+                    )
+                    // The link to a rich value belongs to the value.
+                    if sameContent { cellNode[attribute: "vm"] = oldCells[address]?[attribute: "vm"] }
+                    row.append(cellNode)
+                }
+            }
+        }
+        for node in extra { row.append(node) }
+        return row
+    }
+
+    private static func retainAndRemapSharedStringIndexIfNeeded(
+        _ cellNode: inout SwiftOfficeCore.XMLElement,
+        sst: inout SharedStringTable
+    ) -> Bool {
+        guard cellNode[attribute: "t"] == "s" else { return true }
+        let rawText = cellNode.firstChild(localName: "v")?.textContent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let oldIndex = rawText.flatMap(Int.init),
+              let newIndex = sst.retainExistingReference(at: oldIndex) else {
+            return false
+        }
+        if newIndex != oldIndex {
+            for idx in cellNode.children.indices {
+                if case .element(var child) = cellNode.children[idx], child.localName == "v" {
+                    child.children = [.text(String(newIndex))]
+                    cellNode.children[idx] = .element(child)
+                    break
+                }
+            }
+        }
+        return true
+    }
+}
+
+extension Cell {
+    /// This cell with the style and link of another, which are not part of its content.
+    func looking(like other: Cell?) -> Cell {
+        guard let other else { return self }
+        var result = self
+        (result.style, result.hyperlink) = (other.style, other.hyperlink)
+        return result
+    }
+
+    /// Excel has to repair a file with a formula that it cannot read. Formulas from a file are written as they were.
+    static func checkFormula(_ formula: String, at address: some CustomStringConvertible) throws {
+        guard let problem = formulaProblem(formula) else { return }
+        throw OfficeError.invalidContent("The formula '=\(formula)' in \(address) is not valid: \(problem)", code: "XLSX_INVALID_FORMULA")
+    }
+
+    /// What is wrong with a formula. The parser does not know every way to write a reference to another workbook, such as
+    /// `[1]!Sales[Net]`, or to a DDE server, such as `server|'topic'!item`, so formulas with them are left alone.
+    package static func formulaProblem(_ formula: String) -> String? {
+        do {
+            _ = try FormulaParser().parse(formula)
+            return nil
+        } catch {
+            if formula.contains("|") || formula.range(of: #"\[[0-9]+\]"#, options: .regularExpression) != nil { return nil }
+            return error.localizedDescription
+        }
+    }
+}
+
+private extension Cell {
+    private static let defaultEmptyStyle = CellStyle()
+
+    /// Only generated addresses, finite numbers and string indices go directly into XML.
+    func simpleXML(_ address: CellAddress, sst: inout SharedStringTable) -> String? {
+        guard formula == nil, !isSpilledValue, spillTargetRange == nil, style.sharesStorage(with: Self.defaultEmptyStyle) else {
+            return nil
+        }
+        switch value {
+        case .number(let number) where number.isFinite:
+            return "<c r=\"\(address)\"><v>\(SpreadsheetFormat.losslessXMLNumberString(number))</v></c>"
+        case .text(let text) where richTextSI == nil && phoneticText == nil && text.utf16.count <= 32_767:
+            let index = sst.intern(escapedText: SpreadsheetXML.escape(text), preserveSpace: SpreadsheetXML.needsPreserveSpace(text))
+            return "<c r=\"\(address)\" t=\"s\"><v>\(index)</v></c>"
+        default:
+            return nil
+        }
+    }
+
+    func xml(
+        _ address: CellAddress,
+        styles: inout SpreadsheetStyles,
+        sst: inout SharedStringTable,
+        epoch1904: Bool,
+        previousStyle: String?,
+        dynamicArrayCellMetaIndex: Int,
+        dataTable: SwiftOfficeCore.XMLElement? = nil,
+        hasDynamicArray: inout Bool
+    ) throws -> SwiftOfficeCore.XMLElement {
+        var attrs: [XMLAttribute] = []
+        attrs.reserveCapacity(3)
+        let addrString = address.description
+        attrs.append(XMLAttribute("r", addrString))
+
+        if let reference = try styleReference(styles: &styles, previous: previousStyle) {
+            attrs.append(XMLAttribute("s", reference))
+        }
+
+        var children: [XMLChild] = []
+        try appendFormulaMetadataAndElement(
+            address: address,
+            addrString: addrString,
+            cmString: String(dynamicArrayCellMetaIndex),
+            attrs: &attrs,
+            children: &children,
+            hasDynamicArray: &hasDynamicArray
+        )
+        if formula == nil, let dataTable { children.append(.element(dataTable)) }
+        try appendValueElement(
+            addrString: addrString,
+            epoch1904: epoch1904,
+            sst: &sst,
+            attrs: &attrs,
+            children: &children
+        )
+        return SwiftOfficeCore.XMLElement("c", attributes: attrs, children: children)
+    }
+
+    /// The value of the attribute `s`; `nil` for the default style.
+    func styleReference(styles: inout SpreadsheetStyles, previous: String?) throws -> String? {
+        var needsDateStyle = false
+        if case .date = value { needsDateStyle = !SpreadsheetFormat.isDate(style.numberFormat) }
+        if let previous, !needsDateStyle { return previous == "0" ? nil : previous }
+        guard needsDateStyle || style.sourceProvenance != nil || style != Self.defaultEmptyStyle else { return nil }
+        let id = try styles.id(for: self)
+        return id == 0 ? nil : String(id)
+    }
+
+    private func appendFormulaMetadataAndElement(
+        address: CellAddress,
+        addrString: String,
+        cmString: String,
+        attrs: inout [XMLAttribute],
+        children: inout [XMLChild],
+        hasDynamicArray: inout Bool
+    ) throws {
+        if let rawFormula = formula {
+            let expression = rawFormula.hasPrefix("=") ? String(rawFormula.dropFirst()) : rawFormula
+            guard !expression.isEmpty, expression.utf16.count <= 8192 else {
+                throw OfficeError.invalidCell("Invalid formula at \(addrString)")
+            }
+            let qualified = ExcelNameNormalizer.qualifyFormulaForXML(expression)
+            if let norm = arrayRange(at: address) {
+                let refStr = norm.start == norm.end ? norm.start.description : "\(norm.start):\(norm.end)"
+                let fAttrs = [XMLAttribute("t", "array"), XMLAttribute("ref", refStr)]
+                children.append(.element(SwiftOfficeCore.XMLElement(
+                    "f", attributes: fAttrs, children: [.text(qualified)]
+                )))
+                return
+            }
+            if let spillRange = spillTargetRange, spillRange.start == address {
+                hasDynamicArray = true
+                attrs.append(XMLAttribute("cm", cmString))
+                let refStr = "\(spillRange.start):\(spillRange.end)"
+                let fAttrs = [XMLAttribute("t", "array"), XMLAttribute("ref", refStr)]
+                children.append(.element(SwiftOfficeCore.XMLElement(
+                    "f", attributes: fAttrs, children: [.text(qualified)]
+                )))
+            } else {
+                children.append(.element(SwiftOfficeCore.XMLElement("f", children: [.text(qualified)])))
+            }
+        } else if let spillRange = spillTargetRange, spillRange.rowCount > 1 || spillRange.columnCount > 1 {
+            hasDynamicArray = true
+            attrs.append(XMLAttribute("cm", cmString))
+        }
+    }
+
+    private func appendValueElement(
+        addrString: String,
+        epoch1904: Bool,
+        sst: inout SharedStringTable,
+        attrs: inout [XMLAttribute],
+        children: inout [XMLChild]
+    ) throws {
+        switch value {
+        case .blank:
+            break
+        case .text(let text):
+            guard text.utf16.count <= 32_767 else {
+                throw OfficeError.invalidCell("Text too long at \(addrString)")
+            }
+            let escaped = SpreadsheetXML.escape(text)
+            let preserve = SpreadsheetXML.needsPreserveSpace(text)
+            if formula == nil && !isSpilledValue {
+                let sIdx: Int
+                if let richSI = richTextSI, SpreadsheetXML.richString(richSI) == text {
+                    sIdx = sst.internRichSI(richSI)
+                } else {
+                    let escapedPh = phoneticText.map(SpreadsheetXML.escape)
+                    sIdx = sst.intern(
+                        escapedText: escaped,
+                        preserveSpace: preserve,
+                        escapedPhonetic: escapedPh,
+                        baseUTF16Count: text.utf16.count
+                    )
+                }
+                attrs.append(XMLAttribute("t", "s"))
+                children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(String(sIdx))])))
+            } else {
+                attrs.append(XMLAttribute("t", "str"))
+                children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(escaped)])))
+            }
+        case .number(let number):
+            guard number.isFinite else {
+                throw OfficeError.invalidContent("The number in \(addrString) is infinite or not a number.", code: "XLSX_INVALID_NUMBER")
+            }
+            let numStr = SpreadsheetFormat.losslessXMLNumberString(number)
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(numStr)])))
+        case .boolean(let flag):
+            attrs.append(XMLAttribute("t", "b"))
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(flag ? "1" : "0")])))
+        case .date(let date):
+            let serial = SpreadsheetFormat.serial(date, epoch1904: epoch1904)
+            guard serial.isFinite else {
+                throw OfficeError.invalidContent("The date in \(addrString) is infinite or not a number.", code: "XLSX_INVALID_NUMBER")
+            }
+            // Date -> serial conversion is inexact, so dates keep the 15-digit form instead of float noise.
+            let serialStr = SpreadsheetFormat.general(serial)
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(serialStr)])))
+        case .error(let error):
+            attrs.append(XMLAttribute("t", "e"))
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(error.rawValue)])))
+        }
+    }
+}

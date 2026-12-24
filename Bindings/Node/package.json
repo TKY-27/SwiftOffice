@@ -1,0 +1,32 @@
+{
+  "name": "@swiftoffice/sdk",
+  "version": "1.0.0-dev",
+  "description": "Read, change, calculate, convert and export Word, Excel and PowerPoint files",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "prebuilds/",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TKY-27/SwiftOffice.git",
+    "directory": "Bindings/Node"
+  },
+  "scripts": {
+    "test": "node --test test/swiftoffice.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

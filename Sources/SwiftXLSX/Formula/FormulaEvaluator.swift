@@ -1,0 +1,974 @@
+#if !os(WASI)
+import Dispatch
+#endif
+import Foundation
+
+// MARK: - Evaluation, Spilling and Caches
+
+/// Records that a formula used something this engine cannot provide: a function it does not implement or another
+/// workbook. A class, so that nonmutating lookups can record it.
+final class MissingInput {
+    var wasNeeded = false
+
+    func recordExternalWorkbook(_ qualifier: SheetQualifier?) {
+        func isExternal(_ name: String) -> Bool {
+            name.contains("[") && !name.hasPrefix("[0]")
+        }
+        switch qualifier {
+        case .single(let name):
+            if isExternal(name) { wasNeeded = true }
+        case .range(let start, let end):
+            if isExternal(start) || isExternal(end) { wasNeeded = true }
+        case nil: break
+        }
+    }
+}
+
+struct FormulaEvaluationEngine {
+    enum VisitState {
+        case unvisited
+        /// Scheduled on the explicit dependency stack; its AST has not started.
+        case pending
+        case visiting
+        case visited
+    }
+
+    var workbook: Workbook
+    let options: FormulaEvaluationOptions
+    let parser = FormulaParser()
+
+    var visitStates: [CellCoordinate: VisitState] = [:]
+    /// Ranges whose formula cells have all reached `.visited` in this pass.
+    var completedPrecedentRanges: Set<PrecedentRangeKey> = []
+    var activeCycleNodes: Set<CellCoordinate> = []
+    var activeNamedStack: Set<String> = []
+    var spillRanges: [CellCoordinate: CellRange] = [:]
+    var spilledCellsByAnchor: [CellCoordinate: [CellAddress: CellValue]] = [:]
+    var spillOwnerByTarget: [CellCoordinate: CellCoordinate] = [:]
+    var preExistingNonBlankStaticCells: Set<CellCoordinate> = []
+    var sheetDimensions: [Int: SheetUsedDimensions] = [:]
+    var formulaCoords: [CellCoordinate] = []
+    var sheetFormulaCoords: [Int: [CellCoordinate]] = [:]
+    var subtotalCells: Set<CellCoordinate> = []
+    var sheetIndexByLowerName: [String: Int] = [:]
+    var definedNamesByLower: [String: String] = [:]
+    var sheetDefinedNamesByLower: [Int: [String: String]] = [:]
+    var tablesByLowerName: [String: SpreadsheetTable] = [:]
+    var tablesBySheetIndex: [Int: [SpreadsheetTable]] = [:]
+    var columnLookupCache: [VectorSliceKey: ColumnLookupIndex] = [:]
+    var columnCriteriaCache: [VectorSliceKey: ColumnCriteriaIndex] = [:]
+    /// Formula cells that are being calculated, outermost first.
+    private var evaluatingCells: [CellCoordinate] = []
+    /// Cells that turned out to depend on themselves.
+    private var circularCells: Set<CellCoordinate> = []
+    private var isIterating = false
+    /// The circular cells of an iteration with their saved values.
+    private var iteratedCells: [CellCoordinate: CellValue] = [:]
+    var didMultiCellSpillInPass: Bool = false
+    let missingInput = MissingInput()
+    var lambdaCallDepth: Int = 0
+    private var stackStart: UInt?
+    var stackLimit = Self.defaultStackLimit
+    private(set) var ranOutOfStack = false
+
+    init(workbook: Workbook, options: FormulaEvaluationOptions, prepareForFullRecalc: Bool) {
+        self.workbook = workbook
+        self.options = options
+        indexSavedSpills(removingOrphans: prepareForFullRecalc)
+        rebuildMetadataIndex()
+    }
+
+    /// Keep saved spills until their anchor produces a replacement. A sparse range can span the entire grid.
+    private mutating func indexSavedSpills(removingOrphans: Bool) {
+        for sIdx in workbook.sheets.indices {
+            let addresses = workbook.sheets[sIdx].cells.compactMap { address, cell in
+                cell.isSpilledValue || cell.spillTargetRange != nil ? address : nil
+            }
+            var index = Worksheet.SpillIndex()
+            for address in addresses.sorted() {
+                // A result that was pasted somewhere else, or over another result, is a value like any other.
+                if workbook.sheets[sIdx].cells[address]?.isSpilledValue == true, workbook.sheets[sIdx].isEdited(address) {
+                    workbook.sheets[sIdx].cells[address]?.isSpilledValue = false
+                }
+                guard let cell = workbook.sheets[sIdx].cells[address] else { continue }
+                let coord = CellCoordinate(sheetIndex: sIdx, address: address)
+                if let range = cell.spillTargetRange, range.start == address, Self.isNonEmptyFormula(cell.formula) {
+                    spillRanges[coord] = range
+                    if range.start != range.end { index.insert(range) }
+                } else if cell.isSpilledValue && cell.formula == nil {
+                    if let anchor = index.anchor(at: address) {
+                        let owner = CellCoordinate(sheetIndex: sIdx, address: anchor)
+                        spillOwnerByTarget[coord] = owner
+                        spilledCellsByAnchor[owner, default: [:]][address] = cell.value
+                    } else if removingOrphans {
+                        clearSpilledCell(coord)
+                    }
+                } else if removingOrphans {
+                    workbook.sheets[sIdx].cells[address]?.spillTargetRange = nil
+                }
+            }
+        }
+    }
+
+    private mutating func clearSpilledCell(_ coord: CellCoordinate) {
+        guard var cell = workbook.sheets[coord.sheetIndex].cells[coord.address],
+              cell.isSpilledValue && cell.formula == nil else { return }
+        workbook.sheets[coord.sheetIndex].formulaResults.removeValue(forKey: coord.address)
+        if cell.style == CellStyle() && cell.hyperlink == nil && cell.phoneticText == nil {
+            workbook.sheets[coord.sheetIndex].cells.removeValue(forKey: coord.address)
+        } else {
+            cell.value = .blank
+            cell.isSpilledValue = false
+            workbook.sheets[coord.sheetIndex].cells[coord.address] = cell
+        }
+    }
+
+    mutating func retractSpillForAnchor(_ origin: CellCoordinate) {
+        if let prevRange = spillRanges.removeValue(forKey: origin) {
+            invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: prevRange)
+        }
+        if let prevSpilled = spilledCellsByAnchor.removeValue(forKey: origin) {
+            for addr in prevSpilled.keys where addr != origin.address {
+                let targetCoord = CellCoordinate(sheetIndex: origin.sheetIndex, address: addr)
+                if spillOwnerByTarget[targetCoord] == origin {
+                    spillOwnerByTarget.removeValue(forKey: targetCoord)
+                }
+                clearSpilledCell(targetCoord)
+            }
+        }
+        workbook.sheets[origin.sheetIndex].cells[origin.address]?.spillTargetRange = nil
+    }
+
+    private mutating func rebuildMetadataIndex() {
+        sheetDimensions.removeAll(keepingCapacity: true)
+        preExistingNonBlankStaticCells.removeAll(keepingCapacity: true)
+        formulaCoords.removeAll(keepingCapacity: true)
+        sheetFormulaCoords.removeAll(keepingCapacity: true)
+        subtotalCells.removeAll(keepingCapacity: true)
+        sheetIndexByLowerName.removeAll(keepingCapacity: true)
+        definedNamesByLower.removeAll(keepingCapacity: true)
+        sheetDefinedNamesByLower.removeAll(keepingCapacity: true)
+        tablesByLowerName.removeAll(keepingCapacity: true)
+        tablesBySheetIndex.removeAll(keepingCapacity: true)
+
+        for (name, expr) in options.definedNames {
+            definedNamesByLower[name.lowercased()] = expr
+        }
+        for table in options.tables {
+            let key = table.name.lowercased()
+            if tablesByLowerName[key] == nil { tablesByLowerName[key] = table }
+        }
+
+        for (sIdx, sheet) in workbook.sheets.enumerated() {
+            indexSheetMetadata(sIdx: sIdx, sheet: sheet)
+        }
+    }
+
+    private mutating func indexSheetMetadata(sIdx: Int, sheet: Worksheet) {
+        let lowerSheet = sheet.name.lowercased()
+        if sheetIndexByLowerName[lowerSheet] == nil {
+            sheetIndexByLowerName[lowerSheet] = sIdx
+        }
+        if let scopedEntry = options.sheetDefinedNames.first(where: {
+            $0.key.caseInsensitiveCompare(sheet.name) == .orderedSame
+        }) {
+            var map: [String: String] = [:]
+            for (k, v) in scopedEntry.value { map[k.lowercased()] = v }
+            sheetDefinedNamesByLower[sIdx] = map
+        }
+
+        var sheetTables: [SpreadsheetTable] = sheet.tables
+        for optTable in options.tables where optTable.sheetName.caseInsensitiveCompare(sheet.name) == .orderedSame {
+            if !sheetTables.contains(where: { $0.name.caseInsensitiveCompare(optTable.name) == .orderedSame }) {
+                sheetTables.append(optTable)
+            }
+            let tKey = optTable.name.lowercased()
+            if tablesByLowerName[tKey] == nil { tablesByLowerName[tKey] = optTable }
+        }
+        for st in sheet.tables {
+            let tKey = st.name.lowercased()
+            if tablesByLowerName[tKey] == nil { tablesByLowerName[tKey] = st }
+        }
+        tablesBySheetIndex[sIdx] = sheetTables
+
+        var maxR = 1, maxC = 1
+        var sheetFormulas: [CellCoordinate] = []
+        for (addr, cell) in sheet.cells {
+            let hasF = Self.isNonEmptyFormula(cell.formula)
+            if hasF {
+                let coord = CellCoordinate(sheetIndex: sIdx, address: addr)
+                sheetFormulas.append(coord)
+                if let f = cell.formula, Self.containsSubtotalOrAggregateKeyword(f) {
+                    subtotalCells.insert(coord)
+                }
+            }
+            if hasF || cell.value != .blank {
+                if addr.row > maxR { maxR = addr.row }
+                if addr.column > maxC { maxC = addr.column }
+            }
+            if !hasF && cell.value != .blank && !cell.isSpilledValue {
+                preExistingNonBlankStaticCells.insert(CellCoordinate(sheetIndex: sIdx, address: addr))
+            }
+        }
+        sheetFormulas.sort { $0.address < $1.address }
+        sheetFormulaCoords[sIdx] = sheetFormulas
+        formulaCoords.append(contentsOf: sheetFormulas)
+
+        for table in sheetTables {
+            let norm = table.range.normalized
+            if norm.end.row > maxR { maxR = norm.end.row }
+            if norm.end.column > maxC { maxC = norm.end.column }
+        }
+        sheetDimensions[sIdx] = SheetUsedDimensions(maxRow: maxR, maxColumn: maxC)
+    }
+
+    static func isNonEmptyFormula(_ f: String?) -> Bool {
+        guard let f, !f.isEmpty else { return false }
+        return f.utf8.contains { $0 != 32 && $0 != 9 && $0 != 10 && $0 != 13 }
+    }
+
+    private static func containsSubtotalOrAggregateKeyword(_ formula: String) -> Bool {
+        let bytes = Array(formula.uppercased().utf8)
+        let subBytes = Array("SUBTOTAL".utf8)
+        let aggBytes = Array("AGGREGATE".utf8)
+        func hasCall(_ target: [UInt8]) -> Bool {
+            let n = target.count
+            guard bytes.count > n else { return false }
+            for i in 0...(bytes.count - n - 1) {
+                if i > 0 {
+                    let prev = bytes[i - 1]
+                    let isIdent = (prev >= 65 && prev <= 90) || (prev >= 48 && prev <= 57) || prev == 95
+                    if isIdent { continue }
+                }
+                var match = true
+                for j in 0..<n where bytes[i + j] != target[j] { match = false; break }
+                if !match { continue }
+                var k = i + n
+                while k < bytes.count && (bytes[k] == 32 || bytes[k] == 9) { k += 1 }
+                if k < bytes.count && bytes[k] == 40 { return true }
+            }
+            return false
+        }
+        return hasCall(subBytes) || hasCall(aggBytes)
+    }
+
+    func usedDimensions(forSheet sheetIndex: Int) -> SheetUsedDimensions {
+        sheetDimensions[sheetIndex] ?? SheetUsedDimensions(maxRow: 1, maxColumn: 1)
+    }
+
+    func cellHasSubtotalOrAggregate(sheetIndex: Int, address: CellAddress) -> Bool {
+        subtotalCells.contains(CellCoordinate(sheetIndex: sheetIndex, address: address))
+    }
+
+    mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange) {
+        if !spillRanges.isEmpty { // only real multi-cell spills are recorded
+            let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
+                guard entry.key.sheetIndex == sheetIndex,
+                      entry.value.intersection(with: range) != nil else { return nil }
+                return entry.key
+            }
+            for anchor in overlappingAnchors {
+                _ = ensureCellEvaluated(anchor)
+            }
+        }
+        for coord in formulaCoordinates(onSheetAt: sheetIndex, in: range) {
+            _ = ensureCellEvaluated(coord)
+        }
+    }
+}
+
+// MARK: - Vectorized Lookup/Criteria Caches, Recalculation and AST Evaluation
+
+extension FormulaEvaluationEngine {
+    mutating func cachedLookupIndex(for key: VectorSliceKey) -> ColumnLookupIndex {
+        if let hit = columnLookupCache[key] { return hit }
+        let sliceRange = CellRange(
+            uncheckedStart: CellAddress(uncheckedRow: key.startRow, column: key.startCol),
+            end: CellAddress(uncheckedRow: key.endRow, column: key.endCol)
+        )
+        ensureFormulasEvaluated(onSheetAt: key.sheetIndex, in: sliceRange)
+
+        let isVertical = (key.startCol == key.endCol)
+        let count = isVertical ? (key.endRow - key.startRow + 1) : (key.endCol - key.startCol + 1)
+        var values = [ScalarValue](repeating: .blank, count: max(0, count))
+        var firstExact: [LookupKey: Int] = [:]
+        var lastExact: [LookupKey: Int] = [:]
+        let uses1904 = workbook.uses1904DateSystem
+        let sheetCells = workbook.sheets[key.sheetIndex].cells
+
+        if isVertical {
+            let col = key.startCol
+            let dims = usedDimensions(forSheet: key.sheetIndex)
+            let scanEndRow = min(key.endRow, max(key.startRow, dims.maxRow))
+            if scanEndRow >= key.startRow {
+                if (scanEndRow - key.startRow + 1) > sheetCells.count * 2 {
+                    for (addr, cell) in sheetCells
+                    where addr.column == col && addr.row >= key.startRow && addr.row <= scanEndRow {
+                        values[addr.row - key.startRow] = ScalarValue(cell.value)
+                    }
+                    for idx in 0...(scanEndRow - key.startRow) where values[idx] != .blank {
+                        if let lk = LookupKey(scalar: values[idx], uses1904: uses1904) {
+                            if firstExact[lk] == nil { firstExact[lk] = idx }
+                            lastExact[lk] = idx
+                        }
+                    }
+                } else {
+                    for r in key.startRow...scanEndRow {
+                        let idx = r - key.startRow
+                        if let cell = sheetCells[CellAddress(uncheckedRow: r, column: col)] {
+                            let sv = ScalarValue(cell.value)
+                            values[idx] = sv
+                            if let lk = LookupKey(scalar: sv, uses1904: uses1904) {
+                                if firstExact[lk] == nil { firstExact[lk] = idx }
+                                lastExact[lk] = idx
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let row = key.startRow
+            let dims = usedDimensions(forSheet: key.sheetIndex)
+            let scanEndCol = min(key.endCol, max(key.startCol, dims.maxColumn))
+            if scanEndCol >= key.startCol {
+                for c in key.startCol...scanEndCol {
+                    let idx = c - key.startCol
+                    if let cell = sheetCells[CellAddress(uncheckedRow: row, column: c)] {
+                        let sv = ScalarValue(cell.value)
+                        values[idx] = sv
+                        if let lk = LookupKey(scalar: sv, uses1904: uses1904) {
+                            if firstExact[lk] == nil { firstExact[lk] = idx }
+                            lastExact[lk] = idx
+                        }
+                    }
+                }
+            }
+        }
+
+        let built = ColumnLookupIndex(values: values, firstExact: firstExact, lastExact: lastExact)
+        columnLookupCache[key] = built
+        return built
+    }
+
+    mutating func cachedCriteriaIndex(for key: VectorSliceKey) -> ColumnCriteriaIndex {
+        if let hit = columnCriteriaCache[key] { return hit }
+        let sliceRange = CellRange(
+            uncheckedStart: CellAddress(uncheckedRow: key.startRow, column: key.startCol),
+            end: CellAddress(uncheckedRow: key.endRow, column: key.endCol)
+        )
+        ensureFormulasEvaluated(onSheetAt: key.sheetIndex, in: sliceRange)
+
+        let isVertical = (key.startCol == key.endCol)
+        let count = max(0, isVertical ? (key.endRow - key.startRow + 1) : (key.endCol - key.startCol + 1))
+        var scalars = [ScalarValue](repeating: .blank, count: count)
+        let sheetCells = workbook.sheets[key.sheetIndex].cells
+
+        if isVertical && count > sheetCells.count * 2 {
+            let col = key.startCol
+            for (addr, cell) in sheetCells where addr.column == col && addr.row >= key.startRow && addr.row <= key.endRow {
+                scalars[addr.row - key.startRow] = ScalarValue(cell.value)
+            }
+        } else if isVertical {
+            let col = key.startCol
+            for idx in 0..<count {
+                if let cell = sheetCells[CellAddress(uncheckedRow: key.startRow + idx, column: col)] {
+                    scalars[idx] = ScalarValue(cell.value)
+                }
+            }
+        } else {
+            let row = key.startRow
+            for idx in 0..<count {
+                if let cell = sheetCells[CellAddress(uncheckedRow: row, column: key.startCol + idx)] {
+                    scalars[idx] = ScalarValue(cell.value)
+                }
+            }
+        }
+
+        let built = Self.buildCriteriaBuckets(scalars: scalars, uses1904: workbook.uses1904DateSystem)
+        columnCriteriaCache[key] = built
+        return built
+    }
+
+    private static func buildCriteriaBuckets(scalars: [ScalarValue], uses1904: Bool) -> ColumnCriteriaIndex {
+        let count = scalars.count
+        var numericValues = [Double](repeating: .nan, count: count)
+        var exactBuckets: [LookupKey: [Int]] = [:]
+        var emptyOnlyRows: [Int] = []
+        var emptyOrEmptyStringRows: [Int] = []
+        var nonBlankCount = 0
+
+        for idx in 0..<count {
+            switch scalars[idx] {
+            case .blank:
+                emptyOnlyRows.append(idx)
+                emptyOrEmptyStringRows.append(idx)
+            case .number(let n) where n.isFinite:
+                nonBlankCount += 1
+                numericValues[idx] = n
+                exactBuckets[.number(SpreadsheetFormat.canonical15DigitBits(n)), default: []].append(idx)
+            case .date(let d):
+                nonBlankCount += 1
+                let serial = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)
+                numericValues[idx] = serial
+                exactBuckets[.number(SpreadsheetFormat.canonical15DigitBits(serial)), default: []].append(idx)
+            case .text(let s):
+                if s.isEmpty {
+                    emptyOrEmptyStringRows.append(idx)
+                } else {
+                    nonBlankCount += 1
+                    exactBuckets[.text(s.lowercased()), default: []].append(idx)
+                    if let parsedNum = Double(s.trimmingCharacters(in: .whitespaces)), parsedNum.isFinite {
+                        let bits = SpreadsheetFormat.canonical15DigitBits(parsedNum)
+                        exactBuckets[.number(bits), default: []].append(idx)
+                    }
+                }
+            case .boolean(let b):
+                nonBlankCount += 1
+                exactBuckets[.boolean(b), default: []].append(idx)
+            case .error, .number:
+                nonBlankCount += 1
+            }
+        }
+
+        return ColumnCriteriaIndex(
+            length: count, scalars: scalars, numericValues: numericValues, exactBuckets: exactBuckets,
+            emptyOnlyRows: emptyOnlyRows, emptyOrEmptyStringRows: emptyOrEmptyStringRows,
+            nonBlankAndNonEmptyStringCount: nonBlankCount
+        )
+    }
+
+    mutating func invalidateSliceCaches(onSheetAt sheetIndex: Int, intersecting range: CellRange) {
+        if !columnLookupCache.isEmpty {
+            let drop = columnLookupCache.keys.filter { k in
+                k.sheetIndex == sheetIndex &&
+                k.startRow <= range.end.row && range.start.row <= k.endRow &&
+                k.startCol <= range.end.column && range.start.column <= k.endCol
+            }
+            for k in drop { columnLookupCache.removeValue(forKey: k) }
+        }
+        if !columnCriteriaCache.isEmpty {
+            let drop = columnCriteriaCache.keys.filter { k in
+                k.sheetIndex == sheetIndex &&
+                k.startRow <= range.end.row && range.start.row <= k.endRow &&
+                k.startCol <= range.end.column && range.start.column <= k.endCol
+            }
+            for k in drop { columnCriteriaCache.removeValue(forKey: k) }
+        }
+    }
+
+    // MARK: - Full Workbook Recalculation
+
+    mutating func recalculateAll() {
+        guard let iteration = options.iterativeCalculation else { return calculateInOrder() }
+        // Only formulas that depend on themselves are repeated. All others need their precedents first, as always.
+        var ordinary = self
+        ordinary.calculateInOrder()
+        #if !os(WASI)
+        // The caller starts again with more stack. A counter must not have moved by then.
+        if ordinary.ranOutOfStack && stackLimit == Self.defaultStackLimit {
+            ranOutOfStack = true
+            return
+        }
+        #endif
+        if ordinary.circularCells.isEmpty {
+            self = ordinary
+        } else {
+            iterate(over: ordinary.circularCells, options: iteration)
+        }
+    }
+
+    private mutating func startPass() {
+        visitStates.removeAll(keepingCapacity: true)
+        for coord in iteratedCells.keys { visitStates[coord] = .visited }
+        completedPrecedentRanges.removeAll(keepingCapacity: true)
+        activeCycleNodes.removeAll(keepingCapacity: true)
+        columnLookupCache.removeAll(keepingCapacity: true)
+        columnCriteriaCache.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func calculateRemaining() {
+        for coord in formulaCoords where visitStates[coord, default: .unvisited] == .unvisited {
+            evaluateFormulaCellDFS(coord)
+        }
+    }
+
+    private mutating func calculateInOrder() {
+        let maxPasses = 4
+        for pass in 0..<maxPasses {
+            startPass()
+            didMultiCellSpillInPass = false
+
+            let formulaSnapBefore = pass > 0 ? captureFormulaValuesSnapshot() : [:]
+            let spillSnapBefore = pass > 0 ? spilledCellsByAnchor : [:]
+
+            calculateRemaining()
+
+            if pass == 0 && !didMultiCellSpillInPass && spilledCellsByAnchor.isEmpty {
+                break
+            }
+            if pass > 0 &&
+               captureFormulaValuesSnapshot() == formulaSnapBefore &&
+               spilledCellsByAnchor == spillSnapBefore {
+                break
+            }
+        }
+    }
+
+    private func captureFormulaValuesSnapshot() -> [CellCoordinate: CellValue] {
+        var snap: [CellCoordinate: CellValue] = [:]
+        snap.reserveCapacity(formulaCoords.count)
+        for coord in formulaCoords {
+            snap[coord] = workbook.sheets[coord.sheetIndex].cells[coord.address]?.value ?? .blank
+        }
+        return snap
+    }
+
+    /// Repeats the circular cells in the order of their addresses, as Excel does. Each step first calculates what they need,
+    /// and the last step what depends on them.
+    private mutating func iterate(over circular: Set<CellCoordinate>, options: IterativeCalculationOptions) {
+        isIterating = true
+        defer { isIterating = false }
+        circular.forEach { includeInIteration($0) }
+        for _ in 0..<options.maxIterations {
+            startPass()
+            let count = iteratedCells.count
+            var hasConverged = true
+            for coord in formulaCoords where iteratedCells[coord] != nil {
+                let before = value(at: coord)
+                evaluateFormulaCellDFS(coord)
+                evaluateFormulaCellAST(coord)
+                switch (before, value(at: coord)) {
+                case (.number(let old), .number(let new)): if abs(new - old) > options.maxChange { hasConverged = false }
+                case (let old, let new): if old != new { hasConverged = false }
+                }
+            }
+            // Another branch of an IF can close a cycle that was not there before.
+            calculateRemaining()
+            if hasConverged && iteratedCells.count == count { break }
+        }
+        calculateInOrder()
+    }
+
+    private func value(at coord: CellCoordinate) -> CellValue {
+        workbook.sheets[coord.sheetIndex].cells[coord.address]?.value ?? .blank
+    }
+
+    /// An iteration starts from the saved value, or from zero.
+    private mutating func includeInIteration(_ coord: CellCoordinate) {
+        guard iteratedCells[coord] == nil else { return }
+        let saved = value(at: coord)
+        iteratedCells[coord] = saved
+        switch saved {
+        case .blank, .error: workbook.sheets[coord.sheetIndex].cells[coord.address]?.value = .number(0)
+        default: break
+        }
+    }
+
+    mutating func evaluateAdHoc(formula: String, sheetIndex: Int, address: CellAddress?) -> FormulaValue {
+        guard sheetIndex >= 0 && sheetIndex < workbook.sheets.count else {
+            return .scalar(.error(.ref))
+        }
+        let ctx = EvaluationContext(sheetIndex: sheetIndex, currentAddress: address)
+        return evaluateFormulaString(formula, context: ctx)
+    }
+
+    // MARK: - Evaluation Order and Spilling
+
+    @discardableResult
+    mutating func ensureCellEvaluated(_ coord: CellCoordinate) -> Bool {
+        guard coord.sheetIndex >= 0 && coord.sheetIndex < workbook.sheets.count else { return false }
+        guard let cell = workbook.sheets[coord.sheetIndex].cells[coord.address],
+              Self.isNonEmptyFormula(cell.formula) else {
+            return true
+        }
+        switch visitStates[coord, default: .unvisited] {
+        case .visited:
+            return true
+        case .visiting:
+            let cycle = evaluatingCells.lastIndex(of: coord).map { evaluatingCells[$0...] } ?? []
+            if isIterating {
+                cycle.forEach { includeInIteration($0) }
+                return true
+            }
+            circularCells.formUnion(cycle)
+            activeCycleNodes.insert(coord)
+            return false
+        case .unvisited, .pending:
+            return evaluateFormulaCellDFS(coord)
+        }
+    }
+
+    /// Evaluates one formula cell's AST; `evaluateFormulaCellDFS` schedules its static precedents first.
+    @discardableResult
+    mutating func evaluateFormulaCellAST(_ coord: CellCoordinate) -> Bool {
+        visitStates[coord] = .visiting
+        evaluatingCells.append(coord)
+        defer { evaluatingCells.removeLast() }
+        guard let formulaStr = workbook.sheets[coord.sheetIndex].cells[coord.address]?.formula else {
+            visitStates[coord] = .visited
+            return true
+        }
+
+        var ctx = EvaluationContext(sheetIndex: coord.sheetIndex, currentAddress: coord.address)
+        let source = workbook.sheets[coord.sheetIndex].cells[coord.address]
+        ctx.usesImplicitIntersection = source?.usesImplicitIntersection == true
+        ctx.fixedArray = source?.arrayRange(at: coord.address)
+        let cycleCountBefore = activeCycleNodes.count
+        let outerMissedInput = missingInput.wasNeeded
+        missingInput.wasNeeded = false
+        let raw = evaluateFormulaString(formulaStr, context: ctx)
+        let result = ctx.usesImplicitIntersection ? applyImplicitIntersection(on: raw, context: ctx) : raw
+        let missedInput = missingInput.wasNeeded
+        missingInput.wasNeeded = outerMissedInput
+
+        if activeCycleNodes.contains(coord) || activeCycleNodes.count > cycleCountBefore {
+            activeCycleNodes.remove(coord)
+            visitStates[coord] = .visited
+            // Excel leaves the last calculated value (or zero) when iteration is disabled.
+            if let cell = workbook.sheets[coord.sheetIndex].cells[coord.address],
+               cell.usesImplicitIntersection || cell.legacyArrayRange != nil {
+                if cell.value == .blank { workbook.sheets[coord.sheetIndex].cells[coord.address]?.value = .number(0) }
+                return true
+            }
+            retractSpillForAnchor(coord)
+            workbook.sheets[coord.sheetIndex].cells[coord.address]?.value = .error(.calc)
+            return false
+        }
+
+        // The application that saved the value could calculate it, so an error here would replace good data.
+        let saved = iteratedCells[coord] ?? value(at: coord)
+        if missedInput && (saved != .blank || spillRanges[coord] != nil) {
+            // An iteration may have started from zero instead.
+            if isIterating { workbook.sheets[coord.sheetIndex].cells[coord.address]?.value = saved }
+        } else {
+            applyEvaluatedResultToCell(result, at: coord)
+        }
+        visitStates[coord] = .visited
+        return true
+    }
+
+    private mutating func applyEvaluatedResultToCell(_ result: FormulaValue, at origin: CellCoordinate) {
+        let fixed = workbook.sheets[origin.sheetIndex].cells[origin.address]?.arrayRange(at: origin.address)
+        if let fixed, fixed.rowCount * fixed.columnCount > 1_048_576 { return }
+        retractSpillForAnchor(origin)
+
+        let matrix = valueToMatrix(result)
+        let rows = fixed?.rowCount ?? matrix.count
+        let cols = fixed?.columnCount ?? matrix.first?.count ?? 1
+
+        if rows <= 1 && cols <= 1 {
+            let scalar = matrix.first?.first ?? .blank
+            var cellVal = scalar.toCellValue(treatBlankAsZero: true)
+            if workbook.precisionAsShown, case .number(let value) = cellVal,
+               let code = workbook.sheets[origin.sheetIndex].cells[origin.address]?.formatCode,
+               case .decimal(let spec) = ParsedFormat.parse(code).sections.first?.kind {
+                let digits = spec.fractionalPlaceholders.count + spec.percentCount * 2 - spec.thousandScaleCount * 3
+                cellVal = .number(SpreadsheetFormat.roundDecimal(value, digits: digits, mode: .halfAwayFromZero))
+            }
+            let singleRange = CellRange(uncheckedStart: origin.address, end: origin.address)
+            workbook.sheets[origin.sheetIndex].cells[origin.address]?.value = cellVal
+            workbook.sheets[origin.sheetIndex].cells[origin.address]?.spillTargetRange = nil
+            invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: singleRange)
+            return
+        }
+
+        let endRow = origin.address.row + rows - 1, endCol = origin.address.column + cols - 1
+        if endRow > CellAddress.maxRow || endCol > CellAddress.maxColumn {
+            setSpillError(at: origin)
+            return
+        }
+
+        let endAddr = CellAddress(uncheckedRow: endRow, column: endCol)
+        let targetRange = CellRange(uncheckedStart: origin.address, end: endAddr)
+
+        if fixed == nil && isSpillRangeBlocked(origin: origin, rows: rows, cols: cols, targetRange: targetRange) {
+            setSpillError(at: origin)
+            return
+        }
+
+        commitMultiCellSpill(
+            origin: origin, matrix: matrix, rows: rows, cols: cols,
+            endRow: endRow, endCol: endCol, targetRange: targetRange
+        )
+    }
+
+    private func isSpillRangeBlocked(
+        origin: CellCoordinate, rows: Int, cols: Int, targetRange: CellRange
+    ) -> Bool {
+        let merged = workbook.sheets[origin.sheetIndex].mergedRanges
+        if merged.contains(where: { $0.normalized.intersection(with: targetRange) != nil }) {
+            return true
+        }
+        if let sheetTables = tablesBySheetIndex[origin.sheetIndex],
+           sheetTables.contains(where: { $0.range.normalized.intersection(with: targetRange) != nil }) {
+            return true
+        }
+        for rOffset in 0..<rows {
+            for cOffset in 0..<cols where !(rOffset == 0 && cOffset == 0) {
+                let targetAddr = CellAddress(
+                    uncheckedRow: origin.address.row + rOffset, column: origin.address.column + cOffset
+                )
+                let targetCoord = CellCoordinate(sheetIndex: origin.sheetIndex, address: targetAddr)
+                if preExistingNonBlankStaticCells.contains(targetCoord) { return true }
+                if let existingOwner = spillOwnerByTarget[targetCoord], existingOwner != origin { return true }
+                if let existing = workbook.sheets[origin.sheetIndex].cells[targetAddr] {
+                    if Self.isNonEmptyFormula(existing.formula) ||
+                       (existing.value != .blank && !existing.isSpilledValue) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private mutating func commitMultiCellSpill(
+        origin: CellCoordinate, matrix: [[ScalarValue]], rows: Int, cols: Int,
+        endRow: Int, endCol: Int, targetRange: CellRange
+    ) {
+        didMultiCellSpillInPass = true
+        spillRanges[origin] = targetRange
+        let fixed = workbook.sheets[origin.sheetIndex].cells[origin.address]?.legacyArrayRange != nil
+        if !fixed { workbook.sheets[origin.sheetIndex].cells[origin.address]?.spillTargetRange = targetRange }
+
+        let prevDims = sheetDimensions[origin.sheetIndex] ?? SheetUsedDimensions(maxRow: 1, maxColumn: 1)
+        sheetDimensions[origin.sheetIndex] = SheetUsedDimensions(
+            maxRow: max(prevDims.maxRow, endRow), maxColumn: max(prevDims.maxColumn, endCol)
+        )
+
+        var anchorMap: [CellAddress: CellValue] = [:]
+        anchorMap.reserveCapacity(rows * cols)
+
+        for rOffset in 0..<rows {
+            for cOffset in 0..<cols {
+                let targetAddr = CellAddress(
+                    uncheckedRow: origin.address.row + rOffset, column: origin.address.column + cOffset
+                )
+                let scalar = Self.broadcastElem(matrix, r: rOffset, c: cOffset) ?? .error(.na)
+                let cellVal = scalar.toCellValue(treatBlankAsZero: true)
+                anchorMap[targetAddr] = cellVal
+                if rOffset == 0 && cOffset == 0 {
+                    workbook.sheets[origin.sheetIndex].cells[targetAddr]?.value = cellVal
+                } else {
+                    let targetCoord = CellCoordinate(sheetIndex: origin.sheetIndex, address: targetAddr)
+                    let existing = workbook.sheets[origin.sheetIndex].cells[targetAddr]
+                    if fixed, existing?.formula != nil || workbook.sheets[origin.sheetIndex].isEdited(targetAddr) { continue }
+                    spillOwnerByTarget[targetCoord] = origin
+                    if existing != nil {
+                        workbook.sheets[origin.sheetIndex].cells[targetAddr]?.value = cellVal
+                        workbook.sheets[origin.sheetIndex].cells[targetAddr]?.isSpilledValue = !fixed
+                    } else {
+                        var spilledCell = Cell(cellVal)
+                        spilledCell.isSpilledValue = !fixed
+                        workbook.sheets[origin.sheetIndex].cells[targetAddr] = spilledCell
+                    }
+                    workbook.sheets[origin.sheetIndex].formulaResults[targetAddr] = FormulaResult(Cell(cellVal))
+                }
+            }
+        }
+        spilledCellsByAnchor[origin] = anchorMap
+        invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: targetRange)
+    }
+
+    private mutating func setSpillError(at origin: CellCoordinate) {
+        let singleRange = CellRange(uncheckedStart: origin.address, end: origin.address)
+        workbook.sheets[origin.sheetIndex].cells[origin.address]?.value = .error(.spill)
+        workbook.sheets[origin.sheetIndex].cells[origin.address]?.spillTargetRange = nil
+        invalidateSliceCaches(onSheetAt: origin.sheetIndex, intersecting: singleRange)
+    }
+
+    // MARK: - AST Caching and Expression Evaluation
+
+    func parseCached(_ formula: String) -> Result<FormulaAST, ExcelError> {
+        SharedFormulaASTCache.shared.parse(formula, using: parser).map(\.ast)
+    }
+
+    mutating func evaluateFormulaString(_ formula: String, context: EvaluationContext) -> FormulaValue {
+        switch SharedFormulaASTCache.shared.parse(formula, using: parser) {
+        case .success(let parsed):
+            var resolved = context
+            resolved.functions = parsed.functions
+            return evaluateAST(parsed.ast, context: resolved)
+        case .failure(let err): return .scalar(.error(err))
+        }
+    }
+
+    /// Functions need very different amounts of stack for each level, so this measures it instead of counting levels.
+    private func usesTooMuchStack() -> Bool {
+        guard let stackStart else { return false }
+        let position = Self.stackPosition()
+        return max(position, stackStart) - min(position, stackStart) > stackLimit
+    }
+
+    /// Threads other than the main one often have only 512 KB in total.
+    static let defaultStackLimit: UInt = 256 * 1024
+
+    #if !os(WASI)
+    static let largeStackLimit: UInt = 12 * 1024 * 1024
+
+    /// For the rare workbook with a formula that needs more than `defaultStackLimit`. The caller waits.
+    static func onLargeStack<T>(_ work: @escaping () -> T) -> T {
+        nonisolated(unsafe) let work = work
+        nonisolated(unsafe) var result: T?
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            result = work()
+            done.signal()
+        }
+        thread.stackSize = Int(largeStackLimit) + 4 * 1024 * 1024
+        thread.qualityOfService = Thread.current.qualityOfService
+        thread.start()
+        done.wait()
+        guard let result else { preconditionFailure("The thread signals only after it has a result") }
+        return result
+    }
+    #endif
+
+    @inline(never)
+    private static func stackPosition() -> UInt {
+        var marker: UInt8 = 0
+        return withUnsafeMutablePointer(to: &marker) { UInt(bitPattern: $0) }
+    }
+
+    mutating func evaluateAST(_ ast: FormulaAST, context: EvaluationContext) -> FormulaValue {
+        if stackStart == nil {
+            stackStart = Self.stackPosition()
+            defer { stackStart = nil }
+            return evaluateNode(ast, context: context)
+        }
+        guard !usesTooMuchStack() else {
+            ranOutOfStack = true
+            missingInput.wasNeeded = true
+            return .scalar(.error(.num))
+        }
+        return evaluateNode(ast, context: context)
+    }
+
+    private mutating func evaluateNode(_ ast: FormulaAST, context: EvaluationContext) -> FormulaValue {
+        switch ast {
+        case .omitted: return .omitted
+        case .number(let n): return .scalar(n.isFinite ? .number(n) : .error(.num))
+        case .string(let s): return .scalar(.text(s))
+        case .boolean(let b): return .scalar(.boolean(b))
+        case .error(let e): return .scalar(.error(e))
+        case .cell(let sheet, _, _, _), .columnRange(let sheet, _, _, _, _),
+             .rowRange(let sheet, _, _, _, _), .named(let sheet, _):
+            // Only evaluated branches need their inputs. Static dependency scheduling also visits unused branches.
+            missingInput.recordExternalWorkbook(sheet)
+            return evaluateReferenceAST(ast, context: context)
+        case .structuredReference(let reference):
+            return resolveStructuredReference(reference, context: context)
+        case .arrayLiteral(let rowsAST):
+            return .array(rowsAST.map { rowAST in
+                rowAST.map { singleScalar(from: evaluateAST($0, context: context), context: context) }
+            })
+        case .spillRange(let inner):
+            return resolveSpillOperator(on: evaluateAST(inner, context: context))
+        case .implicitIntersection(let inner):
+            return applyImplicitIntersection(on: evaluateAST(inner, context: context), context: context)
+        case .unary(let op, let inner):
+            return applyUnaryOperator(op, to: evaluateOperand(inner, context: context))
+        case .percent(let inner):
+            let val = evaluateOperand(inner, context: context)
+            let uses1904 = workbook.uses1904DateSystem
+            return liftUnary(val) { scalar in
+                switch Self.staticCoerceNumber(scalar, uses1904: uses1904) {
+                case .success(let n):
+                    let res = n / 100.0
+                    return res.isFinite ? .number(res) : .error(.num)
+                case .failure(let err):
+                    return .error(err)
+                }
+            }
+        case .binary(let op, let lhsAST, let rhsAST):
+            return applyBinaryOperator(
+                op, lhs: evaluateAST(lhsAST, context: context), expression: lhsAST, rhs: rhsAST, context: context
+            )
+        case .chain(let first, let links):
+            var value = evaluateAST(first, context: context)
+            for (index, link) in links.enumerated() {
+                value = applyBinaryOperator(
+                    link.op, lhs: value, expression: index == 0 ? first : nil, rhs: link.rhs, context: context
+                )
+            }
+            return value
+        case .functionCall(let name, let args):
+            let domain = context.functions[name] ?? FunctionDomain(name)
+            return evaluateFunction(name: name, domain: domain, arguments: args, context: context)
+        case .invocation(let calleeAST, let argASTs):
+            let calleeVal = evaluateAST(calleeAST, context: context)
+            if case .scalar(.error(let e)) = calleeVal { return .scalar(.error(e)) }
+            guard case .lambda(let closure) = calleeVal else { return .scalar(.error(.value)) }
+            let evaluatedArgs = argASTs.map { $0 == .omitted ? .omitted : evaluateAST($0, context: context) }
+            return invokeLambda(closure, arguments: evaluatedArgs, currentAddress: context.currentAddress)
+        }
+    }
+
+    private mutating func evaluateReferenceAST(_ ast: FormulaAST, context: EvaluationContext) -> FormulaValue {
+        switch ast {
+        case .cell(let sheetQual, let raw, let colAbs, let rowAbs):
+            let address = CellAddress(
+                uncheckedRow: context.nameRow(raw.row, absolute: rowAbs),
+                column: context.nameColumn(raw.column, absolute: colAbs)
+            )
+            guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
+                return .scalar(.error(.ref))
+            }
+            return .reference(EvaluatedReference(area: ReferenceArea(
+                startSheetIndex: sStart, endSheetIndex: sEnd,
+                rawRange: CellRange(uncheckedStart: address, end: address)
+            )))
+        case .columnRange(let sheetQual, let first, let firstAbs, let last, let lastAbs):
+            let c1 = context.nameColumn(first, absolute: firstAbs)
+            let c2 = context.nameColumn(last, absolute: lastAbs)
+            guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
+                return .scalar(.error(.ref))
+            }
+            let range = CellRange(
+                uncheckedStart: CellAddress(uncheckedRow: 1, column: min(c1, c2)),
+                end: CellAddress(uncheckedRow: CellAddress.maxRow, column: max(c1, c2))
+            )
+            return .reference(EvaluatedReference(area: ReferenceArea(
+                startSheetIndex: sStart, endSheetIndex: sEnd, rawRange: range, isFullColumn: true, isFullRow: false
+            )))
+        case .rowRange(let sheetQual, let first, let firstAbs, let last, let lastAbs):
+            let r1 = context.nameRow(first, absolute: firstAbs)
+            let r2 = context.nameRow(last, absolute: lastAbs)
+            guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
+                return .scalar(.error(.ref))
+            }
+            let range = CellRange(
+                uncheckedStart: CellAddress(uncheckedRow: min(r1, r2), column: 1),
+                end: CellAddress(uncheckedRow: max(r1, r2), column: CellAddress.maxColumn)
+            )
+            return .reference(EvaluatedReference(area: ReferenceArea(
+                startSheetIndex: sStart, endSheetIndex: sEnd, rawRange: range, isFullColumn: false, isFullRow: true
+            )))
+        case .named(let sheetQual, let name):
+            return resolveNamedIdentifier(sheetQual: sheetQual, name: name, context: context)
+        default:
+            return .scalar(.error(.ref))
+        }
+    }
+
+    mutating func invokeLambda(
+        _ closure: LambdaClosure,
+        arguments: [FormulaValue],
+        currentAddress: CellAddress?
+    ) -> FormulaValue {
+        guard arguments.count <= closure.parameters.count else { return .scalar(.error(.value)) }
+        guard lambdaCallDepth < 48 else { return .scalar(.error(.num)) }
+        var bindings = closure.capturedBindings
+        for (idx, paramName) in closure.parameters.enumerated() {
+            bindings[paramName] = idx < arguments.count ? arguments[idx] : .omitted
+        }
+        let callCtx = EvaluationContext(
+            sheetIndex: closure.capturedSheetIndex,
+            currentAddress: currentAddress,
+            localBindings: bindings
+        )
+        lambdaCallDepth += 1
+        defer { lambdaCallDepth -= 1 }
+        return evaluateAST(closure.body, context: callCtx)
+    }
+}

@@ -1,0 +1,628 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+extension Worksheet {
+    func writeSheetTabColor(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?
+    ) throws {
+        guard original?.tabColor != tabColor else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        if let tabColor {
+            var sheetPr = root.firstChild(localName: "sheetPr") ?? SwiftOfficeCore.XMLElement("sheetPr")
+            let argb = try SpreadsheetStyles.argb(tabColor)
+            sheetPr.replaceOrderedChild(
+                "tabColor",
+                with: SwiftOfficeCore.XMLElement("tabColor", [("rgb", argb)]),
+                order: SpreadsheetSchemaOrder.sheetPr
+            )
+            root.replaceOrderedChild("sheetPr", with: sheetPr, order: wsOrder)
+        } else if var sheetPr = root.firstChild(localName: "sheetPr") {
+            sheetPr.replaceOrderedChild("tabColor", with: nil, order: SpreadsheetSchemaOrder.sheetPr)
+            root.replaceOrderedChild("sheetPr", with: sheetPr.children.isEmpty ? nil : sheetPr, order: wsOrder)
+        }
+    }
+
+    func writeSheetFreezePane(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?
+    ) {
+        guard original?.freezePane != freezePane else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let svOrder = SpreadsheetSchemaOrder.sheetView
+        if let fp = freezePane, fp.frozenRows > 0 || fp.frozenColumns > 0 {
+            let topLeft = CellAddress(uncheckedRow: fp.frozenRows + 1, column: fp.frozenColumns + 1)
+            let activePane: String
+            if fp.frozenRows > 0 && fp.frozenColumns > 0 {
+                activePane = "bottomRight"
+            } else if fp.frozenRows > 0 {
+                activePane = "bottomLeft"
+            } else {
+                activePane = "topRight"
+            }
+            var paneAttrs: [(String, String)] = []
+            if fp.frozenColumns > 0 { paneAttrs.append(("xSplit", String(fp.frozenColumns))) }
+            if fp.frozenRows > 0 { paneAttrs.append(("ySplit", String(fp.frozenRows))) }
+            paneAttrs.append(("topLeftCell", topLeft.description))
+            paneAttrs.append(("activePane", activePane))
+            paneAttrs.append(("state", "frozen"))
+
+            var views = root.firstChild(localName: "sheetViews") ?? SwiftOfficeCore.XMLElement("sheetViews")
+            var view = views.firstChild(localName: "sheetView")
+                ?? SwiftOfficeCore.XMLElement("sheetView", [("workbookViewId", "0")])
+            if view[attribute: "workbookViewId"] == nil { view[attribute: "workbookViewId"] = "0" }
+            view.replaceOrderedChild("pane", with: SwiftOfficeCore.XMLElement("pane", paneAttrs), order: svOrder)
+            view.replaceAllOrderedChildren(
+                "selection",
+                with: [SwiftOfficeCore.XMLElement("selection", [
+                    ("pane", activePane),
+                    ("activeCell", topLeft.description),
+                    ("sqref", topLeft.description)
+                ])],
+                order: svOrder
+            )
+            views.replaceOrderedChild("sheetView", with: view, order: ["sheetView": 10])
+            root.replaceOrderedChild("sheetViews", with: views, order: wsOrder)
+        } else if var views = root.firstChild(localName: "sheetViews"),
+                  var view = views.firstChild(localName: "sheetView") {
+            view.replaceOrderedChild("pane", with: nil, order: svOrder)
+            view.replaceAllOrderedChildren(
+                "selection",
+                with: [SwiftOfficeCore.XMLElement("selection", [("activeCell", "A1"), ("sqref", "A1")])],
+                order: svOrder
+            )
+            views.replaceOrderedChild("sheetView", with: view, order: ["sheetView": 10])
+            root.replaceOrderedChild("sheetViews", with: views, order: wsOrder)
+        }
+    }
+
+    func writeColsElement(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?
+    ) throws {
+        guard original?.columnWidths != columnWidths || original?.hiddenColumns != hiddenColumns else {
+            return
+        }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        var existingColAttrs: [Int: [(String, String)]] = [:]
+        for oldCol in root.firstChild(localName: "cols")?.children(localName: "col") ?? [] {
+            if let cMin = oldCol[attribute: "min"].flatMap(Int.init),
+               let cMax = oldCol[attribute: "max"].flatMap(Int.init),
+               cMin >= 1, cMax >= cMin, cMax <= CellAddress.maxColumn {
+                let preserved = oldCol.attributes.compactMap { attr -> (String, String)? in
+                    if ["min", "max", "width", "customWidth", "hidden"].contains(attr.name) { return nil }
+                    return (attr.name, attr.value)
+                }
+                if !preserved.isEmpty {
+                    for c in cMin...cMax { existingColAttrs[c] = preserved }
+                }
+            }
+        }
+        var colIndices = Set(columnWidths.keys)
+        colIndices.formUnion(hiddenColumns)
+        colIndices.formUnion(existingColAttrs.keys)
+        var columns = [SwiftOfficeCore.XMLElement]()
+        for index in colIndices.sorted() {
+            guard (1...CellAddress.maxColumn).contains(index) else {
+                throw OfficeError.invalidAddress(String(index))
+            }
+            var attrs: [(String, String)] = [("min", String(index)), ("max", String(index))]
+            if let width = columnWidths[index] {
+                guard (0...255).contains(width) || original?.columnWidths[index] == width else {
+                    throw OfficeError.invalidCell("Invalid column width")
+                }
+                attrs.append(("width", String(width)))
+                attrs.append(("customWidth", "1"))
+            }
+            if hiddenColumns.contains(index) { attrs.append(("hidden", "1")) }
+            if let extra = existingColAttrs[index] { attrs.append(contentsOf: extra) }
+            columns.append(SwiftOfficeCore.XMLElement("col", attrs))
+        }
+        root.replaceOrderedChild(
+            "cols",
+            with: columns.isEmpty ? nil : SwiftOfficeCore.XMLElement("cols", elements: columns),
+            order: wsOrder
+        )
+    }
+
+    func writeFilterMergesFormattingAndValidations(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        styles: inout SpreadsheetStyles
+    ) throws {
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        if original?.autoFilterRange != autoFilterRange {
+            let afNode = autoFilterRange.map {
+                SwiftOfficeCore.XMLElement("autoFilter", [("ref", $0.description)])
+            }
+            root.replaceOrderedChild("autoFilter", with: afNode, order: wsOrder)
+        }
+        if original?.mergedRanges != mergedRanges {
+            let mergeNodes = mergedRanges.map {
+                SwiftOfficeCore.XMLElement("mergeCell", [("ref", $0.description)])
+            }
+            let merges = SwiftOfficeCore.XMLElement(
+                "mergeCells",
+                [("count", String(mergeNodes.count))],
+                elements: mergeNodes
+            )
+            root.replaceOrderedChild("mergeCells", with: mergeNodes.isEmpty ? nil : merges, order: wsOrder)
+        }
+        if original?.conditionalFormats != conditionalFormats {
+            let cfElements = try buildConditionalFormattingElements(styles: &styles)
+            root.replaceAllOrderedChildren("conditionalFormatting", with: cfElements, order: wsOrder)
+        }
+        if original?.dataValidations != dataValidations {
+            let dvNode = buildDataValidationsElement()
+            root.replaceOrderedChild("dataValidations", with: dvNode, order: wsOrder)
+        }
+    }
+
+    func writeHyperlinksSection(
+        part: String,
+        normPart: String,
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        effectiveCells: [CellAddress: Cell],
+        package: inout OPCPackage
+    ) {
+        guard Self.didHyperlinksChange(original: original, effectiveCells: effectiveCells) else {
+            return
+        }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let relationships = package.relationshipsByPart[normPart] ?? []
+        let relationshipsByID = Dictionary(relationships.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var linkNodes = [SwiftOfficeCore.XMLElement]()
+        var written = Set<CellAddress>()
+        var keptIDs = Set<String>()
+        // A link that still applies to all its cells keeps its element, with its tip and its kind of target.
+        for node in root.firstChild(localName: "hyperlinks")?.children(localName: "hyperlink") ?? [] {
+            guard let reference = node[attribute: "ref"],
+                  let target = Self.hyperlinkTarget(of: node, relationships: relationshipsByID) else { continue }
+            let start = (try? CellRange(reference))?.start
+            let isLargeRange = start.map { hyperlinkRanges[$0]?.description == reference } ?? false
+            let addresses = isLargeRange ? [start].compactMap(\.self) : Self.resolveHyperlinkAddresses(ref: reference)
+            guard !addresses.isEmpty,
+                  addresses.allSatisfy({ (effectiveCells[$0]?.hyperlink).isExactly(target) && !written.contains($0) }) else {
+                continue
+            }
+            written.formUnion(addresses)
+            if let id = node.attribute(localName: "id") { keptIDs.insert(id) }
+            linkNodes.append(node)
+        }
+        package.relationshipsByPart[normPart]?.removeAll {
+            $0.type.hasSuffix("/hyperlink") && !keptIDs.contains($0.id)
+        }
+        for addr in effectiveCells.keys.sorted() where !written.contains(addr) {
+            guard let target = effectiveCells[addr]?.hyperlink, !target.isEmpty else { continue }
+            let reference = hyperlinkRanges[addr]?.description ?? addr.description
+            guard Self.isExternalLink(target) else {
+                let location = target.hasPrefix("#") ? String(target.dropFirst()) : target
+                linkNodes.append(
+                    SwiftOfficeCore.XMLElement("hyperlink", [("ref", reference), ("location", location)])
+                )
+                continue
+            }
+            let parts = target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let rid = package.addRelationship(
+                from: part,
+                type: OPCRelationshipTypes.hyperlink,
+                target: parts[0].replacingOccurrences(of: " ", with: "%20"),
+                isExternal: true
+            )
+            var attrs: [(String, String)] = [("ref", reference), ("r:id", rid)]
+            if parts.count > 1, !parts[1].isEmpty { attrs.append(("location", String(parts[1]))) }
+            linkNodes.append(SwiftOfficeCore.XMLElement("hyperlink", attrs))
+        }
+        root.replaceOrderedChild(
+            "hyperlinks",
+            with: linkNodes.isEmpty ? nil : SwiftOfficeCore.XMLElement("hyperlinks", elements: linkNodes),
+            order: wsOrder
+        )
+    }
+
+    /// Tells an address or a file from a place in the workbook: `Sheet1!A1`, `'My sheet'!A1`, `A1:B2`, a defined
+    /// name, or anything after `#`.
+    static func isExternalLink(_ target: String) -> Bool {
+        if target.hasPrefix("#") || target.hasPrefix("'") { return false }
+        let path = target.prefix { $0 != "#" }
+        if path.contains("/") || path.contains("\\") { return true }
+        if (try? CellRange(String(path))) != nil { return false }
+        if let colon = path.firstIndex(of: ":") {
+            let scheme = path[..<colon], rest = path[path.index(after: colon)...]
+            let isColumnRange = [scheme, rest].allSatisfy { (1...3).contains($0.count) && $0.allSatisfy(\.isLetter) }
+            return !isColumnRange && scheme.first?.isLetter == true
+                && scheme.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "+-.".contains($0)) }
+        }
+        if path.contains("!") || path.contains("[") { return false }
+        guard let dot = path.lastIndex(of: "."), dot != path.startIndex else { return false }
+        let fileExtension = path[path.index(after: dot)...]
+        return (2...5).contains(fileExtension.count) && fileExtension.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+    }
+
+    private static func didHyperlinksChange(
+        original: Worksheet?,
+        effectiveCells: [CellAddress: Cell]
+    ) -> Bool {
+        guard let orig = original else {
+            return effectiveCells.values.contains { $0.hyperlink != nil }
+        }
+        for (addr, cell) in effectiveCells where cell.hyperlink != nil && !(orig.cells[addr]?.hyperlink).isExactly(cell.hyperlink) {
+            return true
+        }
+        for (addr, cell) in orig.cells where cell.hyperlink != nil && !(effectiveCells[addr]?.hyperlink).isExactly(cell.hyperlink) {
+            return true
+        }
+        return false
+    }
+
+    func writePageMarginsAndSetup(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?
+    ) {
+        guard original?.pageSetup != pageSetup else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let setup = pageSetup ?? WorksheetPageSetup()
+        let marginsEl = setup.margins.map { m in
+            SwiftOfficeCore.XMLElement("pageMargins", [
+                ("left", String(m.left)),
+                ("right", String(m.right)),
+                ("top", String(m.top)),
+                ("bottom", String(m.bottom)),
+                ("header", String(m.header)),
+                ("footer", String(m.footer))
+            ])
+        }
+        root.replaceOrderedChild("pageMargins", with: marginsEl, order: wsOrder)
+
+        // Attributes that the model does not know, such as the printer settings, stay unless the setup is removed.
+        var setupEl = (pageSetup == nil ? nil : root.firstChild(localName: "pageSetup"))
+            ?? SwiftOfficeCore.XMLElement("pageSetup")
+        setupEl[attribute: "paperSize"] = setup.paperSize.map(String.init)
+        setupEl[attribute: "scale"] = setup.scale.map(String.init)
+        setupEl[attribute: "fitToWidth"] = setup.fitToWidth.map(String.init)
+        setupEl[attribute: "fitToHeight"] = setup.fitToHeight.map(String.init)
+        setupEl[attribute: "orientation"] = setup.orientation == .default ? nil : setup.orientation.rawValue
+        root.replaceOrderedChild("pageSetup", with: setupEl.attributes.isEmpty ? nil : setupEl, order: wsOrder)
+
+        let old = original?.pageSetup
+        guard old?.fitToWidth != setup.fitToWidth || old?.fitToHeight != setup.fitToHeight else { return }
+        let fits = setup.fitToWidth != nil || setup.fitToHeight != nil
+        var sheetPr = root.firstChild(localName: "sheetPr") ?? SwiftOfficeCore.XMLElement("sheetPr")
+        var fitEl = sheetPr.firstChild(localName: "pageSetUpPr") ?? SwiftOfficeCore.XMLElement("pageSetUpPr")
+        fitEl[attribute: "fitToPage"] = fits ? "1" : nil
+        sheetPr.replaceOrderedChild(
+            "pageSetUpPr", with: fitEl.attributes.isEmpty ? nil : fitEl, order: SpreadsheetSchemaOrder.sheetPr
+        )
+        let isEmpty = sheetPr.attributes.isEmpty && sheetPr.children.isEmpty
+        root.replaceOrderedChild("sheetPr", with: isEmpty ? nil : sheetPr, order: wsOrder)
+    }
+
+    func writeDrawingSection(
+        part: String,
+        normPart: String,
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        limits: SecurityLimits,
+        package: inout OPCPackage,
+        nextMediaID: inout Int,
+        nextChartID: inout Int,
+        nextDrawingID: inout Int
+    ) throws {
+        let drawingsModified = drawings.contains(where: \.isAuthored)
+            || (original.map { $0.drawings != drawings } ?? !drawings.isEmpty)
+        guard drawingsModified else { return }
+
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let oldDrawingParts = (package.relationshipsByPart[normPart] ?? [])
+            .filter { !$0.isExternal && $0.type.hasSuffix("/drawing") }
+            .map { OPCPackage.resolveTarget($0.target, relativeTo: part) }
+        // Appending leaves the original anchors in place, including links on pictures and chart frames.
+        if let original, oldDrawingParts.count == 1, let path = oldDrawingParts.first,
+           drawings.count > original.drawings.count, drawings.starts(with: original.drawings),
+           preservedDrawingAnchors == original.preservedDrawingAnchors,
+           zip(drawings, original.drawings).allSatisfy({ !$0.isAuthored && $0.chartXML == $1.chartXML }),
+           let existing = try package.xmlPart(path, limits: limits)?.root {
+            let appended = try writeDrawingPart(
+                drawingPart: path, package: &package, limits: limits, nextMediaID: &nextMediaID,
+                nextChartID: &nextChartID, appendingTo: (existing, original.drawings.count)
+            )
+            try package.setXMLPart(path, contentType: nil, document: appended)
+            return
+        }
+        package.relationshipsByPart[normPart]?.removeAll { $0.type.hasSuffix("/drawing") }
+        for oldDP in oldDrawingParts {
+            Workbook.purgePart(oldDP, from: &package)
+        }
+        guard !drawings.isEmpty || !preservedDrawingAnchors.isEmpty else {
+            root.replaceOrderedChild("drawing", with: nil, order: wsOrder)
+            return
+        }
+        while package.hasPart("/xl/drawings/drawing\(nextDrawingID).xml") { nextDrawingID += 1 }
+        let drawingPart = "/xl/drawings/drawing\(nextDrawingID).xml"
+        nextDrawingID += 1
+        let drawingDoc = try writeDrawingPart(
+            drawingPart: drawingPart,
+            package: &package,
+            limits: limits,
+            nextMediaID: &nextMediaID,
+            nextChartID: &nextChartID
+        )
+        try package.setXMLPart(
+            drawingPart,
+            contentType: "application/vnd.openxmlformats-officedocument.drawing+xml",
+            document: drawingDoc
+        )
+        let rid = package.addRelationship(
+            from: part,
+            type: OPCNamespaces.relationships + "/drawing",
+            target: OPCPackage.relativeTarget(to: drawingPart, from: part)
+        )
+        root.replaceOrderedChild(
+            "drawing",
+            with: SwiftOfficeCore.XMLElement("drawing", [("r:id", rid)]),
+            order: wsOrder
+        )
+    }
+
+    func writeCommentsAndVMLSection(
+        part: String,
+        normPart: String,
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        package: inout OPCPackage,
+        nextCommentsID: inout Int
+    ) throws {
+        guard original?.comments != comments else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let oldCommentParts = (package.relationshipsByPart[normPart] ?? [])
+            .filter {
+                !$0.isExternal && ($0.type.hasSuffix("/comments") || $0.type.hasSuffix("/vmlDrawing"))
+            }
+            .map { OPCPackage.resolveTarget($0.target, relativeTo: part) }
+        package.relationshipsByPart[normPart]?.removeAll {
+            $0.type.hasSuffix("/comments") || $0.type.hasSuffix("/vmlDrawing")
+        }
+        for oldCP in oldCommentParts {
+            Workbook.purgePart(oldCP, from: &package)
+        }
+        guard !comments.isEmpty || !preservedNonNoteVMLFragments.isEmpty else {
+            root.replaceOrderedChild("legacyDrawing", with: nil, order: wsOrder)
+            return
+        }
+        while package.hasPart("/xl/comments\(nextCommentsID).xml")
+            || package.hasPart("/xl/drawings/vmlDrawing\(nextCommentsID).vml") {
+            nextCommentsID += 1
+        }
+        let cID = nextCommentsID
+        nextCommentsID += 1
+        if !comments.isEmpty {
+            let commentsPart = "/xl/comments\(cID).xml"
+            try package.setXMLPart(
+                commentsPart,
+                contentType: SpreadsheetXML.content + "comments+xml",
+                document: buildCommentsXML()
+            )
+            _ = package.addRelationship(
+                from: part,
+                type: OPCNamespaces.relationships + "/comments",
+                target: OPCPackage.relativeTarget(to: commentsPart, from: part)
+            )
+        }
+        let vmlPart = "/xl/drawings/vmlDrawing\(cID).vml"
+        let vmlMime = "application/vnd.openxmlformats-officedocument.vmlDrawing"
+        package.setBinaryPart(
+            vmlPart,
+            defaultExtensionType: ("vml", vmlMime),
+            data: Data(buildCommentsVML().utf8)
+        )
+        for vRel in preservedVMLRelationships {
+            let relTarget = vRel.target(from: vmlPart)
+            _ = package.addRelationship(
+                from: vmlPart,
+                type: vRel.type,
+                target: relTarget,
+                isExternal: vRel.isExternal,
+                preferredId: vRel.oldId
+            )
+        }
+        let vmlRid = package.addRelationship(
+            from: part,
+            type: OPCNamespaces.relationships + "/vmlDrawing",
+            target: OPCPackage.relativeTarget(to: vmlPart, from: part)
+        )
+        root.replaceOrderedChild(
+            "legacyDrawing",
+            with: SwiftOfficeCore.XMLElement("legacyDrawing", [("r:id", vmlRid)]),
+            order: wsOrder
+        )
+    }
+
+    func writeTablesSection(
+        part: String,
+        normPart: String,
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        package: inout OPCPackage,
+        nextTableFileID: inout Int,
+        usedTableNumericIDs: inout Set<Int>,
+        usedTableNamesLower: inout Set<String>
+    ) throws {
+        guard original?.tables != tables else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        let retained = Set(tables.compactMap(\.sourcePath))
+        var links = [String: String]()
+        for rel in package.relationshipsByPart[normPart] ?? [] where !rel.isExternal && rel.type.hasSuffix("/table") {
+            let path = OPCPackage.resolveTarget(rel.target, relativeTo: part)
+            if retained.contains(path) {
+                links[path] = rel.id
+            } else {
+                package.relationshipsByPart[normPart]?.removeAll { $0.id == rel.id }
+                Workbook.purgePart(path, from: &package)
+            }
+        }
+        guard !tables.isEmpty else {
+            root.replaceOrderedChild("tableParts", with: nil, order: wsOrder)
+            return
+        }
+        var tpElements: [SwiftOfficeCore.XMLElement] = []
+        for table in tables {
+            let tablePart: String
+            let uniqueAttrID: Int
+            let existingLink = table.sourcePath.flatMap { links.removeValue(forKey: $0) }
+            if let path = table.sourcePath, existingLink != nil {
+                tablePart = path
+                uniqueAttrID = table.sourceTableElement?[attribute: "id"].flatMap(Int.init) ?? nextTableFileID
+            } else {
+                while package.hasPart("/xl/tables/table\(nextTableFileID).xml") { nextTableFileID += 1 }
+                tablePart = "/xl/tables/table\(nextTableFileID).xml"
+                var candidate = nextTableFileID
+                nextTableFileID += 1
+                while usedTableNumericIDs.contains(candidate) { candidate += 1 }
+                uniqueAttrID = candidate
+            }
+            usedTableNumericIDs.insert(uniqueAttrID)
+            let baseCleanName = Workbook.sanitizeTableIdentifier(table.name, fallbackIndex: uniqueAttrID)
+            var finalTableName = baseCleanName
+            var nameSuffix = 2
+            while !usedTableNamesLower.insert(finalTableName.lowercased()).inserted {
+                finalTableName = "\(baseCleanName)_\(nameSuffix)"
+                nameSuffix += 1
+            }
+
+            let tableDoc = Self.buildTablePartDocument(
+                table: table,
+                uniqueAttrID: uniqueAttrID,
+                finalTableName: finalTableName,
+                colNames: table.columnNames
+            )
+            try package.setXMLPart(
+                tablePart,
+                contentType: SpreadsheetXML.content + "table+xml",
+                document: tableDoc
+            )
+            let tRid = existingLink ?? package.addRelationship(
+                from: part,
+                type: OPCNamespaces.relationships + "/table",
+                target: OPCPackage.relativeTarget(to: tablePart, from: part)
+            )
+            tpElements.append(SwiftOfficeCore.XMLElement("tablePart", [("r:id", tRid)]))
+        }
+        root.replaceOrderedChild(
+            "tableParts",
+            with: SwiftOfficeCore.XMLElement(
+                "tableParts",
+                [("count", String(tpElements.count))],
+                elements: tpElements
+            ),
+            order: wsOrder
+        )
+    }
+
+    private static func buildTablePartDocument(
+        table: SpreadsheetTable,
+        uniqueAttrID: Int,
+        finalTableName: String,
+        colNames: [String]
+    ) -> SwiftOfficeCore.XMLDocument {
+        let normRange = table.range.normalized
+        let existingCols = table.sourceTableElement?
+            .firstChild(localName: "tableColumns")?
+            .children(localName: "tableColumn") ?? []
+        // Query fields refer to stable tableColumn IDs, which need not be consecutive.
+        var used = Set(existingCols.compactMap { $0[attribute: "id"].flatMap(Int.init) })
+        var nextID = 1
+        let byName = Dictionary(existingCols.compactMap { column in
+            column[attribute: "name"].map { ($0.lowercased(), column) }
+        }, uniquingKeysWith: { first, _ in first })
+        let colElements = colNames.map { name in
+            let encoded = SpreadsheetXML.escape(name).replacingOccurrences(of: "\n", with: "_x000a_")
+            if var column = byName[encoded.lowercased()] {
+                column[attribute: "name"] = encoded
+                return column
+            }
+            while used.contains(nextID) { nextID += 1 }
+            used.insert(nextID)
+            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encoded)])
+        }
+
+        let autoFilterEl: SwiftOfficeCore.XMLElement?
+        if table.hasHeaderRow {
+            let filterEndRow = table.hasTotalsRow
+                ? max(normRange.start.row, normRange.end.row - 1)
+                : normRange.end.row
+            let filterRange = CellRange(
+                uncheckedStart: normRange.start,
+                end: CellAddress(uncheckedRow: filterEndRow, column: normRange.end.column)
+            )
+            var af = table.sourceTableElement?.firstChild(localName: "autoFilter")
+                ?? SwiftOfficeCore.XMLElement("autoFilter")
+            af[attribute: "ref"] = filterRange.description
+            autoFilterEl = af
+        } else {
+            autoFilterEl = nil
+        }
+
+        let colsEl = SwiftOfficeCore.XMLElement(
+            "tableColumns", [("count", String(colElements.count))], elements: colElements
+        )
+        let tableOrder = ["autoFilter": 10, "sortState": 20, "tableColumns": 30, "tableStyleInfo": 40, "extLst": 50]
+        if var preserved = table.sourceTableElement {
+            if preserved[attribute: "xmlns"] == nil { preserved[attribute: "xmlns"] = SpreadsheetXML.namespace }
+            preserved[attribute: "id"] = String(uniqueAttrID)
+            preserved[attribute: "name"] = finalTableName
+            preserved[attribute: "displayName"] = finalTableName
+            preserved[attribute: "ref"] = normRange.description
+            preserved[attribute: "headerRowCount"] = table.hasHeaderRow ? "1" : "0"
+            preserved[attribute: "totalsRowCount"] = table.hasTotalsRow ? "1" : "0"
+            if !table.hasTotalsRow { preserved[attribute: "totalsRowShown"] = "0" }
+            preserved.replaceOrderedChild("autoFilter", with: autoFilterEl, order: tableOrder)
+            preserved.replaceOrderedChild("tableColumns", with: colsEl, order: tableOrder)
+            return SwiftOfficeCore.XMLDocument(root: preserved)
+        }
+
+        var tableAttrs: [(String, String)] = [
+            ("xmlns", SpreadsheetXML.namespace),
+            ("id", String(uniqueAttrID)),
+            ("name", finalTableName),
+            ("displayName", finalTableName),
+            ("ref", normRange.description),
+            ("headerRowCount", table.hasHeaderRow ? "1" : "0"),
+            ("totalsRowCount", table.hasTotalsRow ? "1" : "0")
+        ]
+        if !table.hasTotalsRow { tableAttrs.append(("totalsRowShown", "0")) }
+        var tableChildren: [SwiftOfficeCore.XMLElement] = []
+        if let autoFilterEl { tableChildren.append(autoFilterEl) }
+        tableChildren.append(colsEl)
+        tableChildren.append(SwiftOfficeCore.XMLElement("tableStyleInfo", [
+            ("name", "TableStyleMedium2"),
+            ("showFirstColumn", "0"),
+            ("showLastColumn", "0"),
+            ("showRowStripes", "1"),
+            ("showColumnStripes", "0")
+        ]))
+        return SwiftOfficeCore.XMLDocument(
+            root: SwiftOfficeCore.XMLElement("table", tableAttrs, elements: tableChildren)
+        )
+    }
+
+    func writeSparklinesSection(
+        root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?
+    ) throws {
+        guard original?.sparklineGroups != sparklineGroups else { return }
+        let wsOrder = SpreadsheetSchemaOrder.worksheet
+        var otherExts = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
+            $0[attribute: "uri"]?.uppercased() != SparklineXMLCodec.extensionURI.uppercased()
+        }
+        if !sparklineGroups.isEmpty {
+            otherExts.append(try SparklineXMLCodec.serializeExtension(sparklineGroups))
+        }
+        root.replaceOrderedChild(
+            "extLst",
+            with: otherExts.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: otherExts),
+            order: wsOrder
+        )
+    }
+}

@@ -1,0 +1,234 @@
+import Foundation
+import SwiftOfficeCore
+
+struct TableRename {
+    let oldName: String
+    var name: String
+    let sheet: String
+    let range: CellRange
+    var columns: [String: String]
+
+    func column(_ old: String) -> String { columns[old.lowercased()] ?? old }
+
+    mutating func append(_ edit: TableRename) {
+        name = edit.name
+        let intermediate = Set(columns.values.map { $0.lowercased() })
+        columns = columns.mapValues(edit.column)
+        for (key, value) in edit.columns where !intermediate.contains(key) { columns[key] = value }
+    }
+
+    func rewrite(_ token: String, qualified: Bool) -> String? {
+        let prefix = token.prefix { $0 != "[" }
+        let renamed = qualified && oldName != name ? name : String(prefix)
+        let body = token.dropFirst(prefix.count)
+        guard !body.isEmpty, !columns.isEmpty else { return renamed == prefix ? nil : renamed + body }
+        let updated = StructuredReference.mapColumns(in: body) { columns[$0.lowercased()] }
+        let result = renamed + updated
+        return result == token ? nil : result
+    }
+}
+
+extension StructuredReference {
+    /// Replace only the leaf names of an already lexed bracket group. Keep specifiers and punctuation verbatim.
+    static func mapColumns(in body: Substring, _ transform: (String) -> String?) -> String {
+        var result = ""
+        var start = body.startIndex, i = start
+        var leaf: String.Index?
+        while i < body.endIndex {
+            let ch = body[i]
+            let next = body.index(after: i)
+            if ch == "'" && next < body.endIndex {
+                i = body.index(after: next)
+                continue
+            }
+            defer { i = next }
+            if ch == "[" { leaf = next }
+            guard ch == "]", var begin = leaf else { continue }
+            leaf = nil
+            let row = begin < i && body[begin] == "@"
+            if row { begin = body.index(after: begin) }
+            guard begin < i, body[begin] != "#" else { continue }
+            let old = unescapeToken(String(body[begin..<i]))
+            guard let name = transform(old), name != old else { continue }
+            result += body[start..<begin]
+            let escaped = escapeColumn(name)
+            let simple = !name.contains { !$0.isLetter && !$0.isNumber && $0 != "_" }
+            if simple && body[..<begin] == "[@[" && body[i...] == "]]" { return "[@" + escaped + "]" }
+            result += row && !simple ? "[" + escaped + "]" : escaped
+            start = i
+        }
+        return result + body[start...]
+    }
+}
+
+extension SheetRenames {
+    func scope(on sheet: String, at address: CellAddress) -> String? {
+        tables.values.first { $0.sheet.caseInsensitiveCompare(sheet) == .orderedSame && $0.range.contains(address) }?.oldName
+    }
+
+    func scope(on sheet: String, ranges: [CellRange]) -> String? {
+        guard let first = ranges.first, let key = scope(on: sheet, at: first.normalized.start),
+              let table = tables[key.lowercased()],
+              ranges.allSatisfy({ table.range.contains($0.start) && table.range.contains($0.end) }) else { return nil }
+        return key
+    }
+
+    func table(on sheet: String, range: CellRange) -> TableRename? {
+        tables.values.first {
+            $0.sheet.caseInsensitiveCompare(sheet) == .orderedSame && $0.range.start == range.start
+                && $0.range.end.column == range.end.column && $0.range.end.row >= range.end.row
+        }
+    }
+}
+
+extension Worksheet {
+    func headerValues() -> [CellAddress: CellValue] {
+        var values: [CellAddress: CellValue] = [:]
+        for table in tables where table.hasHeaderRow {
+            let range = table.range.normalized
+            for column in range.start.column...range.end.column {
+                let addr = CellAddress(uncheckedRow: range.start.row, column: column)
+                values[addr] = cells[addr]?.value ?? .blank
+            }
+        }
+        return values
+    }
+
+    mutating func recordHeaderEdits(_ before: [CellAddress: CellValue]) {
+        for (addr, value) in before where value != (cells[addr]?.value ?? .blank) { editedHeaders.insert(addr) }
+    }
+
+    /// Finishes edits of tables. Returns the new names by the old name of the table in lowercase.
+    mutating func resolveTableEdits(epoch1904: Bool) -> [String: TableRename] {
+        guard previousTables != nil || !editedHeaders.isEmpty else { return [:] }
+        var renames: [String: TableRename] = [:]
+        let previous = previousTables ?? tables
+        defer { previousTables = nil; editedHeaders.removeAll() }
+        for i in tables.indices {
+            var table = tables[i]
+            let range = table.range.normalized
+            let prior = previous.first { $0.range.start == range.start } ?? previous.first { $0.name == table.name }
+            let old = prior ?? table
+            if !old.name.isExactly(table.name) {
+                let clean = Workbook.sanitizeTableIdentifier(table.name, fallbackIndex: i + 1)
+                table.sanitizedFrom = clean == table.name ? nil : table.name
+                table.name = clean
+            }
+            let names = headerNames(for: table, previous: prior, epoch1904: epoch1904)
+            let sameWidth = old.columnNames.count == table.columnNames.count && names.count == table.columnNames.count
+            table.columnNames = names
+            tables[i] = table
+            if table.hasHeaderRow { table.syncHeaders(in: &cells) }
+            var columns = [String: String]()
+            // A shorter model can mean a removed middle column. Do not retarget its references to its successor.
+            if sameWidth, prior != nil || !editedHeaders.isEmpty {
+                for (before, after) in zip(old.columnNames, names) where !before.isExactly(after) { columns[before.lowercased()] = after }
+            }
+            if !old.name.isExactly(table.name) || !columns.isEmpty {
+                renames[old.name.lowercased()] = TableRename(
+                    oldName: old.name, name: table.name, sheet: name, range: range, columns: columns
+                )
+            }
+        }
+        return renames
+    }
+
+    private func headerNames(for table: SpreadsheetTable, previous: SpreadsheetTable?, epoch1904: Bool) -> [String] {
+        let range = table.range.normalized
+        let old = previous?.columnNames ?? []
+        var names = [String](), edited = [Int](), fixed = [Int]()
+        for i in 0..<range.columnCount {
+            let address = CellAddress(uncheckedRow: range.start.row, column: range.start.column + i)
+            let header = table.hasHeaderRow ? cells[address] : nil
+            let fromCell = table.hasHeaderRow && editedHeaders.contains(address)
+            var value = table.columnNames.indices.contains(i) ? table.columnNames[i] : ""
+            if fromCell || value.isEmpty && !old.indices.contains(i) {
+                if let header {
+                    if case .text(let text) = header.value {
+                        value = text
+                    } else {
+                        value = SpreadsheetFormat.display(header, epoch1904: epoch1904)
+                    }
+                } else { value = "" }
+            }
+            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { value = "Column\(i + 1)" }
+            names.append(value)
+            if old.indices.contains(i) && old[i] == value { fixed.append(i) } else { edited.append(i) }
+        }
+        var used = Set<String>()
+        for i in fixed + edited {
+            let base = names[i]
+            var suffix = 2
+            while !used.insert(names[i].lowercased()).inserted {
+                names[i] = base + String(suffix)
+                suffix += 1
+            }
+        }
+        return names
+    }
+}
+
+extension SheetRenames {
+    func tableScope(_ node: SwiftOfficeCore.XMLElement, sheet: String?) -> String? {
+        switch node.localName {
+        case "table": return node[attribute: "displayName"] ?? node[attribute: "name"]
+        case "pivotCacheDefinition":
+            guard let source = node.firstChild(localName: "cacheSource")?.firstChild(localName: "worksheetSource"),
+                  source.attribute(localName: "id") == nil else { return nil }
+            if let name = source[attribute: "name"] { return name }
+            if let tab = source[attribute: "sheet"], let ref = source[attribute: "ref"], let range = try? CellRange(ref) {
+                return table(on: tab, range: range)?.oldName
+            }
+        case "c":
+            if !tables.isEmpty, let sheet, let ref = node[attribute: "r"], let address = try? CellAddress(ref) {
+                return scope(on: sheet, at: address)
+            }
+        case "dataValidation", "conditionalFormatting":
+            if !tables.isEmpty, let sheet, let refs = node[attribute: "sqref"] ?? node.firstChild(localName: "sqref")?.textContent {
+                let ranges = refs.split(separator: " ").compactMap { ref in
+                    (try? CellRange(String(ref))) ?? (try? CellAddress(String(ref))).map { CellRange(uncheckedStart: $0, end: $0) }
+                }
+                return scope(on: sheet, ranges: ranges)
+            }
+        default: break
+        }
+        return nil
+    }
+}
+
+struct ReferenceTargets {
+    let tabs: Set<String>
+    var columns: [String: Set<String>] = [:]
+
+    init(_ book: Workbook) {
+        tabs = Set(book.interleavedLogicalTabNames.map { $0.lowercased() })
+        for sheet in book.sheets {
+            for table in sheet.tables {
+                columns[table.name.lowercased()] = Set(table.columnNames.prefix(table.range.columnCount).map { $0.lowercased() })
+            }
+        }
+    }
+}
+
+extension Worksheet {
+    func tableName(for ranges: [CellRange]) -> String? {
+        guard !ranges.isEmpty else { return nil }
+        return tables.first { table in
+            ranges.allSatisfy { table.range.contains($0.start) && table.range.contains($0.end) }
+        }?.name
+    }
+}
+
+extension SpreadsheetTable {
+    func syncHeaders(in cells: inout [CellAddress: Cell]) {
+        for (offset, value) in columnNames.prefix(range.columnCount).enumerated() {
+            let address = CellAddress(uncheckedRow: range.start.row, column: range.start.column + offset)
+            var cell = cells[address] ?? Cell()
+            guard cell.value != .text(value) || cell.formula != nil else { continue }
+            cell.value = .text(value)
+            cell.formula = nil
+            cell.richTextSI = nil
+            cells[address] = cell
+        }
+    }
+}

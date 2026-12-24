@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use SwiftOffice in research or production software, please cite it using this metadata."
+title: "SwiftOffice: Word, Excel and PowerPoint files in Swift"
+type: software
+authors:
+  - alias: TKY-27
+    name: "SwiftOffice Contributors"
+license: MIT
+repository-code: "https://github.com/TKY-27/SwiftOffice"
+url: "https://github.com/TKY-27/SwiftOffice"
+keywords:
+  - swift
+  - ooxml
+  - ecma-376
+  - opendocument
+  - docx
+  - xlsx
+  - pptx

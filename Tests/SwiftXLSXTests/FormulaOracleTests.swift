@@ -1,0 +1,174 @@
+import Testing
+import SwiftXLSX
+
+@Suite("Excel formula compatibility")
+struct FormulaOracleTests {
+    @Test("ACCRINT calc_method only changes accrual after the first coupon")
+    func firstCoupon() {
+        // [MS-OI29500] 2.1.874(a), §18.17.7.2. At 10% on 1000, each NASD half-year earns 50.
+        // formulas 1.3.4 includes an extra stub for some FALSE calls after the first coupon.
+        var sheet = Worksheet(name: "Bonds")
+        let dates = ["2020,7,1", "2022,1,1", "2022,7,1", "2022,7,1"]
+        for (index, date) in dates.enumerated() {
+            let method = index == 3 ? "TRUE" : "FALSE"
+            let args = "DATE(2020,1,1),DATE(2022,1,1),DATE(\(date)),0.1,1000,2,0,\(method)"
+            sheet[index + 1, 1] = Cell(.blank, formula: "ACCRINT(\(args))")
+        }
+        var workbook = Workbook(sheets: [sheet])
+        workbook.recalculate()
+        #expect((1...4).map { workbook.sheets[0][$0, 1]?.value } == [.number(50), .number(200), .number(50), .number(250)])
+    }
+
+    @Test("Excel serial weekdays include the fictitious leap day only under the 1900 system")
+    func serialWeekdays() {
+        var sheet = Worksheet(name: "Calendar")
+        let formulas = ["WEEKDAY(1)", "WEEKDAY(59)", "WEEKDAY(60)", "WEEKDAY(61)", "DAY(60)", "DATE(1904,1,1)"]
+        for (index, formula) in formulas.enumerated() { sheet[index + 1, 1] = Cell(.blank, formula: formula) }
+        for uses1904 in [false, true] {
+            var workbook = Workbook(sheets: [sheet], uses1904DateSystem: uses1904)
+            workbook.recalculate()
+            let expected: [Double] = uses1904 ? [7, 2, 3, 4, 1, 0] : [1, 3, 4, 5, 29, 1462]
+            #expect((1...6).compactMap { workbook.sheets[0][$0, 1]?.value } == expected.map(CellValue.number))
+        }
+    }
+}
+
+extension FormulaOracleTests {
+    @Test("ACCRINT with an empty first-interest cell uses the NASD interval between issue and settlement")
+    func emptyFirstCoupon() {
+        // LibreOffice's Accrint.xls H5 cache and formulas 1.3.4 both give 936/360 years.
+        let workbook = Workbook(sheets: [Worksheet(name: "Bonds")])
+        let formula = "ACCRINT(DATE(2009,1,28),B5,DATE(2011,9,4),0.1,11325,4,0)"
+        #expect(workbook.evaluate(formula) == .number(2944.5))
+    }
+}
+
+extension FormulaOracleTests {
+    @Test("Literal coercion, cell types, escaped wildcards and errors survive recalculation")
+    func mixedArguments() {
+        var sheet = Worksheet(name: "Mixed")
+        let inputs: [CellValue] = [.number(3), .text("2"), .boolean(true), .blank, .text("A*"), .text("ab"), .error(.na)]
+        for (index, input) in inputs.enumerated() { sheet[index + 1, 1] = Cell(input) }
+        let book = Workbook(sheets: [sheet])
+        #expect(book.evaluate(#"sum(TRUE,"2",3)"#) == .number(6))
+        #expect(book.evaluate("sum(A1:A6)") == .number(3))
+        #expect(book.evaluate("count(A1:A7)") == .number(1))
+        #expect(book.evaluate("countblank(A1:A7)") == .number(1))
+        #expect(book.evaluate("sum(A1:A7)") == .error(.na))
+        #expect(book.evaluate(#"countif(A1:A7,"a~*")"#) == .number(1))
+        #expect(book.evaluate(#"countif(A1:A7,"a?")"#) == .number(2))
+        #expect(book.evaluate("_xlfn.let(sum,lambda(x,x*2),sum(7))") == .number(14))
+        #expect(book.evaluate("sum(7)") == .number(7))
+    }
+
+    @Test("Small distribution tails agree with scipy.stats without cancellation")
+    func tails() throws {
+        let book = Workbook(sheets: [Worksheet(name: "Tails")])
+        let cases = [
+            ("NORM.S.DIST(-8,TRUE)", 6.22096057427174e-16),
+            ("T.DIST.RT(10,100)", 4.9508444922970646e-17),
+            ("CHISQ.DIST.RT(100,5)", 5.285148360943219e-20),
+            ("F.DIST.RT(20,4,80)", 1.9099388737231493e-11)
+        ]
+        for (formula, expected) in cases {
+            let result = try #require(book.evaluate(formula).doubleValue)
+            #expect(abs(result / expected - 1) < 1e-12)
+        }
+    }
+}
+
+extension FormulaOracleTests {
+    @Test("Workbook-qualified names and add-ins cannot bind to a local name or built-in")
+    func externalNamesAndIntersection() throws {
+        let book = Workbook(sheets: [Worksheet(name: "Data", rows: [[2, 5]])], definedNames: ["Tax": "1"])
+        let parser = FormulaParser()
+        #expect(book.evaluate("[0]!Tax") == .number(1))
+        _ = try parser.parse("[1]!Tax")
+        _ = try parser.parse("[1]!SUM(1,2)")
+        #expect(book.evaluate("[1]!Tax") == .error(.ref))
+        #expect(book.evaluate("[1]!SUM(1,2)") == .error(.ref))
+        #expect(book.evaluate(#"SUM(INDIRECT("A1:B1") INDIRECT("B1"))"#) == .number(5))
+    }
+
+    @Test("A saved value survives when its formula needs an unknown function or another workbook")
+    func savedValuesOfUncalculableFormulasAreKept() throws {
+        var sheet = Worksheet(name: "S")
+        sheet["A1"] = Cell(.number(44_255), formula: "com.sun.star.sheet.addin.Analysis.getEomonth(B1,1)")
+        sheet["A2"] = Cell(.number(7), formula: "[1]Other!A1")
+        sheet["A3"] = Cell(.number(9), formula: "IFERROR(VENDORFUNCTION(1),0)")
+        sheet["A4"] = Cell(.number(0), formula: "A1+A2")
+        sheet["A5"] = Cell(.number(1), formula: "IF(TRUE,2,VENDORFUNCTION(1))")
+        sheet["A6"] = Cell(.blank, formula: "VENDORFUNCTION(1)")
+        var book = Workbook(sheets: [sheet])
+        book.recalculate()
+        let values = (1...6).map { book.sheets[0][$0, 1]?.value }
+        #expect(values == [.number(44_255), .number(7), .number(9), .number(44_262), .number(2), .error(.name)])
+    }
+}
+
+extension FormulaOracleTests {
+    @Test func externalNamesAndReferencesKeepSavedResults() {
+        var sheet = Worksheet(name: "S")
+        let formulas = [
+            "[1]!Rate", "[1]Other!Rate", "[1]!SUM(1,2)", "IFERROR('[Book.xlsx]Other'!Rate,0)",
+            #"INDIRECT("[1]Other!R1C1",FALSE)"#, "SUM('[1]Jan:Mar'!A1)"
+        ]
+        for (index, formula) in formulas.enumerated() {
+            sheet[index + 1, 1] = Cell(.number(7), formula: formula)
+        }
+        sheet["B1"] = Cell(.number(7), formula: "[0]!Rate")
+        sheet["B2"] = Cell(.number(7), formula: "[0]S!B1")
+        sheet["B3"] = Cell(.number(7), formula: "[0]Missing!B1")
+        sheet["B4"] = Cell(.number(7), formula: "IF(TRUE,2,[1]!Rate)")
+        var book = Workbook(sheets: [sheet], definedNames: ["Rate": "3"])
+        book.recalculate()
+        for row in 1...formulas.count {
+            #expect(book.sheets[0][row, 1]?.value == .number(7))
+        }
+        #expect(book.sheets[0]["B1"]?.value == .number(3))
+        #expect(book.sheets[0]["B2"]?.value == .number(3))
+        #expect(book.sheets[0]["B3"]?.value == .error(.ref))
+        #expect(book.sheets[0]["B4"]?.value == .number(2))
+    }
+
+    @Test func iterativeCalculationRespectsSavedAndAbsentResults() {
+        var sheet = Worksheet(name: "S")
+        sheet["A1"] = Cell(.number(7), formula: "VENDORFUNCTION(1)")
+        sheet["A2"] = Cell(.number(8), formula: "[1]Other!A1")
+        sheet["A3"] = Cell(formula: "VENDORFUNCTION(1)")
+        sheet["A4"] = Cell(.error(.na), formula: "VENDORFUNCTION(1)")
+        sheet["A5"] = Cell(formula: "A1+A2")
+        sheet["A6"] = Cell(.number(9), formula: "IF(TRUE,2,VENDORFUNCTION(1))")
+        var book = Workbook(sheets: [sheet])
+        book.recalculate(options: FormulaEvaluationOptions(iterativeCalculation: .init()))
+        let values = (1...6).map { book.sheets[0][$0, 1]?.value }
+        #expect(values == [.number(7), .number(8), .error(.name), .error(.na), .number(15), .number(2)])
+    }
+
+    @Test(arguments: [false, true])
+    func uncalculableSpillSurvivesRecalculation(iterative: Bool) throws {
+        var sheet = Worksheet(name: "S")
+        sheet["B1"] = Cell(formula: "SEQUENCE(2,2)")
+        var book = Workbook(sheets: [sheet])
+        book.recalculate()
+        book.sheets[0]["B1"]?.formula = "VENDORFUNCTION(1)"
+        book.sheets[0]["A1"] = Cell(formula: "SUM(B1#)")
+        book.sheets[0]["D1"] = Cell(formula: "C2+1")
+        book = try Workbook(data: book.data())
+        let options = FormulaEvaluationOptions(iterativeCalculation: iterative ? .init() : nil)
+        book.recalculate(options: options)
+        let saved = try Workbook(data: book.data()).sheets[0]
+        #expect(saved["B1"]?.value == .number(1))
+        #expect(try saved["B1"]?.spillTargetRange == CellRange("B1:C2"))
+        #expect(saved["C2"]?.isSpilledValue == true)
+        #expect(saved["C2"]?.value == .number(4))
+        #expect(saved["A1"]?.value == .number(10))
+        #expect(saved["D1"]?.value == .number(5))
+
+        book.sheets[0]["B1"]?.formula = "42"
+        book.recalculate(options: options)
+        #expect((book.sheets[0]["C2"]?.value ?? .blank) == .blank)
+        #expect(book.sheets[0]["C2"]?.isSpilledValue != true)
+        #expect(book.sheets[0]["D1"]?.value == .number(1))
+    }
+}

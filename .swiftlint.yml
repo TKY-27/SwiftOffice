@@ -1,0 +1,39 @@
+excluded:
+  - .build
+  - .swiftpm
+
+disabled_rules:
+  - identifier_name
+  - inclusive_language
+  - function_parameter_count
+  - optional_data_string_conversion
+
+line_length:
+  warning: 140
+  error: 160
+
+file_length:
+  warning: 1000
+  error: 1300
+  # Documentation must not make a file too long.
+  ignore_comment_only_lines: true
+
+function_body_length:
+  warning: 95
+  error: 140
+
+type_body_length:
+  warning: 550
+  error: 800
+
+cyclomatic_complexity:
+  warning: 26
+  error: 40
+
+nesting:
+  type_level: 3
+  function_level: 5
+
+large_tuple:
+  warning: 4
+  error: 6

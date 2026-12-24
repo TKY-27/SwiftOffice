@@ -1,0 +1,64 @@
+# SwiftOffice for Python
+
+Read, change, calculate, convert and export Word, Excel and PowerPoint files from Python 3.9 or later. The package uses only the standard library and includes type information.
+
+## Install
+
+Download the wheel for your platform from the [GitHub release](https://github.com/TKY-27/SwiftOffice/releases) and install it with `python -m pip install <wheel>`. The wheels for macOS 14 or later and for Linux with glibc 2.35 or later contain the native library, for arm64 and x86-64. Linux also needs zlib, libgcc and libstdc++ with `GLIBCXX_3.4.30`.
+
+On other systems, or from a checkout, build the library yourself:
+
+```sh
+swift build -c release --product SwiftOfficeC
+python3 -m pip install ./Bindings/Python
+export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
+```
+
+The library is called `libSwiftOfficeC.so` on Linux and `SwiftOfficeC.dll` on Windows. The package looks for it at `SWIFTOFFICE_LIB_PATH`, then inside the package, in the builds of a checkout and in the library folders of the system, but never in the current directory. On Windows, set `SWIFTOFFICE_SWIFT_RUNTIME_DIR` if the DLLs of the Swift runtime are neither beside the library nor on `PATH`.
+
+## Open a document, change it and save it
+
+```python
+from pathlib import Path
+from swiftoffice import Document, StatusCode, SwiftOfficeError
+
+try:
+    with Document.from_file("report.xlsx", limits={"max_entry_count": 4096}) as doc:
+        for hit in doc.search("total"):
+            print(hit["location"], hit["match"])
+        doc.set_cell_number("B2", 42)
+        for issue in doc.recalculate():
+            print(issue["location"], issue["error"])
+        Path("updated.xlsx").write_bytes(doc.save_bytes())
+except SwiftOfficeError as exc:
+    if exc.status_code == StatusCode.PASSWORD_REQUIRED:
+        print("Supply password= when opening this workbook.")
+    else:
+        raise
+```
+
+`Document.from_bytes(data, filename="items.csv")` accepts bytes, a bytearray or a memoryview. The filename is a hint for CSV and TSV. Both constructors accept `password`, `allow_macros` (default false) and a `limits` dictionary. Use the snake_case names from [the C header](../../Sources/SwiftOfficeC/include/swiftoffice.h). Zero or omission keeps a default. Sheet and page indexes start at zero.
+
+Use `info()`, `validate()`, `diff(other)`, `placeholders()` and `extract_text(markdown=True, include_notes=True)` to read a document. `replace_text({"{{name}}": "Ada"})` returns the replacement count. `sanitize()` edits the document and returns a report. Its default profile is `"standard"`. Select `"strict"` or `"maximum"` explicitly for more removal.
+
+`get_cell("B2")` returns the text that Excel shows, such as `"25%"`. `read_cell("B2")` returns a dictionary with `type`, `value`, `text` and `formula`, here with the number `0.25`. Dates are ISO 8601 text in UTC.
+
+`doc.info()` returns `summary`, `properties` and `pageCount`. If the pages cannot be laid out, `pageCount` is `None`. Read `doc.page_count` separately to get the error.
+
+`export("pdf")` and `export("html")` default to the whole document. Supply `page=0` to export one page. SVG, PNG and JPEG default to page zero. `conversion_issues("ods")` returns conversion warnings. `convert("ods")` changes file type. Saves are unencrypted unless you pass a password to `save_bytes(password)` or `convert("xlsx", password=password)`. Closing releases the handle without saving. Calls after close raise `SwiftOfficeError`.
+
+For raw bytes use `detect_format`, `inspect_bytes` or `decrypt_bytes`. Six shortcuts open and close a document for you. `convert_bytes`, `export_bytes`, `extract_text_bytes` and `recalculate_bytes` return the result directly. `replace_text_bytes` returns `(bytes, count)` and `sanitize_bytes` returns `(bytes, report)`.
+
+The editing shortcuts `replace_text_bytes`, `recalculate_bytes` and `sanitize_bytes` keep the input file's protection by default. Pass `password` to open a protected file. Omit `output_password` or set it to `None` to keep that password. A nonempty `output_password` sets a new password, including for a plain input. Use `remove_password=True` to save a plain copy. Combining removal with a new password or passing an empty output password raises `SwiftOfficeError`.
+
+```python
+from swiftoffice import recalculate_bytes
+
+updated = recalculate_bytes(data, password=old_password)
+rotated = recalculate_bytes(data, password=old_password, output_password=new_password)
+plain = recalculate_bytes(data, password=old_password, remove_password=True)
+```
+
+For `convert_bytes`, `password` opens the input and `output_password` protects the result. Conversion defaults to unencrypted output. Unknown keyword arguments raise `TypeError` naming the argument.
+
+`StatusCode.UNSUPPORTED` means the conversion is unsupported. `UNSUPPORTED_ENCRYPTION` and `UNSUPPORTED_PICTURE` identify unsupported encryption and picture formats separately.

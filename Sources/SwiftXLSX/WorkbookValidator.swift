@@ -1,0 +1,617 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+extension Workbook {
+    /// Checks sheet names, merged cells, tables, formulas, colors, links and data validation rules.
+    ///
+    /// A missing sheet in a reference produces an `XLSX_MISSING_SHEET_REFERENCE` warning. The reference
+    /// stays intact so adding the sheet back can restore it. Missing table columns and structured references
+    /// without a clear table are also warnings.
+    ///
+    /// A report without errors does not guarantee that saving works; `data(password:)` lists what else is checked then.
+    /// Some errors, such as merged cells that overlap, do not stop saving, but Excel can then repair or refuse the
+    /// file.
+    public func validate(limits: SecurityLimits = .standard) -> ValidationReport {
+        var issues = importIssues
+
+        let hasVisibleTab = source?.tabs.contains(where: \.isVisibleSheet) == true
+        if sheets.isEmpty && !hasVisibleTab {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_EMPTY_WORKBOOK",
+                message: "Workbook must contain at least one worksheet."
+            ))
+            return ValidationReport(issues: issues)
+        }
+
+        if !hasVisibleTab && sheets.allSatisfy(\.isHidden) {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_ALL_SHEETS_HIDDEN",
+                message: "Excel requires at least one visible worksheet in a workbook."
+            ))
+        }
+
+        var seenSheetNames = Set<String>()
+        var seenTableNames = Set<String>()
+        let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")
+        let targets = ReferenceTargets(self)
+        var formulaParseErrors: [String: String?] = [:]
+
+        for (sheetIdx, sheet) in sheets.enumerated() {
+            let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
+            if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
+            Self.validateSheetName(
+                sheet.name,
+                length: sheetNameLength(sheet),
+                sheetIndex: sheetIdx,
+                forbiddenChars: forbiddenChars,
+                seenSheetNames: &seenSheetNames,
+                into: &issues
+            )
+            Self.validateMergedRangesAndTables(
+                on: sheet,
+                sheetLoc: sheetLoc,
+                seenTableNames: &seenTableNames,
+                into: &issues
+            )
+            Self.validateSheetCells(
+                on: sheet,
+                sheetIndex: sheetIdx,
+                targets: targets,
+                formulaParseErrors: &formulaParseErrors,
+                into: &issues
+            )
+            Self.validateSheetSizes(
+                on: sheet, original: sheet.sourcePath.flatMap { source?.originals[$0] }, sheetLoc: sheetLoc, into: &issues
+            )
+            Self.validateSheetDrawings(
+                on: sheet,
+                sheetLoc: sheetLoc,
+                limits: limits,
+                into: &issues
+            )
+        }
+
+        let sheetNames = Set(sheets.map(\.name))
+        // An imported pivot table keeps its parts, even when its source is another workbook.
+        let imported = source?.originalPivots.map(\.model) ?? []
+        for pivot in pivotTables where !imported.contains(pivot) {
+            for name in Set([pivot.sourceSheetName, pivot.targetSheetName]).subtracting(sheetNames).sorted() {
+                issues.append(ValidationIssue(
+                    severity: .error, code: "XLSX_PIVOT_SHEET_MISSING", elementName: pivot.name,
+                    message: "Pivot table '\(pivot.name)' refers to the missing worksheet '\(name)'."
+                ))
+            }
+        }
+        for pivot in pivotTables where pivot.followingSource(in: self) == nil {
+            issues.append(ValidationIssue(
+                severity: .warning, code: "XLSX_PIVOT_SOURCE_UNKNOWN",
+                location: sheets.firstIndex { $0.name == pivot.targetSheetName }.map { .sheet($0, name: pivot.targetSheetName) },
+                message: "The source '\(pivot.namedSource?.name ?? "")' of the pivot table '\(pivot.name)' is not a table or a plain range."
+            ))
+        }
+        checkObjectReferences(targets: targets, limits: limits, into: &issues)
+        issues.append(contentsOf: validateDataValidations())
+        return ValidationReport(issues: issues)
+    }
+
+    // An unchanged imported tab name retains its original ST_Xstring spelling in workbook.xml.
+    func sheetNameLength(_ sheet: Worksheet) -> Int {
+        if let path = sheet.sourcePath, source?.originals[path]?.name == sheet.name {
+            return SpreadsheetXML.unescape(sheet.name).utf16.count
+        }
+        return sheet.name.utf16.count
+    }
+
+    private static func validateSheetName(
+        _ trimmed: String,
+        length: Int,
+        sheetIndex: Int,
+        forbiddenChars: CharacterSet,
+        seenSheetNames: inout Set<String>,
+        into issues: inout [ValidationIssue]
+    ) {
+        if trimmed.isEmpty {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_EMPTY_SHEET_NAME",
+                location: .sheet(sheetIndex),
+                message: "Worksheet at index \(sheetIndex) has an empty name."
+            ))
+            return
+        }
+        let sheetLoc = DocumentLocation.sheet(sheetIndex, name: trimmed)
+        if length > 31 {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_SHEET_NAME_TOO_LONG",
+                location: sheetLoc,
+                elementName: trimmed,
+                message: "Worksheet name '\(trimmed)' exceeds Excel's 31-character limit."
+            ))
+        }
+        if trimmed.rangeOfCharacter(from: forbiddenChars) != nil
+            || trimmed.hasPrefix("'") || trimmed.hasSuffix("'") {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_INVALID_SHEET_NAME",
+                location: sheetLoc,
+                elementName: trimmed,
+                message: "Worksheet name '\(trimmed)' contains characters disallowed by Excel."
+            ))
+        }
+        let lowerName = trimmed.lowercased()
+        if lowerName == "history" {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_INVALID_SHEET_NAME",
+                location: sheetLoc,
+                elementName: trimmed,
+                message: "Worksheet name '\(trimmed)' is reserved by Excel."
+            ))
+        }
+        if !seenSheetNames.insert(lowerName).inserted {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_DUPLICATE_SHEET_NAME",
+                location: sheetLoc,
+                elementName: trimmed,
+                message: "Duplicate worksheet name '\(trimmed)' (case-insensitive)."
+            ))
+        }
+    }
+
+    private static func validateMergedRangesAndTables(
+        on sheet: Worksheet,
+        sheetLoc: DocumentLocation,
+        seenTableNames: inout Set<String>,
+        into issues: inout [ValidationIssue]
+    ) {
+        for idxA in sheet.mergedRanges.indices {
+            let a = sheet.mergedRanges[idxA]
+            for idxB in (idxA + 1)..<sheet.mergedRanges.count {
+                let b = sheet.mergedRanges[idxB]
+                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
+                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
+                if rowsOverlap && colsOverlap {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "XLSX_OVERLAPPING_MERGES",
+                        location: sheetLoc,
+                        elementName: sheet.name,
+                        message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
+                    ))
+                }
+            }
+        }
+        for idxA in sheet.tables.indices {
+            let a = sheet.tables[idxA].range.normalized
+            for idxB in (idxA + 1)..<sheet.tables.count {
+                let b = sheet.tables[idxB].range.normalized
+                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
+                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
+                if rowsOverlap && colsOverlap {
+                    let msg = "Tables '\(sheet.tables[idxA].name)' (\(a)) and "
+                        + "'\(sheet.tables[idxB].name)' (\(b)) overlap on worksheet '\(sheet.name)'."
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "XLSX_OVERLAPPING_TABLES",
+                        location: sheetLoc,
+                        elementName: sheet.tables[idxB].name,
+                        message: msg
+                    ))
+                }
+            }
+        }
+        for tbl in sheet.tables {
+            let lowerTbl = tbl.name.lowercased()
+            if tbl.name.isEmpty || !seenTableNames.insert(lowerTbl).inserted {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: "XLSX_INVALID_OR_DUPLICATE_TABLE",
+                    location: sheetLoc,
+                    elementName: tbl.name,
+                    message: "Table '\(tbl.name)' is empty or duplicates another table name in the workbook."
+                ))
+            } else if tbl.sanitizedFrom != nil || Workbook.sanitizeTableIdentifier(tbl.name, fallbackIndex: 1) != tbl.name {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "XLSX_TABLE_NAME_SANITIZED",
+                    location: sheetLoc,
+                    elementName: tbl.name,
+                    message: "Table name '\(tbl.sanitizedFrom ?? tbl.name)' is saved as a valid Excel identifier."
+                ))
+            }
+        }
+    }
+
+    /// Sizes that are still as in the source file are kept when saving.
+    private static func validateSheetSizes(
+        on sheet: Worksheet,
+        original: Worksheet?,
+        sheetLoc: DocumentLocation,
+        into issues: inout [ValidationIssue]
+    ) {
+        for (column, width) in sheet.columnWidths.sorted(by: { $0.key < $1.key })
+        where original?.columnWidths[column] != width
+            && !((1...CellAddress.maxColumn).contains(column) && (0...255).contains(width)) {
+            issues.append(ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_COLUMN_WIDTH", location: sheetLoc, elementName: sheet.name,
+                message: "Column \(column) has the width \(width). Excel allows 0 to 255."
+            ))
+        }
+        for (row, height) in sheet.rowHeights.sorted(by: { $0.key < $1.key })
+        where original?.rowHeights[row] != height
+            && !((1...CellAddress.maxRow).contains(row) && (0...409.5).contains(height)) {
+            issues.append(ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_ROW_HEIGHT", location: sheetLoc, elementName: sheet.name,
+                message: "Row \(row) has the height \(height). Excel allows 0 to 409.5 points."
+            ))
+        }
+    }
+
+    /// What saving refuses in a single cell.
+    private static func unsavableContent(of cell: Cell) -> (code: String, message: String)? {
+        switch cell.value {
+        case .text(let text) where text.utf16.count > 32_767:
+            return ("XLSX_TEXT_TOO_LONG", "The text has more than 32,767 UTF-16 units.")
+        case .number(let number) where !number.isFinite:
+            return ("XLSX_INVALID_NUMBER", "The number is infinite or not a number.")
+        default: break
+        }
+        if let formula = cell.formula {
+            let expression = formula.hasPrefix("=") ? formula.dropFirst() : formula[...]
+            if expression.isEmpty { return ("XLSX_INVALID_FORMULA", "The formula is empty.") }
+            if expression.utf16.count > 8192 {
+                return ("XLSX_INVALID_FORMULA", "The formula has more than 8,192 UTF-16 units.")
+            }
+        }
+        if let angle = cell.style.textRotation, angle != 0, (try? SpreadsheetStyles.encodeTextRotation(angle)) == nil {
+            return ("XLSX_INVALID_STYLE", "The text rotation \(angle) is not between -90 and 90, or 255.")
+        }
+        if let size = cell.style.fontSize, !(1...409).contains(size) {
+            return ("XLSX_INVALID_STYLE", "The font size \(size) is not between 1 and 409 points.")
+        }
+        return nil
+    }
+
+    private static func validateSheetCells(
+        on sheet: Worksheet,
+        sheetIndex: Int,
+        targets: ReferenceTargets,
+        formulaParseErrors: inout [String: String?],
+        into issues: inout [ValidationIssue]
+    ) {
+        if let part = sheet.changedArrayPart() {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_ARRAY_PART_CHANGED",
+                location: .sheet(sheetIndex, name: sheet.name, cell: part.cell.description),
+                elementName: "\(sheet.name)!\(part.cell)",
+                message: Worksheet.arrayPartMessage(cell: part.cell, anchor: part.anchor, sheet: sheet.name) + "."
+            ))
+        }
+        for (addr, cell) in sheet.cells {
+            let cellLoc = DocumentLocation.sheet(sheetIndex, name: sheet.name, cell: addr.description)
+            if let problem = unsavableContent(of: cell) {
+                issues.append(ValidationIssue(
+                    severity: .error,
+                    code: problem.code,
+                    location: cellLoc,
+                    elementName: "\(sheet.name)!\(addr)",
+                    message: problem.message
+                ))
+            }
+            if cell.lostLegacyFormula, cell.formula == nil {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "XLSX_LEGACY_FORMULA_LOST",
+                    location: cellLoc,
+                    elementName: "\(sheet.name)!\(addr)",
+                    message: "Could not translate the source formula. Only its cached result was imported."
+                ))
+            }
+            if let target = cell.hyperlink, !Worksheet.isExternalLink(target) {
+                Self.checkReferences(target, targets: targets, at: cellLoc, object: "hyperlink", into: &issues)
+            }
+            if let formula = cell.formula, !formula.isEmpty {
+                let scope = formula.contains("[") ? sheet.tables.first { $0.range.contains(addr) }?.name : nil
+                Self.checkReferences(formula, targets: targets, scope: scope, at: cellLoc, object: "formula", into: &issues)
+                let errMessage: String?
+                if let cached = formulaParseErrors[formula] {
+                    errMessage = cached
+                } else {
+                    errMessage = Cell.formulaProblem(formula)
+                    formulaParseErrors[formula] = errMessage
+                }
+                if let errMessage {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "XLSX_INVALID_FORMULA",
+                        location: cellLoc,
+                        elementName: "\(sheet.name)!\(addr)",
+                        message: "The formula '=\(formula)' is not valid: \(errMessage)"
+                    ))
+                }
+            }
+            if case .error(let errCode) = cell.value {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "XLSX_FORMULA_ERROR_VALUE",
+                    location: cellLoc,
+                    elementName: "\(sheet.name)!\(addr)",
+                    message: "Cell evaluates to error value \(errCode.rawValue)."
+                ))
+            }
+            if let link = cell.hyperlink, LinkSafety.isUnsafe(link) {
+                issues.append(ValidationIssue(
+                    severity: .warning,
+                    code: "XLSX_UNSAFE_HYPERLINK",
+                    location: cellLoc,
+                    elementName: "\(sheet.name)!\(addr)",
+                    message: "The link '\(link)' can run a program or open a file."
+                ))
+            }
+        }
+    }
+
+    private static func validateSheetDrawings(
+        on sheet: Worksheet,
+        sheetLoc: DocumentLocation,
+        limits: SecurityLimits,
+        into issues: inout [ValidationIssue]
+    ) {
+        for drawing in sheet.drawings {
+            switch drawing.content {
+            case .picture(let asset):
+                let isReadable = drawing.isAuthored
+                    ? (try? asset.normalizedForEmbedding(limits: limits)) != nil
+                    : asset.data.isEmpty || (try? asset.metadata(limits: limits)) != nil
+                if !isReadable {
+                    issues.append(ValidationIssue(
+                        severity: .error,
+                        code: "XLSX_INVALID_IMAGE",
+                        location: sheetLoc,
+                        elementName: sheet.name,
+                        message: "Embedded worksheet picture is malformed or exceeds security limits."
+                    ))
+                }
+            case .chart(let chart):
+                if chart.series.isEmpty && drawing.chartSource == nil {
+                    issues.append(ValidationIssue(
+                        severity: .warning,
+                        code: "XLSX_EMPTY_CHART",
+                        location: sheetLoc,
+                        elementName: chart.title ?? sheet.name,
+                        message: "Embedded worksheet chart contains no series."
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Evaluates populated worksheet cells against configured `<dataValidation>` rules.
+    package func validateDataValidations() -> [ValidationIssue] {
+        var issues: [ValidationIssue] = []
+        for (sheetIdx, sheet) in sheets.enumerated() where !sheet.dataValidations.isEmpty {
+            for dv in sheet.dataValidations where dv.type != .none && dv.type != .custom {
+                let severity: ValidationIssue.Severity = switch dv.errorStyle {
+                case .stop, .warning: .warning
+                case .information: .info
+                }
+                let allowedListItems = resolveValidationList(dv.formula1, on: sheet)
+                for (addr, cell) in sheet.cells.sorted(by: { $0.key < $1.key })
+                where dv.ranges.contains(where: { $0.contains(addr) }) {
+                    let cellLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name, cell: addr.description)
+                    if cell.value == .blank {
+                        if !dv.allowsBlank {
+                            issues.append(ValidationIssue(
+                                severity: severity,
+                                code: "XLSX_DATA_VALIDATION_VIOLATION",
+                                location: cellLoc,
+                                elementName: "\(sheet.name)!\(addr)",
+                                message: dv.error ?? "Blank cell violates data validation rule (allowBlank=false)."
+                            ))
+                        }
+                        continue
+                    }
+                    if !cellSatisfiesValidation(
+                        cell: cell,
+                        rule: dv,
+                        on: sheet,
+                        allowedListItems: allowedListItems
+                    ) {
+                        let valText = sheet.displayText(at: addr, uses1904DateSystem: uses1904DateSystem)
+                        issues.append(ValidationIssue(
+                            severity: severity,
+                            code: "XLSX_DATA_VALIDATION_VIOLATION",
+                            location: cellLoc,
+                            elementName: "\(sheet.name)!\(addr)",
+                            message: dv.error ?? "Cell value '\(valText)' violates \(dv.type.rawValue) data validation."
+                        ))
+                    }
+                }
+            }
+        }
+        return issues
+    }
+
+    private func expandDefinedNameIfPresent(_ expr: String, on sheet: Worksheet) -> String {
+        var current = expr
+        for _ in 0..<4 {
+            if let localVal = sheet.definedNames.first(where: {
+                $0.key.caseInsensitiveCompare(current) == .orderedSame
+            })?.value {
+                current = localVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if current.hasPrefix("=") { current.removeFirst() }
+                continue
+            }
+            if let globalVal = definedNames.first(where: {
+                $0.key.caseInsensitiveCompare(current) == .orderedSame
+            })?.value {
+                current = globalVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if current.hasPrefix("=") { current.removeFirst() }
+                continue
+            }
+            break
+        }
+        return current
+    }
+
+    private func resolveTargetSheetAndRef(_ raw: String, defaultSheet: Worksheet) -> (Worksheet, String)? {
+        if let bang = raw.lastIndex(of: "!") {
+            var sName = String(raw[..<bang])
+            if sName.hasPrefix("'") && sName.hasSuffix("'") && sName.count >= 2 {
+                sName = String(sName.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            guard let found = self[sheet: sName] else { return nil }
+            return (found, String(raw[raw.index(after: bang)...]))
+        }
+        return (defaultSheet, raw)
+    }
+
+    private func resolveValidationList(_ formula1: String?, on sheet: Worksheet) -> [String]? {
+        guard var raw = formula1?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+            let inner = String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+            return inner.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        raw = expandDefinedNameIfPresent(raw, on: sheet)
+        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+            let inner = String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+            return inner.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        guard let (targetSheet, refPart) = resolveTargetSheetAndRef(raw, defaultSheet: sheet) else {
+            return nil
+        }
+        let cleanRef = refPart.replacingOccurrences(of: "$", with: "")
+        if let range = try? CellRange(cleanRef), range.rowCount * range.columnCount <= 4_096 {
+            var items: [String] = []
+            for r in range.normalized.start.row...range.normalized.end.row {
+                for c in range.normalized.start.column...range.normalized.end.column {
+                    let addr = CellAddress(uncheckedRow: r, column: c)
+                    items.append(targetSheet.displayText(at: addr, uses1904DateSystem: uses1904DateSystem))
+                }
+            }
+            return items
+        }
+        return nil
+    }
+
+    private func resolveValidationBound(_ expr: String?, on sheet: Worksheet) -> Double? {
+        guard var raw = expr?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("=") { raw.removeFirst() }
+        raw = expandDefinedNameIfPresent(raw, on: sheet)
+        if let d = Double(raw), d.isFinite { return d }
+        guard let (targetSheet, refPart) = resolveTargetSheetAndRef(raw, defaultSheet: sheet) else {
+            return nil
+        }
+        let clean = refPart.replacingOccurrences(of: "$", with: "")
+        let addr: CellAddress?
+        if let single = try? CellAddress(clean) {
+            addr = single
+        } else if let rng = try? CellRange(clean), rng.start == rng.end {
+            addr = rng.start
+        } else {
+            addr = nil
+        }
+        if let addr, let cell = targetSheet.cells[addr] {
+            switch cell.value {
+            case .number(let n): return n
+            case .date(let d): return SpreadsheetFormat.serial(d, epoch1904: uses1904DateSystem)
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private func cellSatisfiesValidation(
+        cell: Cell,
+        rule: DataValidation,
+        on sheet: Worksheet,
+        allowedListItems: [String]?
+    ) -> Bool {
+        let op = rule.operator ?? .between
+        switch rule.type {
+        case .none, .custom:
+            return true
+        case .list:
+            guard let allowedListItems else { return true }
+            let rendered = SpreadsheetFormat.display(cell, epoch1904: uses1904DateSystem)
+            return allowedListItems.contains { $0.caseInsensitiveCompare(rendered) == .orderedSame }
+        case .textLength:
+            let rendered = SpreadsheetFormat.display(cell, epoch1904: uses1904DateSystem)
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(Double(rendered.count), op: op, b1: b1, b2: b2)
+        case .whole:
+            guard case .number(let n) = cell.value, n.isFinite, floor(n) == n else { return false }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(n, op: op, b1: b1, b2: b2)
+        case .decimal:
+            guard case .number(let n) = cell.value, n.isFinite else { return false }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(n, op: op, b1: b1, b2: b2)
+        case .date, .time:
+            let serial: Double
+            switch cell.value {
+            case .number(let n) where n.isFinite: serial = n
+            case .date(let d): serial = SpreadsheetFormat.serial(d, epoch1904: uses1904DateSystem)
+            default: return false
+            }
+            guard let b1 = resolveValidationBound(rule.formula1, on: sheet) else { return true }
+            let b2 = resolveValidationBound(rule.formula2, on: sheet)
+            return Self.matchesOperator(serial, op: op, b1: b1, b2: b2)
+        }
+    }
+
+    private static func matchesOperator(_ val: Double, op: DataValidation.Operator, b1: Double, b2: Double?) -> Bool {
+        switch op {
+        case .between:
+            guard let b2 else { return true }
+            return val >= min(b1, b2) - 1e-12 && val <= max(b1, b2) + 1e-12
+        case .notBetween:
+            guard let b2 else { return true }
+            return val < min(b1, b2) - 1e-12 || val > max(b1, b2) + 1e-12
+        case .equal: return abs(val - b1) <= 1e-12
+        case .notEqual: return abs(val - b1) > 1e-12
+        case .greaterThan: return val > b1
+        case .greaterThanOrEqual: return val >= b1 - 1e-12
+        case .lessThan: return val < b1
+        case .lessThanOrEqual: return val <= b1 + 1e-12
+        }
+    }
+}
+
+extension Worksheet {
+    /// The first color that saving refuses, with the cell if it belongs to one.
+    func invalidColor(sheetIndex: Int) -> ValidationIssue? {
+        var colors: [OfficeColor?] = [tabColor]
+        for rule in conditionalFormats { colors += (rule.style?.colors ?? []) + rule.colorScaleColors }
+        for group in sparklineGroups { colors += SparklineGroup.colors.map { group[keyPath: $0] } }
+        for drawing in drawings {
+            if case .chart(let chart) = drawing.content { colors += chart.series.map(\.color) }
+        }
+        var value = colors.lazy.compactMap { $0?.invalidValue }.first
+        var address: CellAddress?
+        if value == nil {
+            address = cells.filter { $0.value.style.colors.contains { $0?.hasInvalidRGB == true } }.keys.min()
+            value = address.flatMap { cells[$0]?.style.colors.lazy.compactMap { $0?.invalidValue }.first }
+        }
+        return value.map {
+            ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_COLOR",
+                location: .sheet(sheetIndex, name: name, cell: address?.description), message: OfficeColor.message(forInvalid: $0)
+            )
+        }
+    }
+}

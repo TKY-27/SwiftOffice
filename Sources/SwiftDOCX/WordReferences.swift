@@ -1,0 +1,319 @@
+import SwiftOfficeCore
+
+// MARK: - References to Notes and Comments
+
+/// The number by which text refers to a footnote, an endnote or a comment.
+///
+/// `WordInline.footnoteReference(1)` creates one, which means the note with that number in the document around it. A
+/// reference that was read from a file remembers which file, so that text copied into another document never refers to
+/// a note or comment there that only has the same number.
+///
+/// JSON is plain data: a decoded reference means the note with its number in the document around it, like one that
+/// you create. The same goes for text copied between two documents that were both built in code.
+public struct WordReference: Sendable, Hashable, Codable, ExpressibleByIntegerLiteral {
+    /// The `id` of the note or comment. A number that you set means a note or comment of the document around it.
+    public var id: Int {
+        didSet { token.value = nil }
+    }
+    var token = WordOpaque<WordImportToken>()
+    /// `w:customMarkFollows`: the text behind the reference is its mark. It has no number and is not counted.
+    var hasOwnMark = WordOpaque<Bool>()
+
+    /// A reference to the note or comment that has this number in the document around it.
+    public init(_ id: Int) { self.id = id }
+
+    public init(integerLiteral value: Int) { self.init(value) }
+
+    init(_ id: Int, readBy token: WordImportToken) {
+        self.id = id
+        self.token.value = token
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self.init(try decoder.singleValueContainer().decode(Int.self))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(id)
+    }
+}
+
+extension WordInline {
+    public static func footnoteReference(_ id: Int) -> WordInline { .footnoteReference(WordReference(id)) }
+    public static func endnoteReference(_ id: Int) -> WordInline { .endnoteReference(WordReference(id)) }
+    public static func commentReference(_ id: Int) -> WordInline { .commentReference(WordReference(id)) }
+}
+
+/// The file and the number that a note or comment was read under. It stays the same one, whatever the caller changes.
+struct WordNumberedOrigin: Sendable {
+    let token: WordImportToken
+    let id: Int
+}
+
+/// The numbers in `commentIDs` that came from a file, which the caller may have added to since.
+final class WordReadComments: Sendable {
+    let token: WordImportToken
+    let ids: [Int]
+
+    init(_ ids: [Int], readBy token: WordImportToken) {
+        (self.ids, self.token) = (ids, token)
+    }
+
+    static func origin(of ids: [Int], readBy token: WordImportToken) -> WordOpaque<WordReadComments> {
+        WordOpaque(value: ids.isEmpty ? nil : WordReadComments(ids, readBy: token))
+    }
+}
+
+/// Finds out what the references of a document mean, going through its text in reading order.
+private struct WordReferenceResolver {
+    enum Kind { case footnote, endnote, comment }
+
+    private struct Holder {
+        let origin: WordNumberedOrigin?
+        /// The number in the saved document.
+        let number: Int
+        let isForeign: Bool
+    }
+
+    private struct Key: Hashable {
+        let kind: Kind
+        let id: Int
+        let token: ObjectIdentifier?
+    }
+
+    private let home: WordImportToken?
+    private let importedComments: Set<Int>
+    private let keepsOrphans: Bool
+    /// Numbers in the text. A new number must not give a reference without a note a meaning.
+    private let mentioned: () -> Set<Int>
+    /// Notes and comments by the number that they have here.
+    private var holders: [Kind: [Int: [Holder]]] = [:]
+    /// How many references with the same number and origin came before.
+    private var seen: [Key: Int] = [:]
+    /// Numbers of notes that were copied, until a reference to them is found.
+    private var unreached: [Kind: Set<Int>] = [:]
+    private(set) var isChanged = false
+    /// Whether text refers to a note that did not come along.
+    private(set) var hasStray = false
+    var hasUnreached: Bool { unreached.values.contains { !$0.isEmpty } }
+    private(set) var footnotes: [WordNote] = []
+    private(set) var endnotes: [WordNote] = []
+    private(set) var comments: [WordComment] = []
+
+    init(_ document: WordDocument, keepsOrphans: Bool) {
+        home = document.home
+        importedComments = document.importedCommentIDs
+        self.keepsOrphans = keepsOrphans
+        mentioned = { document.mentionedNumbers }
+        footnotes = numbered(document.footnotes, kind: .footnote, origin: \.origin.value, id: \.id)
+        endnotes = numbered(document.endnotes, kind: .endnote, origin: \.origin.value, id: \.id)
+        // Marks of removed comments may still be in the source, so their numbers stay unused.
+        comments = numbered(document.comments, kind: .comment, origin: \.origin.value, id: \.id, reserved: document.importedCommentIDs)
+    }
+
+    /// Notes from other files, and further copies of a note, get a new number if theirs is taken. So does every note
+    /// with a number that a file cannot hold.
+    private mutating func numbered<Item>(
+        _ source: [Item],
+        kind: Kind,
+        origin: KeyPath<Item, WordNumberedOrigin?>,
+        id: WritableKeyPath<Item, Int>,
+        reserved: Set<Int> = []
+    ) -> [Item] {
+        var items = source
+        var taken = reserved
+        var read: Set<Key> = []
+        // Notes of this document choose first.
+        let isForeign = items.map { item in
+            item[keyPath: origin].map { $0.token !== home && $0.id == item[keyPath: id] } ?? false
+        }
+        var needsNumber = isForeign
+        for foreign in [false, true] {
+            for index in items.indices where isForeign[index] == foreign {
+                let number = items[index][keyPath: id]
+                let origin = items[index][keyPath: origin].flatMap { $0.id == number ? $0 : nil }
+                let isCopy = origin.map { !read.insert(Key(kind: kind, id: number, token: ObjectIdentifier($0.token))).inserted } ?? false
+                let isValid = (0...Int(Int32.max)).contains(number) || (origin != nil && !foreign)
+                let isFree = taken.insert(number).inserted || !foreign
+                needsNumber[index] = isCopy || !isValid || !isFree
+            }
+        }
+        if needsNumber.contains(true) { taken.formUnion(mentioned()) }
+        var next = WordXML.nextNumber(after: taken)
+        for index in items.indices {
+            let old = items[index][keyPath: id]
+            if needsNumber[index] {
+                while !taken.insert(next).inserted { next += 1 }
+                items[index][keyPath: id] = next
+                isChanged = true
+            }
+            let number = items[index][keyPath: id]
+            if needsNumber[index] || isForeign[index] { unreached[kind, default: []].insert(number) }
+            holders[kind, default: [:]][old, default: []].append(
+                Holder(origin: items[index][keyPath: origin], number: number, isForeign: isForeign[index])
+            )
+        }
+        return items
+    }
+
+    /// The number of the note that a reference means; `nil` if it goes, because there is none. The n-th copy of a
+    /// reference means the n-th copy of its note, or the last one if there are fewer. Marks of a comment around text
+    /// come before its reference and belong to it.
+    private mutating func number(_ kind: Kind, _ id: Int, readBy token: WordImportToken?, isReference: Bool = true) -> Int? {
+        let all = holders[kind]?[id] ?? []
+        var own: [Holder]
+        if let token {
+            own = all.filter { $0.origin.map { $0.token === token && $0.id == id } ?? false }
+            if own.isEmpty, token === home { own = all.filter { $0.origin.map { _ in false } ?? true } }
+        } else {
+            own = all.filter { !$0.isForeign }
+            if own.isEmpty { own = all }
+        }
+        guard !own.isEmpty else {
+            if token != nil, token !== home || !all.isEmpty {
+                (hasStray, isChanged) = (true, true)
+                return nil
+            }
+            // The note was deleted, or never there. Files often have marks of comments that they lack.
+            if keepsOrphans || (kind == .comment && !importedComments.contains(id)) { return id }
+            isChanged = true
+            return nil
+        }
+        let key = Key(kind: kind, id: id, token: token.map(ObjectIdentifier.init))
+        let number = own[min(seen[key, default: 0], own.count - 1)].number
+        if isReference {
+            seen[key, default: 0] += 1
+            unreached[kind]?.remove(number)
+        }
+        if number != id { isChanged = true }
+        return number
+    }
+
+    private mutating func resolved(_ ids: [Int], _ read: WordReadComments?) -> [Int] {
+        ids.compactMap { id in
+            let token = read.flatMap { $0.ids.contains(id) ? $0.token : nil }
+            return number(.comment, id, readBy: token, isReference: false)
+        }
+    }
+
+    /// Goes on to `paragraph`, without the text boxes in it.
+    mutating func resolve(_ paragraph: inout WordParagraph) {
+        if !paragraph.commentIDs.isEmpty {
+            paragraph.commentIDs = resolved(paragraph.commentIDs, paragraph.readComments.value)
+        }
+        guard paragraph.content.contains(where: \.mayRefer) else { return }
+        paragraph.content = resolved(paragraph.content)
+    }
+
+    private mutating func resolved(_ content: [WordInline]) -> [WordInline] {
+        content.compactMap { inline in
+            switch inline {
+            case .footnoteReference(let reference):
+                let number = number(.footnote, reference.id, readBy: reference.token.value)
+                return number == reference.id ? inline : number.map(WordInline.footnoteReference)
+            case .endnoteReference(let reference):
+                let number = number(.endnote, reference.id, readBy: reference.token.value)
+                return number == reference.id ? inline : number.map(WordInline.endnoteReference)
+            case .commentReference(let reference):
+                let number = number(.comment, reference.id, readBy: reference.token.value)
+                return number == reference.id ? inline : number.map(WordInline.commentReference)
+            case .text(var run) where !run.commentIDs.isEmpty:
+                run.commentIDs = resolved(run.commentIDs, run.readComments.value)
+                return .text(run)
+            case .revision(var revision):
+                revision.content = resolved(revision.content)
+                return .revision(revision)
+            default: return inline
+            }
+        }
+    }
+}
+
+extension WordInline {
+    fileprivate var mayRefer: Bool {
+        switch self {
+        case .footnoteReference, .endnoteReference, .commentReference, .revision: true
+        case .text(let run): !run.commentIDs.isEmpty
+        default: false
+        }
+    }
+}
+
+extension WordDocument {
+    fileprivate var mentionedNumbers: Set<Int> {
+        var numbers: Set<Int> = []
+        func add(_ content: [WordInline]) {
+            for inline in content {
+                switch inline {
+                case .footnoteReference(let reference), .endnoteReference(let reference), .commentReference(let reference):
+                    numbers.insert(reference.id)
+                case .text(let run): numbers.formUnion(run.commentIDs)
+                case .revision(let revision): add(revision.content)
+                default: break
+                }
+            }
+        }
+        for blocks in sections.flatMap(\.stories) + (footnotes + endnotes).map(\.blocks) + comments.map(\.blocks) {
+            blocks.forEachParagraph { paragraph, _ in
+                numbers.formUnion(paragraph.commentIDs)
+                add(paragraph.content)
+            }
+        }
+        return numbers
+    }
+
+    /// The document as it is saved and shown: every reference means its own note or comment. Notes from other files
+    /// that share a number with one here get another, and references without a note are gone, unless `keepsOrphans`
+    /// leaves those whose note was deleted for `validate()`.
+    package func resolvingReferences(keepsOrphans: Bool = false) -> (document: WordDocument, hasStray: Bool, hasUnreached: Bool) {
+        var resolver = WordReferenceResolver(self, keepsOrphans: keepsOrphans)
+        var result = self
+        result.forEachStory { blocks, _ in
+            // Most text refers to nothing and stays untouched.
+            var needsUpdate = false
+            blocks.forEachParagraph { paragraph, _ in
+                needsUpdate = needsUpdate || !paragraph.commentIDs.isEmpty || paragraph.content.contains(where: \.mayRefer)
+            }
+            if needsUpdate { blocks.updateEachParagraph { resolver.resolve(&$0) } }
+        }
+        let (hasStray, hasUnreached) = (resolver.hasStray, resolver.hasUnreached)
+        guard resolver.isChanged else { return (self, hasStray, hasUnreached) }
+        // Notes may refer to comments, so their text was resolved above.
+        for index in result.footnotes.indices { result.footnotes[index].id = resolver.footnotes[index].id }
+        for index in result.endnotes.indices { result.endnotes[index].id = resolver.endnotes[index].id }
+        for index in result.comments.indices { result.comments[index].id = resolver.comments[index].id }
+        return (result, hasStray, hasUnreached)
+    }
+
+    /// Makes all references mean the notes and comments that are there now, for a document that was just read.
+    package mutating func adoptReferences() {
+        let token = WordImportToken()
+        home = token
+        for index in footnotes.indices { footnotes[index].origin.value = WordNumberedOrigin(token: token, id: footnotes[index].id) }
+        for index in endnotes.indices { endnotes[index].origin.value = WordNumberedOrigin(token: token, id: endnotes[index].id) }
+        for index in comments.indices { comments[index].origin.value = WordNumberedOrigin(token: token, id: comments[index].id) }
+        func adopted(_ content: [WordInline]) -> [WordInline] {
+            content.map { inline in
+                switch inline {
+                case .footnoteReference(let reference): return .footnoteReference(WordReference(reference.id, readBy: token))
+                case .endnoteReference(let reference): return .endnoteReference(WordReference(reference.id, readBy: token))
+                case .commentReference(let reference): return .commentReference(WordReference(reference.id, readBy: token))
+                case .text(var run) where !run.commentIDs.isEmpty:
+                    run.readComments = WordReadComments.origin(of: run.commentIDs, readBy: token)
+                    return .text(run)
+                case .revision(var revision):
+                    revision.content = adopted(revision.content)
+                    return .revision(revision)
+                default: return inline
+                }
+            }
+        }
+        forEachStory { blocks, _ in
+            blocks.updateEachParagraph { paragraph in
+                paragraph.readComments = WordReadComments.origin(of: paragraph.commentIDs, readBy: token)
+                paragraph.content = adopted(paragraph.content)
+            }
+        }
+    }
+}

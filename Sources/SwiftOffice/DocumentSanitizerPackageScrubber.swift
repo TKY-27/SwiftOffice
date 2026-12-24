@@ -1,0 +1,352 @@
+import Foundation
+import SwiftDOCX
+import SwiftOfficeCore
+import SwiftPPTX
+import SwiftXLSX
+
+// MARK: - Package-Level Scrubber
+
+/// Enforces the requested options on the serialized package, so that content the models only carry along
+/// (unmodeled parts, both branches of `mc:AlternateContent`, embedded documents) obeys them too.
+struct DocumentSanitizerPackageScrubber {
+    /// An embedded document may embed another one; deeper nesting than this is refused.
+    static let maxEmbeddingDepth = 4
+
+    let options: SanitizeOptions
+    let limits: SecurityLimits
+    let depth: Int
+    /// Lowercased names of worksheets that were removed or lost hidden rows or columns; their chart caches are stale.
+    var reducedSheets: Set<String> = []
+
+    private(set) var report = SanitizeReport()
+    private var package = OPCPackage()
+    private var format = OfficeFormat.word
+    private var modified = false
+    private var removedIDs: [String: Set<String>] = [:]
+
+    var stripsHidden: Bool { options.removesHiddenContent }
+
+    init(options: SanitizeOptions, limits: SecurityLimits, depth: Int, reducedSheets: Set<String> = []) {
+        self.options = options
+        self.limits = limits
+        self.depth = depth
+        self.reducedSheets = reducedSheets
+    }
+
+    /// Returns `nil` when every eligible part was checked and nothing had to change.
+    mutating func scrub(_ data: Data) throws -> Data? {
+        package = try OPCPackage(data: data, limits: limits)
+        format = try package.officeFormat(allowMacros: true)
+        let reachable = package.reachableParts()
+        let hiddenTabIDs = try stripsHidden && format == .spreadsheet ? removeHiddenTabs() : [:]
+        try removeRelationships(alsoRemoving: hiddenTabIDs)
+        for path in reachable.subtracting(package.reachableParts()) {
+            package.removePart(path)
+            modified = true
+        }
+        try scrubMarkup()
+        try sanitizeEmbeddedDocuments()
+        return modified ? try package.serialize(limits: limits) : nil
+    }
+
+    /// Returns the package without decoys, or `nil` when it has none.
+    static func removingDecoys(from data: Data, limits: SecurityLimits) throws -> Data? {
+        var package = try OPCPackage(data: data, limits: limits)
+        var modified = false
+        for path in package.partPaths {
+            guard var document = try package.sanitizerXMLPart(path, limits: limits),
+                  SanitizerDecoys.remove(from: &document.root) else { continue }
+            try package.setXMLPart(path, contentType: nil, document: document)
+            modified = true
+        }
+        return modified ? try package.serialize(limits: limits) : nil
+    }
+
+    // MARK: Relationships
+
+    private static let metadataTypes: Set<String> = ["custom-properties", "customproperties", "thumbnail"]
+    /// PowerPoint regenerates these two parts from the cleared model on every save.
+    private static let regeneratedMetadataTypes: Set<String> = [
+        "core-properties", "coreproperties", "extended-properties", "extendedproperties"
+    ]
+    private static let annotationTypes: Set<String> = [
+        "comments", "commentsextended", "commentsids", "commentsextensible", "people", "commentauthors", "authors",
+        "threadedcomment", "person", "revisionheaders", "revisionlog", "usernames", "changesinfo", "revisioninfo"
+    ]
+    private static let linkTypes: Set<String> = [
+        "attachedtemplate", "mailmergesource", "mailmergeheadersource", "recipientdata", "odso", "subdocument", "afchunk",
+        "frame", "externallink", "externallinkpath", "connections", "querytable", "volatiledependencies", "webextension",
+        "webextensiontaskpanes", "powerpivotdata"
+    ]
+    private static let hiddenTypes: Set<String> = ["glossarydocument", "powerpivotdata"]
+
+    private func isRemoved(_ relationship: OPCRelationship, from source: String) throws -> Bool {
+        if relationship.isExternal { return options.removesExternalLinks }
+        let kind = relationship.type.split(separator: "/").last.map { $0.lowercased() } ?? ""
+        if options.removesMetadata {
+            if Self.metadataTypes.contains(kind) { return true }
+            if format != .presentation && Self.regeneratedMetadataTypes.contains(kind) { return true }
+        }
+        if options.removesComments && Self.annotationTypes.contains(kind) { return true }
+        if options.removesSpeakerNotes && kind == "notesslide" { return true }
+        if stripsHidden && Self.hiddenTypes.contains(kind) { return true }
+        guard options.removesExternalLinks else { return false }
+        if Self.linkTypes.contains(kind) || DocumentSanitizer.isUnresolvableInternalTarget(relationship.target) { return true }
+        guard kind == "customxml", let part = OPCPackage.resolveInternalTarget(of: relationship, relativeTo: source) else { return false }
+        // Power Query keeps its external queries in a custom XML part.
+        return try package.xmlPart(part, limits: limits)?.root.localName == "DataMashup"
+    }
+
+    private mutating func removeRelationships(alsoRemoving hiddenTabIDs: [String: Set<String>]) throws {
+        for (source, relationships) in package.relationshipsByPart {
+            let normalized = OPCPackage.normalizePartPath(source)
+            var removed = hiddenTabIDs[normalized.lowercased()] ?? []
+            for relationship in relationships where try isRemoved(relationship, from: normalized) {
+                removed.insert(relationship.id)
+                let kind = relationship.type.lowercased()
+                let isLink = relationship.isExternal || Self.linkTypes.contains { kind.hasSuffix("/" + $0) }
+                if isLink { report.removedExternalLinks += 1 }
+            }
+            guard !removed.isEmpty else { continue }
+            package.relationshipsByPart[source] = relationships.filter { !removed.contains($0.id) }
+            removedIDs[normalized.lowercased()] = removed
+            modified = true
+            if options.removesComments, normalized.lowercased().hasPrefix("/ppt/slides/"),
+               var slide = try package.xmlPart(normalized, limits: limits), ModernComments.removeLink(from: &slide.root) {
+                try package.setXMLPart(normalized, contentType: nil, document: slide)
+            }
+        }
+        // Parts that no relationship reaches can still be found by name.
+        guard options.removesExternalLinks else { return }
+        for path in package.partPaths {
+            let lower = path.lowercased()
+            if lower.hasPrefix("/xl/externallinks/") || lower == "/xl/connections.xml" || lower.hasPrefix("/xl/querytables/") {
+                package.removePart(path)
+                modified = true
+            }
+        }
+    }
+
+    // MARK: Markup
+
+    private mutating func scrubMarkup() throws {
+        let workbookPath = format == .spreadsheet ? try package.mainPartPath().lowercased() : nil
+        // Metadata and comments live in the workbook part and, for Word, are handled before the model pass.
+        let needsEveryPart = options.removesExternalLinks || stripsHidden
+        var usedStrings = Set<Int>()
+        var sheetNames: Set<String>?
+        if let workbookPath, stripsHidden {
+            let sheets = try package.requiredSanitizerXMLPart(workbookPath, limits: limits).root.firstChild(localName: "sheets")
+            sheetNames = Set((sheets?.children(localName: "sheet") ?? []).compactMap { $0.attribute(localName: "name")?.lowercased() })
+        }
+        for path in package.partPaths where needsEveryPart || path.lowercased() == workbookPath {
+            // Custom XML is the user's own data, not Office markup: it must parse, but its element names mean nothing here.
+            guard var document = try package.sanitizerXMLPart(path, limits: limits),
+                  !path.lowercased().hasPrefix("/customxml/") else { continue }
+            var markup = SanitizerMarkup(
+                options: options,
+                removedIDs: removedIDs[path.lowercased()] ?? [],
+                sheetNames: sheetNames,
+                reducedSheets: reducedSheets
+            )
+            markup.scrub(&document.root)
+            usedStrings.formUnion(markup.usedSharedStrings)
+            report.removedExternalLinks += markup.removedLinks
+            report.removedHiddenItems += markup.removedHiddenItems
+            guard markup.changed else { continue }
+            try package.setXMLPart(path, contentType: nil, document: document)
+            modified = true
+        }
+        if let workbookPath, stripsHidden { try blankUnusedSharedStrings(keeping: usedStrings, workbookPath: workbookPath) }
+    }
+
+    /// A removed cell leaves its text in the shared string table. Blanking keeps the other indices valid.
+    private mutating func blankUnusedSharedStrings(keeping used: Set<Int>, workbookPath: String) throws {
+        guard let relationship = package.relationships(for: workbookPath).first(where: { $0.type.hasSuffix("/sharedStrings") }),
+              let path = OPCPackage.resolveInternalTarget(of: relationship, relativeTo: workbookPath),
+              var document = try package.xmlPart(path, limits: limits) else { return }
+        var index = 0
+        var changed = false
+        for position in document.root.children.indices {
+            guard case .element(let item) = document.root.children[position],
+                  item.localName == "si" || item.localName == "sstItem" else { continue }
+            if !used.contains(index), !item.textContent.isEmpty {
+                let prefix = item.prefix.map { $0 + ":" } ?? ""
+                document.root.children[position] = .element(CoreXMLElement(item.name, elements: [CoreXMLElement(prefix + "t")]))
+                changed = true
+            }
+            index += 1
+        }
+        guard changed else { return }
+        try package.setXMLPart(path, contentType: nil, document: document)
+        modified = true
+    }
+
+    // MARK: Hidden workbook tabs
+
+    /// The workbook model drops hidden worksheets; chart, dialog and macro sheets are only known to the package.
+    private mutating func removeHiddenTabs() throws -> [String: Set<String>] {
+        let path = try package.mainPartPath()
+        var document = try package.requiredSanitizerXMLPart(path, limits: limits)
+        guard let position = document.root.children.firstIndex(where: {
+            if case .element(let element) = $0 { return element.localName == "sheets" }
+            return false
+        }), case .element(var sheets) = document.root.children[position] else { return [:] }
+
+        var ids = Set<String>()
+        var kept: [CoreXMLElement] = []
+        var newIndex: [Int: Int] = [:]
+        for (index, sheet) in sheets.children(localName: "sheet").enumerated() {
+            if (sheet[attribute: "state"] ?? "visible") == "visible" {
+                newIndex[index] = kept.count
+                kept.append(sheet)
+            } else {
+                sheet.attribute(localName: "id").map { _ = ids.insert($0) }
+                report.removedHiddenItems += 1
+            }
+        }
+        guard kept.count < sheets.children(localName: "sheet").count, !kept.isEmpty else { return [:] }
+        sheets.children = kept.map { .element($0) }
+        document.root.children[position] = .element(sheets)
+        document.root = Self.renumberingTabs(in: document.root, newIndex)
+        try package.setXMLPart(path, contentType: nil, document: document)
+        modified = true
+        return [path.lowercased(): ids]
+    }
+
+    private static func renumberingTabs(in root: CoreXMLElement, _ newIndex: [Int: Int]) -> CoreXMLElement {
+        var root = root
+        root.children = root.children.map { child in
+            guard case .element(var element) = child else { return child }
+            if element.localName == "definedNames" {
+                element.children = element.children.compactMap { child in
+                    guard case .element(var name) = child, let raw = name[attribute: "localSheetId"] else { return child }
+                    guard let new = Int(raw).flatMap({ newIndex[$0] }) else { return nil }
+                    name[attribute: "localSheetId"] = String(new)
+                    return .element(name)
+                }
+            } else if element.localName == "bookViews" {
+                element.children = element.children.map { child in
+                    guard case .element(var view) = child else { return child }
+                    view.attributes.removeAll { $0.name == "activeTab" || $0.name == "firstSheet" }
+                    return .element(view)
+                }
+            }
+            return .element(element)
+        }
+        return root
+    }
+
+    // MARK: Embedded documents
+
+    private mutating func sanitizeEmbeddedDocuments() throws {
+        for path in package.partPaths {
+            guard let data = try package.partData(path, limits: limits), data.starts(with: [0x50, 0x4B, 0x03, 0x04]),
+                  let inner = try Self.embeddedOfficePackage(data, limits: limits) else { continue }
+            guard depth < Self.maxEmbeddingDepth else {
+                throw OfficeError.limitExceeded("Embedded documents are nested deeper than \(Self.maxEmbeddingDepth) levels")
+            }
+            var document = inner
+            let innerReport = try document.sanitize(options: options, limits: limits, depth: depth + 1)
+            let clean = try document.data()
+            guard clean != data else { continue }
+            package.setBinaryPart(path, data: clean)
+            report.add(innerReport)
+            modified = true
+        }
+    }
+
+    /// `nil` for ZIP files that are not a Word, Excel or PowerPoint OOXML document.
+    private static func embeddedOfficePackage(_ data: Data, limits: SecurityLimits) throws -> OfficeDocument? {
+        let package: OPCPackage
+        do {
+            package = try OPCPackage(data: data, limits: limits)
+        } catch OfficeError.damaged(_, part: _?) {
+            return nil
+        }
+        guard (try? package.officeVariant()) != nil else { return nil }
+        return try OfficeDocument(data: data, limits: limits, allowMacros: true)
+    }
+}
+
+// MARK: - Package Queries
+
+extension OPCPackage {
+    func mainPartPath() throws(OfficeError) -> String {
+        guard let main = relationships(for: "/").first(where: { !$0.isExternal && $0.type.hasSuffix("/officeDocument") }),
+              let path = Self.resolveInternalTarget(of: main, relativeTo: "/") else {
+            throw .missingPart("officeDocument")
+        }
+        return path
+    }
+
+    /// Paths of the parts that internal relationships reach from the package root.
+    func reachableParts() -> Set<String> {
+        var canonical: [String: String] = [:]
+        for path in partPaths { canonical[path.lowercased()] = path }
+        var found = Set<String>()
+        var pending = ["/"]
+        while let source = pending.popLast() {
+            for relationship in relationships(for: source) {
+                guard let target = Self.resolveInternalTarget(of: relationship, relativeTo: source),
+                      let path = canonical[target.lowercased()], found.insert(path).inserted else { continue }
+                pending.append(path)
+            }
+        }
+        return found
+    }
+
+    /// Whether the part's name or content type says it is XML, in which case it must parse.
+    func isSanitizerXMLPart(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if ext == "xml" { return true }
+        guard let type = contentType(forPart: path) else { return false }
+        let mime = type.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces).lowercased()
+        return mime == "application/xml" || mime == "text/xml" || mime.hasSuffix("+xml")
+    }
+
+    /// Reads a part as XML. A part that only looks like XML but declares another type may turn out not to be XML.
+    func sanitizerXMLPart(_ path: String, limits: SecurityLimits) throws(OfficeError) -> SwiftOfficeCore.XMLDocument? {
+        if isSanitizerXMLPart(path) { return try requiredSanitizerXMLPart(path, limits: limits) }
+        guard let data = try partData(path, limits: limits) else { return nil }
+        let head = data.prefix(64).drop { [0xEF, 0xBB, 0xBF, 0xFE, 0xFF, 0x00, 0x20, 0x09, 0x0A, 0x0D].contains($0) }
+        guard head.first == 0x3C else { return nil }
+        // Office refuses a DTD in its own markup, so this is an HTML page; an SVG image must still be checked.
+        let start = String(decoding: data.prefix(4_096).filter { $0 != 0 }, as: UTF8.self).lowercased()
+        if start.contains("<!doctype html") { return nil }
+        do {
+            return try xmlPart(path, limits: limits)
+        } catch .damaged(let reason, let part) {
+            guard path.lowercased().hasSuffix(".vml") || contentType(forPart: path)?.lowercased().hasSuffix("vmldrawing") == true else {
+                return nil
+            }
+            // Office writes `<![if gte mso 9]>` and unclosed `<br>` into VML and reads them back leniently.
+            let text = String(decoding: data, as: UTF8.self)
+                .replacingOccurrences(of: "<!\\[(if [^\\]>]*|endif)\\]>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "<br>", with: "<br/>")
+            guard let document = try? XMLTreeParser.parse(Data(text.utf8), partName: path, limits: limits) else {
+                throw .damaged(reason, part: part)
+            }
+            return document
+        } catch {
+            throw error
+        }
+    }
+
+    func requiredSanitizerXMLPart(_ path: String, limits: SecurityLimits) throws(OfficeError) -> SwiftOfficeCore.XMLDocument {
+        guard let part = try xmlPart(path, limits: limits) else { throw .missingPart(path) }
+        return part
+    }
+}
+
+extension SanitizeReport {
+    mutating func add(_ other: SanitizeReport) {
+        clearedMetadataFields += other.clearedMetadataFields
+        removedComments += other.removedComments
+        removedSpeakerNotes += other.removedSpeakerNotes
+        removedExternalLinks += other.removedExternalLinks
+        removedHiddenItems += other.removedHiddenItems
+        removedUnsupportedItems += other.removedUnsupportedItems
+        removedRevisions += other.removedRevisions
+    }
+}

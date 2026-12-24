@@ -1,0 +1,270 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+// MARK: - Cell Text as Excel Shows It
+
+extension CellStyle {
+    /// Has a fill or a border.
+    var isVisibleWhenEmpty: Bool { backgroundColor != nil || borders?.isEmpty == false || hasPatternFill }
+}
+
+extension Cell {
+    /// Text runs into empty neighbours unless it wraps or shrinks; numbers never do. Text that clearly fits needs no room.
+    func mayOverflow(width: Double, zoom: Double) -> Bool {
+        guard case .text(let text) = value, !style.wrapsText, !style.shrinksToFit, (style.textRotation ?? 0) == 0 else { return false }
+        // No glyph is wider than two em; indents and formats that add text are measured.
+        let widest = Double(text.utf16.count) * (style.fontSize ?? 11) * 2 + 4
+        // Cells read from a file name the general format, which adds no text.
+        let hasFormat = style.numberFormat.map { $0.caseInsensitiveCompare("General") != .orderedSame } ?? false
+        return widest * zoom > width || hasFormat || (style.indent ?? 0) > 0
+    }
+
+    /// Whether the text runs from right to left: as the cell says, or as its first letter does.
+    private func runsRightToLeft(_ text: String, inSheet isSheetRightToLeft: Bool) -> Bool {
+        let alignment = style.sourceProvenance?.xfElement.firstChild(localName: "alignment")
+        return switch alignment?[attribute: "readingOrder"] {
+        case "1": false
+        case "2": true
+        default: BidirectionalText.isRightToLeft(text) ?? isSheetRightToLeft
+        }
+    }
+
+    /// Sides count from where the columns of the sheet start.
+    private func textAlignment(isTextRightToLeft: Bool, isSheetRightToLeft: Bool) -> OfficeTextAlignment {
+        let (left, right): (OfficeTextAlignment, OfficeTextAlignment) = isSheetRightToLeft ? (.trailing, .leading) : (.leading, .trailing)
+        switch style.alignment {
+        case .center, .centerContinuous: return .center
+        case .left, .fill: return left
+        case .right: return right
+        case .justified: return .justified
+        case .distributed: return .distributed
+        case nil:
+            switch value {
+            case .date, .number: return right
+            case .boolean, .error: return .center
+            default: return isTextRightToLeft ? right : left
+            }
+        }
+    }
+
+    /// The cell's text as Excel shows it at `width`, given the empty `room` left and right of the cell.
+    func renderedBody(
+        width: Double, room: (left: Double, right: Double), zoom: Double, epoch1904: Bool, appearance: WorkbookAppearance
+    ) -> TextBody {
+        let verticalAnchor: VerticalTextAnchor
+        switch style.verticalAlignment {
+        case .top: verticalAnchor = .top
+        case .center, .justified, .distributed: verticalAnchor = .middle
+        case .bottom, nil: verticalAnchor = .bottom
+        }
+        let formatted = SpreadsheetFormat.format(self, epoch1904: epoch1904)
+        let isTextRightToLeft = !isNumeric && runsRightToLeft(formatted.text, inSheet: appearance.isRightToLeft)
+        let alignment = textAlignment(isTextRightToLeft: isTextRightToLeft, isSheetRightToLeft: appearance.isRightToLeft)
+        let resolvedColor: OfficeColor
+        if let formatColor = formatted.colorHex {
+            resolvedColor = .hex(formatColor)
+        } else if let explicitColor = style.fontColor {
+            resolvedColor = explicitColor
+        } else if hyperlink != nil {
+            resolvedColor = .hex("0563C1")
+        } else {
+            resolvedColor = .black
+        }
+        let font = TextStyle(
+            fontSize: min(409, max(1, style.fontSize ?? 11)) * zoom,
+            isBold: style.isBold,
+            isItalic: style.isItalic,
+            isUnderlined: style.isUnderlined || hyperlink != nil,
+            isStrikethrough: style.isStrikethrough,
+            color: resolvedColor,
+            fonts: FontSet(latin: style.fontName ?? appearance.fontName)
+        )
+        let indent = Double(max(0, style.indent ?? 0)) * 7
+        // Excel leaves 5 pixels beside the text, so a column made for one digit shows one digit.
+        let padding = 5 * 0.75 / 2
+        let insets = OfficeInsets(
+            top: .zero, leading: .pt((alignment == .leading ? padding + indent : padding) * zoom),
+            bottom: .zero, trailing: .pt((alignment == .trailing ? padding + indent : padding) * zoom)
+        )
+        // Justified text always wraps; numbers and dates never do.
+        let wraps = (style.wrapsText || alignment == .justified || alignment == .distributed) && !isNumeric
+        var runs = richRuns(font: font, zoom: zoom, shown: formatted.text, palette: appearance.palette)
+            ?? [CellTextRun(text: formatted.text, style: font)]
+        var autofit = TextAutofit.none
+        if let direction = rotatedDirection {
+            // Along the turned line, the bottom of the cell is where text that runs upwards starts.
+            let isUpwards = direction == .rotate270
+            let along: OfficeTextAlignment = switch verticalAnchor {
+            case .top: isUpwards ? .trailing : .leading
+            case .middle: .center
+            case .bottom: isUpwards ? .leading : .trailing
+            }
+            var body = TextBody(
+                formatted.text, style: font, alignment: along, verticalAnchor: .middle, insets: .zero,
+                autofit: wraps ? .shrinkText() : .none
+            )
+            body.direction = direction
+            body.wrapsText = wraps
+            return body
+        } else if wraps {
+            autofit = .shrinkText()
+        } else {
+            let available = max(1, width - insets.leading.points - insets.trailing.points)
+            for index in runs.indices { runs[index].text.removeAll(where: \.isNewline) }
+            // Text is cut where it runs out of its cell: at its end, unless it is aligned to the other side.
+            let isOnRight = (alignment == .trailing) != appearance.isRightToLeft
+            (runs, autofit) = fitted(
+                runs, available: available, room: room, alignment: alignment, isCutAtStart: isOnRight != isTextRightToLeft
+            )
+        }
+        var body = runs.count == 1
+            ? TextBody(
+                runs[0].text, style: runs[0].style, alignment: alignment, verticalAnchor: verticalAnchor,
+                insets: insets, autofit: autofit
+            )
+            : TextBody(
+                paragraphs: CellTextRun.paragraphs(runs, alignment: alignment), insets: insets,
+                verticalAnchor: verticalAnchor, autofit: autofit
+            )
+        body.wrapsText = wraps
+        for index in body.paragraphs.indices where isTextRightToLeft { body.paragraphs[index].style.isRightToLeft = true }
+        return body
+    }
+
+    var isRotated: Bool { rotatedDirection != nil }
+
+    private var isNumeric: Bool {
+        switch value {
+        case .number, .date: true
+        default: false
+        }
+    }
+
+    private var rotatedDirection: TextDirection? {
+        switch style.textRotation ?? 0 {
+        case 90: .rotate270
+        case 180: .rotate90
+        case 255: .stacked
+        default: nil
+        }
+    }
+
+    /// What of a single line fits: text is cut at the next filled cell, numbers lose decimals or turn into `###`.
+    private func fitted(
+        _ runs: [CellTextRun],
+        available: Double,
+        room: (left: Double, right: Double),
+        alignment: OfficeTextAlignment,
+        isCutAtStart: Bool
+    ) -> ([CellTextRun], TextAutofit) {
+        // No glyph is wider than two em.
+        let widest = runs.reduce(0) { $0 + Double($1.text.utf16.count) * ($1.style.fontSize ?? 11) * 2 }
+        guard widest > available else { return (runs, .none) }
+        let advances = runs.map(\.advances)
+        let natural = advances.reduce(0) { $0 + $1.reduce(0, +) }
+        guard natural > available else { return (runs, .none) }
+        if style.shrinksToFit {
+            return (runs, .shrinkText(fontScalePercent: max(25, Int(100 * available / natural))))
+        }
+        // Excel sizes columns with rounded screen widths, so what fits there may exceed the column by a hair.
+        func slightlyShrunk(to limit: Double) -> TextAutofit? {
+            natural <= limit * 1.1 ? .shrinkText(fontScalePercent: Int(100 * limit / natural)) : nil
+        }
+        if isNumeric, let font = runs.first?.style {
+            if let shrunk = slightlyShrunk(to: available) { return (runs, shrunk) }
+            func width(_ text: String) -> Double { CellTextRun(text: text, style: font).advances.reduce(0, +) }
+            let text = shortened(fitting: { width($0) <= available }) ?? hashes(filling: available, each: width("#"))
+            return ([CellTextRun(text: text, style: font)], .none)
+        }
+        let limit = switch alignment {
+        case .leading: available + room.right
+        case .trailing: available + room.left
+        default: available + 2 * min(room.left, room.right)
+        }
+        guard natural > limit else { return (runs, .none) }
+        if let shrunk = slightlyShrunk(to: limit) { return (runs, shrunk) }
+
+        var used = 0.0
+        var result = runs
+        for index in isCutAtStart ? Array(runs.indices.reversed()) : Array(runs.indices) {
+            var count = 0
+            for advance in isCutAtStart ? advances[index].reversed() : advances[index] {
+                used += advance
+                guard used <= limit else { break }
+                count += 1
+            }
+            result[index].text = String(isCutAtStart ? runs[index].text.suffix(count) : runs[index].text.prefix(count))
+        }
+        return (result, .none)
+    }
+
+    /// The runs of rich text, if the cell still shows the text they were read with.
+    private func richRuns(font: TextStyle, zoom: Double, shown: String, palette: [String]) -> [CellTextRun]? {
+        guard let item = richTextSI else { return nil }
+        let runs = item.children(localName: "r").map { node -> CellTextRun in
+            var style = font
+            if let properties = node.firstChild(localName: "rPr") {
+                func value(_ name: String) -> String? { properties.firstChild(localName: name)?[attribute: "val"] }
+                func isOn(_ name: String) -> Bool {
+                    properties.firstChild(localName: name) != nil && !["0", "false", "none"].contains(value(name) ?? "")
+                }
+                (style.isBold, style.isItalic) = (isOn("b"), isOn("i"))
+                (style.isUnderlined, style.isStrikethrough) = (isOn("u") || hyperlink != nil, isOn("strike"))
+                if let size = value("sz").flatMap(Double.init), size > 0 { style.fontSize = min(409, max(1, size)) * zoom }
+                if let name = value("rFont") { style.fonts = FontSet(latin: name) }
+                let color = SpreadsheetStyles.resolveColor(properties.firstChild(localName: "color"), theme: palette)
+                style.color = color ?? style.color
+                switch value("vertAlign") {
+                case "superscript": style.baselineOffsetPercent = 35
+                case "subscript": style.baselineOffsetPercent = -20
+                default: break
+                }
+            }
+            return CellTextRun(text: node.firstChild(localName: "t")?.textContent ?? "", style: style)
+        }.filter { !$0.text.isEmpty }
+        return runs.map(\.text).joined() == shown && !runs.isEmpty ? runs : nil
+    }
+
+    private func hashes(filling width: Double, each advance: Double) -> String {
+        String(repeating: "#", count: clampedInt(width / max(1, advance) - 0.5, min: 1, max: 255))
+    }
+
+    /// Numbers without a format of their own drop decimals, then turn to scientific notation.
+    private func shortened(fitting fits: (String) -> Bool) -> String? {
+        guard case .number(let number) = value, number.isFinite,
+              style.numberFormat.map({ $0.isEmpty || $0.lowercased() == "general" }) ?? true else { return nil }
+        for decimals in stride(from: 9, through: 0, by: -1) where abs(number) < 1e15 && (abs(number) >= 1 || decimals > 0) {
+            let scale = pow(10, Double(decimals))
+            let text = SpreadsheetFormat.formatGeneralNumber((number * scale).rounded() / scale)
+            if !text.contains("E"), fits(text) { return text }
+        }
+        for decimals in stride(from: 5, through: 0, by: -1) {
+            let text = String(format: "%.\(decimals)E", number)
+            if fits(text) { return text }
+        }
+        return nil
+    }
+}
+
+/// A piece of a cell's text in one format.
+private struct CellTextRun {
+    var text: String
+    let style: TextStyle
+
+    /// Width of every character in points.
+    var advances: [Double] {
+        OfficeTextFont.resolve(style, theme: .office).advances(of: text, style: style, fontSize: style.fontSize ?? 11)
+    }
+
+    static func paragraphs(_ runs: [CellTextRun], alignment: OfficeTextAlignment) -> [TextParagraph] {
+        var lines: [[TextRun]] = [[]]
+        for run in runs {
+            for (index, part) in run.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+                if index > 0 { lines.append([]) }
+                if !part.isEmpty { lines[lines.count - 1].append(TextRun(String(part), style: run.style)) }
+            }
+        }
+        return lines.map { TextParagraph(runs: $0, style: ParagraphStyle(alignment: alignment)) }
+    }
+}
