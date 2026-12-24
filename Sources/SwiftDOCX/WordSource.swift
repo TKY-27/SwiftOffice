@@ -168,16 +168,20 @@ final class WordSectionSource: Sendable {
     let original: WordSection
     /// The empty paragraph that ended the section, when `w:sectPr` had one to itself.
     let breakParagraph: SwiftOfficeCore.XMLElement?
+    /// The content control around the paragraph that ends the section.
+    let breakControl: WordContentControlInfo?
     /// `original` with the settings that a tracked change replaced.
     let previous: WordSection?
     let token: WordImportToken
 
     init(
-        original: WordSection, breakParagraph: SwiftOfficeCore.XMLElement?, previous: WordSection? = nil, token: WordImportToken
+        original: WordSection, breakParagraph: SwiftOfficeCore.XMLElement?, breakControl: WordContentControlInfo? = nil,
+        previous: WordSection? = nil, token: WordImportToken
     ) {
         self.token = token
         self.original = original
         self.breakParagraph = breakParagraph
+        self.breakControl = breakControl
         self.previous = previous
     }
 }

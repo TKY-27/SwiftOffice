@@ -125,7 +125,7 @@ Macro-enabled files open only when you allow them. [Compatibility](docs/COMPATIB
 ## Know before you use it
 
 - Page layout is close to Word and PowerPoint but not identical. Line and page breaks can differ, most often when a font is missing.
-- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text and tables. Styles, pictures and slide design are not recovered.
+- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text, tables and most pictures. Styles, slide design and the pictures of `.doc` files are not recovered.
 - Saving loads the whole sheet into memory. Reading with `StreamingXLSXReader` does not.
 - Saved files have not been systematically opened in Microsoft Office. They were checked with LibreOffice, the official schemas and other libraries.
 - Windows and Intel Linux were last tested on 23 December 2026, before many later changes. macOS and Linux on ARM are tested with every change. WebAssembly is compiled, but the tests do not run there.
