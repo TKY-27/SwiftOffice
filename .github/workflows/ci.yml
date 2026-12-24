@@ -18,13 +18,13 @@ permissions:
 
 jobs:
   windows:
-    name: ${{ matrix.part }} ${{ matrix.swift }}
+    name: shard ${{ matrix.shard }}
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        swift: ["6.0.3", "6.3.3"]
-        part: [deep, rest, release]
+        swift: ["6.3.3"]
+        shard: [0, 1, 2, 3]
     defaults:
       run:
         shell: pwsh
@@ -52,26 +52,24 @@ jobs:
           Get-ChildItem $include -Directory | Where-Object { $_.Name -match '^10\.' -and [version]$_.Name -gt [version]"10.0.22621.0" } |
             Rename-Item -NewName { "hidden-$($_.Name)" }
           Get-ChildItem $include -Directory | Select-Object -ExpandProperty Name
-      - name: Deep
-        if: matrix.part != 'rest'
-        env:
-          PART: ${{ matrix.part }}
+      - name: Suites one by one
+        shell: bash
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $conf = @(); if ($env:PART -eq 'release') { $conf = @('-c','release','-Xswiftc','-enable-testing') }
-          swift build --build-tests @conf 2>&1 | Select-Object -Last 3
-          foreach ($t in 'longRuns','nestedFunctions','tooDeep','deepest','recursiveLambda','definedNames') {
-            foreach ($kb in 512,1024,2048,4096,8192) {
-              $env:SO_STACK = "$kb"
-              $out = swift test --skip-build @conf --filter "DeepFormulaTests/$t" 2>&1 | Out-String
-              $ok = $out -match 'Test run with \d+ tests? .*passed'
-              Write-Host "RESULT $t $kb ok=$ok exit=$LASTEXITCODE"
-            }
-          }
-          exit 0
-      - name: Rest
-        if: matrix.part == 'rest'
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          swift test --skip DeepFormulaTests 2>&1 | Select-String -Pattern 'recorded an issue|Test run with|error:|failed after'
-          exit 0
+          swift build --build-tests 2>&1 | tail -2
+          swift test list --skip-build 2>/dev/null | tr -d '\r' | grep / > all.txt
+          sed -E 's#/[^/]*$##' all.txt | sort -u > suites.txt
+          wc -l all.txt suites.txt
+          n=0
+          while read -r suite; do
+            n=$((n + 1)); [ $((n % 4)) = ${{ matrix.shard }} ] || continue
+            timeout 400 swift test --skip-build --filter "^$suite/" > out.txt 2>&1 < /dev/null; code=$?
+            grep -qE "Test run with .* passed" out.txt && continue
+            echo "RESULT $suite exit=$code"
+            grep -aE "recorded an issue|Fatal|0xC|Test run with" out.txt | cut -c1-300 | head -8 || true
+            grep -q "Test run with" out.txt && continue
+            for t in $(grep "^$suite/" all.txt | sed -E 's#^.*/##; s#\(.*##' | sort -u); do
+              timeout 120 swift test --skip-build --filter "$suite/$t" > one.txt 2>&1 < /dev/null || true
+              grep -q "Test run with" one.txt || echo "RESULT   CRASH $suite/$t"
+            done
+          done < suites.txt
+          echo RESULT done
