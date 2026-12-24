@@ -646,6 +646,13 @@ package enum ExcelDateEngine {
     }
 
     private static func parseDateOnlyTokens(_ s: String, defaultYear: Int? = nil) -> (Int, Int, Int)? {
+        if let year = defaultYear, s.contains("/") || s.contains("-") {
+            let parts = s.split(separator: s.contains("/") ? "/" : "-", omittingEmptySubsequences: false)
+            if parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) {
+                if (1...12).contains(a) { return (year, a, b) }
+                if (13...31).contains(a), (1...12).contains(b) { return (year, b, a) }
+            }
+        }
         if (s.contains("-") || s.contains(" ")) && !s.contains(",") {
             let separator: Character = s.contains("-") ? "-" : " "
             let parts = s.split(separator: separator, omittingEmptySubsequences: false).map(String.init)
@@ -665,9 +672,6 @@ package enum ExcelDateEngine {
         }
         if s.contains("/") {
             let parts = s.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-            if parts.count == 2, let y = defaultYear, let m = Int(parts[0]), (1...12).contains(m), let d = Int(parts[1]) {
-                return (y, m, d)
-            }
             guard parts.count == 3,
                   let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]) else { return nil }
             if parts[0].count == 4 {
@@ -732,7 +736,7 @@ package enum ExcelDateEngine {
                 hr += 12
             }
         } else {
-            guard hr < 24 else { return nil }
+            guard hr <= 9999 else { return nil }
         }
 
         var sec = 0.0
