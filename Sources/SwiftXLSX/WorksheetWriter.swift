@@ -11,8 +11,10 @@ extension Worksheet {
         sst: inout SharedStringTable,
         epoch1904: Bool,
         sameEpoch: Bool,
+        externalLinks: Int,
         limits: SecurityLimits,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         nextTableFileID: inout Int,
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>,
@@ -34,8 +36,8 @@ extension Worksheet {
         let end: CellAddress
         (sourceRoot, rows, end) = try writeSheetRows(
             package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
-            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch,
-            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, hasDynamicArray: &hasDynamicArray
+            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch, externalLinks: externalLinks,
+            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, richErrors: richErrors, hasDynamicArray: &hasDynamicArray
         )
         var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
         if root[attribute: "xmlns"] == nil { root[attribute: "xmlns"] = SpreadsheetXML.namespace }
@@ -55,7 +57,9 @@ extension Worksheet {
 
         // 4. cols, 5. autoFilter, 6. mergeCells, 7. conditionalFormatting, 8. dataValidations
         try writeColsElement(root: &root, original: original)
-        try writeFilterMergesFormattingAndValidations(root: &root, original: original, styles: &styles)
+        try writeFilterMergesFormattingAndValidations(
+            root: &root, part: normPart, original: original, styles: &styles, package: &package
+        )
 
         // 9. hyperlinks & 10. pageMargins / pageSetup
         writeHyperlinksSection(
@@ -120,11 +124,13 @@ extension Worksheet {
         let epoch1904: Bool
         let sameEpoch: Bool
         let dynamicArrayCellMetaIndex: Int
+        let richErrors: RichErrorWriter
         let cmTargetString: String
         let hasRowHeights: Bool
         let hasHiddenRows: Bool
         /// `si` of shared-formula groups whose master `<c>` is written verbatim, so members may be too.
         let retainedSharedFormulaGroups: Set<String>
+        let externalLinks: Int
     }
 
     private static func isUnchanged(_ cell: Cell, from old: Cell?, sameEpoch: Bool) -> Bool {
@@ -147,7 +153,9 @@ extension Worksheet {
         sst: inout SharedStringTable,
         epoch1904: Bool,
         sameEpoch: Bool,
+        externalLinks: Int,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         hasDynamicArray: inout Bool
     ) throws -> (SwiftOfficeCore.XMLElement?, Data, CellAddress) {
         var rowBuckets: [Int: [CellAddress]] = [:]
@@ -180,10 +188,12 @@ extension Worksheet {
             epoch1904: epoch1904,
             sameEpoch: sameEpoch,
             dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex,
+            richErrors: richErrors,
             cmTargetString: String(dynamicArrayCellMetaIndex),
             hasRowHeights: !rowHeights.isEmpty,
             hasHiddenRows: !hiddenRows.isEmpty,
-            retainedSharedFormulaGroups: retainedGroups
+            retainedSharedFormulaGroups: retainedGroups,
+            externalLinks: externalLinks
         )
         var rows = Data()
         rows.reserveCapacity(min(effectiveCells.count, 2_000_000) * 32)
@@ -267,10 +277,11 @@ extension Worksheet {
             if dataTable(at: address) == nil, let simple = cell.simpleXML(address, sst: &sst) {
                 xml += simple
             } else {
-                if let formula = cell.formula { try Cell.checkFormula(formula, at: address) }
+                if let formula = cell.formula { try Cell.checkFormula(formula, at: address, externalLinks: state.externalLinks) }
                 let node = try cell.xml(
                     address, styles: &styles, sst: &sst, epoch1904: state.epoch1904, previousStyle: nil,
-                    dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, dataTable: dataTable(at: address),
+                    dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, richErrors: state.richErrors,
+                    dataTable: dataTable(at: address),
                     hasDynamicArray: &hasDynamicArray
                 )
                 xml += try XMLWriter.serializeElement(node)
@@ -338,14 +349,16 @@ extension Worksheet {
                     let oldStyle = old?.style == cell.style && old?.style.sourceProvenance?.xfIndex == cell.style.sourceProvenance?.xfIndex
                         ? oldCells[address]?[attribute: "s"]
                         : nil
-                    if let formula = cell.formula, formula != old?.formula { try Cell.checkFormula(formula, at: address) }
+                    if let formula = cell.formula, formula != old?.formula {
+                        try Cell.checkFormula(formula, at: address, externalLinks: state.externalLinks)
+                    }
                     var cellNode = try cell.xml(
                         address,
                         styles: &styles,
                         sst: &sst,
                         epoch1904: state.epoch1904,
                         previousStyle: oldStyle,
-                        dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex,
+                        dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, richErrors: state.richErrors,
                         dataTable: dataTable(at: address),
                         hasDynamicArray: &hasDynamicArray
                     )
@@ -393,21 +406,76 @@ extension Cell {
     }
 
     /// Excel has to repair a file with a formula that it cannot read. Formulas from a file are written as they were.
-    static func checkFormula(_ formula: String, at address: some CustomStringConvertible) throws {
-        guard let problem = formulaProblem(formula) else { return }
+    static func checkFormula(_ formula: String, at address: some CustomStringConvertible, externalLinks: Int) throws {
+        guard formula.utf16.count <= 8192 else { throw OfficeError.invalidCell("The formula in \(address) is too long") }
+        guard let problem = formulaProblem(formula, externalLinks: externalLinks) else { return }
         throw OfficeError.invalidContent("The formula '=\(formula)' in \(address) is not valid: \(problem)", code: "XLSX_INVALID_FORMULA")
     }
 
     /// What is wrong with a formula. The parser does not know every way to write a reference to another workbook, such as
     /// `[1]!Sales[Net]`, or to a DDE server, such as `server|'topic'!item`, so formulas with them are left alone.
-    package static func formulaProblem(_ formula: String) -> String? {
+    ///
+    /// `externalLinks` is how many other workbooks the file knows. It numbers them, and a formula has only the number.
+    package static func formulaProblem(_ formula: String, externalLinks: Int? = nil) -> String? {
+        // `[0]` is the file itself.
+        if let externalLinks, let name = externalWorkbooks(in: formula).first(where: { !(0...externalLinks).contains(Int($0) ?? -1) }) {
+            return "The file has no link to the workbook [\(name)]. Keep the value of the cell, or edit the workbook that has the link."
+        }
         do {
-            _ = try FormulaParser().parse(formula)
-            return nil
+            return ExcelFormulaLimits.problem(in: try FormulaParser().parse(formula))
         } catch {
-            if formula.contains("|") || formula.range(of: #"\[[0-9]+\]"#, options: .regularExpression) != nil { return nil }
+            if formula.range(of: #"\[[0-9]+\]|[^\s(,|]\|[^|)]+!"#, options: .regularExpression) != nil { return nil }
             return error.localizedDescription
         }
+    }
+
+    /// `1` for `[1]Sheet!A1`, `'[1]My sheet'!A1` and `[1]!Name`, but not for the column in `Table[1]`.
+    package static func externalWorkbooks(in formula: String) -> [String] {
+        guard formula.utf8.contains(UInt8(ascii: "[")) else { return [] }
+        let chars = Array(formula)
+        var names: [String] = [], index = 0
+        /// The place behind the closing quote. A doubled quote belongs to the text.
+        func end(of quote: Character) -> Int {
+            var next = index + 1
+            while next < chars.count {
+                if chars[next] == quote {
+                    guard next + 1 < chars.count, chars[next + 1] == quote else { return next + 1 }
+                    next += 1
+                }
+                next += 1
+            }
+            return next
+        }
+        func isWord(_ char: Character) -> Bool { char.isLetter || char.isNumber || char == "_" || char == "." }
+        while index < chars.count {
+            switch chars[index] {
+            case "\"":
+                index = end(of: "\"")
+            case "'":
+                let next = end(of: "'")
+                if next < chars.count, chars[next] == "!", let first = chars[index..<next].firstIndex(of: "["),
+                   let last = chars[first..<next].firstIndex(of: "]") {
+                    names.append(String(chars[(first + 1)..<last]))
+                }
+                index = next
+            case "[":
+                let isColumn = index > 0 && (isWord(chars[index - 1]) || chars[index - 1] == "]")
+                let start = index + 1
+                var depth = 0
+                // In a structured reference, `'` stands before a bracket of a column name.
+                repeat {
+                    if chars[index] == "[" { depth += 1 }
+                    if chars[index] == "]" { depth -= 1 }
+                    index += chars[index] == "'" ? 2 : 1
+                } while depth > 0 && index < chars.count
+                guard depth == 0, !isColumn else { continue }
+                let next = chars[index...].firstIndex { !isWord($0) && $0 != ":" }
+                if let next, chars[next] == "!" { names.append(String(chars[start..<(index - 1)])) }
+            default:
+                index += 1
+            }
+        }
+        return names
     }
 }
 
@@ -437,6 +505,7 @@ private extension Cell {
         epoch1904: Bool,
         previousStyle: String?,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         dataTable: SwiftOfficeCore.XMLElement? = nil,
         hasDynamicArray: inout Bool
     ) throws -> SwiftOfficeCore.XMLElement {
@@ -449,6 +518,9 @@ private extension Cell {
             attrs.append(XMLAttribute("s", reference))
         }
 
+        if case .error(let error) = value, let index = richErrors.index(for: richError ?? RichError(error: error)) {
+            attrs.append(XMLAttribute("vm", index))
+        }
         var children: [XMLChild] = []
         try appendFormulaMetadataAndElement(
             address: address,
@@ -572,7 +644,7 @@ private extension Cell {
             children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(serialStr)])))
         case .error(let error):
             attrs.append(XMLAttribute("t", "e"))
-            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(error.rawValue)])))
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(error.savedValue)])))
         }
     }
 }

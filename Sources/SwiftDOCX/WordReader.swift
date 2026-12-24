@@ -322,6 +322,10 @@ struct WordStyleSheet {
             .attribute(localName: "val").flatMap(WordPartReader.alignment)
         if let spacing = pPr.firstChild(localName: "spacing") {
             res.spacingBefore = spacing.points("before")
+            res.linesBefore = spacing.attribute(localName: "beforeLines").flatMap(Double.init).map { $0 / 100 }
+            res.linesAfter = spacing.attribute(localName: "afterLines").flatMap(Double.init).map { $0 / 100 }
+            res.hasAutomaticSpaceBefore = spacing.attribute(localName: "beforeAutospacing").map(WordXML.isOn)
+            res.hasAutomaticSpaceAfter = spacing.attribute(localName: "afterAutospacing").map(WordXML.isOn)
             res.spacingAfter = spacing.points("after")
             let parsedLine = WordPartReader.parseLineSpacing(spacing)
             res.lineSpacing = parsedLine.spacing
@@ -352,6 +356,7 @@ struct WordStyleSheet {
         res.contextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
         res.widowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
         res.snapToGrid = pPr.firstChild(localName: "snapToGrid").map { WordXML.isOn($0) }
+        res.hangsPunctuation = pPr.firstChild(localName: "overflowPunct").map { WordXML.isOn($0) }
         if let numPr = pPr.firstChild(localName: "numPr"), let numID = numPr.firstChild(localName: "numId")?.intValue {
             res.numbering = WordStyleNumbering(numID: numID, level: numPr.firstChild(localName: "ilvl")?.intValue ?? 0)
         }

@@ -108,6 +108,12 @@ struct WordResolvedStyle: Sendable, Hashable {
     var alignment: WordAlignment?
     var spacingBefore: Double?
     var spacingAfter: Double?
+    /// `w:beforeAutospacing` and `w:afterAutospacing`, the distances of paragraphs in web pages.
+    var hasAutomaticSpaceBefore: Bool?
+    var hasAutomaticSpaceAfter: Bool?
+    /// `w:beforeLines` and `w:afterLines`: distances in lines of the document grid.
+    var linesBefore: Double?
+    var linesAfter: Double?
     var lineSpacing: Double?
     var lineSpacingRule: WordLineSpacingRule?
     var indentLeft: Double?
@@ -122,6 +128,7 @@ struct WordResolvedStyle: Sendable, Hashable {
     var contextualSpacing: Bool?
     var widowControl: Bool?
     var snapToGrid: Bool?
+    var hangsPunctuation: Bool?
     var numbering: WordStyleNumbering?
     var tabStops: [WordTabStop] = []
     var clearedTabStops: [Double] = []
@@ -144,6 +151,12 @@ struct WordLayoutSettings: Sendable, Hashable {
     /// `compatibilityMode`: 15 since Word 2013. Files without it are laid out as in Word 2007.
     var compatibilityMode = 12
     var defaultTabStop = 36.0
+    /// `w:gutterAtTop`: the room for the binding is above the text, not to its left.
+    var hasGutterAtTop = false
+    /// `w:mirrorMargins`: even pages have the left and right margins the other way round.
+    var mirrorsMargins = false
+    /// `w:noColumnBalance`: columns are filled one after the other, also above a section that goes on below them.
+    var keepsColumnsUnbalanced = false
     var footnotes = WordNoteFormat.footnotes
     var endnotes = WordNoteFormat.endnotes
 
@@ -155,9 +168,12 @@ struct WordLayoutSettings: Sendable, Hashable {
         gridAppliesInTables = isOn("adjustLineHeightInTable")
         addsParagraphSpacing = isOn("doNotUseHTMLParagraphAutoSpacing")
         keepsBrokenLinesRagged = isOn("doNotExpandShiftReturn")
+        keepsColumnsUnbalanced = isOn("noColumnBalance")
         let mode = compat?.children(localName: "compatSetting").first { $0.attribute(localName: "name") == "compatibilityMode" }
         compatibilityMode = mode?.attribute(localName: "val").flatMap(Int.init) ?? compatibilityMode
         if let stop = settings?.firstChild(localName: "defaultTabStop")?.points("val"), stop > 1 { defaultTabStop = stop }
+        hasGutterAtTop = settings?.firstChild(localName: "gutterAtTop").map { WordXML.isOn($0) } ?? false
+        mirrorsMargins = settings?.firstChild(localName: "mirrorMargins").map { WordXML.isOn($0) } ?? false
         footnotes = footnotes.overridden(by: settings?.firstChild(localName: "footnotePr"))
         endnotes = endnotes.overridden(by: settings?.firstChild(localName: "endnotePr"))
     }
@@ -165,7 +181,12 @@ struct WordLayoutSettings: Sendable, Hashable {
 
 struct WordResolvedStyleSheet: Sendable, Hashable {
     /// `w:docDefaults`; `nil` for documents without a style sheet, see `completed()`.
-    var defaults: WordResolvedStyle?
+    var defaults: WordResolvedStyle? {
+        get { storedDefaults.first }
+        set { storedDefaults = newValue.map { [$0] } ?? [] }
+    }
+    /// In an array to keep the value small, which layout holds on the stack for every table in another.
+    private var storedDefaults: [WordResolvedStyle] = []
     var defaultParagraphStyleID: String?
     var layout = WordLayoutSettings()
     /// Colours and fonts for charts and links.

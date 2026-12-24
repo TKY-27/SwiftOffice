@@ -30,12 +30,8 @@ struct ColorScaleTests {
     }
 
     private static func colors(_ workbook: Workbook) throws -> [String] {
-        let layout = SheetLayout(
-            sheet: workbook.sheets[0], book: workbook, epoch1904: false, appearance: WorkbookAppearance(), printArea: [],
-            isFirstArea: true, titleRows: nil, titleColumns: nil, tables: [], package: nil, limits: .standard
-        )
-        let styles = layout.evaluateConditionalStyleOverrides()
-        return try (1...8).map { try #require(styles[CellAddress(row: $0, column: 1)]?.backgroundColor?.hexString) }
+        let looks = ConditionalFormatEvaluator(workbook, palette: WorkbookAppearance().palette).looks(ofSheetAt: 0)
+        return try (1...8).map { try #require(looks[CellAddress(row: $0, column: 1)]?.fill?.hexString) }
     }
 
     @Test("Colors stand at the thresholds of the file", arguments: [
@@ -100,10 +96,14 @@ struct ColorScaleTests {
         sheet.conditionalFormats = [rule]
         if !isGlobal { sheet.definedNames = ["Goal": "Data!$B$1"] }
         let book = Workbook(sheets: [sheet], definedNames: isGlobal ? ["Goal": "Data!$B$1"] : [:])
-        let layout = SheetLayout(
-            sheet: book.sheets[0], book: book, epoch1904: false, appearance: WorkbookAppearance(), printArea: [],
-            isFirstArea: true, titleRows: nil, titleColumns: nil, tables: [], package: nil, limits: .standard
-        )
-        #expect(layout.evaluateConditionalStyleOverrides()[try CellAddress("A2")]?.backgroundColor?.hexString == "800080")
+        let looks = ConditionalFormatEvaluator(book, palette: WorkbookAppearance().palette).looks(ofSheetAt: 0)
+        #expect(looks[try CellAddress("A2")]?.fill?.hexString == "800080")
+    }
+}
+
+extension OfficeFillStyle {
+    /// The digits of a solid color.
+    var hexString: String? {
+        if case .solid(let color) = self { color.hexString } else { nil }
     }
 }

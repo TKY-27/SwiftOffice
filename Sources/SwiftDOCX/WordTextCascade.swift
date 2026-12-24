@@ -209,14 +209,19 @@ struct WordParagraphMetrics {
     let lineSpacingRule: WordLineSpacingRule
     let spacingBefore: Double
     let spacingAfter: Double
+    /// The distances are automatic: none at the start and end of the text, nor between the items of a list.
+    let isBeforeAutomatic: Bool
+    let isAfterAutomatic: Bool
     let contextualSpacing: Bool
     let widowControl: Bool
     let snapsToGrid: Bool
+    /// `w:overflowPunct`: punctuation may stand in the margin instead of on the next line.
+    let hangsPunctuation: Bool
     let indentLeft: Double
     let indentRight: Double
     let firstLineIndent: Double
 
-    init(_ paragraph: WordParagraph, cascade: WordTextCascade, listLevel: WordNumberingLevel?) {
+    init(_ paragraph: WordParagraph, cascade: WordTextCascade, listLevel: WordNumberingLevel?, linePitch: Double? = nil) {
         // Spacing value and rule belong together: a style that sets one replaces both.
         if let direct = paragraph.lineSpacing {
             (lineSpacing, lineSpacingRule) = (direct, paragraph.lineSpacingRule ?? .multiple)
@@ -226,11 +231,37 @@ struct WordParagraphMetrics {
             (lineSpacing, lineSpacingRule) = (1, .multiple)
         }
 
-        spacingBefore = max(0, paragraph.spacingBefore ?? cascade.inherited({ $0.spacingBefore }) ?? 0)
-        spacingAfter = max(0, paragraph.spacingAfter ?? cascade.inherited({ $0.spacingAfter }) ?? 0)
+        let gridLine = linePitch ?? 12
+        let automatic = cascade.sheet.layout.addsParagraphSpacing ? 5.0 : 14.0
+        let source = paragraph.source.value
+        let spacing = source?.firstChild("pPr")?.firstChild(localName: "spacing")
+        func distance(
+            _ own: Double?, _ originalOwn: Double?, _ name: String,
+            _ style: (WordResolvedStyle) -> Double?,
+            _ lines: (WordResolvedStyle) -> Double?,
+            _ isAutomatic: (WordResolvedStyle) -> Bool?
+        ) -> (points: Double, isAutomatic: Bool) {
+            // What was set after loading replaces everything else that the file says about the distance.
+            if own != originalOwn { return (max(0, own ?? cascade.inherited(style) ?? 0), false) }
+            if spacing?.attribute(localName: name + "Autospacing").map(WordXML.isOn) ?? cascade.inherited(isAutomatic) ?? false {
+                return (automatic, true)
+            }
+            let count = spacing?.attribute(localName: name + "Lines").flatMap(Double.init).map { $0 / 100 } ?? cascade.inherited(lines)
+            if let count, count > 0 { return (min(100, count) * gridLine, false) }
+            return (max(0, own ?? cascade.inherited(style) ?? 0), false)
+        }
+        (spacingBefore, isBeforeAutomatic) = distance(
+            paragraph.spacingBefore, source?.original.spacingBefore, "before",
+            { $0.spacingBefore }, { $0.linesBefore }, { $0.hasAutomaticSpaceBefore }
+        )
+        (spacingAfter, isAfterAutomatic) = distance(
+            paragraph.spacingAfter, source?.original.spacingAfter, "after",
+            { $0.spacingAfter }, { $0.linesAfter }, { $0.hasAutomaticSpaceAfter }
+        )
         contextualSpacing = paragraph.hasContextualSpacing ?? cascade.inherited({ $0.contextualSpacing }) ?? false
         widowControl = paragraph.hasWidowControl ?? cascade.inherited({ $0.widowControl }) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited({ $0.snapToGrid }) ?? true
+        hangsPunctuation = paragraph.directSwitch("overflowPunct") ?? cascade.inherited({ $0.hangsPunctuation }) ?? true
 
         func indent(
             _ direct: Double?,

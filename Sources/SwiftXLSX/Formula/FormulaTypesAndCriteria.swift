@@ -216,6 +216,8 @@ package struct LambdaClosure: Equatable, Sendable {
     package var body: FormulaAST
     package var capturedSheetIndex: Int
     package var capturedBindings: [String: FormulaValue]
+    /// See `EvaluationContext.origin`.
+    var capturedOrigin: CellAddress?
 
     package init(
         parameters: [String],
@@ -258,6 +260,14 @@ extension Workbook {
             }
         }
         return merged
+    }
+
+    /// An engine for single formulas that takes the results of all cells as they are. `now` is what `NOW` gives.
+    func engineForSavedResults(now: Date, workLimit: Int?) -> FormulaEvaluationEngine {
+        let options = mergedFormulaOptions(FormulaEvaluationOptions { now })
+        var engine = FormulaEvaluationEngine(workbook: self, options: options, prepareForFullRecalc: false, workLimit: workLimit)
+        engine.usesSavedResults = true
+        return engine
     }
 
     /// This workbook with results for the formulas that the file has none for, as openpyxl and other libraries write
@@ -427,18 +437,20 @@ struct EvaluationContext: Sendable {
     var localBindings: [String: FormulaValue]
     var functions: [String: FunctionDomain] = [:]
     var usesImplicitIntersection = false
-    var isDefinedName = false
+    /// The cell that relative references are written for, if it is not the current one: A1 in a defined name, and the
+    /// first cell in a conditional format.
+    var origin: CellAddress?
     var fixedArray: CellRange?
 
-    // Relative coordinates of a defined name are offsets from A1, wrapping at the grid edges.
-    func nameRow(_ row: Int, absolute: Bool) -> Int {
-        guard isDefinedName, !absolute, let currentAddress else { return row }
-        return (currentAddress.row + row - 2) % CellAddress.maxRow + 1
+    // Relative coordinates are offsets from the origin, wrapping at the grid edges.
+    func shiftedRow(_ row: Int, absolute: Bool) -> Int {
+        guard !absolute, let origin, let currentAddress else { return row }
+        return (currentAddress.row - origin.row + row - 1 + CellAddress.maxRow) % CellAddress.maxRow + 1
     }
 
-    func nameColumn(_ column: Int, absolute: Bool) -> Int {
-        guard isDefinedName, !absolute, let currentAddress else { return column }
-        return (currentAddress.column + column - 2) % CellAddress.maxColumn + 1
+    func shiftedColumn(_ column: Int, absolute: Bool) -> Int {
+        guard !absolute, let origin, let currentAddress else { return column }
+        return (currentAddress.column - origin.column + column - 1 + CellAddress.maxColumn) % CellAddress.maxColumn + 1
     }
 
     var arrayContext: Self {
@@ -498,13 +510,36 @@ struct ColumnLookupIndex: Sendable {
 /// Vectorized 1D column/row slice index enabling `O(N)` construction and `O(K)` exact criteria queries
 /// across 50,000+ row `SUMIF`/`SUMIFS`/`COUNTIF`/`COUNTIFS`/`AVERAGEIFS`/`MAXIFS`/`MINIFS` workloads.
 struct ColumnCriteriaIndex: Sendable {
-    let length: Int
+    var length: Int
+    /// Where the slice starts in `scalars`. All rows below count from there.
+    var offset = 0
     let scalars: [ScalarValue]
     let numericValues: [Double]
     let exactBuckets: [LookupKey: [Int]]
     let emptyOnlyRows: [Int]
     let emptyOrEmptyStringRows: [Int]
     let nonBlankAndNonEmptyStringCount: Int
+
+    func scalar(at row: Int) -> ScalarValue { scalars[offset + row] }
+    func number(at row: Int) -> Double { numericValues[offset + row] }
+
+    /// Those of `rows`, which are in order, that belong to the slice.
+    func rowsInSlice(_ rows: [Int]) -> [Int] {
+        length < scalars.count ? slice(of: rows).map { $0 - offset } : rows
+    }
+
+    /// The same, but counted from the start of `scalars`.
+    func slice(of rows: [Int]) -> ArraySlice<Int> {
+        func firstIndex(from row: Int) -> Int {
+            var (low, high) = (0, rows.count)
+            while low < high {
+                let middle = (low + high) / 2
+                if rows[middle] < row { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        return rows[firstIndex(from: offset)..<firstIndex(from: offset + length)]
+    }
 }
 
 struct ParsedExpression: Sendable {
@@ -732,7 +767,7 @@ package struct CriteriaMatcher: Sendable {
             candNumOpt = n
         case .date(let d):
             candNumOpt = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)
-        case .text(let s) where op == .equal || op == .notEqual:
+        case .text(let s) where op == .equal:
             candNumOpt = Double(s.trimmingCharacters(in: .whitespaces))
         default:
             candNumOpt = nil

@@ -36,8 +36,10 @@ Changes to the C interface also need the C, Python and Node.js tests. The [CI wo
 ## Release
 
 1. Run `python3 Scripts/version.py 1.2.3` and take `(not released yet)` out of the heading of its changelog section.
-2. Merge that change, then push a tag with the bare number, such as `1.2.3` or `1.2.3-rc.1`.
-3. The [release workflow](workflows/release.yml) compares the numbers, runs all checks, builds and publishes.
+2. Merge that change and rehearse: `gh workflow run release.yml` builds and checks all files, but signs and publishes nothing. The files are in the artifact `release` of the run.
+3. Push a tag with the bare number, such as `1.2.3` or `1.2.3-rc.1`. The [release workflow](workflows/release.yml) compares the numbers, runs all checks, builds and publishes. Do not move the tag while it runs.
+
+When you change the version of Swift in the release workflow, also update `Scripts/generate-sbom.py` and `Scripts/SWIFT_RUNTIME_LICENSES.txt`.
 
 ## Find your way around
 

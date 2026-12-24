@@ -47,7 +47,7 @@ package enum ModernComments {
 
     /// Adds the authors of `other` after its parts were copied to `base` at the paths in `partRemap`.
     static func mergeAuthors(
-        from other: PreservedPackageStore, into base: inout PreservedPackageStore, partRemap: [String: String], generation: Int
+        from other: PreservedPackageStore, into base: inout PreservedPackageStore, partRemap: PartDictionary<String>, generation: Int
     ) {
         let presentation = "/ppt/presentation.xml"
         func authors(_ store: PreservedPackageStore) -> (relationship: PreservedRelationship, path: String)? {

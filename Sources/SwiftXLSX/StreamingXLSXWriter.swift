@@ -248,7 +248,6 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
         let compressedSize: UInt64
         let uncompressedSize: UInt64
         let localHeaderOffset: UInt64
-        let usesZip64Descriptor: Bool
     }
 
     fileprivate struct ActiveSheetState {
@@ -277,8 +276,11 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
     fileprivate var centralEntries: [ZipCentralEntry] = []
     fileprivate var sheetNames: [String] = []
     fileprivate var hasDynamicArrays = false
+    fileprivate let richErrors = RichErrorWriter()
     fileprivate var activeSheet: ActiveSheetState?
     private var isFinished = false
+    /// Some bytes are missing from the output, so it can no longer become a workbook.
+    fileprivate var hasFailed = false
 
     #if !os(WASI)
     /// Writes to a local file. It appears, or replaces an existing one, only when `finish()` returns. Throws
@@ -356,12 +358,7 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
         if useDescriptor {
             try writeLocalFileHeader(
                 name: entryPath,
-                versionNeeded: 45,
-                gpbf: 0x0808,
-                crc32: 0,
-                compressed: 0xFFFF_FFFF,
-                uncompressed: 0xFFFF_FFFF,
-                extra: Self.makeZip64StreamPlaceholderExtra()
+                gpbf: 0x0808
             )
         } else {
             try writeLocalFileHeader(
@@ -474,11 +471,13 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
         try writeRow(row.cells, rowIndex: row.rowIndex)
     }
 
-    /// Completes the file. A workbook without rows gets one empty sheet. Calling it again does nothing.
+    /// Completes the file. A workbook without rows gets one empty sheet. Calling it again does nothing, or throws if the
+    /// output has failed before.
     public func finish() throws {
         lock.lock()
         defer { lock.unlock() }
         guard !isFinished else { return }
+        defer { hasFailed = !isFinished }
         if activeSheet == nil, sheetNames.isEmpty {
             try startSheetUnlocked(named: defaultSheetName)
         }
@@ -526,7 +525,7 @@ private extension StreamingXLSXWriter {
         let formulaXML = formulaElement(normalizeFormula(formula), array: array, isDynamic: isDynamic, at: address)
         if case .blank = value, formulaXML == nil { return }
         let name = "\(CellAddress.columnName(for: column))\(row)"
-        if let formula { try Cell.checkFormula(formula, at: name) }
+        if let formula { try Cell.checkFormula(formula, at: name, externalLinks: 0) }
         // Every cell element below starts with the address, which the mark of a dynamic array follows.
         let cellRef = isDynamic && formulaXML != nil ? name + "\" cm=\"1" : name
         if isDynamic, formulaXML != nil { hasDynamicArrays = true }
@@ -562,9 +561,10 @@ private extension StreamingXLSXWriter {
             // Date -> serial conversion is inexact, so dates keep the 15-digit form instead of float noise.
             buffer.append(contentsOf: "<v>\(SpreadsheetFormat.general(serial))</v></c>".utf8)
         case .error(let errCode):
-            buffer.append(contentsOf: "<c r=\"\(cellRef)\" t=\"e\">".utf8)
+            let vm = richErrors.index(for: RichError(error: errCode)).map { " vm=\"\($0)\"" } ?? ""
+            buffer.append(contentsOf: "<c r=\"\(cellRef)\" t=\"e\"\(vm)>".utf8)
             buffer.append(contentsOf: (formulaXML ?? "").utf8)
-            buffer.append(contentsOf: "<v>\(errCode.rawValue)</v></c>".utf8)
+            buffer.append(contentsOf: "<v>\(errCode.savedValue)</v></c>".utf8)
         }
     }
 
@@ -592,7 +592,7 @@ private extension StreamingXLSXWriter {
         buffer.append(contentsOf: "</t></is></c>".utf8)
     }
 
-    /// Normalizes formula text and qualifies Excel 365 functions (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xlfn._xleta.`).
+    /// Normalizes formula text and qualifies Excel 365 functions (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xleta.`).
     func normalizeFormula(_ rawFormula: String?) -> String? {
         guard let rawFormula else { return nil }
         let stripped = rawFormula.hasPrefix("=") ? String(rawFormula.dropFirst()) : rawFormula
@@ -649,6 +649,8 @@ private extension StreamingXLSXWriter {
     func closeActiveSheetIfNeeded() throws {
         guard var sheet = activeSheet else { return }
         activeSheet = nil
+        var isClosed = false
+        defer { if !isClosed { hasFailed = true } }
         sheet.xmlBuffer.append(contentsOf: "</sheetData></worksheet>".utf8)
         try compressSheetChunk(sheet.xmlBuffer, into: &sheet)
         sheet.xmlBuffer.removeAll(keepingCapacity: false)
@@ -662,7 +664,7 @@ private extension StreamingXLSXWriter {
 
         let finalCRC = sheet.crc.checksum
         if sheet.usesDataDescriptor {
-            try writeZip64DataDescriptor(
+            try writeDataDescriptor(
                 crc32: finalCRC,
                 compressed: sheet.compressedBytes,
                 uncompressed: sheet.uncompressedBytes
@@ -678,18 +680,27 @@ private extension StreamingXLSXWriter {
                 crc32: finalCRC,
                 compressedSize: sheet.compressedBytes,
                 uncompressedSize: sheet.uncompressedBytes,
-                localHeaderOffset: sheet.localHeaderOffset,
-                usesZip64Descriptor: sheet.usesDataDescriptor
+                localHeaderOffset: sheet.localHeaderOffset
             )
         )
+        isClosed = true
     }
 
     func emitOPCPackageMetadataParts() throws {
         try writeBufferedXMLPart(name: "[Content_Types].xml", xml: buildContentTypesXML())
         try writeBufferedXMLPart(name: "_rels/.rels", xml: buildRootRelsXML())
         try writeBufferedXMLPart(name: "xl/styles.xml", xml: buildStylesXML())
-        if hasDynamicArrays {
-            let metadata = try XMLWriter.serialize(Workbook.resolveOrPlanXLDAPRMetadata(existingRoot: nil).mergedDocument)
+        if hasDynamicArrays || !richErrors.isEmpty {
+            var document = Workbook.resolveOrPlanXLDAPRMetadata(existingRoot: nil).mergedDocument
+            if !richErrors.isEmpty {
+                var parts = [RichErrorWriter.Part: SwiftOfficeCore.XMLElement]()
+                richErrors.append(to: &document.root, parts: &parts)
+                for part in RichErrorWriter.Part.allCases {
+                    let bytes = try XMLWriter.serialize(.init(root: parts[part] ?? part.root()))
+                    try writeBufferedXMLPart(name: "xl/" + part.target, xml: String(decoding: bytes, as: UTF8.self))
+                }
+            }
+            let metadata = try XMLWriter.serialize(document)
             try writeBufferedXMLPart(name: "xl/metadata.xml", xml: String(decoding: metadata, as: UTF8.self))
         }
         try writeBufferedXMLPart(name: "xl/workbook.xml", xml: buildWorkbookXML())
@@ -709,9 +720,14 @@ private extension StreamingXLSXWriter {
             xml += "<Override PartName=\"/xl/worksheets/sheet\(idx).xml\" "
                 + "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
         }
-        if hasDynamicArrays {
+        if hasDynamicArrays || !richErrors.isEmpty {
             xml += "<Override PartName=\"/xl/metadata.xml\" "
                 + "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>"
+        }
+        if !richErrors.isEmpty {
+            for part in RichErrorWriter.Part.allCases {
+                xml += "<Override PartName=\"/xl/\(part.target)\" ContentType=\"\(part.contentType)\"/>"
+            }
         }
         xml += "</Types>"
         return xml
@@ -773,10 +789,15 @@ private extension StreamingXLSXWriter {
         xml += "<Relationship Id=\"rId\(stylesRelId)\" "
             + "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" "
             + "Target=\"styles.xml\"/>"
-        if hasDynamicArrays {
+        if hasDynamicArrays || !richErrors.isEmpty {
             xml += "<Relationship Id=\"rId\(stylesRelId + 1)\" "
                 + "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" "
                 + "Target=\"metadata.xml\"/>"
+        }
+        if !richErrors.isEmpty {
+            for (index, part) in RichErrorWriter.Part.allCases.enumerated() {
+                xml += "<Relationship Id=\"rId\(stylesRelId + index + 2)\" Type=\"\(part.relationship)\" Target=\"\(part.target)\"/>"
+            }
         }
         return xml + "</Relationships>"
     }
@@ -785,17 +806,6 @@ private extension StreamingXLSXWriter {
 // MARK: - StreamingXLSXWriter Binary ZIP32 / ZIP64 Framing
 
 private extension StreamingXLSXWriter {
-    /// 20-byte ZIP64 Extended Information Extra Field placeholder (`0x0001`, size `16`, `uncompressed = 0`, `compressed = 0`)
-    /// required by PKWARE APPNOTE §4.3.9.2 / §4.5.3 when streaming with a 24-byte ZIP64 Data Descriptor.
-    static func makeZip64StreamPlaceholderExtra() -> Data {
-        var extra = Data(capacity: 20)
-        appendUInt16LE(0x0001, into: &extra)
-        appendUInt16LE(16, into: &extra)
-        appendUInt64LE(0, into: &extra)
-        appendUInt64LE(0, into: &extra)
-        return extra
-    }
-
     /// 20-byte vendor placeholder reserved in seekable file mode so the LFH can be upgraded in-place to ZIP64 if >4 GiB.
     static func makeReservedSeekablePlaceholderExtra() -> Data {
         var extra = Data(capacity: 20)
@@ -833,8 +843,7 @@ private extension StreamingXLSXWriter {
                 crc32: crcVal,
                 compressedSize: UInt64(compressed.count),
                 uncompressedSize: UInt64(rawBytes.count),
-                localHeaderOffset: headerOffset,
-                usesZip64Descriptor: false
+                localHeaderOffset: headerOffset
             )
         )
     }
@@ -914,13 +923,17 @@ private extension StreamingXLSXWriter {
     }
     #endif
 
-    /// Writes a 24-byte ZIP64 Data Descriptor (`0x08074B50` + 4-byte CRC32 + 8-byte `compressedSize` + 8-byte `uncompressedSize`).
-    func writeZip64DataDescriptor(crc32: UInt32, compressed: UInt64, uncompressed: UInt64) throws {
-        var descriptor = Data(capacity: 24)
+    /// The sizes that follow a worksheet when its header is already gone. Excel refuses the ZIP64 form for a sheet of any size.
+    func writeDataDescriptor(crc32: UInt32, compressed: UInt64, uncompressed: UInt64) throws {
+        guard let compressed = UInt32(exactly: compressed), let uncompressed = UInt32(exactly: uncompressed),
+              uncompressed != .max, compressed != .max else {
+            throw OfficeError.limitExceeded("A worksheet of 4 GB or more needs a file as its destination")
+        }
+        var descriptor = Data(capacity: 16)
         Self.appendUInt32LE(0x0807_4B50, into: &descriptor)
         Self.appendUInt32LE(crc32, into: &descriptor)
-        Self.appendUInt64LE(compressed, into: &descriptor)
-        Self.appendUInt64LE(uncompressed, into: &descriptor)
+        Self.appendUInt32LE(compressed, into: &descriptor)
+        Self.appendUInt32LE(uncompressed, into: &descriptor)
         try writeRawBytes(descriptor)
     }
 
@@ -967,8 +980,8 @@ private extension StreamingXLSXWriter {
     }
 
     func writeCentralDirectoryEntry(_ entry: ZipCentralEntry) throws {
-        let overUncomp = entry.usesZip64Descriptor || entry.uncompressedSize >= 0xFFFF_FFFF
-        let overComp = entry.usesZip64Descriptor || entry.compressedSize >= 0xFFFF_FFFF
+        let overUncomp = entry.uncompressedSize >= 0xFFFF_FFFF
+        let overComp = entry.compressedSize >= 0xFFFF_FFFF
         let overOffset = entry.localHeaderOffset >= 0xFFFF_FFFF
         var extraPayload = Data()
         if overUncomp {
@@ -1014,16 +1027,15 @@ private extension StreamingXLSXWriter {
 
     func writeRawBytes(_ data: Data) throws {
         guard !data.isEmpty else { return }
+        guard !hasFailed else { throw OfficeError.fileAccess("The workbook is not complete, because writing it failed before") }
+        hasFailed = true
         #if !os(WASI)
         if let handle = fileHandle {
             try OfficeError.accessingFile("Cannot write the workbook") { try handle.write(contentsOf: data) }
-            currentOffset += UInt64(data.count)
-            return
         }
         #endif
-        if let outputSink = sink {
-            try outputSink(data)
-        }
+        try sink?(data)
+        hasFailed = false
         currentOffset += UInt64(data.count)
     }
 

@@ -170,9 +170,9 @@ extension PreservedPackageMerger {
     private static func makeStandardStore(for presentation: Presentation) -> PreservedPackageStore {
         let lang = presentation.defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         let defaultLang = lang.isEmpty ? "en-US" : lang
-        var rawParts: [String: Data] = [:]
-        var contentTypes: [String: String] = [:]
-        var relsByPart: [String: [OPCRelationship]] = [:]
+        var rawParts: PartDictionary<Data> = [:]
+        var contentTypes: PartDictionary<String> = [:]
+        var relsByPart: PartDictionary<[OPCRelationship]> = [:]
 
         let themePath = "/ppt/theme/theme1.xml"
         let masterPath = "/ppt/slideMasters/slideMaster1.xml"
@@ -273,7 +273,15 @@ extension PreservedPackageMerger {
         let pass2 = candidatePaths.filter { $0.hasPrefix("/ppt/slideMasters/") }
         let pass3 = candidatePaths.filter { $0.hasPrefix("/ppt/slideLayouts/") }
 
-        var partRemap: [String: String] = [:]
+        var partRemap: PartDictionary<String> = [:]
+        // Masters and layouts point to each other, so one comparison answers for the whole family.
+        var sameParts: Set<String> = []
+        func hasSamePart(_ path: String) -> Bool {
+            if sameParts.contains(OPCPackage.canonicalKey(path)) { return true }
+            guard let parts = baseStore.partsMatching(path, of: otherStore, from: path) else { return false }
+            sameParts.formUnion(parts.filter { $0.key == $0.value }.keys)
+            return true
+        }
         let singletonSupportParts: Set<String> = ["/ppt/presProps.xml", "/ppt/viewProps.xml", "/ppt/tableStyles.xml"]
 
         for norm in pass1 + pass2 + pass3 {
@@ -281,12 +289,10 @@ extension PreservedPackageMerger {
                 partRemap[norm] = norm
                 continue
             }
-            guard let otherBytes = otherStore.partData(norm) else { continue }
+            guard otherStore.hasPart(norm) else { continue }
             if reservedPaths.insert(OPCPackage.canonicalKey(norm)).inserted {
                 partRemap[norm] = norm
-            } else if otherStore.contentTypesByPart[norm] != ModernComments.contentType, canReuseIdenticalPart(
-                at: norm, otherBytes: otherBytes, otherStore: otherStore, baseStore: baseStore, partRemap: partRemap
-            ) {
+            } else if otherStore.contentTypesByPart[norm] != ModernComments.contentType, hasSamePart(norm) {
                 partRemap[norm] = norm
             } else {
                 let allocated = allocateUniquePartPath(for: norm, generation: gen, reserved: &reservedPaths)
@@ -335,7 +341,7 @@ extension PreservedPackageMerger {
 
     private static func copyRemappedParts(
         candidatePaths: [String],
-        partRemap: [String: String],
+        partRemap: PartDictionary<String>,
         otherStore: PreservedPackageStore,
         into baseStore: inout PreservedPackageStore
     ) {
@@ -344,10 +350,9 @@ extension PreservedPackageMerger {
             if destNorm == norm, baseStore.hasPart(destNorm) { continue }
             guard let bytes = otherStore.partData(norm) else { continue }
             baseStore.rawParts[destNorm] = bytes
-            let relNoSlash = norm.hasPrefix("/") ? String(norm.dropFirst()) : norm
-            if let ct = otherStore.contentTypesByPart[norm] ?? otherStore.contentTypesByPart[relNoSlash] {
-                baseStore.contentTypesByPart[destNorm] = ct
-            }
+            // The same extension can stand for another type in the other file.
+            let type = otherStore.contentType(for: norm)
+            if type != baseStore.contentType(for: destNorm) { baseStore.contentTypesByPart[destNorm] = type }
 
             if let oldRels = otherStore.preservedRelationshipsByPart[norm], !oldRels.isEmpty {
                 let remappedRels = oldRels.map { rel -> OPCRelationship in
@@ -368,7 +373,7 @@ extension PreservedPackageMerger {
 
     private static func mergePresentationRelationships(
         from otherStore: PreservedPackageStore,
-        partRemap: [String: String],
+        partRemap: PartDictionary<String>,
         into baseStore: inout PreservedPackageStore,
         gen: Int
     ) {
@@ -439,7 +444,7 @@ extension PreservedPackageMerger {
         type: String,
         suffix: String,
         from otherStore: PreservedPackageStore,
-        partRemap: [String: String],
+        partRemap: PartDictionary<String>,
         into baseStore: inout PreservedPackageStore,
         gen: Int
     ) {
@@ -511,7 +516,7 @@ extension PreservedPackageMerger {
         _ incomingSlides: inout [Slide],
         otherStore: PreservedPackageStore,
         into baseStore: inout PreservedPackageStore,
-        partRemap: [String: String],
+        partRemap: PartDictionary<String>,
         styleRemap: [String: String],
         gen: Int
     ) {
@@ -571,35 +576,6 @@ extension PreservedPackageMerger {
         return true
     }
 
-    private static func canReuseIdenticalPart(
-        at norm: String,
-        otherBytes: Data,
-        otherStore: PreservedPackageStore,
-        baseStore: PreservedPackageStore,
-        partRemap: [String: String]
-    ) -> Bool {
-        guard baseStore.partData(norm) == otherBytes else { return false }
-        func sameRelationships(_ path: String) -> Bool {
-            let incoming = otherStore.preservedRelationshipsByPart[path] ?? []
-            let existing = baseStore.preservedRelationshipsByPart[path] ?? []
-            guard Set(incoming) == Set(existing) else { return false }
-            return incoming.allSatisfy { rel in
-                if rel.isExternal { return true }
-                let target = OPCPackage.resolveTarget(rel.target, relativeTo: path)
-                return (partRemap[target] ?? target) == target
-            }
-        }
-        guard sameRelationships(norm) else { return false }
-        // Masters and layouts point to each other. Decide whether to copy the whole family before remapping either side.
-        if norm.hasPrefix("/ppt/slideMasters/") {
-            for rel in otherStore.preservedRelationshipsByPart[norm] ?? [] where !rel.isExternal && rel.type.hasSuffix("/slideLayout") {
-                let path = OPCPackage.resolveTarget(rel.target, relativeTo: norm)
-                if otherStore.partData(path) != baseStore.partData(path) || !sameRelationships(path) { return false }
-            }
-        }
-        return true
-    }
-
     private static func allocateUniquePartPath(
         for norm: String,
         generation: Int,
@@ -623,7 +599,7 @@ extension PreservedPackageMerger {
         in elements: inout [PageElement],
         oldSlideSrc: String,
         namespacedSrc: String,
-        partRemap: [String: String],
+        partRemap: PartDictionary<String>,
         styleRemap: [String: String]
     ) {
         for idx in elements.indices {
@@ -735,7 +711,7 @@ extension PreservedPackageMerger {
 }
 
 extension PreservedPackageStore.OriginalPart {
-    mutating func remap(to destination: String, using paths: [String: String]) {
+    mutating func remap(to destination: String, using paths: PartDictionary<String>) {
         for index in relationships.indices where !relationships[index].isExternal {
             let target = OPCPackage.resolveTarget(relationships[index].target, relativeTo: path)
             relationships[index].target = OPCPackage.relativeTarget(to: paths[target] ?? target, from: destination)

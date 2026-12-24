@@ -7,6 +7,7 @@ struct DefinedNameKey: Hashable, Sendable {
 }
 
 struct SpreadsheetSource: Sendable {
+    let home: SpreadsheetImport
     let package: OPCPackage
     let workbookPath: String
     let stylePath: String?
@@ -525,6 +526,7 @@ extension Workbook {
         let stylePath: String?
         let sharedStringsPath: String?
         let themePalette: [String]
+        let home: SpreadsheetImport
         let styles: [CellStyle]
         let isDateStyles: [Bool]
         let dxfStyles: [CellStyle]
@@ -533,6 +535,7 @@ extension Workbook {
         let richSIs: [SwiftOfficeCore.XMLElement?]
         let appearance: WorkbookAppearance
         let dynamicArrayCMIndices: Set<Int>
+        let richErrors: [Int: RichError]
         let relsByID: [String: OPCRelationship]
     }
 
@@ -627,6 +630,7 @@ extension Workbook {
             if let sp = sheet.sourcePath { originals[sp] = sheet }
         }
         source = SpreadsheetSource(
+            home: resources.home,
             package: package,
             workbookPath: path,
             stylePath: resources.stylePath,
@@ -694,11 +698,12 @@ extension Workbook {
                 styles: resources.styles,
                 isDateStyles: resources.isDateStyles,
                 dxfStyles: resources.dxfStyles,
-                themePalette: resources.themePalette,
+                home: resources.home,
                 strings: resources.strings,
                 phonetics: resources.phonetics,
                 richSIs: resources.richSIs,
                 dynamicArrayCMIndices: resources.dynamicArrayCMIndices,
+                richErrors: resources.richErrors,
                 epoch1904: epoch1904,
                 limits: limits,
                 remaining: &remaining
@@ -736,7 +741,8 @@ extension Workbook {
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits).withDefaultNamespace() }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
         let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
-        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, themePalette: themePalette)
+        let home = SpreadsheetImport(theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot))
+        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, home: home)
 
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
@@ -754,6 +760,13 @@ extension Workbook {
         }
         let metaRoot = try target("sheetMetadata").flatMap { try? SpreadsheetXML.part(package, $0, limits) }
         let dynamicArrayCMIndices = parseDynamicArrayCMIndices(metaRoot)
+        func richPart(_ kind: String) throws -> SwiftOfficeCore.XMLElement? {
+            guard let path = try target(kind) else { return nil }
+            return try package.xmlPart(path, limits: limits)?.root
+        }
+        let richErrors = try RichError.read(
+            metadata: metaRoot, structures: richPart("rdRichValueStructure"), values: richPart("rdRichValue")
+        )
         var relsByID = [String: OPCRelationship]()
         for rel in relationships {
             guard relsByID.updateValue(rel, forKey: rel.id) == nil else {
@@ -764,6 +777,7 @@ extension Workbook {
             stylePath: stylePath,
             sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
+            home: home,
             styles: styles,
             isDateStyles: isDateStyles,
             dxfStyles: dxfStyles,
@@ -774,6 +788,7 @@ extension Workbook {
                 styles: styleRoot, dxfs: dxfStyles, theme: themeRoot, palette: themePalette
             ),
             dynamicArrayCMIndices: dynamicArrayCMIndices,
+            richErrors: richErrors,
             relsByID: relsByID
         )
     }

@@ -24,7 +24,7 @@ extension PackageSerializer {
         // Notes and comments have their own parts and can change independently.
         old.notes = slide.notes
         old.comments = slide.comments
-        if !sanitize, old == slide {
+        if !sanitize, old == slide, slide.elements.isAsRead(old.elements) {
             package.setBinaryPart(path, contentType: OPCContentTypes.slide, data: original.part.bytes)
             return
         }
@@ -63,7 +63,7 @@ extension PackageSerializer {
                 }
             }
             if let treeIndex = common.childIndex("spTree"), case .element(var tree) = common.children[treeIndex],
-               old.elements != slide.elements || !old.storedTitle.isExactly(slide.storedTitle)
+               !slide.elements.isAsRead(old.elements) || !old.storedTitle.isExactly(slide.storedTitle)
                    || !old.storedSubtitle.isExactly(slide.storedSubtitle) {
                 try updateShapes(in: &tree, slide: slide, original: original, path: path)
                 common.children[treeIndex] = .element(tree)
@@ -129,7 +129,7 @@ extension PackageSerializer {
             if shapes.indices.contains(index), old.elements.indices.contains(index),
                old.elements[index].shapeID == element.shapeID, claimed.insert(index).inserted {
                 let prior = old.elements[index]
-                if prior == element {
+                if element.isAsRead(prior) {
                     _ = allocator.allocate(preferred: element.shapeID)
                     output.append(shapes[index])
                 } else {
