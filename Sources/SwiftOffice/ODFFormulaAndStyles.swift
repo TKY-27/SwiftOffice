@@ -642,6 +642,11 @@ enum ODFBreak: String, Sendable {
 }
 
 struct ODFStyleDefinition: Sendable {
+    var isCommon = false
+    var displayName: String?
+    var paragraph: SwiftOfficeCore.XMLElement?
+    var listStyle: String?
+    var fontPercent: Double?
     var masterPage: String?
     var breakBefore: ODFBreak?
     var breakAfter: ODFBreak?
@@ -664,6 +669,7 @@ struct ODFStyleDefinition: Sendable {
 }
 
 struct ODFResolvedStyle: Sendable {
+    var paragraph = ODTParagraphFormat()
     var masterPage: String?
     var breakBefore: ODFBreak?
     var breakAfter: ODFBreak?
@@ -687,6 +693,9 @@ struct ODFResolvedStyle: Sendable {
 }
 
 struct ODFStyleCatalog: Sendable {
+    var listIndents: [String: [Int: ODTListIndent]] = [:]
+    var addsSpacing = true
+    var relativeTabs = true
     var fontFaces: [String: String] = [:]
     var stylesByKey: [String: ODFStyleDefinition] = [:]
     var stylesByName: [String: ODFStyleDefinition] = [:]
@@ -715,7 +724,7 @@ struct ODFStyleCatalog: Sendable {
             let local = ODFXML.localName(of: node.name)
             switch local {
             case "style", "default-style":
-                parseSingleStyle(node, isDefault: local == "default-style")
+                parseSingleStyle(node, isDefault: local == "default-style", common: container.localName == "styles")
             case "list-style":
                 parseListStyle(node)
             case "number-style":
@@ -748,19 +757,22 @@ struct ODFStyleCatalog: Sendable {
         return "0" + suffix
     }
 
-    private mutating func parseSingleStyle(_ element: SwiftOfficeCore.XMLElement, isDefault: Bool) {
+    private mutating func parseSingleStyle(_ element: SwiftOfficeCore.XMLElement, isDefault: Bool, common: Bool) {
         let family = ODFXML.attr(element, "style:family", local: "family") ?? ""
         let rawName = ODFXML.attr(element, "style:name", local: "name") ?? ""
         let name = isDefault ? "__default_\(family)" : rawName
         guard !name.isEmpty else { return }
 
         var def = ODFStyleDefinition(name: name, family: family)
+        def.isCommon = common && !isDefault
+        def.displayName = element.attribute(localName: "display-name")
+        def.listStyle = element.attribute(localName: "list-style-name")
         def.masterPage = ODFXML.attr(element, "style:master-page-name", local: "master-page-name")
         def.parentName = ODFXML.attr(element, "style:parent-style-name", local: "parent-style-name")
         def.dataStyleName = ODFXML.attr(element, "style:data-style-name", local: "data-style-name")
         if let lvl = Int(ODFXML.attr(element, "style:default-outline-level", local: "default-outline-level") ?? ""),
            lvl >= 1 {
-            def.defaultOutlineLevel = min(6, lvl)
+            def.defaultOutlineLevel = min(9, lvl)
         }
 
         for prop in element.elementChildren {
@@ -773,6 +785,7 @@ struct ODFStyleCatalog: Sendable {
             case "text-properties":
                 applyTextProps(prop, into: &def)
             case "paragraph-properties":
+                if family == "paragraph" { def.paragraph = prop }
                 applyParagraphProps(prop, into: &def)
             case "table-cell-properties":
                 def.backgroundColor = ODFXML.normalizeHexColor(ODFXML.attr(prop, "fo:background-color", local: "background-color"))
@@ -807,6 +820,7 @@ struct ODFStyleCatalog: Sendable {
             def.isUnderline = uline.lowercased() != "none" && !uline.isEmpty
         }
         if let hex = ODFXML.normalizeHexColor(ODFXML.attr(prop, "fo:color", local: "color")) { def.fontColor = hex }
+        def.fontPercent = ODTParagraphFormat.percent(prop.attribute(localName: "font-size"))
         if let sizePt = ODFXML.parseLengthPoints(ODFXML.attr(prop, "fo:font-size", local: "font-size")) { def.fontSize = sizePt }
         if let logical = ODFXML.attr(prop, "style:font-name", local: "font-name") {
             def.fontName = fontFaces[logical] ?? logical
@@ -832,6 +846,9 @@ struct ODFStyleCatalog: Sendable {
         for child in node.elementChildren {
             let local = ODFXML.localName(of: child.name)
             let lvl = max(1, Int(ODFXML.attr(child, "text:level", local: "level") ?? "1") ?? 1)
+            if let props = child.firstChild(localName: "list-level-properties") {
+                listIndents[listName, default: [:]][lvl] = ODTListIndent(props)
+            }
             if local == "list-level-style-number" {
                 levels[lvl] = true
                 let start = ODFXML.attr(child, "text:start-value", local: "start-value").flatMap(Int.init)
@@ -880,6 +897,10 @@ struct ODFStyleCatalog: Sendable {
         if let lvl = item.defaultOutlineLevel { resolved.outlineLevel = lvl }
         if let font = item.fontName { resolved.fontName = font }
         if let size = item.fontSize { resolved.fontSize = size }
+        if let ratio = item.fontPercent { resolved.fontSize = min(1638, (resolved.fontSize ?? 12) * ratio) }
+        if item.family == "paragraph" {
+            resolved.paragraph.apply(item, fontSize: resolved.fontSize, relativeTabs: relativeTabs)
+        }
         if let color = item.fontColor { resolved.fontColor = color }
         if let bold = item.isBold {
             resolved.isBold = bold
@@ -907,7 +928,7 @@ struct ODFStyleCatalog: Sendable {
             resolved.isTitle = true
         } else if norm.hasPrefix("heading "),
                   let lvl = Int(norm.dropFirst("heading ".count).trimmingCharacters(in: .whitespaces)),
-                  (1 ... 6).contains(lvl) {
+                  (1 ... 9).contains(lvl) {
             resolved.outlineLevel = lvl
         }
     }
