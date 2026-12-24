@@ -120,7 +120,7 @@ def classify(code, log):
         return "SURVIVED", ""
     if code and "Test run started" in log:
         for line in log.splitlines():
-            if re.search(r"recorded an issue|Fatal error|failed after", line):
+            if re.search(r"recorded an issue|Fatal error", line):
                 return "KILLED", line[:300]
             crash = re.search(r"unexpected signal(?: code)? (4|5|6|7|10|11)\b", line)
             if crash:
@@ -129,6 +129,11 @@ def classify(code, log):
 
 
 def main():
+    # A missing filter match or a tool failure must never improve the score.
+    assert classify(0, "Test run with 0 tests passed")[0] == "ERROR"
+    assert classify(1, "Test run started.\nerror: cannot launch process")[0] == "ERROR"
+    assert classify(1, "Test run started.\nTest X recorded an issue")[0] == "KILLED"
+    assert classify(0, "Test run with 1 test passed")[0] == "SURVIVED"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, default=300)
     parser.add_argument("--seed", type=int, default=20261224)

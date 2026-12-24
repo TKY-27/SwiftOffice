@@ -139,7 +139,11 @@ private struct Vectors: Decodable {
     private func checkDays(_ v: [Int]) throws {
         let nasd = try FixedIncomeDayCount.days360NASD(startSerial: v[1], endSerial: v[2], uses1904: v[0] == 1)
         let euro = try FixedIncomeDayCount.days360(startSerial: v[1], endSerial: v[2], european: true, uses1904: v[0] == 1)
-        try #require([nasd, v[2] - v[1], euro] == Array(v.suffix(3)), "\(v)")
+        try #require(nasd == v[3] && euro == v[5], "\(v)")
+        for basis in [2, 3] {
+            let fraction = try FixedIncomeDayCount.yearFrac(startSerial: v[1], endSerial: v[2], basis: basis, uses1904: v[0] == 1)
+            try #require(fraction == Double(v[4]) / (basis == 2 ? 360.0 : 365.0), "\(v), basis \(basis)")
+        }
     }
 
     private func checkCoupons(_ v: [Int]) throws {

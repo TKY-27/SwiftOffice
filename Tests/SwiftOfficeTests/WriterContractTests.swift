@@ -17,6 +17,13 @@ import Testing
         let exact = SecurityLimits(maxArchiveSize: size, maxTotalUncompressedSize: 2)
         #expect(try archive.serialize(limits: exact).count == size)
         #expect(throws: OfficeError.self) { try archive.serialize(limits: SecurityLimits(maxTotalUncompressedSize: 1)) }
+        // When the local record fits exactly, report the final size including the directory.
+        do {
+            _ = try archive.serialize(limits: SecurityLimits(maxArchiveSize: 30 + 65_535 + 2))
+            Issue.record("The central directory exceeds the size limit")
+        } catch OfficeError.limitExceeded(let message) {
+            #expect(message.contains(String(size)))
+        }
     }
 
     @Test func zip64Headers() throws {

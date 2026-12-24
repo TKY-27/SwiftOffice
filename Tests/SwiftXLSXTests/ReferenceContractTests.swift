@@ -4,6 +4,16 @@ import SwiftOfficeCore
 @testable import SwiftXLSX
 
 @Suite struct ReferenceContractTests {
+    @Test func renamedCopyIsTheOnlySheetWithLocalEdits() {
+        let original = Worksheet(name: "Data")
+        var sheets = [original, original]
+        sheets[1].name = "Copy"
+        let edits = SheetRenames.take(from: &sheets, epoch1904: false)
+        #expect(edits.all.isEmpty)
+        #expect(edits.own.count == 1)
+        #expect(edits.own[1]?.formula("Data!A1") == "Copy!A1")
+    }
+
     @Test func externalPivotSourceKeepsItsSheet() throws {
         var source = SwiftOfficeCore.XMLElement("worksheetSource", [("r:id", "rId1"), ("sheet", "Data")])
         let edits = SheetRenames(names: ["data": "Results"])

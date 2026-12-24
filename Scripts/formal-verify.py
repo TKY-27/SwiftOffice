@@ -682,7 +682,8 @@ def emu(rng):
     result = z3.If(overflow, z3.If(positive, limit, -limit), bounded)
     solver = z3.Solver()
     solver.add(x >= -limit, x <= limit, y >= -(2**63), y < 2**63,
-               z3.Or(z3.And(result == limit, product_value < limit),
+               z3.Or(result < -limit, result > limit,
+                     z3.And(result == limit, product_value < limit),
                      z3.And(result == -limit, product_value > -limit),
                      z3.And(result != limit, result != -limit, result != product_value)))
     require_unsat(solver, "EMU signed product saturation")

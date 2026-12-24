@@ -22,7 +22,8 @@ import SwiftOfficeCore
         let root = try body(WordDocument(blocks: [.paragraph(paragraph)]))
         let p = try #require(root.firstChild(named: "w:p"))
         #expect(p.firstChild(named: "w:bookmarkStart")?[attribute: "w:name"] == "home")
-        #expect(p.children(named: "w:bookmarkEnd").count == 1)
+        let markers = p.elementChildren.map(\.name).filter { $0 != "w:r" }
+        #expect(markers == ["w:pPr", "w:bookmarkStart", "w:hyperlink", "w:bookmarkEnd"])
         let tabs = p.firstChild(named: "w:pPr")?.firstChild(named: "w:tabs")
         #expect(tabs?.children(named: "w:tab").count == 1)
         let runs = p.children(named: "w:r")
