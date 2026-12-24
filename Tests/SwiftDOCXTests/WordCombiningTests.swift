@@ -623,13 +623,13 @@ struct WordCombiningTests {
             + "<w:placeholder><w:docPart w:val=\"Part\"/></w:placeholder><w:showingPlcHdr/>"
             + "<w:dataBinding w:xpath=\"/a\" w:storeItemID=\"{1}\"/>\(list)<w15:color \(word) w:val=\"FF0000\"/><my:own \(word)/>"
         let date = "<w:date w:fullDate=\"2026-01-02T00:00:00Z\"><w:dateFormat w:val=\"d.M.yyyy\"/><w:lid w:val=\"de-DE\"/></w:date>"
-        let cell = control("<w:id w:val=\"12\"/><w:picture/>", "<w:tc><w:p/></w:tc>")
+        let cell = control("<w:id w:val=\"12\"/><w:group/>", "<w:tc><w:p/></w:tc>")
         let body = control(combo, "<w:p><w:r><w:t>Choose</w:t></w:r></w:p>")
             + "<w:p>\(control(date, "<w:r><w:t>2.1.2026</w:t></w:r>"))</w:p><w:tbl><w:tblPr/><w:tr>\(cell)</w:tr></w:tbl><w:p/>"
         let source = try Self.styled(Self.style("character", "Hint", "Hint", ""), body: body)
         let document = WordDocument(blocks: source.blocks), xml = try Self.savedPart(document)
         let settings = ["w:val=\"11\"", "w:val=\"12\"", "sdtLocked", "<w:showingPlcHdr/>", list, date]
-        for kept in settings + ["w15:color", "<w:picture/>", "\"Hint\""] {
+        for kept in settings + ["w15:color", "<w:group/>", "\"Hint\""] {
             #expect(xml.contains(kept), "\(kept)")
         }
         // The data and the building block stay in the other document.
