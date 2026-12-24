@@ -47,6 +47,7 @@ extension Workbook {
         let targets = ReferenceTargets(self), externalLinks = externalLinkCount
         var formulaParseErrors: [String: String?] = [:]
 
+        issues += nonCellFormulaIssues()
         issues += incompleteFormatIssues()
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
@@ -181,12 +182,8 @@ extension Workbook {
         }
     }
 
-    private static func validateMergedRangesAndTables(
-        on sheet: Worksheet,
-        sheetLoc: DocumentLocation,
-        seenTableNames: inout Set<String>,
-        into issues: inout [ValidationIssue]
-    ) {
+    /// Excel repairs a file in which merged cells overlap.
+    static func validateMerges(on sheet: Worksheet, sheetLoc: DocumentLocation, into issues: inout [ValidationIssue]) {
         for (earlier, later) in overlaps(among: sheet.mergedRanges) {
             issues.append(ValidationIssue(
                 severity: .error,
@@ -197,6 +194,15 @@ extension Workbook {
                     + "overlap on worksheet '\(sheet.name)'."
             ))
         }
+    }
+
+    private static func validateMergedRangesAndTables(
+        on sheet: Worksheet,
+        sheetLoc: DocumentLocation,
+        seenTableNames: inout Set<String>,
+        into issues: inout [ValidationIssue]
+    ) {
+        validateMerges(on: sheet, sheetLoc: sheetLoc, into: &issues)
         for (earlier, later) in overlaps(among: sheet.tables.map(\.range)) {
             let (a, b) = (sheet.tables[earlier], sheet.tables[later])
             issues.append(ValidationIssue(
@@ -259,7 +265,7 @@ extension Workbook {
     }
 
     /// Sizes that are still as in the source file are kept when saving.
-    private static func validateSheetSizes(
+    static func validateSheetSizes(
         on sheet: Worksheet,
         original: Worksheet?,
         sheetLoc: DocumentLocation,
@@ -660,6 +666,101 @@ extension Worksheet {
                 severity: .error, code: "XLSX_INVALID_COLOR",
                 location: .sheet(sheetIndex, name: name, cell: address?.description), message: OfficeColor.message(forInvalid: $0)
             )
+        }
+    }
+}
+
+extension Workbook {
+    /// Source formats without an XLSX package cannot preserve a formula that Excel cannot read.
+    package mutating func dropUnsupportedRuleFormulas() -> Int {
+        let links = externalLinkCount
+        func invalid(_ formula: String) -> Bool {
+            !formula.isEmpty && (formula.utf16.count > 8192 || Cell.formulaProblem(formula, externalLinks: links) != nil)
+        }
+        let before = definedNames.count
+        definedNames = definedNames.filter { !invalid($0.value) }
+        var removed = before - definedNames.count
+        for index in sheets.indices {
+            let count = sheets[index].definedNames.count
+            sheets[index].definedNames = sheets[index].definedNames.filter { !invalid($0.value) }
+            removed += count - sheets[index].definedNames.count
+            removed += sheets[index].dropRules(where: invalid)
+        }
+        return removed
+    }
+
+    /// Match by scope, target and formula slot so inserting or reordering rules leaves imported formulas alone.
+    func nonCellFormulaIssues() -> [ValidationIssue] {
+        var issues: [ValidationIssue] = []
+        let links = externalLinkCount
+        func check(_ formula: String, at target: String, location: DocumentLocation? = nil) {
+            let clean = formula.hasPrefix("=") ? String(formula.dropFirst()) : formula
+            do {
+                try Cell.checkFormula(clean, at: target, externalLinks: links)
+            } catch {
+                issues.append(ValidationIssue(
+                    severity: .error, code: "XLSX_INVALID_FORMULA", location: location, elementName: target,
+                    message: error.localizedDescription
+                ))
+            }
+        }
+        for (name, formula) in definedNames where !formula.isEmpty && !formula.isExactly(source?.originalNames[name] ?? "") {
+            check(formula, at: "defined name \(name)")
+        }
+        for (index, sheet) in sheets.enumerated() {
+            let original = sheet.sourcePath.flatMap { source?.originals[$0] }
+            let location = DocumentLocation.sheet(index, name: sheet.name)
+            for (name, formula) in sheet.definedNames where !formula.isEmpty && !formula.isExactly(original?.definedNames[name] ?? "") {
+                check(formula, at: "defined name \(sheet.name)!\(name)", location: location)
+            }
+            var remaining: [String: [ExactText: Int]] = [:]
+            original?.forEachRuleFormula { target, formula in
+                remaining[target, default: [:]][ExactText(formula), default: 0] += 1
+            }
+            sheet.forEachRuleFormula { target, formula in
+                if let count = remaining[target]?[ExactText(formula)], count > 0 {
+                    remaining[target]?[ExactText(formula)] = count - 1
+                } else {
+                    check(formula, at: "\(sheet.name) \(target)", location: location)
+                }
+            }
+        }
+        return issues
+    }
+}
+
+extension Worksheet {
+    package mutating func dropRules(where reject: (String) -> Bool) -> Int {
+        let count = dataValidations.count + conditionalFormats.count
+        dataValidations.removeAll { rule in
+            rule.formula1.map(reject) == true || rule.formula2.map(reject) == true
+        }
+        conditionalFormats.removeAll { $0.allFormulas.contains(where: reject) }
+        var removed = count - dataValidations.count - conditionalFormats.count
+        for index in sparklineGroups.indices {
+            let before = sparklineGroups[index].items.count
+            sparklineGroups[index].items.removeAll { reject($0.formula) }
+            removed += before - sparklineGroups[index].items.count
+        }
+        sparklineGroups.removeAll { $0.items.isEmpty }
+        return removed
+    }
+
+    fileprivate func forEachRuleFormula(_ visit: (String, String) -> Void) {
+        for rule in dataValidations {
+            let ranges = rule.ranges.map(\.description).joined(separator: " ")
+            for (index, formula) in [rule.formula1, rule.formula2].enumerated() {
+                if let formula, !formula.isEmpty { visit("validation \(ranges) formula\(index + 1)", formula) }
+            }
+        }
+        for rule in conditionalFormats {
+            let ranges = rule.ranges.map(\.description).joined(separator: " ")
+            for (index, formula) in rule.allFormulas.enumerated() where !formula.isEmpty {
+                visit("conditional format \(ranges) formula\(index + 1)", formula)
+            }
+        }
+        for group in sparklineGroups {
+            for item in group.items { visit("sparkline \(item.location)", item.formula) }
         }
     }
 }

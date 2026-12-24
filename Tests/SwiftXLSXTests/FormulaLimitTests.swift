@@ -17,7 +17,8 @@ struct FormulaLimitTests {
     @Test("Arrays that are too large give an error", arguments: [
         "SUM(A1:XFD1048576*2)", "SUM(SEQUENCE(1048576,16384))", "ROWS(EXPAND(1,1048576,16384,0))", "SUM(VSTACK(A1:XFD1048576,1))",
         "SUM(SEQUENCE(1048576)*SEQUENCE(1,16384))", "SUM(MAKEARRAY(4E18,4E18,LAMBDA(a,b,1)))", "SUM(RANDARRAY(4E18,4E18))",
-        "SUM(WRAPROWS(A1:A3,2E9,0))", "SUM(MINVERSE(MUNIT(2000)))", "SUM(TRANSPOSE(A1:XFD1048576))"
+        "SUM(WRAPROWS(A1:A3,2E9,0))", "SUM(MINVERSE(MUNIT(2000)))", "SUM(TRANSPOSE(A1:XFD1048576))",
+        "ROWS(PIVOTBY(SEQUENCE(2100),SEQUENCE(2100),SEQUENCE(2100),SUM))"
     ])
     func arrays(formula: String) {
         #expect(Self.value(formula) == .error(.num))
@@ -35,7 +36,7 @@ struct FormulaLimitTests {
         "QUARTILE.EXC(A1:A3,9.3E18)", "LARGE(A1:A3,9.3E18)", "VDB(1,0,1E300,0,1E300)", "DB(1,0,1E300,1)", "PRICEMAT(3,1E300,1,1,1,1)",
         "COUPNUM(0,-1E300,1)", "NETWORKDAYS(1,1E300)", "WORKDAY(1,1,1E300)", "WORKDAY(1,2.5E9)",
         "CONFIDENCE.NORM(0.5,0,1E300)", "HYPGEOM.DIST(1E8,1E9,1E9,2E9,TRUE)",
-        "POISSON.DIST(1E9,1E9,TRUE)", "BINOM.DIST(1E9,2E9,0.5,TRUE)", "CUMIPMT(0.1,1E9,1000,1,1E9,0)"
+        "POISSON.DIST(1E300,1E9,TRUE)", "BINOM.DIST(1E9,1E300,0.5,TRUE)", "BINOM.INV(1E300,0.5,0.5)", "CUMIPMT(0.1,1E9,1000,1,1E9,0)"
     ])
     func extremeArguments(formula: String) {
         #expect(Self.value(formula) == .error(.num))
@@ -52,6 +53,7 @@ struct FormulaLimitTests {
 
     /// Calculated with 50 digits.
     @Test("Poisson and binomial probabilities are exact", arguments: [
+        ("POISSON.DIST(1E9,1E9,TRUE)", 0.500008410441739), ("BINOM.DIST(1E9,2E9,0.5,TRUE)", 0.5000089206205796),
         ("POISSON.DIST(3,2.5,TRUE)", 0.757576133133066), ("POISSON.DIST(1000,1000,TRUE)", 0.508409367168506),
         ("POISSON.DIST(1000,1000,FALSE)", 0.0126146113487215),
         ("BINOM.DIST(3,10,0.3,TRUE)", 0.6496107184), ("BINOM.DIST(500,1000,0.5,TRUE)", 0.51261250908918),

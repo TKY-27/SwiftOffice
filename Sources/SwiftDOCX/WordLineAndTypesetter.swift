@@ -21,11 +21,11 @@ struct WordListMarker {
 }
 
 struct WordParagraphLayoutState {
-    let usableWidth: Double
-    let fullColumnWidth: Double
+    var usableWidth: Double
+    var fullColumnWidth: Double
     let maxColumnHeight: Double
-    let firstIndent: Double
-    let indent: Double
+    var firstIndent: Double
+    var indent: Double
     let pointSize: Double
     let effectiveAlignment: WordAlignment?
     let effectiveRTL: Bool
@@ -38,10 +38,15 @@ struct WordParagraphLayoutState {
     /// Distance between grid lines the text snaps to (`w:docGrid`).
     let linePitch: Double?
     let tabStops: [WordTabStop]
-    let marker: WordListMarker?
+    var marker: WordListMarker?
     let hangsPunctuation: Bool
 
     var lineColumns: [WordColumn] = []
+    /// Where the text goes on behind each of them.
+    var lineEnds: [WordLinePosition] = []
+    /// The inline behind the last one that is in `runs` or on a line, and what is left of the text before it.
+    var nextInline = 0
+    var unitsLeft = 0
     var line: WordLine
     var firstLine = true
     var pendingTab: WordPendingTabStop?
@@ -178,6 +183,7 @@ struct WordParagraphLayoutState {
     /// Adds something that takes the whole width.
     mutating func appendBlock(_ column: WordColumn) {
         lineColumns.append(column)
+        lineEnds.append(WordLinePosition(inline: nextInline, units: unitsLeft))
         space?.advance(by: column.height)
         startLine()
     }
@@ -269,7 +275,9 @@ struct WordParagraphLayoutState {
         var text = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         var pStyle = ParagraphStyle()
         pStyle.isRightToLeft = effectiveRTL
+        defer { unitsLeft = 0 }
         while !text.finished {
+            unitsLeft = text.unitsLeft
             let space = line.right - line.left - line.advance
             if space < 1 && !line.isEmpty { finishLine(); continue }
             // A word that is too long for the gap beside an object is not cut there.
@@ -287,6 +295,7 @@ struct WordParagraphLayoutState {
             )
             if piece.height > maxColumnHeight { body.autofit = .shrinkText() }
             line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+            unitsLeft = text.unitsLeft
             if !text.finished { finishLine(justified: true) }
         }
         runs.removeAll(keepingCapacity: true)
@@ -335,7 +344,9 @@ struct WordParagraphLayoutState {
             wrapsText: false
         )
         line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+        defer { unitsLeft = 0 }
         if !ts.finished {
+            unitsLeft = ts.unitsLeft
             finishLine(justified: false)
             while !ts.finished {
                 let space = line.right - line.left - line.advance
@@ -348,6 +359,7 @@ struct WordParagraphLayoutState {
                     wrapsText: false
                 )
                 line.append(.textBox(TextBox(nBody, frame: nFrame)), frame: nFrame, isText: true)
+                unitsLeft = ts.unitsLeft
                 if !ts.finished { finishLine(justified: true) }
             }
         }
@@ -527,6 +539,7 @@ struct WordTypesetter {
     private var breaker: WordLineBreaker
 
     var finished: Bool { offset >= text.length }
+    var unitsLeft: Int { text.length - offset }
 
     init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
         self.runs = runs

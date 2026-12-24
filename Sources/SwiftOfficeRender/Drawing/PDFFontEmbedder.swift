@@ -26,23 +26,43 @@ enum PDFWinAnsiEncoder {
     }
 
     static func encodeLiteral(_ text: String) -> String {
-        var out = "("
+        var copy = text
+        let asciiEncoded: String? = copy.withUTF8 { buf in
+            var out: [UInt8] = []
+            out.reserveCapacity(buf.count + 4)
+            out.append(0x28) // '('
+            for i in 0..<buf.count {
+                let b = buf[i]
+                if b < 0x20 || b > 0x7E { return nil }
+                if b == 0x28 || b == 0x29 || b == 0x5C { out.append(0x5C) }
+                out.append(b)
+            }
+            out.append(0x29) // ')'
+            return String(decoding: out, as: UTF8.self)
+        }
+        if let asciiEncoded { return asciiEncoded }
+
+        var out: [UInt8] = [0x28]
+        out.reserveCapacity(text.utf8.count + 8)
         for ch in text {
             let byte = winAnsiByte(for: ch) ?? 0x3F
             switch byte {
-            case 0x28: out += "\\("
-            case 0x29: out += "\\)"
-            case 0x5C: out += "\\\\"
+            case 0x28, 0x29, 0x5C:
+                out.append(0x5C)
+                out.append(byte)
             default:
                 if byte >= 0x20 && byte <= 0x7E {
-                    out.append(Character(UnicodeScalar(byte)))
+                    out.append(byte)
                 } else {
-                    out += String(format: "\\%03o", byte)
+                    out.append(0x5C)
+                    out.append(0x30 + ((byte >> 6) & 7))
+                    out.append(0x30 + ((byte >> 3) & 7))
+                    out.append(0x30 + (byte & 7))
                 }
             }
         }
-        out += ")"
-        return out
+        out.append(0x29)
+        return String(decoding: out, as: UTF8.self)
     }
 }
 

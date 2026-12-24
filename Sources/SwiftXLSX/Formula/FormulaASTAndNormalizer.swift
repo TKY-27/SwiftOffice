@@ -463,7 +463,9 @@ package enum ExcelNameNormalizer {
         }
         return current
     }
+}
 
+extension ExcelNameNormalizer {
     /// Restores OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, `_xleta.`, and `_xlfn.SINGLE(...)` prefixes for `<f>`
     /// while leaving legacy formulas (`B2*2`, `SUM(A1:A10)`) character-for-character identical.
     package static func qualifyFormulaForXML(_ raw: String) -> String {
@@ -717,7 +719,8 @@ package enum ExcelNameNormalizer {
     private static func serializeFunctionCallForXML(
         rawName: String,
         args: [FormulaAST],
-        boundParams: Set<String>
+        boundParams: Set<String>,
+        aggregationVector: Bool = false
     ) -> String {
         let norm = normalizeFunctionName(rawName)
         let xmlName: String
@@ -772,7 +775,13 @@ package enum ExcelNameNormalizer {
         default: nil
         }
         let argList = args.enumerated().map { idx, argAST -> String in
-            if idx == etaSlot, case .named(nil, let ident) = argAST {
+            if idx == etaSlot, norm == "GROUPBY" || norm == "PIVOTBY", case .functionCall(let name, let items) = argAST {
+                let stack = normalizeFunctionName(name)
+                if (stack == "HSTACK" || stack == "VSTACK") && !boundParams.contains(stack) {
+                    return serializeFunctionCallForXML(rawName: name, args: items, boundParams: boundParams, aggregationVector: true)
+                }
+            }
+            if idx == etaSlot || aggregationVector, case .named(nil, let ident) = argAST {
                 let clean = normalizeFunctionName(ident)
                 if !boundParams.contains(clean) && etaCapableFunctions.contains(clean) {
                     return "_xleta." + clean

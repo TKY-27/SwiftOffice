@@ -112,9 +112,10 @@ extension LegacyTextImportTests {
             }
             pair(15, [2, 0, 0, 0] + names)
             pair(33, [2] + [16, 0, UInt32(text.count / 2)].flatMap(Bytes.u32) + [0, 0] + Bytes.u32(900) + [0, 0])
-            put(1_024, [900, 906, 908, 914].flatMap(Bytes.u32) + [100, 110, 100])
+            put(1_024, [900, 906, 908, 914].flatMap(Bytes.u32) + [100, 110, 120])
             put(1_224, [4, 0x4F, 0x4A, 0, 0])
             put(1_244, [6, 0x09, 0x6A] + Bytes.u16(1) + Bytes.u16(place))
+            put(1_264, [9, 0x3B, 0x08, 1, 0x3E, 0x2A, 1, 0x48, 0x2A, 1])
             put(1_535, [3])
             var cfb = CFBContainer()
             cfb.setStream(Data(word), atPath: "WordDocument")
@@ -128,7 +129,28 @@ extension LegacyTextImportTests {
         guard case .word(let document) = pictures else { Issue.record("Missing Word document"); return }
         #expect(try WordDocument(data: document.data()).plainText() == "15 ☺g(")
         #expect(try OPCPackage(data: document.data()).xmlPart("/word/document.xml")?.root.textContent.contains("\u{F04A}") == true)
+        guard case .word(let letters) = try OfficeDocument(data: file(font: "Symbol", place: 0xF06D)),
+              case .text(let run)? = letters.paragraphs.first?.content.last else {
+            throw OfficeError.invalidArgument("No text")
+        }
+        #expect(run.format.isAllCaps == true && run.format.isUnderlined == true && run.format.verticalPosition == .superscript)
         #expect { try OfficeDocument(data: file(identifier: 0xA5DC, font: "Symbol", place: 0xF06D)) } throws: { error in
+            if case OfficeError.wrongFileType? = error as? OfficeError { true } else { false }
+        }
+    }
+
+    @Test func hiddenSlidesStayHiddenAndCanBeRemoved() throws {
+        let shown = PPTFixture.rec(0, 0x03F9, [UInt8](repeating: 0, count: 16))
+        let hidden = PPTFixture.rec(0, 0x03F9, [UInt8](repeating: 0, count: 10) + [4, 0, 0, 0, 0, 0])
+        var cfb = CFBContainer()
+        cfb.setStream(Data(PPTFixture.rec(15, 0x03EE, shown) + PPTFixture.rec(15, 0x03EE, hidden)), atPath: "PowerPoint Document")
+        var document = try OfficeDocument(data: cfb.serialize())
+        guard case .presentation(let deck) = document else { throw OfficeError.invalidArgument("No presentation") }
+        #expect(deck.slides.map(\.isHidden) == [false, true])
+        #expect(try document.sanitize(options: .strict).removedHiddenItems == 1)
+        // PowerPoint 95 has a stream of this name, too.
+        cfb.setStream(Data([0]), atPath: "Text_Content")
+        #expect { try OfficeDocument(data: cfb.serialize()) } throws: { error in
             if case OfficeError.wrongFileType? = error as? OfficeError { true } else { false }
         }
     }

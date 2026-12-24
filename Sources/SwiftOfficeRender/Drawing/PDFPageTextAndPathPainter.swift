@@ -729,6 +729,19 @@ extension PDFPageContext {
         restoreState()
     }
 
+    @inline(__always)
+    static func appendHex16(_ code: UInt16, into out: inout [UInt8]) {
+        @inline(__always)
+        func nibble(_ v: UInt16) -> UInt8 {
+            let n = UInt8(v & 0xF)
+            return n < 10 ? (0x30 + n) : (0x37 + n)
+        }
+        out.append(nibble(code >> 12))
+        out.append(nibble(code >> 8))
+        out.append(nibble(code >> 4))
+        out.append(nibble(code))
+    }
+
     private mutating func emitSegmentedChunk(
         _ chunk: PDFSegmentedChunk,
         atX cursorX: Double,
@@ -752,32 +765,36 @@ extension PDFPageContext {
             syntheticBold = needsBold
             syntheticItalic = needsItalic
             if chunk.glyphs.first?.placement != nil { break }
-            var hex = "<"
+            var hexBytes: [UInt8] = []
+            hexBytes.reserveCapacity(chunk.glyphs.count * 4 + 2)
+            hexBytes.append(0x3C) // '<'
             for gl in chunk.glyphs {
                 let code = doc.allocateEmbeddedGlyphCode(
                     fontKey: fontKey,
                     glyphID: gl.glyphID,
                     utf16Units: gl.utf16Units
                 )
-                hex += String(format: "%04X", code)
+                Self.appendHex16(code, into: &hexBytes)
             }
-            hex += ">"
-            encodedOperand = hex
+            hexBytes.append(0x3E) // '>'
+            encodedOperand = String(decoding: hexBytes, as: UTF8.self)
 
         case let .cidFallbackCJK(needsBold, needsItalic):
             fontResName = fontResourceName(for: doc.reserveFallbackCJKFont())
             syntheticBold = needsBold
             syntheticItalic = needsItalic
-            var hex = "<"
+            var hexBytes: [UInt8] = []
+            hexBytes.reserveCapacity(chunk.glyphs.count * 4 + 2)
+            hexBytes.append(0x3C) // '<'
             for gl in chunk.glyphs {
                 let code = doc.allocateFallbackGlyphCode(
                     utf16Units: gl.utf16Units,
                     width1000: gl.fallbackWidth1000
                 )
-                hex += String(format: "%04X", code)
+                Self.appendHex16(code, into: &hexBytes)
             }
-            hex += ">"
-            encodedOperand = hex
+            hexBytes.append(0x3E) // '>'
+            encodedOperand = String(decoding: hexBytes, as: UTF8.self)
         }
 
         let skewC = syntheticItalic ? 0.20 : 0.0

@@ -531,7 +531,7 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
         }
     }
 
-    /// Saves the document to a local file. Use `convert(to:targetExtension:password:)` for another format.
+    /// Saves the document to a local file. Use `convert(to:format:password:)` for another format.
     ///
     /// The extension of `url` decides the type: a template opened from `.dotx` becomes a
     /// document in a `.docx` file, and types without macros leave them out. An extension that is unknown or missing keeps
@@ -609,7 +609,7 @@ extension OfficeDocument {
                 limits: limits,
                 allowMacros: allowMacros
             )
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         if names.contains("worddocument") {
@@ -644,7 +644,7 @@ extension OfficeDocument {
             }
             let document = try OpenDocumentCodec.read(from: archive, format: odfFormat, limits: limits)
             guard case .spreadsheet(var workbook) = document else { return document }
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         if let pkg = try? OPCPackage(data: data, limits: limits), pkg.hasPart("/xl/workbook.bin") {
@@ -658,7 +658,7 @@ extension OfficeDocument {
                 limits: limits,
                 allowMacros: allowMacros
             )
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         return nil
@@ -693,7 +693,8 @@ extension OfficeDocument {
     }
 
     /// Converts the document and saves it to a local file. Without a `format`, the extension of `url` decides. It can
-    /// also be `pdf`, `html`, `md` or `txt`, or `svg`, `png` or `jpeg` for the first page. See
+    /// also be `pdf`, `html`, `md` or `txt`, or `svg`, `png` or `jpeg` for the first page. Markdown and text files then have
+    /// everything, such as notes and comments, which `markdown()` and `plainText()` leave out unless you ask for it. See
     /// `convertData(to:password:)` for passwords and errors.
     ///
     /// The folder must exist. A failure leaves an existing file as it was.
@@ -796,16 +797,21 @@ extension OfficeDocument {
         }
     }
 
-    package static func inspect(
+    /// Looks into a file for its type, macros, embedded objects, links and signatures.
+    ///
+    /// Also accepts files that cannot be opened as a document, such as those with macros. Without its password, the report
+    /// on a protected file covers only the protection. Throws `OfficeError.wrongPassword`, and `.wrongFileType` for data
+    /// that is not an Office file.
+    public static func inspect(
         data rawInput: Data,
-        password: String?,
+        password: String? = nil,
         limits: SecurityLimits = .standard
     ) throws -> PackageInspectionReport {
         var raw = rawInput
         if OOXMLCrypto.isEncryptedOOXML(raw, limits: limits), let pwd = password, !pwd.isEmpty {
             raw = try OOXMLCrypto.decrypt(raw, password: pwd, limits: limits)
         }
-        var report = try recognizingOfficeInput(raw) { try inspect(data: raw, limits: limits) }
+        var report = try recognizingOfficeInput(raw) { try PackageInspector.inspect(data: raw, limits: limits) }
         if report.isCFBContainer, !report.isEncryptedOOXML,
            let biffMeta = inspectBIFF8FilePassMetadata(in: raw, limits: limits) {
             report.encryptionMetadata = biffMeta
@@ -917,4 +923,16 @@ extension OfficeDocument {
         try page(at: index).thumbnail(maxPixelSize: maxPixelSize)
     }
     #endif
+}
+
+private extension Workbook {
+    mutating func finishSpreadsheetImport() {
+        recordArrayResults()
+        if dropUnsupportedRuleFormulas() > 0 {
+            importIssues.append(ValidationIssue(
+                severity: .warning, code: "XLSX_LEGACY_FORMULA_LOST",
+                message: "Defined names or rules with formulas that Excel cannot read were omitted."
+            ))
+        }
+    }
 }

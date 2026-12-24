@@ -45,6 +45,46 @@ struct NumericalAccuracyTests {
         }
     }
 
+    // Independent quadrature and log-factorial references calculated with mpmath at 30–40 digits.
+    @Test func largeCountsAndUnequalBetaShapes() throws {
+        let cases: [(String, Double)] = [
+            ("BETA.DIST(4.81973454759E-8,0.244577954435,7826955.60128,TRUE)", 0.8099589871995787),
+            ("T.DIST.2T(0.864678225003,1036784778)", 0.38721542440717827),
+            ("T.INV.2T(0.0066382547179,5320639702)", 2.714466833978933),
+            ("F.DIST.RT(0.844840135915,2,1421498373)", 0.4296260347097753),
+            ("BINOM.DIST(91814122,306118630,0.3,TRUE)", 0.003709678720106645),
+            ("BINOM.DIST(1955039,6526273,0.3,TRUE)", 0.007586006449652245),
+            ("BINOM.DIST(91814122,306118630,0.3,FALSE)", 1.3809437719820213e-6),
+            ("BINOM.DIST.RANGE(306118630,0.3,91900000,91900800)", 2.661657807725124e-16),
+            ("BINOM.INV(306118630,0.3,0.003709)", 91814122),
+            ("NEGBINOM.DIST(214304508,91814122,0.3,TRUE)", 0.9962917022236653),
+            ("NEGBINOM.DIST(214304508,91814122,0.3,FALSE)", 4.141862909679737e-7),
+            ("POISSON.DIST(1E9,1E9,FALSE)", 1.2615662609049495e-5)
+        ]
+        let values = evaluate(cases.map(\.0))
+        for (index, entry) in cases.enumerated() {
+            let value = try #require(values[index]?.doubleValue, "\(entry.0)")
+            #expect(abs(value / entry.1 - 1) < 1e-10, "\(entry.0) gave \(value)")
+        }
+    }
+
+    @Test func tinyPivotsAndUpperTailsKeepTheirScale() throws {
+        // One degree of freedom is the square of a standard normal. This checks the tail independently.
+        let values = evaluate(["MDETERM({1E-16})*1E16", "MDETERM({1E-15,2E-15;3E-15,4E-15})*1E30",
+                               "CHISQ.INV.RT(1E-300,1)", "MINVERSE({1,2;2,4})"])
+        expectNumber(values[0], 1, relTol: 1e-14, "single pivot")
+        expectNumber(values[1], -2, relTol: 1e-14, "scaled determinant")
+        let quantile = try #require(values[2]?.doubleValue)
+        #expect(abs(Foundation.erfc(sqrt(quantile / 2)) / 1e-300 - 1) < 1e-11)
+        #expect(values[3] == .error(.num))
+    }
+
+    @Test func betaQuantileNearOneRoundsToNearestDouble() {
+        // The 50-digit root starts at 0.99999816691532710857757. Even one ulp changes the tail by 7.6e-10.
+        let values = evaluate(["BETA.INV(1.08211807073E-7,6359944.74255,0.11224874033)"])
+        #expect(values[0] == .number(0.9999981669153271))
+    }
+
     // MARK: - BESSELI (scipy.special.iv oracle values)
 
     @Test func besselIUsesSeriesUntilHankelExpansionConverges() {
@@ -61,6 +101,12 @@ struct NumericalAccuracyTests {
         for (idx, entry) in cases.enumerated() {
             expectNumber(values[idx], entry.1, relTol: 1e-12, entry.0)
         }
+    }
+
+    @Test func binomialQuantilesIncludeTheJumpAtAlpha() {
+        // With four fair trials the first two masses are 1/16 and 4/16. The upper tail is symmetric.
+        let values = evaluate(["BINOM.INV(4,0.5,0.3125)", "BINOM.INV(4,0.5,0.6875)", "BINOM.INV(4,0.5,0.68750001)"])
+        #expect(values == [.number(1), .number(2), .number(3)])
     }
 
     // MARK: - BINOM.INV strict alpha bounds

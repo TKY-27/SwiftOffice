@@ -41,7 +41,8 @@ struct ExcelResultsTests {
         }
     }
 
-    @Test(arguments: [("ExcelResults", 1_670), ("ExcelBoundaries", 346), ("ExcelIntervals", 398), ("ExcelCommon", 400)])
+    @Test(arguments: [("ExcelResults", 1_670), ("ExcelBoundaries", 346), ("ExcelIntervals", 398), ("ExcelCommon", 400),
+                      ("ExcelGroups", 358), ("ExcelMath", 428)])
     func recordedExcelResults(_ fixture: String, count: Int) throws {
         let url = try #require(Bundle.module.url(forResource: fixture, withExtension: "json", subdirectory: "Fixtures"))
         let recording = try JSONDecoder().decode(Recording.self, from: Data(contentsOf: url))
@@ -62,6 +63,11 @@ struct ExcelResultsTests {
         for sample in recording.cases {
             var agrees = true
             let sheet = book.sheets[sample.sheet]
+            if fixture == "ExcelGroups" || fixture == "ExcelMath" {
+                let spill = sheet[sample.row, 2]?.spillTargetRange
+                #expect((spill?.rowCount ?? 1) == sample.excel.count && (spill?.columnCount ?? 1) == sample.excel.first?.count,
+                        "\(sample.formula)")
+            }
             for (r, row) in sample.excel.enumerated() {
                 for (c, result) in row.enumerated() {
                     let actual = sheet[sample.row + r, 2 + c]?.value ?? .blank

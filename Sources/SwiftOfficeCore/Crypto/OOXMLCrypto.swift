@@ -88,6 +88,7 @@ package enum OOXMLCrypto: Sendable {
         password: String,
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Data {
+        guard !password.isEmpty else { throw .passwordRequired }
         let streams = try extractCryptoStreams(from: data, limits: limits)
         let version = try readEncryptionVersion(from: streams.encryptionInfo)
         if version.major == 4 && version.minor == 4 {

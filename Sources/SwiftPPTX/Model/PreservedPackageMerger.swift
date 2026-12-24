@@ -2,6 +2,44 @@ import Foundation
 import SwiftOfficeCore
 import SwiftOfficeRender
 
+/// How slides move to a page of another size: as large as possible, and in the middle.
+private struct SlideFit {
+    let scale: Double
+    let dx: Length
+    let dy: Length
+
+    /// `nil` when nothing has to move.
+    init?(from source: OfficeSize, to target: OfficeSize) {
+        guard source != target, source.width > .zero, source.height > .zero, target.width > .zero, target.height > .zero else { return nil }
+        scale = min(target.width.points / source.width.points, target.height.points / source.height.points)
+        dx = (target.width - source.width * scale) / 2
+        dy = (target.height - source.height * scale) / 2
+    }
+
+    /// A master or layout with its shapes moved. Slides take the places of their placeholders from there.
+    func applied(to data: Data, path: String) -> Data? {
+        guard var document = try? XMLTreeParser.parse(data, partName: path) else { return nil }
+        document.root.mapElements { common in
+            guard common.localName == "cSld" else { return }
+            common.mapElements { tree in
+                guard tree.localName == "spTree" else { return }
+                tree.mapElements { shape in
+                    // This one belongs to the tree itself.
+                    guard shape.localName != "grpSpPr" else { return }
+                    PackageSerializer.updateTopLevelTransform(of: &shape) { child in
+                        guard child.localName == "off" || child.localName == "ext" else { return }
+                        for (name, shift) in [("x", dx), ("y", dy), ("cx", .zero), ("cy", .zero)] {
+                            guard let old = child[attribute: name].flatMap(Int64.init) else { continue }
+                            child[attribute: name] = String((Length(emu: old) * scale + shift).emu)
+                        }
+                    }
+                }
+            }
+        }
+        return try? XMLWriter.serialize(document)
+    }
+}
+
 enum PreservedPackageMerger {
     static func append(_ other: Presentation, into target: inout Presentation) {
         guard !other.slides.isEmpty else { return }
@@ -11,9 +49,8 @@ enum PreservedPackageMerger {
             target.theme = other.theme
         }
         var incomingSlides = prepareIncomingSlides(from: other, existingSlides: target.slides)
-        if other.slideSize != target.slideSize {
-            fitSlides(&incomingSlides, from: other.slideSize, to: target.slideSize)
-        }
+        let fit = SlideFit(from: other.slideSize, to: target.slideSize)
+        if let fit { fitSlides(&incomingSlides, fit) }
         var sourceStore = other.preservedStore
         if sourceStore == nil && other.theme != target.theme {
             sourceStore = makeStandardStore(for: other)
@@ -26,11 +63,12 @@ enum PreservedPackageMerger {
             ensureTargetHasPreservedStore(&target)
             if var baseStore = target.preservedStore {
                 baseStore.mergeGeneration += 1
-                mergeStore(otherStore, into: &baseStore, incomingSlides: &incomingSlides)
+                mergeStore(otherStore, into: &baseStore, incomingSlides: &incomingSlides, fit: fit)
                 target.preservedStore = baseStore
             }
         }
 
+        mergeSections(of: other, incomingSlides, into: &target)
         appendPreparedSlides(incomingSlides, into: &target)
     }
 
@@ -124,6 +162,24 @@ enum PreservedPackageMerger {
         target.preservedStore = seeded
     }
 
+    /// The sections of the added slides follow the others. Every slide is in a section if there are any, as in PowerPoint.
+    private static func mergeSections(of other: Presentation, _ incomingSlides: [Slide], into target: inout Presentation) {
+        guard !other.sections.isEmpty else { return }
+        let newIDs = Dictionary(zip(other.slides, incomingSlides).map { ($0.id, $1.id) }, uniquingKeysWith: { first, _ in first })
+        var sections = other.sections
+        for index in sections.indices { sections[index].slideIDs = sections[index].slideIDs.compactMap { newIDs[$0] } }
+        for (index, slide) in incomingSlides.enumerated() where !sections.contains(where: { $0.slideIDs.contains(slide.id) }) {
+            let previous = index > 0 ? incomingSlides[index - 1].id : nil
+            let place = sections.firstIndex { section in previous.map(section.slideIDs.contains) ?? true } ?? 0
+            let position = previous.flatMap { sections[place].slideIDs.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+            sections[place].slideIDs.insert(slide.id, at: position)
+        }
+        if target.sections.isEmpty, !target.slides.isEmpty {
+            target.sections = [Presentation.Section(name: "Default Section", slideIDs: target.slides.map(\.id))]
+        }
+        target.sections += sections
+    }
+
     private static func appendPreparedSlides(_ incomingSlides: [Slide], into target: inout Presentation) {
         // prepareIncomingSlides already deduplicated the full batch.
         let sectionIDs = Set(target.sections.flatMap(\.slideIDs))
@@ -135,11 +191,8 @@ enum PreservedPackageMerger {
         }
     }
 
-    private static func fitSlides(_ slides: inout [Slide], from source: OfficeSize, to target: OfficeSize) {
-        guard source.width > .zero, source.height > .zero, target.width > .zero, target.height > .zero else { return }
-        let scale = min(target.width.points / source.width.points, target.height.points / source.height.points)
-        let dx = (target.width - source.width * scale) / 2
-        let dy = (target.height - source.height * scale) / 2
+    private static func fitSlides(_ slides: inout [Slide], _ fit: SlideFit) {
+        let scale = fit.scale
         for index in slides.indices {
             for pos in slides[index].elements.indices {
                 var element = slides[index].elements[pos]
@@ -156,7 +209,7 @@ enum PreservedPackageMerger {
                     element = .table(table)
                 default: break
                 }
-                element.frame = OfficeFrame(x: frame.x * scale + dx, y: frame.y * scale + dy,
+                element.frame = OfficeFrame(x: frame.x * scale + fit.dx, y: frame.y * scale + fit.dy,
                                            width: frame.width * scale, height: frame.height * scale)
                 slides[index].elements[pos] = element
             }
@@ -247,7 +300,8 @@ extension PreservedPackageMerger {
     private static func mergeStore(
         _ otherStore: PreservedPackageStore,
         into baseStore: inout PreservedPackageStore,
-        incomingSlides: inout [Slide]
+        incomingSlides: inout [Slide],
+        fit: SlideFit?
     ) {
         let gen = baseStore.mergeGeneration
         for (ext, mime) in otherStore.defaultExtensions where baseStore.defaultExtensions[ext] == nil {
@@ -302,7 +356,7 @@ extension PreservedPackageMerger {
 
         copyRemappedParts(
             candidatePaths: candidatePaths, partRemap: partRemap,
-            otherStore: otherStore, into: &baseStore
+            otherStore: otherStore, into: &baseStore, fit: fit
         )
         mergePresentationRelationships(from: otherStore, partRemap: partRemap, into: &baseStore, gen: gen)
         ModernComments.mergeAuthors(from: otherStore, into: &baseStore, partRemap: partRemap, generation: gen)
@@ -343,15 +397,17 @@ extension PreservedPackageMerger {
         candidatePaths: [String],
         partRemap: PartDictionary<String>,
         otherStore: PreservedPackageStore,
-        into baseStore: inout PreservedPackageStore
+        into baseStore: inout PreservedPackageStore,
+        fit: SlideFit?
     ) {
         for norm in candidatePaths {
             guard let destNorm = partRemap[norm] else { continue }
             if destNorm == norm, baseStore.hasPart(destNorm) { continue }
             guard let bytes = otherStore.partData(norm) else { continue }
-            baseStore.rawParts[destNorm] = bytes
             // The same extension can stand for another type in the other file.
             let type = otherStore.contentType(for: norm)
+            let isInherited = type?.hasSuffix(".slideMaster+xml") == true || type?.hasSuffix(".slideLayout+xml") == true
+            baseStore.rawParts[destNorm] = isInherited ? fit?.applied(to: bytes, path: norm) ?? bytes : bytes
             if type != baseStore.contentType(for: destNorm) { baseStore.contentTypesByPart[destNorm] = type }
 
             if let oldRels = otherStore.preservedRelationshipsByPart[norm], !oldRels.isEmpty {

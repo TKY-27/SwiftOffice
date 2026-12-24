@@ -154,10 +154,17 @@ enum DocumentSanitizer {
         _ book: inout Workbook, options: SanitizeOptions, limits: SecurityLimits, depth: Int = 0
     ) throws -> SanitizeReport {
         var report = SanitizeReport()
-        // A workbook with such a formula cannot be saved, and the steps below save it.
-        report.removedExternalLinks += dropReferences(toWorkbooksAfter: book.externalLinkCount, in: &book)
         let shouldStripHidden = options.removesHiddenContent
         let shouldStripUnmodeled = options.removesUnsupportedObjects || options.rebuildsFile
+        let needsPivotReconcile = shouldStripHidden || options.removesExternalLinks || shouldStripUnmodeled
+        let prePivotState = needsPivotReconcile
+            ? PivotTableEngine.capturePreSanitizeState(in: book)
+            : nil
+
+        // Remove formulas with external targets before the first intermediate save.
+        report.removedExternalLinks += dropReferences(
+            toWorkbooksAfter: book.externalLinkCount, in: &book, removeExternal: options.removesExternalLinks
+        )
         report.removedUnsupportedItems += try countUnmodeledPackageParts(
             data: book.data(isReproducible: true, limits: limits),
             enabled: shouldStripUnmodeled,
@@ -167,11 +174,6 @@ enum DocumentSanitizer {
         if options.removesMetadata {
             report.clearedMetadataFields = clearMetadata(&book.properties)
         }
-
-        let needsPivotReconcile = shouldStripHidden || options.removesExternalLinks || shouldStripUnmodeled
-        let prePivotState = needsPivotReconcile
-            ? PivotTableEngine.capturePreSanitizeState(in: book)
-            : nil
 
         var reducedSheets = Set<String>()
         if shouldStripHidden {
@@ -192,20 +194,18 @@ enum DocumentSanitizer {
             book.sheets = keptSheets
         }
 
-        if options.removesExternalLinks {
-            for (name, expr) in book.definedNames where spreadsheetFormulaHasExternalTarget(expr) {
-                book.definedNames.removeValue(forKey: name)
-                report.removedExternalLinks += 1
-            }
-        }
-
         for idx in book.sheets.indices {
             if options.removesComments {
                 report.removedComments += book.sheets[idx].comments.count
                 book.sheets[idx].comments.removeAll()
             }
             if options.removesExternalLinks {
-                report.removedExternalLinks += stripSheetLinks(&book.sheets[idx])
+                for (address, cell) in book.sheets[idx].cells {
+                    if let link = cell.hyperlink, UnsafeLinkDetector.isUnsafeOrExternal(link) {
+                        book.sheets[idx].cells[address]?.hyperlink = nil
+                        report.removedExternalLinks += 1
+                    }
+                }
             }
             if shouldStripHidden {
                 let removed = stripHiddenSheetRowsAndColumns(&book.sheets[idx])
@@ -242,6 +242,7 @@ enum DocumentSanitizer {
                 variant: .xlsx,
                 pivotTables: book.pivotTables
             )
+            report.removedUnsupportedItems += clean.dropUnsupportedRuleFormulas()
             clean.iteration = book.iteration
             clean.precisionAsShown = book.precisionAsShown
             book = clean
@@ -252,10 +253,11 @@ enum DocumentSanitizer {
     }
 
     /// Keeps only the values of formulas that name a workbook by a higher number, or not by its number. `[0]` is the file itself.
-    private static func dropReferences(toWorkbooksAfter links: Int, in book: inout Workbook) -> Int {
+    private static func dropReferences(toWorkbooksAfter links: Int, in book: inout Workbook, removeExternal: Bool = false) -> Int {
         var dropped = 0
         func leavesFile(_ formula: String) -> Bool {
-            Cell.externalWorkbooks(in: formula).contains { !(0...links).contains(Int($0) ?? -1) }
+            (removeExternal && spreadsheetFormulaHasExternalTarget(formula)) ||
+                Cell.externalWorkbooks(in: formula).contains { !(0...links).contains(Int($0) ?? -1) }
         }
         func drop(from names: inout [String: String]) {
             for (name, formula) in names where leavesFile(formula) {
@@ -266,6 +268,7 @@ enum DocumentSanitizer {
         drop(from: &book.definedNames)
         for index in book.sheets.indices {
             drop(from: &book.sheets[index].definedNames)
+            dropped += book.sheets[index].dropRules(where: leavesFile)
             for (address, cell) in book.sheets[index].cells where cell.formula.map(leavesFile) == true {
                 book.sheets[index].cells[address]?.formula = nil
                 dropped += 1

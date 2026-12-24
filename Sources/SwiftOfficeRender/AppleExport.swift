@@ -8,7 +8,8 @@ extension OfficePage {
     /// Draws the page as an sRGB picture for SwiftUI, UIKit or AppKit. `scale` is in pixels for each point: 1 gives 72
     /// dpi, independent of the display.
     ///
-    /// Throws `OfficeError.invalidArgument` when a side would be 0 or more than 16,384 pixels.
+    /// Throws `OfficeError.invalidArgument` when a side would be 0 or more than 16,384 pixels, or the picture would have more
+    /// than 32 million pixels, and `.invalidContent` for a page without a size.
     public func render(scale: Double = 2) throws -> CGImage {
         guard size.width > .zero, size.height > .zero else { throw OfficeError.invalidPageSize }
         let width = (size.width.points * scale).rounded()

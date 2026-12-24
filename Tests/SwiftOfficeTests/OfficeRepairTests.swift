@@ -129,6 +129,20 @@ struct OfficeRepairTests {
         #expect(throws: OfficeError.self) { try book.data() }
     }
 
+    @Test func namesOfASpreadsheetAreOneInAnyCase() throws {
+        let made = Workbook(sheets: [Worksheet(name: "S", rows: [[1, 2]])], definedNames: ["Alpha": "S!$A$1", "Beta": "S!$B$1"])
+        var archive = try ZIPArchive(data: OfficeDocument(made).convertData(to: "ods"))
+        let index = try #require(archive.entries.firstIndex { $0.path == "content.xml" })
+        let content = String(decoding: try archive.entries[index].decodedData(), as: UTF8.self)
+        archive.entries[index] = ZIPEntry(
+            path: "content.xml", data: Data(content.replacingOccurrences(of: "\"Beta\"", with: "\"ALPHA\"").utf8)
+        )
+        let read = try OfficeDocument(data: archive.serialize())
+        guard case .spreadsheet(let book) = read else { return }
+        #expect(book.definedNames.count == 1)
+        #expect(try Workbook(data: read.convertData(to: "xlsx")).definedNames.count == 1)
+    }
+
     @Test("Defined names that Excel deletes are reported and not saved",
         arguments: ["TAX2024", "Tax0001", "R1C1", "c", "two words", "1st", "a-b", ""])
     func invalidNames(name: String) throws {

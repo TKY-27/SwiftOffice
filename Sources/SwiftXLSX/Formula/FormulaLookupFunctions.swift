@@ -267,11 +267,14 @@ extension FormulaEvaluationEngine {
 
     static func findInLookupIndex(
         needle: ScalarValue, index: ColumnLookupIndex, matchMode: Int, searchMode: Int,
-        allowWildcardsInExact: Bool, sameCategoryApprox: Bool, uses1904: Bool
+        allowWildcardsInExact: Bool, sameCategoryApprox: Bool, uses1904: Bool, matchBlank: Bool = false
     ) -> Result<Int?, ExcelError> {
         if case .error(let e) = needle { return .failure(e) }
         let values = index.values
         guard !values.isEmpty else { return .success(nil) }
+        if matchBlank && needle == .blank {
+            return .success(searchMode > 0 ? values.firstIndex(of: .blank) : values.lastIndex(of: .blank))
+        }
         let effNeedle: ScalarValue = needle == .blank ? .number(0.0) : needle
         let needleCat = lookupCategory(effNeedle)
 
@@ -505,7 +508,7 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> FormulaValue {
         switch Self.findInLookupIndex(
             needle: needle, index: indexObj, matchMode: mMode, searchMode: sMode,
-            allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904
+            allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904, matchBlank: true
         ) {
         case .failure(let e): throw e
         case .success(nil):
@@ -558,7 +561,7 @@ extension FormulaEvaluationEngine {
                 row.map { needle in
                     switch Self.findInLookupIndex(
                         needle: needle, index: indexObj, matchMode: mMode, searchMode: sMode,
-                        allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904
+                        allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904, matchBlank: true
                     ) {
                     case .failure(let e): return .error(e)
                     case .success(nil): return nfScalar
@@ -578,7 +581,7 @@ extension FormulaEvaluationEngine {
             row.map { needle in
                 switch Self.findInLookupIndex(
                     needle: needle, index: indexObj, matchMode: mMode, searchMode: sMode,
-                    allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904
+                    allowWildcardsInExact: mMode == 2, sameCategoryApprox: false, uses1904: uses1904, matchBlank: true
                 ) {
                 case .failure(let e): return .error(e)
                 case .success(nil): return nfScalar

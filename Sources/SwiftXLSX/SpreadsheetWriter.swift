@@ -1030,12 +1030,18 @@ extension Workbook {
     }
 
     private func validateWorkbook() throws {
+        let issues = nonCellFormulaIssues()
+        if !issues.isEmpty { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
         guard sheets.contains(where: { !$0.isHidden }) || source?.tabs.contains(where: \.isVisibleSheet) == true else {
             throw OfficeError.invalidWorkbook("At least one visible worksheet is required")
         }
         var names = Set<String>()
         for (index, sheet) in sheets.enumerated() {
-            if let issue = sheet.invalidColor(sheetIndex: index) { throw OfficeError.invalidContent(ValidationReport(issues: [issue])) }
+            var issues = sheet.invalidColor(sheetIndex: index).map { [$0] } ?? []
+            let original = sheet.sourcePath.flatMap { source?.originals[$0] }, location = DocumentLocation.sheet(index, name: sheet.name)
+            Self.validateSheetSizes(on: sheet, original: original, sheetLoc: location, into: &issues)
+            if sheet.mergedRanges != original?.mergedRanges { Self.validateMerges(on: sheet, sheetLoc: location, into: &issues) }
+            guard issues.isEmpty else { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
             let name = sheet.name
             guard !name.isEmpty, sheetNameLength(sheet) <= 31, !name.hasPrefix("'"), !name.hasSuffix("'"),
                   name.rangeOfCharacter(from: CharacterSet(charactersIn: "[]:*?/\\\r\n")) == nil,
