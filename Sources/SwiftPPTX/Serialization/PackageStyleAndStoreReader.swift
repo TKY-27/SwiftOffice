@@ -252,13 +252,16 @@ extension PackageReader {
         excludedParts.formUnion(consumedNotesParts)
         excludedParts.formUnion(consumedCommentParts)
 
+        let modernComments = Set(package.relationshipsByPart.flatMap { source, relationships in
+            relationships.filter(ModernComments.isThread).map { OPCPackage.resolveTarget($0.target, relativeTo: source) }
+        })
         var lazySource = package
         var keptNormalizedPaths: Set<String> = []
         for rawPath in package.partPaths {
             let norm = OPCPackage.normalizePartPath(rawPath)
             if excludedParts.contains(norm) || norm.hasSuffix(".rels")
                 || norm == "/ppt/commentAuthors.xml"
-                || norm.hasPrefix("/ppt/comments/") && package.overrideContentTypes[norm] != ModernComments.contentType {
+                || norm.hasPrefix("/ppt/comments/") && !modernComments.contains(norm) {
                 lazySource.removePart(norm)
             } else {
                 keptNormalizedPaths.insert(norm)

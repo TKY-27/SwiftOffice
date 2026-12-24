@@ -48,6 +48,46 @@ struct FuzzRegressionTests {
         #expect(try Presentation(data: package.serialize()).slides.count == 1)
     }
 
+    @Test("A slide that is listed twice is one slide, because a file holds it once")
+    func slideListedTwice() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "First")]).data())
+        var document = try #require(try package.xmlPart("ppt/presentation.xml"))
+        document.root.mapElements { list in
+            if list.localName == "sldIdLst" { list.children += list.children }
+        }
+        try package.setXMLPart("ppt/presentation.xml", contentType: OPCContentTypes.presentation, document: document)
+        #expect(try Presentation(data: package.serialize()).slides.map(\.title) == ["First"])
+    }
+
+    @Test("The first master of a presentation decides the theme, not the first relationship, also after a save")
+    func themeOfFirstMaster() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "First")]).data())
+        let main = "/ppt/presentation.xml", second = "/ppt/slideMasters/slideMaster2.xml"
+        let theme = try #require(try package.xmlPart("ppt/theme/theme1.xml"))
+        var otherTheme = theme
+        otherTheme.root[attribute: "name"] = "Other"
+        try package.setXMLPart("ppt/theme/theme9.xml", contentType: OPCContentTypes.theme, document: otherTheme)
+        let master = try #require(try package.xmlPart("ppt/slideMasters/slideMaster1.xml"))
+        try package.setXMLPart(second, contentType: OPCContentTypes.slideMaster, document: master)
+        package.addRelationship(from: second, type: OPCRelationshipTypes.theme, target: "../theme/theme9.xml")
+        let other = OPCRelationship(id: "rId0", type: OPCRelationshipTypes.slideMaster, target: "slideMasters/slideMaster2.xml")
+        package.relationshipsByPart[main]?.insert(other, at: 0)
+
+        let deck = try Presentation(data: package.serialize())
+        #expect(deck.theme.name == theme.root[attribute: "name"])
+        #expect(try Presentation(data: deck.data()).theme.name == deck.theme.name)
+    }
+
+    @Test("A document whose properties point at its own main part survives an edit")
+    func propertiesPointingAtMainPart() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "First")]).data())
+        let index = try #require(package.relationshipsByPart["/"]?.firstIndex { $0.type.hasSuffix("/extended-properties") })
+        package.relationshipsByPart["/"]?[index].target = "ppt/presentation.xml"
+        var deck = try Presentation(data: package.serialize())
+        deck.slides.append(Slide(title: "Second"))
+        #expect(try Presentation(data: deck.data()).slides.count == 2)
+    }
+
     @Test("A merged range as large as the sheet is converted without visiting its cells", .timeLimit(.minutes(1)))
     func hugeMergedRange() throws {
         var sheet = Worksheet(name: "S", rows: [["a", "b", "c", "d"], ["e", "f", "g", "h"]])
