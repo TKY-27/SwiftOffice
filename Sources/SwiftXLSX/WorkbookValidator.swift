@@ -182,12 +182,8 @@ extension Workbook {
         }
     }
 
-    private static func validateMergedRangesAndTables(
-        on sheet: Worksheet,
-        sheetLoc: DocumentLocation,
-        seenTableNames: inout Set<String>,
-        into issues: inout [ValidationIssue]
-    ) {
+    /// Excel repairs a file in which merged cells overlap.
+    static func validateMerges(on sheet: Worksheet, sheetLoc: DocumentLocation, into issues: inout [ValidationIssue]) {
         for (earlier, later) in overlaps(among: sheet.mergedRanges) {
             issues.append(ValidationIssue(
                 severity: .error,
@@ -198,6 +194,15 @@ extension Workbook {
                     + "overlap on worksheet '\(sheet.name)'."
             ))
         }
+    }
+
+    private static func validateMergedRangesAndTables(
+        on sheet: Worksheet,
+        sheetLoc: DocumentLocation,
+        seenTableNames: inout Set<String>,
+        into issues: inout [ValidationIssue]
+    ) {
+        validateMerges(on: sheet, sheetLoc: sheetLoc, into: &issues)
         for (earlier, later) in overlaps(among: sheet.tables.map(\.range)) {
             let (a, b) = (sheet.tables[earlier], sheet.tables[later])
             issues.append(ValidationIssue(
@@ -260,7 +265,7 @@ extension Workbook {
     }
 
     /// Sizes that are still as in the source file are kept when saving.
-    private static func validateSheetSizes(
+    static func validateSheetSizes(
         on sheet: Worksheet,
         original: Worksheet?,
         sheetLoc: DocumentLocation,

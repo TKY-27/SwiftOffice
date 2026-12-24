@@ -271,6 +271,11 @@ extension SwiftOfficeCLI {
         let bytes = try readInputBytes(parsed.positionals[0], limits: input.limits)
         // Encrypted files of every generation are compound files.
         guard CFBContainer.hasCFBSignature(bytes) else { throw OfficeError.invalidArgument("The file has no password") }
+        guard OOXMLCrypto.isEncryptedOOXML(bytes, limits: input.limits) else {
+            throw OfficeError.unsupportedEncryption(
+                "Only .docx, .xlsx, .pptx and their variants can be decrypted. Use 'convert' with the password for older formats"
+            )
+        }
         let decrypted = try OOXMLCrypto.decrypt(bytes, password: password, limits: input.limits)
         _ = try OfficeDocument(data: decrypted, limits: input.limits, allowMacros: input.allowMacros)
         try writeOutput(decrypted, to: output, binary: true)
