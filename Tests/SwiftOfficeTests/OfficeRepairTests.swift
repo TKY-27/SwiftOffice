@@ -592,15 +592,21 @@ struct OfficeRepairTests {
         #expect(xml.contains(#"<a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=nextslide""#))
     }
 
-    @Test("Part names with letters outside ASCII are escaped, and types are not declared for relationship parts")
+    @Test("Part names with letters outside ASCII are escaped wherever they stand, and types are not declared for relationship parts")
     func partNames() throws {
         var package = OPCPackage()
         package.setBinaryPart("/media/Cortázar 1.wav", contentType: "audio/x-wav", data: Data([1]))
         package.addRelationship(from: "/", type: "urn:t", target: "media/a.wav")
+        package.addRelationship(from: "/", type: "urn:t", target: "media/Cortázar%201.wav")
+        package.addRelationship(from: "/media/Cortázar 1.wav", type: "urn:t", target: "https://example.com/é", isExternal: true)
         package.overrideContentTypes["/media/_rels/a.xml.rels"] = OPCContentTypes.relationships
         let saved = try OPCPackage(data: package.serialize())
-        let entry = try #require(ZIPArchive(data: package.serialize())["[Content_Types].xml"])
-        let types = String(decoding: entry, as: UTF8.self)
+        let archive = try ZIPArchive(data: package.serialize())
+        let types = String(decoding: try #require(archive["[Content_Types].xml"]), as: UTF8.self)
+        let targets = String(decoding: try #require(archive["_rels/.rels"]), as: UTF8.self)
+        #expect(targets.contains(#"Target="media/Cort%C3%A1zar%201.wav""#))
+        #expect(archive["media/Cort%C3%A1zar%201.wav"] != nil && archive["media/_rels/Cort%C3%A1zar%201.wav.rels"] != nil)
+        #expect(saved.relationships(for: "/media/Cortázar 1.wav").map(\.target) == ["https://example.com/é"])
         #expect(types.contains(#"PartName="/media/Cort%C3%A1zar%201.wav""#) && !types.contains("a.xml.rels"))
         #expect(saved.partData("/media/Cortázar 1.wav") == Data([1]))
     }

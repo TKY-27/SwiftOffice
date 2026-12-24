@@ -29,7 +29,7 @@ extension OPCPackage {
         for record in partRecords.values {
             let norm = Self.normalizePartPath(record.originalPath)
             guard norm != "/" else { continue }
-            let zipPath = Self.encodePercentEscapesForZIP(ZIPArchive.stripLeadingSlashes(norm))
+            let zipPath = ZIPArchive.stripLeadingSlashes(Self.percentEncodePartURI(norm))
             let compress: Bool
             switch record.payload {
             case .compressed(let slice):
@@ -51,9 +51,7 @@ extension OPCPackage {
         }
 
         for item in mergedRelsByCanon.values {
-            let relsZipPath = Self.encodePercentEscapesForZIP(
-                Self.relsZipEntryPath(forSourcePart: item.sourcePath)
-            )
+            let relsZipPath = Self.relsZipEntryPath(forSourcePart: Self.percentEncodePartURI(item.sourcePath))
             let relsData = try Self.serializeRelationships(item.rels)
             bodyEntries.append(ZIPEntry(path: relsZipPath, data: relsData, compress: true))
         }
@@ -204,7 +202,7 @@ extension OPCPackage {
             var attrs: [(String, String)] = [
                 ("Id", rel.id),
                 ("Type", rel.type),
-                ("Target", rel.target)
+                ("Target", rel.isExternal ? rel.target : percentEncodeNonASCII(rel.target))
             ]
             if rel.isExternal {
                 attrs.append(("TargetMode", "External"))
@@ -272,35 +270,10 @@ extension OPCPackage {
         return "/" + encodedSegments.joined(separator: "/")
     }
 
-    static func encodePercentEscapesForZIP(_ rawZipPath: String) -> String {
-        guard rawZipPath.utf8.contains(0x25) else { return rawZipPath }
-        let bytes = Array(rawZipPath.utf8)
-        var needsEscape = false
-        var idx = 0
-        while idx < bytes.count {
-            if bytes[idx] == 0x25, idx + 2 < bytes.count,
-               hexVal(bytes[idx + 1]) != nil,
-               hexVal(bytes[idx + 2]) != nil {
-                needsEscape = true
-                break
-            }
-            idx += 1
-        }
-        guard needsEscape else { return rawZipPath }
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count + 4)
-        idx = 0
-        while idx < bytes.count {
-            if bytes[idx] == 0x25, idx + 2 < bytes.count,
-               hexVal(bytes[idx + 1]) != nil,
-               hexVal(bytes[idx + 2]) != nil {
-                out.append(contentsOf: [0x25, 0x32, 0x35])
-            } else {
-                out.append(bytes[idx])
-            }
-            idx += 1
-        }
-        return String(decoding: out, as: UTF8.self)
+    /// A target that is kept must still lead to its part, whose name is escaped.
+    private static func percentEncodeNonASCII(_ text: String) -> String {
+        guard !text.utf8.allSatisfy({ $0 < 0x80 }) else { return text }
+        return text.unicodeScalars.map { $0.isASCII ? String($0) : percentEncodeTargetSegment(Substring(String($0))) }.joined()
     }
 
     package static func percentDecodePath(_ raw: String) -> String {

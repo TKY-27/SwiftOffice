@@ -93,8 +93,9 @@ class Package:
     def __init__(self, path):
         self.found = []
         self.archive = zipfile.ZipFile(path)
-        self.names = [name for name in self.archive.namelist() if not name.endswith("/")]
-        self.known = {name.lower(): name for name in self.names}
+        stored = [name for name in self.archive.namelist() if not name.endswith("/")]
+        self.names = [urllib.parse.unquote(name) for name in stored]
+        self.known = {urllib.parse.unquote(name).lower(): name for name in stored}
         for name in repeated([name.lower() for name in self.names]):
             self.add("part-twice", name)
         self.trees = {}
@@ -118,7 +119,8 @@ class Package:
     def read_types(self):
         root = self.tree("[Content_Types].xml")
         self.defaults = {e.get("Extension", "").lower(): e.get("ContentType", "") for e in root if e.tag.endswith("}Default")}
-        self.overrides = {e.get("PartName", "").lstrip("/").lower(): e.get("ContentType", "") for e in root if e.tag.endswith("}Override")}
+        self.overrides = {urllib.parse.unquote(e.get("PartName", "")).lstrip("/").lower(): e.get("ContentType", "")
+                          for e in root if e.tag.endswith("}Override")}
         entries = [(e.tag, (e.get("Extension") or e.get("PartName") or "").lower()) for e in root]
         for entry in repeated(entries):
             self.add("content-type-twice", entry[1])
