@@ -152,6 +152,8 @@ extension Worksheet {
         if original?.conditionalFormats != conditionalFormats {
             let cfElements = try buildConditionalFormattingElements(styles: &styles)
             root.replaceAllOrderedChildren("conditionalFormatting", with: cfElements, order: wsOrder)
+            let extended = try ConditionalFormatExtension.element(for: conditionalFormats, styles: &styles)
+            Self.replaceExtension(ConditionalFormatExtension.uri, with: extended, in: &root)
         }
         if original?.dataValidations != dataValidations {
             let dvNode = buildDataValidationsElement()
@@ -612,17 +614,21 @@ extension Worksheet {
         original: Worksheet?
     ) throws {
         guard original?.sparklineGroups != sparklineGroups else { return }
-        let wsOrder = SpreadsheetSchemaOrder.worksheet
-        var otherExts = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
-            $0[attribute: "uri"]?.uppercased() != SparklineXMLCodec.extensionURI.uppercased()
+        let element = try sparklineGroups.isEmpty ? nil : SparklineXMLCodec.serializeExtension(sparklineGroups)
+        Self.replaceExtension(SparklineXMLCodec.extensionURI, with: element, in: &root)
+    }
+
+    private static func replaceExtension(
+        _ uri: String, with element: SwiftOfficeCore.XMLElement?, in root: inout SwiftOfficeCore.XMLElement
+    ) {
+        var extensions = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
+            $0[attribute: "uri"]?.uppercased() != uri.uppercased()
         }
-        if !sparklineGroups.isEmpty {
-            otherExts.append(try SparklineXMLCodec.serializeExtension(sparklineGroups))
-        }
+        if let element { extensions.append(element) }
         root.replaceOrderedChild(
             "extLst",
-            with: otherExts.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: otherExts),
-            order: wsOrder
+            with: extensions.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: extensions),
+            order: SpreadsheetSchemaOrder.worksheet
         )
     }
 }

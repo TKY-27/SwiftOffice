@@ -192,6 +192,12 @@ extension Worksheet {
             conditionalFormats[i].colorScaleStops = conditionalFormats[i].colorScaleStops?.map { stop in
                 ColorScaleStop(kind: stop.kind, value: stop.value.map { changes.formula($0, in: scope) })
             }
+            if var graphic = conditionalFormats[i].details?.graphic, changes.patch(&graphic) {
+                conditionalFormats[i].details?.graphic = graphic
+            }
+            if var graphic = conditionalFormats[i].details?.extendedGraphic, changes.patch(&graphic) {
+                conditionalFormats[i].details?.extendedGraphic = graphic
+            }
         }
         for i in sparklineGroups.indices {
             for j in sparklineGroups[i].items.indices {

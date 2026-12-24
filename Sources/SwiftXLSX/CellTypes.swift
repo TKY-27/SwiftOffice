@@ -715,7 +715,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     public enum RuleType: String, Sendable, Hashable, Codable {
         /// The value compares as `operator` says with the first formula, and the second one for `between`.
         case cellIs
-        /// The first formula is TRUE. Pages drawn by SwiftOffice do not show this rule.
+        /// The first formula is TRUE.
         case expression
         case containsText
         case notContainsText
@@ -733,6 +733,12 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
         case aboveAverage
         /// The background runs through `colorScaleColors` from the lowest to the highest value.
         case colorScale
+        /// The value is a date in a period around the current day. Without a period from a file, this is today.
+        case timePeriod
+        /// A bar whose length follows the value. Its look comes from the file; a new rule gets a blue bar.
+        case dataBar
+        /// An icon for the size of the value. The icons come from the file; a new rule gets three traffic lights.
+        case iconSet
     }
 
     public var ranges: [CellRange]
@@ -740,7 +746,8 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     /// The rule with the lowest number wins where rules disagree. Give each rule of a sheet its own number.
     public var priority: Int
     public var `operator`: DataValidation.Operator?
-    /// With or without `=`. References are relative to the first cell of `ranges`.
+    /// With or without `=`. Relative references are written for the first cell of `ranges`. If there are several, it is the
+    /// top-left corner of the area around all of them.
     public var formulas: [String]
     /// The text to look for in the rules about text.
     public var text: String?
@@ -755,6 +762,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     public var colorScaleColors: [OfficeColor]
     /// Where these colors stand in the file that the rule comes from. `nil` is the lowest value, the median and the highest.
     var colorScaleStops: [ColorScaleStop]?
+    var details: ConditionalFormatDetails?
 
     public init(
         ranges: [CellRange],
@@ -783,9 +791,13 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     }
 }
 
-/// `cfvo`: the value that has one of the colors of a color scale.
+/// `cfvo`: the value at which a color of a color scale stands, a data bar starts or ends, or an icon begins.
 struct ColorScaleStop: Sendable, Hashable, Codable {
-    enum Kind: String, Sendable, Hashable, Codable { case min, max, num, percent, percentile, formula }
+    enum Kind: String, Sendable, Hashable, Codable {
+        case min, max, num, percent, percentile, formula
+        /// The lowest value or 0, and the highest value or 0. Only in the extension for newer versions of Excel.
+        case autoMin, autoMax
+    }
 
     var kind: Kind
     /// A number, a reference or a formula.
@@ -801,27 +813,6 @@ extension ConditionalFormatRule {
     var usedColorScaleStops: [ColorScaleStop] {
         let count = min(3, colorScaleColors.count)
         return colorScaleStops.flatMap { $0.count == count ? $0 : nil } ?? ColorScaleStop.standard(count: count)
-    }
-
-    /// The formula that Excel writes, and needs, for a rule about text, blanks or errors.
-    var standardFormula: String? {
-        guard let cell = ranges.first?.normalized.start.description else { return nil }
-        let literal = "\"" + (text ?? "").replacingOccurrences(of: "\"", with: "\"\"") + "\""
-        switch type {
-        case .blanks: return "LEN(TRIM(\(cell)))=0"
-        case .notBlanks: return "LEN(TRIM(\(cell)))>0"
-        case .containsErrors: return "ISERROR(\(cell))"
-        case .notContainsErrors: return "NOT(ISERROR(\(cell)))"
-        case .containsText, .notContainsText, .beginsWith, .endsWith:
-            guard text?.isEmpty == false else { return nil }
-        default: return nil
-        }
-        switch type {
-        case .containsText: return "NOT(ISERROR(SEARCH(\(literal),\(cell))))"
-        case .notContainsText: return "ISERROR(SEARCH(\(literal),\(cell)))"
-        case .beginsWith: return "LEFT(\(cell),LEN(\(literal)))=\(literal)"
-        default: return "RIGHT(\(cell),LEN(\(literal)))=\(literal)"
-        }
     }
 
     var textOperator: String? {

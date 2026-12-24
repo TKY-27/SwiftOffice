@@ -295,40 +295,44 @@ struct SpreadsheetStyles {
         guard let root else { return [] }
         let indexed = resolvedIndexedPalette(root)
         let dxfNodes = root.firstChild(localName: "dxfs")?.children(localName: "dxf") ?? []
-        return dxfNodes.enumerated().map { idx, dxf in
-            var style = CellStyle()
-            let fontNode = dxf.firstChild(localName: "font")
-            if let fontNode {
-                readFont(fontNode, into: &style, theme: themePalette, indexed: indexed)
-            }
-            let fillNode = dxf.firstChild(localName: "fill")
-            if let pattern = fillNode?.firstChild(localName: "patternFill") {
-                style.backgroundColor = resolveColor(
-                    pattern.firstChild(localName: "bgColor") ?? pattern.firstChild(localName: "fgColor"),
-                    theme: themePalette,
-                    indexed: indexed
-                )
-            }
-            let borderNode = dxf.firstChild(localName: "border")
-            if let borderNode {
-                let b = readBorders(borderNode, theme: themePalette, indexed: indexed)
-                if !b.isEmpty { style.borders = b }
-            }
-            if let numFmt = dxf.firstChild(localName: "numFmt") {
-                style.numberFormat = numFmt[attribute: "formatCode"]
-            }
-            if let prot = dxf.firstChild(localName: "protection") {
-                let locked = prot[attribute: "locked"].map(SpreadsheetXML.flag) ?? true
-                let hidden = prot[attribute: "hidden"].map(SpreadsheetXML.flag) ?? false
-                style.protection = CellProtection(isLocked: locked, isHidden: hidden)
-            }
-            style.sourceProvenance = StyleProvenance(
-                xfIndex: idx, xfElement: dxf,
-                fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
-                baseline: style.snapshot
-            )
-            return style
+        return dxfNodes.enumerated().map { style(ofDXF: $1, index: $0, theme: themePalette, indexed: indexed) }
+    }
+
+    static func style(
+        ofDXF dxf: SwiftOfficeCore.XMLElement, index: Int, theme themePalette: [String], indexed: [String] = defaultIndexedPalette
+    ) -> CellStyle {
+        var style = CellStyle()
+        let fontNode = dxf.firstChild(localName: "font")
+        if let fontNode {
+            readFont(fontNode, into: &style, theme: themePalette, indexed: indexed)
         }
+        let fillNode = dxf.firstChild(localName: "fill")
+        if let pattern = fillNode?.firstChild(localName: "patternFill") {
+            style.backgroundColor = resolveColor(
+                pattern.firstChild(localName: "bgColor") ?? pattern.firstChild(localName: "fgColor"),
+                theme: themePalette,
+                indexed: indexed
+            )
+        }
+        let borderNode = dxf.firstChild(localName: "border")
+        if let borderNode {
+            let b = readBorders(borderNode, theme: themePalette, indexed: indexed)
+            if !b.isEmpty { style.borders = b }
+        }
+        if let numFmt = dxf.firstChild(localName: "numFmt") {
+            style.numberFormat = numFmt[attribute: "formatCode"]
+        }
+        if let prot = dxf.firstChild(localName: "protection") {
+            let locked = prot[attribute: "locked"].map(SpreadsheetXML.flag) ?? true
+            let hidden = prot[attribute: "hidden"].map(SpreadsheetXML.flag) ?? false
+            style.protection = CellProtection(isLocked: locked, isHidden: hidden)
+        }
+        style.sourceProvenance = StyleProvenance(
+            xfIndex: index, xfElement: dxf,
+            fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
+            baseline: style.snapshot
+        )
+        return style
     }
 
     private static func readFont(
@@ -585,6 +589,19 @@ struct SpreadsheetStyles {
             return prov.xfIndex
         }
         if let existing = dxfIDs[style] { return existing }
+        let id = dxfs.count
+        dxfs.append(try dxfElement(for: style))
+        dxfIDs[style] = id
+        return id
+    }
+
+    /// The element for a conditional format: the one from its file if that still says the same.
+    mutating func dxfElement(for style: CellStyle) throws -> SwiftOfficeCore.XMLElement {
+        if let source = style.sourceProvenance, style.snapshot == source.baseline, source.xfElement.localName == "dxf" {
+            var element = source.xfElement
+            element.name = "dxf"
+            return element
+        }
         var children: [SwiftOfficeCore.XMLElement] = []
 
         var fontChildren: [SwiftOfficeCore.XMLElement] = []
@@ -627,11 +644,7 @@ struct SpreadsheetStyles {
             children.append(prot)
         }
 
-        let dxfNode = SwiftOfficeCore.XMLElement("dxf", elements: children)
-        let id = dxfs.count
-        dxfIDs[style] = id
-        dxfs.append(dxfNode)
-        return id
+        return SwiftOfficeCore.XMLElement("dxf", elements: children)
     }
 
     static func makeBorderElement(_ cellBorders: CellBorders) throws -> SwiftOfficeCore.XMLElement {

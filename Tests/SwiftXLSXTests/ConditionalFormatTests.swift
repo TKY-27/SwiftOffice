@@ -1,0 +1,439 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+@testable import SwiftXLSX
+import Testing
+
+/// What the pages of a workbook show of the conditional formats in its file.
+@Suite("Conditional formats on pages")
+struct ConditionalFormatTests {
+    /// Thursday, 14 March 2024.
+    private static let today = Date(timeIntervalSince1970: 1_710_374_400)
+
+    // MARK: - Which cells a rule applies to
+
+    /// Column A has numbers, column B texts, column C other kinds of values, and column D the days around `today`.
+    private static let values: [[CellValue]] = [
+        [1, "apple", .blank, .number(45_365)],
+        [2, "Pineapple", .error(.na), .number(45_364.5)],
+        [2, "pear", " ", .number(45_366)],
+        [10, "APPLE", 0, .number(45_350)],
+        [20, "fig", true, .number(45_330)]
+    ]
+
+    private static func rule(_ type: String, _ formulas: String..., on range: String, attributes: String = "") -> String {
+        let children = formulas.map { "<formula>\($0)</formula>" }.joined()
+        return """
+        <conditionalFormatting sqref="\(range)"><cfRule type="\(type)" dxfId="0" priority="1" \(attributes)>\(children)</cfRule>\
+        </conditionalFormatting>
+        """
+    }
+
+    @Test("Rules apply to the cells that Excel shows", arguments: [
+        // A blank cell counts as 0, and text is greater than any number.
+        (rule("cellIs", "2", on: "A1:A5", attributes: "operator=\"greaterThan\""), "A4 A5"),
+        (rule("cellIs", "5", on: "A1:C5", attributes: "operator=\"lessThan\""), "A1 A2 A3 C1 C4"),
+        (rule("cellIs", "1000", on: "A1:B5", attributes: "operator=\"greaterThan\""), "B1 B2 B3 B4 B5"),
+        (rule("cellIs", "10", "2", on: "A1:A5", attributes: "operator=\"between\""), "A2 A3 A4"),
+        (rule("cellIs", "2", "10", on: "A1:A5", attributes: "operator=\"notBetween\""), "A1 A5"),
+        (rule("cellIs", "\"apple\"", on: "B1:B5", attributes: "operator=\"equal\""), "B1 B4"),
+        (rule("cellIs", "$A$4", on: "A1:A5", attributes: "operator=\"greaterThanOrEqual\""), "A4 A5"),
+        (rule("cellIs", "A1", on: "A2:A5", attributes: "operator=\"equal\""), "A3"),
+        (rule("expression", "$A1=2", on: "A1:B5"), "A2 A3 B2 B3"),
+        (rule("expression", "A1", on: "C1:C2"), "C1 C2"),
+        (rule("expression", "SUM((A$1:A$5&gt;5)*1)=ROW()", on: "A1:A5"), "A2"),
+        (rule("top10", on: "A1:A5", attributes: "rank=\"2\""), "A4 A5"),
+        (rule("top10", on: "A1:A5", attributes: "rank=\"2\" bottom=\"1\""), "A1 A2 A3"),
+        (rule("top10", on: "A1:A5", attributes: "rank=\"50\" percent=\"1\""), "A4 A5"),
+        (rule("aboveAverage", on: "A1:A5"), "A4 A5"),
+        (rule("aboveAverage", on: "A1:A5", attributes: "aboveAverage=\"0\""), "A1 A2 A3"),
+        (rule("aboveAverage", on: "A1:A5", attributes: "stdDev=\"1\""), "A5"),
+        (rule("aboveAverage", on: "A2:A3", attributes: "equalAverage=\"1\""), "A2 A3"),
+        (rule("aboveAverage", on: "A2:A3"), ""),
+        (rule("duplicateValues", on: "A1:C5"), "A2 A3 B1 B4"),
+        (rule("uniqueValues", on: "B1:B5"), "B2 B3 B5"),
+        (rule("containsText", on: "B1:B5", attributes: "text=\"apple\""), "B1 B2 B4"),
+        (rule("containsText", "NOT(ISERROR(SEARCH(&quot;p?a&quot;,B1)))", on: "B1:B5", attributes: "text=\"x\""), "B3"),
+        (rule("notContainsText", on: "B1:B5", attributes: "text=\"apple\""), "B3 B5"),
+        (rule("beginsWith", on: "B1:B5", attributes: "text=\"p\""), "B2 B3"),
+        (rule("endsWith", on: "B1:B5", attributes: "text=\"le\""), "B1 B2 B4"),
+        (rule("containsBlanks", on: "C1:C5"), "C1 C3"),
+        (rule("notContainsBlanks", on: "C1:C5"), "C4 C5"),
+        (rule("containsErrors", on: "C1:C5"), "C2"),
+        (rule("notContainsErrors", on: "C1:C5"), "C1 C3 C4 C5"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"today\""), "D1"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"yesterday\""), "D2"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"tomorrow\""), "D3"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"last7Days\""), "D1 D2"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"thisWeek\""), "D1 D2 D3"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"thisMonth\""), "D1 D2 D3"),
+        (rule("timePeriod", on: "D1:D5", attributes: "timePeriod=\"lastMonth\""), "D4 D5"),
+        // The references count from the corner of the area around all ranges, which is A1 here.
+        (rule("expression", "$A1=20", on: "B4:B5 A1:A3"), "B5"),
+        // A formula that cannot be read or gives an error applies to no cell.
+        (rule("expression", "A1+", on: "A1:A5"), ""),
+        (rule("expression", "1/0", on: "A1:A5"), "")
+    ])
+    func matches(rules: String, expected: String) throws {
+        let page = try Fixture(rows: Self.values, formats: rules).page(on: Self.today)
+        #expect(page.cells(filled: "00FF00") == expected)
+    }
+
+    @Test func formulasUseOtherSheetsNamesAndSavedResults() throws {
+        var fixture = Fixture(rows: [[1], [2], [3]], formats: """
+        \(Self.rule("cellIs", "Limits!$B$2", on: "A1:A3", attributes: "operator=\"equal\""))
+        """)
+        fixture.others = [Worksheet(name: "Limits", rows: [[0, 0], [0, 3]])]
+        #expect(try fixture.page().cells(filled: "00FF00") == "A3")
+        fixture.names = ["Goal": "Limits!$B$2", "Before": "Data!A1048576"]
+        fixture.formats = Self.rule("expression", "A1=Goal-1", on: "A1:A3")
+        #expect(try fixture.page().cells(filled: "00FF00") == "A2")
+        fixture.formats = Self.rule("expression", "Before=2", on: "A2:A3")
+        #expect(try fixture.page().cells(filled: "00FF00") == "A3", "a relative name means the cell above")
+
+        // Pages show the saved result, so the rule has to see it as well.
+        var saved = try Fixture(rows: [[1]], formats: Self.rule("cellIs", "7", on: "A1", attributes: "operator=\"equal\"")).workbook()
+        saved.sheets[0][1, 1]?.formula = "1+1"
+        saved.sheets[0][1, 1]?.value = 7
+        #expect(try saved.page(at: 0).cells(filled: "00FF00") == "A1")
+    }
+
+    @Test func emptyCellsArePaintedAsFarAsTheContentReaches() throws {
+        let fixture = Fixture(rows: [[1, .blank, 3], [], [], [4]], formats: Self.rule("expression", "MOD(ROW(),2)=0", on: "A1:Z1000"))
+        #expect(try fixture.page().cells(filled: "00FF00") == "A2 A4 B2 B4 C2 C4")
+        #expect(try fixture.workbook().pageCount() == 1)
+    }
+
+    // MARK: - What rules do to a cell
+
+    @Test func ruleWithTheLowestNumberDecidesOnEachPart() throws {
+        func rule(_ priority: Int, _ dxf: Int, _ attributes: String = "") -> String {
+            "<cfRule type=\"expression\" dxfId=\"\(dxf)\" priority=\"\(priority)\" \(attributes)><formula>TRUE</formula></cfRule>"
+        }
+        func box(_ rules: String...) throws -> TextBox {
+            let formats = "<conditionalFormatting sqref=\"A1\">\(rules.joined())</conditionalFormatting>"
+            return try #require(Fixture(rows: [[1234.5]], formats: formats).page().box("A1"))
+        }
+        func style(_ box: TextBox) -> TextStyle? { box.text.paragraphs.first?.runs.first?.style }
+
+        let both = try box(rule(2, 1), rule(1, 0))
+        #expect(both.fill == .hex("00FF00"), "of the first rule")
+        #expect(style(both)?.isBold == true && style(both)?.color == .hex("FF0000"), "of the second")
+        #expect(both.text.plainText == "1,234.50")
+        let swapped = try box(rule(2, 0), rule(3, 1), rule(1, 2))
+        #expect(swapped.fill == .hex("00FF00") && style(swapped)?.isBold == false, "a rule can also turn bold off")
+        let stopped = try box(rule(2, 1), rule(1, 0, "stopIfTrue=\"1\""))
+        #expect(stopped.fill == .hex("00FF00") && style(stopped)?.isBold != true && stopped.text.plainText == "1234.5")
+    }
+
+    @Test func bordersChangeOnlyTheirSides() throws {
+        let rule = Self.rule("expression", "TRUE", on: "A1").replacingOccurrences(of: "dxfId=\"0\"", with: "dxfId=\"3\"")
+        var fixture = Fixture(rows: [[1]], formats: rule)
+        fixture.style.borders = CellBorders(top: CellBorderEdge(style: .thick), left: CellBorderEdge(style: .thick))
+        let colors = try fixture.page().lines.map { "\($0.frame.width.points > 0 ? "-" : "|")\($0.stroke.color.hexString ?? "")" }
+        #expect(colors.sorted() == ["-0000FF", "|000000"], "the bottom is new, the top is gone, and the left stays")
+    }
+
+    // MARK: - Data bars
+
+    /// Starts and ends of the bars in percent of the cell, with an `x` before those in the color for negative values.
+    private static func bars(_ page: OfficePage, rows: Int) throws -> [String] {
+        try (1...rows).map { row in
+            let cell = try #require(page.box("A\(row)")).frame
+            guard let bar = page.shapes(in: cell).first else { return "" }
+            let start = (bar.frame.x.points - cell.x.points) / cell.width.points
+            let end = start + bar.frame.width.points / cell.width.points
+            let colors: OfficeColor? = switch bar.fill {
+            case .solid(let color): color
+            case .linearGradient(let stops, _): stops.first?.color
+            default: nil
+            }
+            return (colors == .hex("FF0000") ? "x" : "") + "\(Int((start * 20).rounded() * 5))-\(Int((end * 20).rounded() * 5))"
+        }
+    }
+
+    private static func extendedBar(_ attributes: String, _ stops: (String, String?)...) -> (String, String) {
+        let limits = stops.map { "<x14:cfvo type=\"\($0.0)\">\($0.1.map { "<xm:f>\($0)</xm:f>" } ?? "")</x14:cfvo>" }.joined()
+        let old = """
+        <conditionalFormatting sqref="A1:A4"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/>\
+        <color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{A}</x14:id></ext></extLst>\
+        </cfRule></conditionalFormatting>
+        """
+        let new = """
+        <x14:conditionalFormatting><x14:cfRule type="dataBar" id="{A}"><x14:dataBar minLength="0" maxLength="100" \(attributes)>\(limits)\
+        <x14:negativeFillColor rgb="FFFF0000"/><x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A4</xm:sqref>\
+        </x14:conditionalFormatting>
+        """
+        return (old, new)
+    }
+
+    @Test("Bars are as long as Excel's", arguments: [
+        (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [0, 25, 50, 100], ["", "0-25", "0-50", "0-100"]),
+        (extendedBar("", ("min", nil), ("max", nil)), [50, 75, 100, 100], ["", "0-50", "0-100", "0-100"]),
+        (extendedBar("", ("num", "50"), ("num", "90")), [0, 70, 90, 500], ["", "0-50", "0-100", "0-100"]),
+        (extendedBar("", ("percentile", "0"), ("formula", "$A$3*2")), [0, 25, 50, 100], ["", "0-25", "0-50", "0-100"]),
+        (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [-25, 0, 25, 75], ["x0-25", "", "25-50", "25-100"]),
+        (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [-100, -50, -25, 0], ["x0-100", "x50-100", "x75-100", ""]),
+        (extendedBar("axisPosition=\"middle\"", ("autoMin", nil), ("autoMax", nil)),
+         [-20, -10, 40, 80], ["x0-50", "x25-50", "50-75", "50-100"]),
+        (extendedBar("axisPosition=\"none\"", ("min", nil), ("max", nil)), [-50, 0, 25, 50], ["", "0-50", "0-75", "0-100"]),
+        (extendedBar("direction=\"rightToLeft\"", ("autoMin", nil), ("autoMax", nil)),
+         [0, 25, 50, 100], ["", "75-100", "50-100", "0-100"]),
+        // Excel 2007 keeps bars between 10 and 90 percent, and does not treat negative values differently.
+        ((extendedBar("").0, ""), [-10, 0, 10, 30], ["0-10", "0-30", "0-50", "0-90"])
+    ])
+    func barLengths(rule: (String, String), values: [Double], expected: [String]) throws {
+        let page = try Fixture(rows: values.map { [.number($0)] }, formats: rule.0, extended: rule.1).page()
+        #expect(try Self.bars(page, rows: 4) == expected)
+        #expect(page.box("A4")?.text.plainText == Cell(.number(values[3])).displayText(), "the value stays")
+    }
+
+    @Test func looksOfBars() throws {
+        func page(_ attributes: String) throws -> OfficePage {
+            let rule = Self.extendedBar(attributes, ("autoMin", nil), ("autoMax", nil))
+            return try Fixture(rows: [[-1], [1], ["text"], [2]], formats: rule.0, extended: rule.1).page()
+        }
+        func bar(_ page: OfficePage) throws -> AutoShape {
+            try #require(page.shapes(in: #require(page.box("A4")).frame).first)
+        }
+        let plain = try page(""), solid = try page("gradient=\"0\" border=\"1\" showValue=\"0\"")
+        if case .linearGradient(let stops, _) = try bar(plain).fill {
+            #expect(stops.first?.color == .hex("638EC6") && stops.last?.color != .hex("638EC6"))
+        } else {
+            Issue.record("The bar has no gradient")
+        }
+        #expect(try bar(plain).stroke == nil)
+        #expect(plain.lines.count == 3, "a line between negative and positive bars in every cell with a number")
+        #expect(try bar(solid).fill == .hex("638EC6"))
+        #expect(try bar(solid).stroke?.color == .hex("638EC6"))
+        #expect((1...4).map { solid.box("A\($0)")?.text.plainText } == ["", "", "text", ""], "only numbers are hidden")
+    }
+
+    // MARK: - Icons
+
+    private static let red = "D65532", yellow = "EAC282", green = "68A490"
+
+    private static func icons(_ set: String, _ limits: [(String, String, Bool)], attributes: String = "") -> String {
+        let stops = limits.map { "<cfvo type=\"\($0.0)\" val=\"\($0.1)\"\($0.2 ? "" : " gte=\"0\"")/>" }.joined()
+        return """
+        <conditionalFormatting sqref="A1:A5"><cfRule type="iconSet" priority="1"><iconSet iconSet="\(set)" \(attributes)>\(stops)</iconSet>\
+        </cfRule></conditionalFormatting>
+        """
+    }
+
+    /// The colors of the icon in each cell, from the back to the front.
+    private static func colors(_ page: OfficePage) throws -> [String] {
+        try (1...5).map { row in
+            try page.shapes(in: #require(page.box("A\(row)")).frame).compactMap(\.fill.hexString).joined(separator: " ")
+        }
+    }
+
+    @Test("Icons change at the thresholds of the file", arguments: [
+        ([("percent", "0", true), ("percent", "33", true), ("percent", "67", true)], "", [red, red, yellow, green, green]),
+        ([("percent", "0", true), ("percent", "33", true), ("percent", "67", true)], "reverse=\"1\"", [green, green, yellow, red, red]),
+        ([("num", "0", true), ("num", "20", true), ("num", "50", true)], "", [red, yellow, green, green, green]),
+        ([("num", "0", true), ("num", "20", false), ("num", "50", false)], "", [red, red, yellow, green, green]),
+        ([("percentile", "0", true), ("percentile", "50", true), ("formula", "$A$4", true)], "", [red, red, yellow, green, green])
+    ])
+    func iconThresholds(limits: [(String, String, Bool)], attributes: String, expected: [String]) throws {
+        let fixture = Fixture(rows: [[0], [20], [50], [70], [100]], formats: Self.icons("3TrafficLights1", limits, attributes: attributes))
+        #expect(try Self.colors(fixture.page()) == expected)
+    }
+
+    @Test("Every built-in set has a picture of its own for each step", arguments: [
+        "3Arrows", "3ArrowsGray", "3Flags", "3TrafficLights1", "3TrafficLights2", "3Signs", "3Symbols", "3Symbols2", "3Stars", "3Triangles",
+        "4Arrows", "4ArrowsGray", "4RedToBlack", "4Rating", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Rating", "5Quarters", "5Boxes"
+    ])
+    func iconSets(name: String) throws {
+        let count = try #require(name.first?.wholeNumberValue)
+        let limits = (0..<count).map { ("num", String($0), true) }
+        let page = try Fixture(rows: (0..<5).map { [.number(Double($0))] }, formats: Self.icons(name, limits)).page()
+        let pictures = try (1...count).map { row in
+            try page.shapes(in: #require(page.box("A\(row)")).frame).map { [$0.fill.hexString ?? "", "\($0.customGeometry?.paths ?? [])"] }
+        }
+        #expect(pictures.allSatisfy { !$0.isEmpty } && Set(pictures).count == count)
+    }
+
+    @Test func iconsOfDifferentSetsAndNone() throws {
+        let icons = [("NoIcons", 0), ("3Arrows", 0), ("3Signs", 2)]
+        let extended = """
+        <x14:conditionalFormatting><x14:cfRule type="iconSet" priority="1" id="{B}"><x14:iconSet showValue="0" custom="1">\
+        \(["0", "2", "4"].map { "<x14:cfvo type=\"num\"><xm:f>\($0)</xm:f></x14:cfvo>" }.joined())\
+        \(icons.map { "<x14:cfIcon iconSet=\"\($0.0)\" iconId=\"\($0.1)\"/>" }.joined())</x14:iconSet></x14:cfRule>\
+        <xm:sqref>A1:A5</xm:sqref></x14:conditionalFormatting>
+        """
+        let page = try Fixture(rows: [[1], [2], [3], [4], [5]], formats: "", extended: extended).page()
+        #expect(try Self.colors(page) == ["", Self.red, Self.red, Self.green, Self.green])
+        #expect(page.box("A1")?.text.plainText.isEmpty == true)
+    }
+
+    @Test func valueMakesRoomForAnIcon() throws {
+        let limits = [("num", "0", true), ("num", "20", true), ("num", "50", true)]
+        var fixture = Fixture(rows: [[1], [1], [1], [1], [1]], formats: Self.icons("3Signs", limits))
+        fixture.style.alignment = .left
+        let page = try fixture.page()
+        let box = try #require(page.box("A1")), icon = try #require(page.shapes(in: box.frame).first)
+        #expect(box.frame.x.points + box.text.insets.leading.points >= icon.frame.maxX.points)
+        #expect(icon.frame.width == icon.frame.height)
+    }
+
+    // MARK: - Rules in the extension, saving and HTML
+
+    /// Excel 2010 and later store rules that refer to other sheets here.
+    private static let extendedRule = """
+    <x14:conditionalFormatting><x14:cfRule type="cellIs" priority="1" operator="equal" id="{C}"><xm:f>Limits!$A$1</xm:f>\
+    <x14:dxf><fill><patternFill><bgColor rgb="FF123456"/></patternFill></fill></x14:dxf></x14:cfRule><xm:sqref>A1:A3</xm:sqref>\
+    </x14:conditionalFormatting>
+    """
+
+    @Test func changingOneRuleKeepsTheOthers() throws {
+        let bar = Self.extendedBar("border=\"1\"", ("autoMin", nil), ("num", "Limits!$A$1"))
+        let stop = Self.rule("expression", "A1=1", on: "A1:A3", attributes: "stopIfTrue=\"1\"")
+        var fixture = Fixture(rows: [[1], [2], [3], [4]], formats: stop + bar.0, extended: bar.1 + Self.extendedRule)
+        fixture.others = [Worksheet(name: "Limits", rows: [[2]])]
+        var book = try fixture.workbook()
+        #expect(book.sheets[0].conditionalFormats.map(\.type) == [.expression, .dataBar, .cellIs])
+        book.sheets[0].conditionalFormats[0].style = CellStyle(backgroundColor: "00FF00")
+        book.sheets[1].name = "New limits"
+        let edited = try book.page(at: 0)
+        #expect(edited.cells(filled: "00FF00") == "A1" && edited.cells(filled: "123456") == "A2")
+
+        let saved = try Workbook(data: book.data())
+        let page = try saved.page(at: 0)
+        #expect(page == edited)
+        #expect(try Self.bars(page, rows: 4) == ["", "0-100", "0-100", "0-100"], "the first rule stops the bar of A1")
+        #expect(saved.sheets[0].conditionalFormats.map(\.type) == [.expression, .dataBar, .cellIs])
+        let copy = try JSONDecoder().decode(Workbook.self, from: JSONEncoder().encode(book))
+        #expect(copy.sheets[0].conditionalFormats == book.sheets[0].conditionalFormats)
+        book.sheets[0].conditionalFormats = []
+        let xml = try OPCPackage(data: book.data()).partData("/xl/worksheets/sheet1.xml")
+        #expect(!String(decoding: try #require(xml), as: UTF8.self).contains("cfRule"))
+    }
+
+    @Test func rulesMadeInCodeHaveTheUsualLook() throws {
+        var sheet = Worksheet(name: "Data", rows: [[1, 1], [2, 2], [3, 3]])
+        sheet.conditionalFormats = [
+            ConditionalFormatRule(ranges: [try CellRange("A1:A3")], type: .dataBar),
+            ConditionalFormatRule(ranges: [try CellRange("B1:B3")], type: .iconSet, priority: 2)
+        ]
+        let book = Workbook(sheets: [sheet])
+        let page = try book.page(at: 0)
+        #expect(try Self.bars(page, rows: 3) == ["0-10", "0-50", "0-90"])
+        #expect(try page.shapes(in: #require(page.box("B3")).frame).map(\.fill.hexString) == [Self.green])
+        #expect(try Workbook(data: book.data()).page(at: 0) == page)
+    }
+
+    @Test func htmlShowsConditionalFormats() throws {
+        let rules = Self.rule("cellIs", "1", on: "A1:A5", attributes: "operator=\"equal\"")
+            + Self.icons("3Signs", [("num", "0", true), ("num", "2", true), ("num", "9", true)])
+        let html = try Fixture(rows: [[1], [2], ["<x>"]], formats: rules).workbook().html()
+        let icon = "<svg width=\"1em\" height=\"1em\"><use href=\"#icon-3Signs-0\"/></svg>"
+        #expect(html.contains("<td style=\"background-color:#00FF00\">\(icon) 1</td>"))
+        #expect(html.contains("<symbol id=\"icon-3Signs-1\"") && html.contains("<td>&lt;x&gt;</td>"))
+    }
+
+    // MARK: - Large sheets
+
+    /// Each formula names all cells. Going through them for every cell would take minutes.
+    @Test("Rules for many cells are fast", .timeLimit(.minutes(1)), arguments: [
+        "A1&gt;AVERAGE($A$1:$A$50000)", "A1&gt;SUM(Data!$A:$A)/COUNT(All)", "COUNTIF($A$1:$A$50000,A1)+(A1&gt;25000)&gt;1"
+    ])
+    func largeSheet(formula: String) throws {
+        var sheet = Worksheet(name: "Data")
+        sheet.cells.reserveCapacity(50_000)
+        for row in 1...50_000 { sheet[row, 1] = Cell(.number(Double(row))) }
+        let text = formula.replacingOccurrences(of: "&gt;", with: ">")
+        sheet.conditionalFormats = [ConditionalFormatRule(
+            ranges: [try CellRange("A1:A50000")], type: .expression, formulas: [text], style: CellStyle(backgroundColor: "00FF00")
+        )]
+        let book = Workbook(sheets: [sheet], definedNames: ["All": "Data!$A$1:$A$50000"])
+        let looks = ConditionalFormatEvaluator(book, palette: []).looks(ofSheetAt: 0)
+        #expect(looks.count == 25_000 && looks.keys.allSatisfy { $0.row > 25_000 })
+    }
+}
+
+// MARK: - Fixture
+
+private struct Fixture {
+    var rows: [[CellValue]]
+    /// What stands after the cells of the sheet.
+    var formats: String
+    /// Rules of the extension for newer versions of Excel.
+    var extended = ""
+    var others: [Worksheet] = []
+    var names: [String: String] = [:]
+    /// Of all cells.
+    var style = CellStyle()
+
+    private static let dxfs = """
+    <dxfs count="4"><dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>\
+    <dxf><font><b/><color rgb="FFFF0000"/></font><numFmt numFmtId="4" formatCode="#,##0.00"/>\
+    <fill><patternFill><bgColor rgb="FF0000FF"/></patternFill></fill></dxf><dxf><font><b val="0"/></font></dxf>\
+    <dxf><border><top/><bottom style="thin"><color rgb="FF0000FF"/></bottom></border></dxf></dxfs>
+    """
+
+    func workbook() throws -> Workbook {
+        var sheet = Worksheet(name: "Data")
+        for (row, values) in rows.enumerated() {
+            for (column, value) in values.enumerated() where value != .blank || style != CellStyle() {
+                sheet[row + 1, column + 1] = Cell(value, style: style)
+            }
+        }
+        var package = try OPCPackage(data: Workbook(sheets: [sheet] + others, definedNames: names).data())
+        func edit(_ path: String, _ change: (String) -> String) throws {
+            let text = String(decoding: try #require(package.partData(path)), as: UTF8.self)
+            package.setBinaryPart(path, data: Data(change(text).utf8))
+        }
+        let extensions = extended.isEmpty ? "" : """
+        <extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}"><x14:conditionalFormattings>\(extended)</x14:conditionalFormattings>\
+        </ext></extLst>
+        """
+        try edit("/xl/worksheets/sheet1.xml") { xml in
+            let main = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+            let others = """
+            xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" \
+            xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"
+            """
+            return xml.replacingOccurrences(of: main, with: main + " " + others)
+                .replacingOccurrences(of: "</sheetData>", with: "</sheetData>" + formats)
+                .replacingOccurrences(of: "</worksheet>", with: extensions + "</worksheet>")
+        }
+        try edit("/xl/styles.xml") { xml in
+            let start = xml.range(of: "<dxfs")?.lowerBound ?? xml.range(of: "<tableStyles")?.lowerBound
+                ?? xml.range(of: "</styleSheet>")?.lowerBound ?? xml.endIndex
+            return xml[..<start] + Self.dxfs + xml[start...]
+        }
+        return try Workbook(data: package.serialize())
+    }
+
+    func page(on day: Date = Date()) throws -> OfficePage {
+        try SheetPrintClock.$fixed.withValue(day) { try workbook().page(at: 0) }
+    }
+}
+
+extension OfficePage {
+    fileprivate func box(_ name: String) -> TextBox? {
+        elements.lazy.compactMap { if case .textBox(let box) = $0, box.name == name { box } else { nil } }.first
+    }
+
+    fileprivate var lines: [Connector] {
+        elements.compactMap { if case .connector(let line) = $0 { line } else { nil } }
+    }
+
+    /// The bar or the parts of the icon in a cell.
+    fileprivate func shapes(in cell: OfficeFrame) -> [AutoShape] {
+        elements.compactMap { element in
+            guard case .shape(let shape) = element, shape.isDecorative, shape.frame.y >= cell.y, shape.frame.maxY <= cell.maxY,
+                  shape.frame.x >= cell.x, shape.frame.maxX <= cell.maxX else { return nil }
+            return shape
+        }
+    }
+
+    /// The names of all cells with this color, column by column.
+    fileprivate func cells(filled color: String) -> String {
+        elements.compactMap { element -> String? in
+            guard case .textBox(let box) = element, box.fill == .hex(color) else { return nil }
+            return box.name
+        }.sorted().joined(separator: " ")
+    }
+}

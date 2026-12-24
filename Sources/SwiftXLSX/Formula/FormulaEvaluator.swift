@@ -57,6 +57,12 @@ struct FormulaEvaluationEngine {
     var tablesBySheetIndex: [Int: [SpreadsheetTable]] = [:]
     var columnLookupCache: [VectorSliceKey: ColumnLookupIndex] = [:]
     var columnCriteriaCache: [VectorSliceKey: ColumnCriteriaIndex] = [:]
+    /// Slices that were read once without an index. See `columnIndexFor1DGrid`.
+    var unindexedSlices: Set<VectorSliceKey> = []
+    /// Formula cells keep the value they have, even if it is out of date.
+    var usesSavedResults = false
+    /// How many cells formulas went through in ranges.
+    var scannedCells = 0
     /// Formula cells that are being calculated, outermost first.
     private var evaluatingCells: [CellCoordinate] = []
     /// Cells that turned out to depend on themselves.
@@ -260,7 +266,10 @@ struct FormulaEvaluationEngine {
         subtotalCells.contains(CellCoordinate(sheetIndex: sheetIndex, address: address))
     }
 
-    mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange) {
+    /// Prepares the range for being read. `isScanned` is false if an index can make that unnecessary.
+    mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange, isScanned: Bool = true) {
+        if isScanned { scannedCells += range.rowCount * range.columnCount }
+        guard !usesSavedResults else { return }
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
                 guard entry.key.sheetIndex == sheetIndex,
@@ -484,6 +493,7 @@ extension FormulaEvaluationEngine {
         activeCycleNodes.removeAll(keepingCapacity: true)
         columnLookupCache.removeAll(keepingCapacity: true)
         columnCriteriaCache.removeAll(keepingCapacity: true)
+        unindexedSlices.removeAll(keepingCapacity: true)
     }
 
     private mutating func calculateRemaining() {
@@ -577,7 +587,7 @@ extension FormulaEvaluationEngine {
     @discardableResult
     mutating func ensureCellEvaluated(_ coord: CellCoordinate) -> Bool {
         guard coord.sheetIndex >= 0 && coord.sheetIndex < workbook.sheets.count else { return false }
-        guard let cell = workbook.sheets[coord.sheetIndex].cells[coord.address],
+        guard !usesSavedResults, let cell = workbook.sheets[coord.sheetIndex].cells[coord.address],
               Self.isNonEmptyFormula(cell.formula) else {
             return true
         }
@@ -908,8 +918,8 @@ extension FormulaEvaluationEngine {
         switch ast {
         case .cell(let sheetQual, let raw, let colAbs, let rowAbs):
             let address = CellAddress(
-                uncheckedRow: context.nameRow(raw.row, absolute: rowAbs),
-                column: context.nameColumn(raw.column, absolute: colAbs)
+                uncheckedRow: context.shiftedRow(raw.row, absolute: rowAbs),
+                column: context.shiftedColumn(raw.column, absolute: colAbs)
             )
             guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
                 return .scalar(.error(.ref))
@@ -919,8 +929,8 @@ extension FormulaEvaluationEngine {
                 rawRange: CellRange(uncheckedStart: address, end: address)
             )))
         case .columnRange(let sheetQual, let first, let firstAbs, let last, let lastAbs):
-            let c1 = context.nameColumn(first, absolute: firstAbs)
-            let c2 = context.nameColumn(last, absolute: lastAbs)
+            let c1 = context.shiftedColumn(first, absolute: firstAbs)
+            let c2 = context.shiftedColumn(last, absolute: lastAbs)
             guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
                 return .scalar(.error(.ref))
             }
@@ -932,8 +942,8 @@ extension FormulaEvaluationEngine {
                 startSheetIndex: sStart, endSheetIndex: sEnd, rawRange: range, isFullColumn: true, isFullRow: false
             )))
         case .rowRange(let sheetQual, let first, let firstAbs, let last, let lastAbs):
-            let r1 = context.nameRow(first, absolute: firstAbs)
-            let r2 = context.nameRow(last, absolute: lastAbs)
+            let r1 = context.shiftedRow(first, absolute: firstAbs)
+            let r2 = context.shiftedRow(last, absolute: lastAbs)
             guard let (sStart, sEnd) = resolveSheetQualifier(sheetQual, defaultSheet: context.sheetIndex) else {
                 return .scalar(.error(.ref))
             }
@@ -962,11 +972,12 @@ extension FormulaEvaluationEngine {
         for (idx, paramName) in closure.parameters.enumerated() {
             bindings[paramName] = idx < arguments.count ? arguments[idx] : .omitted
         }
-        let callCtx = EvaluationContext(
+        var callCtx = EvaluationContext(
             sheetIndex: closure.capturedSheetIndex,
             currentAddress: currentAddress,
             localBindings: bindings
         )
+        callCtx.origin = closure.capturedOrigin
         lambdaCallDepth += 1
         defer { lambdaCallDepth -= 1 }
         return evaluateAST(closure.body, context: callCtx)

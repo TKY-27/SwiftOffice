@@ -216,6 +216,8 @@ package struct LambdaClosure: Equatable, Sendable {
     package var body: FormulaAST
     package var capturedSheetIndex: Int
     package var capturedBindings: [String: FormulaValue]
+    /// See `EvaluationContext.origin`.
+    var capturedOrigin: CellAddress?
 
     package init(
         parameters: [String],
@@ -258,6 +260,14 @@ extension Workbook {
             }
         }
         return merged
+    }
+
+    /// An engine for single formulas that takes the results of all cells as they are. `now` is what `NOW` gives.
+    func engineForSavedResults(now: Date) -> FormulaEvaluationEngine {
+        let options = mergedFormulaOptions(FormulaEvaluationOptions { now })
+        var engine = FormulaEvaluationEngine(workbook: self, options: options, prepareForFullRecalc: false)
+        engine.usesSavedResults = true
+        return engine
     }
 
     /// This workbook with results for the formulas that the file has none for, as openpyxl and other libraries write
@@ -414,18 +424,20 @@ struct EvaluationContext: Sendable {
     var localBindings: [String: FormulaValue]
     var functions: [String: FunctionDomain] = [:]
     var usesImplicitIntersection = false
-    var isDefinedName = false
+    /// The cell that relative references are written for, if it is not the current one: A1 in a defined name, and the
+    /// first cell in a conditional format.
+    var origin: CellAddress?
     var fixedArray: CellRange?
 
-    // Relative coordinates of a defined name are offsets from A1, wrapping at the grid edges.
-    func nameRow(_ row: Int, absolute: Bool) -> Int {
-        guard isDefinedName, !absolute, let currentAddress else { return row }
-        return (currentAddress.row + row - 2) % CellAddress.maxRow + 1
+    // Relative coordinates are offsets from the origin, wrapping at the grid edges.
+    func shiftedRow(_ row: Int, absolute: Bool) -> Int {
+        guard !absolute, let origin, let currentAddress else { return row }
+        return (currentAddress.row - origin.row + row - 1 + CellAddress.maxRow) % CellAddress.maxRow + 1
     }
 
-    func nameColumn(_ column: Int, absolute: Bool) -> Int {
-        guard isDefinedName, !absolute, let currentAddress else { return column }
-        return (currentAddress.column + column - 2) % CellAddress.maxColumn + 1
+    func shiftedColumn(_ column: Int, absolute: Bool) -> Int {
+        guard !absolute, let origin, let currentAddress else { return column }
+        return (currentAddress.column - origin.column + column - 1 + CellAddress.maxColumn) % CellAddress.maxColumn + 1
     }
 
     var arrayContext: Self {
