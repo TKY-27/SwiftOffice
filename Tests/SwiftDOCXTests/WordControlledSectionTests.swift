@@ -30,7 +30,7 @@ struct WordControlledSectionTests {
     func sectionsAreReadAndSavedInTheirControl(body: String) throws {
         let source = try WordFixtures.package(document: WordFixtures.wrap(body))
         var document = try WordDocument(data: source)
-        #expect(document.sections.count == 2)
+        try #require(document.sections.count == 2)
         #expect(document.sections[0].pageSetup.width == 300)
         #expect(document.sections[1].blocks.map { WordPlainText.blocks([$0]) } == ["inside", "outside"])
         #expect(try document.pageCount() == 2)
