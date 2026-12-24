@@ -287,7 +287,8 @@ enum SpreadsheetXML {
         let dRow = target.row - anchor.row
         let dCol = target.column - anchor.column
         guard dRow != 0 || dCol != 0 else { return formula }
-        let chars = Array(formula)
+        // Scalars are much faster than characters, and a small file can ask for a gigabyte of shifted formulas.
+        let chars = Array(formula.unicodeScalars)
         let n = chars.count
         var out = ""
         out.reserveCapacity(n + 8)
@@ -305,20 +306,20 @@ enum SpreadsheetXML {
                 i = nextIdx
                 continue
             }
-            out.append(ch)
+            out.unicodeScalars.append(ch)
             i += 1
         }
         return out
     }
 
-    private static func isIdentifierPreceding(_ chars: [Character], before index: Int) -> Bool {
+    private static func isIdentifierPreceding(_ chars: [Unicode.Scalar], before index: Int) -> Bool {
         guard index > 0 else { return false }
         let p = chars[index - 1]
-        return p.isLetter || p.isNumber || p == "_" || p == "." || p == "\\" || p == "?"
+        return p.isNamePart || p == "_" || p == "." || p == "\\" || p == "?"
     }
 
     private static func consumeProtectedToken(
-        _ chars: [Character],
+        _ chars: [Unicode.Scalar],
         from start: Int,
         into out: inout String
     ) -> Int? {
@@ -327,12 +328,12 @@ enum SpreadsheetXML {
         if ch == "\"" || ch == "'" {
             let quote = ch
             var i = start + 1
-            out.append(quote)
+            out.unicodeScalars.append(quote)
             while i < n {
-                out.append(chars[i])
+                out.unicodeScalars.append(chars[i])
                 if chars[i] == quote {
                     if i + 1 < n && chars[i + 1] == quote {
-                        out.append(chars[i + 1])
+                        out.unicodeScalars.append(chars[i + 1])
                         i += 2
                         continue
                     }
@@ -348,12 +349,12 @@ enum SpreadsheetXML {
             while i < n {
                 let c = chars[i]
                 if c == "'" && i + 1 < n {
-                    out.append(c)
-                    out.append(chars[i + 1])
+                    out.unicodeScalars.append(c)
+                    out.unicodeScalars.append(chars[i + 1])
                     i += 2
                     continue
                 }
-                out.append(c)
+                out.unicodeScalars.append(c)
                 if c == "[" {
                     depth += 1
                 } else if c == "]" {
@@ -368,18 +369,18 @@ enum SpreadsheetXML {
     }
 
     private static func tryShiftReference(
-        _ chars: [Character],
+        _ chars: [Unicode.Scalar],
         from start: Int,
         dRow: Int,
         dCol: Int
     ) -> (String, Int)? {
         let ch = chars[start]
-        if ch == "$" || (ch.isASCII && ch.isNumber) {
+        if ch == "$" || ch.isASCIIDigit {
             if let hit = tryShiftRowRange(chars, from: start, dRow: dRow) {
                 return hit
             }
         }
-        if ch == "$" || (ch.isASCII && ch.isLetter) {
+        if ch == "$" || ch.isASCIILetter {
             if let hit = tryShiftColumnRange(chars, from: start, dCol: dCol) {
                 return hit
             }
@@ -391,7 +392,7 @@ enum SpreadsheetXML {
     }
 
     private static func tryShiftSingleCell(
-        _ chars: [Character],
+        _ chars: [Unicode.Scalar],
         from start: Int,
         dRow: Int,
         dCol: Int
@@ -401,24 +402,24 @@ enum SpreadsheetXML {
         var colAbs = false
         if chars[j] == "$" { colAbs = true; j += 1 }
         let colStart = j
-        while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+        while j < n && chars[j].isASCIILetter { j += 1 }
         guard (1...3).contains(j - colStart), j < n else { return nil }
 
         var rowAbs = false
         let beforeRowDollar = j
         if chars[j] == "$" { rowAbs = true; j += 1 }
         let rowStart = j
-        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+        while j < n && chars[j].isASCIIDigit { j += 1 }
         guard j > rowStart, chars[rowStart] != "0" else { return nil }
         if j < n {
             let nc = chars[j]
-            if nc.isLetter || nc.isNumber || nc == "_" || nc == "." || nc == "(" || nc == "!" || nc == "[" {
+            if nc.isNamePart || nc == "_" || nc == "." || nc == "(" || nc == "!" || nc == "[" {
                 return nil
             }
         }
-        let colSub = Substring(String(chars[colStart..<beforeRowDollar]))
+        let colSub = Substring(text(chars[colStart..<beforeRowDollar]))
         guard let colIdx = CellAddress.columnIndex(from: colSub),
-              let rowIdx = Int(String(chars[rowStart..<j])),
+              let rowIdx = Int(text(chars[rowStart..<j])),
               (1...CellAddress.maxRow).contains(rowIdx) else {
             return nil
         }
@@ -432,29 +433,29 @@ enum SpreadsheetXML {
         return (shifted.formattedA1(isColumnAbsolute: colAbs, isRowAbsolute: rowAbs), j)
     }
 
-    private static func tryShiftColumnRange(_ chars: [Character], from start: Int, dCol: Int) -> (String, Int)? {
+    private static func tryShiftColumnRange(_ chars: [Unicode.Scalar], from start: Int, dCol: Int) -> (String, Int)? {
         let n = chars.count
         var j = start
         var abs1 = false
         if j < n && chars[j] == "$" { abs1 = true; j += 1 }
         let c1Start = j
-        while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+        while j < n && chars[j].isASCIILetter { j += 1 }
         guard (1...3).contains(j - c1Start), j < n, chars[j] == ":" else { return nil }
         let c1End = j
         j += 1
         var abs2 = false
         if j < n && chars[j] == "$" { abs2 = true; j += 1 }
         let c2Start = j
-        while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+        while j < n && chars[j].isASCIILetter { j += 1 }
         guard (1...3).contains(j - c2Start) else { return nil }
         if j < n {
             let nc = chars[j]
-            if nc.isLetter || nc.isNumber || nc == "_" || nc == "$" || nc == "!" || nc == "(" || nc == "[" {
+            if nc.isNamePart || nc == "_" || nc == "$" || nc == "!" || nc == "(" || nc == "[" {
                 return nil
             }
         }
-        guard let col1 = CellAddress.columnIndex(from: Substring(String(chars[c1Start..<c1End]))),
-              let col2 = CellAddress.columnIndex(from: Substring(String(chars[c2Start..<j]))) else {
+        guard let col1 = CellAddress.columnIndex(from: Substring(text(chars[c1Start..<c1End]))),
+              let col2 = CellAddress.columnIndex(from: Substring(text(chars[c2Start..<j]))) else {
             return nil
         }
         let nc1 = abs1 ? col1 : col1 + dCol
@@ -467,29 +468,29 @@ enum SpreadsheetXML {
         return ("\(s1):\(s2)", j)
     }
 
-    private static func tryShiftRowRange(_ chars: [Character], from start: Int, dRow: Int) -> (String, Int)? {
+    private static func tryShiftRowRange(_ chars: [Unicode.Scalar], from start: Int, dRow: Int) -> (String, Int)? {
         let n = chars.count
         var j = start
         var abs1 = false
         if j < n && chars[j] == "$" { abs1 = true; j += 1 }
         let r1Start = j
-        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+        while j < n && chars[j].isASCIIDigit { j += 1 }
         guard j > r1Start, chars[r1Start] != "0", j < n, chars[j] == ":" else { return nil }
         let r1End = j
         j += 1
         var abs2 = false
         if j < n && chars[j] == "$" { abs2 = true; j += 1 }
         let r2Start = j
-        while j < n && chars[j].isASCII && chars[j].isNumber { j += 1 }
+        while j < n && chars[j].isASCIIDigit { j += 1 }
         guard j > r2Start, chars[r2Start] != "0" else { return nil }
         if j < n {
             let nc = chars[j]
-            if nc.isLetter || nc.isNumber || nc == "_" || nc == "." || nc == "!" {
+            if nc.isNamePart || nc == "_" || nc == "." || nc == "!" {
                 return nil
             }
         }
-        guard let row1 = Int(String(chars[r1Start..<r1End])),
-              let row2 = Int(String(chars[r2Start..<j])),
+        guard let row1 = Int(text(chars[r1Start..<r1End])),
+              let row2 = Int(text(chars[r2Start..<j])),
               (1...CellAddress.maxRow).contains(row1), (1...CellAddress.maxRow).contains(row2) else {
             return nil
         }
@@ -501,6 +502,18 @@ enum SpreadsheetXML {
         let s1 = (abs1 ? "$" : "") + String(nr1)
         let s2 = (abs2 ? "$" : "") + String(nr2)
         return ("\(s1):\(s2)", j)
+    }
+
+    private static func text(_ scalars: ArraySlice<Unicode.Scalar>) -> String { String(String.UnicodeScalarView(scalars)) }
+}
+
+private extension Unicode.Scalar {
+    var isASCIILetter: Bool { ("a"..."z").contains(self) || ("A"..."Z").contains(self) }
+    var isASCIIDigit: Bool { ("0"..."9").contains(self) }
+    /// A letter, a digit or an accent, in any script.
+    var isNamePart: Bool {
+        if isASCII { return isASCIILetter || isASCIIDigit }
+        return properties.isAlphabetic || properties.numericType != nil || properties.canonicalCombiningClass != .notReordered
     }
 }
 
@@ -550,6 +563,9 @@ extension Workbook {
     }
 
     private init(reading package: OPCPackage, limits: SecurityLimits, allowMacros: Bool) throws {
+        let meter = ReadMeter(limits: limits)
+        defer { withExtendedLifetime(meter) {} }
+        let package = package.metered(by: meter)
         let format = try package.officeFormat(allowMacros: allowMacros)
         guard format == .spreadsheet else { throw OfficeError.wrongFileType("Expected a workbook, found \(format.rawValue)") }
         self.variant = (try? package.officeVariant()) ?? .xlsx

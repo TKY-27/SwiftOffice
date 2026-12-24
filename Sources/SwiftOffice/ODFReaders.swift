@@ -10,7 +10,7 @@ private typealias XMLElement = SwiftOfficeCore.XMLElement
 // MARK: - .odt Reader
 
 struct ODTContentReader {
-    let archive: ZIPArchive
+    let pictures: ODFPictures
     let limits: SecurityLimits
     let catalog: ODFStyleCatalog
 
@@ -260,7 +260,7 @@ struct ODTContentReader {
             )
             try collectInlines(from: child, scope: InlineScope(format: merged, link: scope.link), state: &state, into: &inlines)
         case "s":
-            let count = max(1, min(4096, Int(ODFXML.attr(child, "text:c", local: "c") ?? "1") ?? 1))
+            let count = ODFRepeats.count(child, "text:c", local: "c", max: ODFRepeats.maxSpaces)
             let spaces = String(repeating: " ", count: count)
             let ids = try state.activeIDs(limit: limits.maxXMLNodeCount)
             inlines.append(.text(WordRun(spaces, format: scope.format, hyperlink: scope.link, commentIDs: ids)))
@@ -334,7 +334,7 @@ struct ODTContentReader {
     func parseFrameImage(_ frame: SwiftOfficeCore.XMLElement) throws(OfficeError) -> WordInline? {
         guard let imgNode = ODFXML.firstChild(frame, local: "image"),
               let href = ODFXML.attr(imgNode, "xlink:href", local: "href"), !href.isEmpty,
-              let imgData = try ODFArchiveHelper.extractEntry(href, from: archive, limits: limits),
+              let imgData = try pictures.data(href),
               !imgData.isEmpty else {
             return nil
         }
@@ -374,7 +374,7 @@ struct ODTContentReader {
         for child in rowElem.elementChildren {
             let local = ODFXML.localName(of: child.name)
             let repRaw = ODFXML.attr(child, "table:number-columns-repeated", local: "number-columns-repeated") ?? "1"
-            let rep = max(1, min(64, Int(repRaw) ?? 1))
+            let rep = max(1, min(ODFRepeats.maxTextCells, Int(repRaw) ?? 1))
 
             guard gridCol <= 16_384 - rep else { throw .limitExceeded("ODT table is too wide") }
             if Int(repRaw) != rep { state.report.dropped("Repeated table cells") }
@@ -693,7 +693,7 @@ struct ODSContentReader {
         let materializedRepeat = carriesData
             ? rowRepeat
             : min(rowRepeat, min(4096, Self.maxGridRow - scan.rowCursor + 1))
-        for rOff in 0 ..< materializedRepeat {
+        for rOff in 0 ..< materializedRepeat where carriesData || rOff == 0 || scan.remainingCopies > 0 {
             let targetRow = scan.rowCursor + rOff
             if rowHidden {
                 sheet.rowHeights[targetRow] = 0
@@ -822,10 +822,13 @@ struct ODSContentReader {
         col: Int,
         in ranges: [(start: Int, end: Int, styleName: String)]
     ) -> String? {
-        for entry in ranges where col >= entry.start && col <= entry.end {
-            return entry.styleName
+        // The ranges follow each other from left to right, and a sheet can have thousands.
+        var low = 0, high = ranges.count
+        while low < high {
+            let middle = (low + high) / 2
+            if ranges[middle].end < col { low = middle + 1 } else { high = middle }
         }
-        return nil
+        return low < ranges.count && ranges[low].start <= col ? ranges[low].styleName : nil
     }
 
     private func isBlank(_ cell: Cell) -> Bool {

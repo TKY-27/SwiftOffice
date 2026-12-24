@@ -11,7 +11,7 @@ extension XMLTreeParser.Scanner {
         var stack: [XMLTreeParser.ElementFrame] = []
         stack.reserveCapacity(16)
 
-        var (firstFrame, firstSelfClosing) = try parseOpeningTag(nextDepth: 1, inheritedPreserveSpace: false)
+        var (firstFrame, firstSelfClosing) = try parseOpeningTag(nextDepth: 1, inheritedNamespaces: 0, inheritedPreserveSpace: false)
         if firstSelfClosing {
             return firstFrame.build()
         }
@@ -81,6 +81,7 @@ extension XMLTreeParser.Scanner {
         let inheritedPreserve = stack[parentIdx].preserveSpace
         var (childFrame, selfClosing) = try parseOpeningTag(
             nextDepth: stack.count + 1,
+            inheritedNamespaces: stack[parentIdx].namespaceCount,
             inheritedPreserveSpace: inheritedPreserve
         )
         stack[parentIdx].flushText()
@@ -161,6 +162,7 @@ extension XMLTreeParser.Scanner {
 
     mutating func parseOpeningTag(
         nextDepth: Int,
+        inheritedNamespaces: Int,
         inheritedPreserveSpace: Bool
     ) throws(OfficeError) -> (XMLTreeParser.ElementFrame, Bool) {
         guard !isEOF, buf[pos] == 0x3C else {
@@ -184,6 +186,7 @@ extension XMLTreeParser.Scanner {
         let elementName = interner.intern(elementNameRange, in: buf)
         var attributes: [XMLAttribute] = []
         var seenAttrRanges = XMLTreeParser.InlineAttrRanges()
+        var namespaceCount = inheritedNamespaces
 
         while !isEOF {
             let hadWhitespace = skipWhitespace()
@@ -196,6 +199,7 @@ extension XMLTreeParser.Scanner {
                 let frame = XMLTreeParser.ElementFrame(
                     name: elementName,
                     attributes: attributes,
+                    namespaceCount: namespaceCount,
                     inheritedPreserveSpace: inheritedPreserveSpace
                 )
                 return (frame, false)
@@ -205,6 +209,7 @@ extension XMLTreeParser.Scanner {
                 let frame = XMLTreeParser.ElementFrame(
                     name: elementName,
                     attributes: attributes,
+                    namespaceCount: namespaceCount,
                     inheritedPreserveSpace: inheritedPreserveSpace
                 )
                 return (frame, true)
@@ -221,6 +226,12 @@ extension XMLTreeParser.Scanner {
                 seenAttrRanges: &seenAttrRanges
             )
             attributes.append(attr)
+            if attr.isNamespaceDeclaration {
+                namespaceCount += 1
+                guard namespaceCount <= XMLTreeParser.maxNamespaces else {
+                    throw .limitExceeded("More than \(XMLTreeParser.maxNamespaces) XML namespaces are in effect in \(partName)")
+                }
+            }
         }
 
         throw .damaged("Unterminated opening tag '<\(elementName)>'", part: partName)

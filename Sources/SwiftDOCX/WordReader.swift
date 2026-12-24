@@ -239,6 +239,37 @@ struct WordStyleSheet {
                 resolved.defaultParagraphStyleID = id
             }
         }
+        shortenChains()
+    }
+
+    /// Every paragraph walks up its chain of styles. Real files stay below a dozen; a longer chain ends here.
+    private static let maxChain = 64
+
+    private mutating func shortenChains() {
+        var parents = resolved.stylesByID.compactMapValues(\.basedOn)
+        parents.merge(resolved.tableStylesByID.compactMapValues(\.basedOn)) { own, _ in own }
+        guard parents.count > Self.maxChain else { return }
+        var depths: [String: Int] = [:]
+        for start in parents.keys.sorted() {
+            var path: [String] = []
+            var onPath: Set<String> = []
+            var current: String? = start
+            while let id = current, depths[id] == nil, onPath.insert(id).inserted {
+                path.append(id)
+                current = parents[id]
+            }
+            var depth = current.flatMap { depths[$0] } ?? 0
+            for id in path.reversed() {
+                if depth == Self.maxChain {
+                    resolved.stylesByID[id]?.basedOn = nil
+                    resolved.tableStylesByID[id]?.basedOn = nil
+                    paragraphStyles[id]?.basedOn = nil
+                    depth = 0
+                }
+                depth += 1
+                depths[id] = depth
+            }
+        }
     }
 
     /// The factor of `w:w`, in percent with or without a sign.
@@ -487,6 +518,9 @@ enum WordReader {
         limits: SecurityLimits,
         allowMacros: Bool = false
     ) throws(OfficeError) -> WordDocument {
+        let meter = ReadMeter(limits: limits)
+        defer { withExtendedLifetime(meter) {} }
+        let package = package.metered(by: meter)
         let mainPath = try mainDocumentPath(in: package, allowMacros: allowMacros)
         let detectedVariant = (try? package.officeVariant()) ?? .docx
         guard let root = try package.xmlPart(mainPath, limits: limits)?.root,
@@ -535,7 +569,6 @@ enum WordReader {
             body: root.firstChild(localName: "body"),
             package: package,
             mainPath: mainPath,
-            mainRels: mainRels,
             limits: limits,
             theme: theme,
             inScopeNS: inScopeNS,
@@ -592,7 +625,6 @@ enum WordReader {
         body: SwiftOfficeCore.XMLElement?,
         package: OPCPackage,
         mainPath: String,
-        mainRels: [OPCRelationship],
         limits: SecurityLimits,
         theme: WordThemeMap,
         inScopeNS: [String: String],
@@ -647,7 +679,7 @@ enum WordReader {
                     sectPr: inlineSectPr,
                     package: package,
                     mainPath: mainPath,
-                    mainRels: mainRels,
+                    mainReader: mainReader,
                     limits: limits,
                     theme: theme,
                     readerFactory: readerFactory
@@ -667,7 +699,7 @@ enum WordReader {
             sectPr: finalSectPr,
             package: package,
             mainPath: mainPath,
-            mainRels: mainRels,
+            mainReader: mainReader,
             limits: limits,
             theme: theme,
             readerFactory: readerFactory
@@ -681,7 +713,7 @@ enum WordReader {
         sectPr: SwiftOfficeCore.XMLElement?,
         package: OPCPackage,
         mainPath: String,
-        mainRels: [OPCRelationship],
+        mainReader: WordPartReader,
         limits: SecurityLimits,
         theme: WordThemeMap,
         readerFactory: (String) -> WordPartReader
@@ -699,7 +731,7 @@ enum WordReader {
             return previous
         }
         section.source.value = WordSectionSource(
-            original: original, breakParagraph: breakParagraph, previous: previous, token: readerFactory(mainPath).token
+            original: original, breakParagraph: breakParagraph, previous: previous, token: mainReader.token
         )
 
         func readRefBlocks(kind: String, refType: String) throws(OfficeError) -> [WordBlock]? {
@@ -709,7 +741,7 @@ enum WordReader {
                 : refs.first { $0.attribute(localName: "type") == refType }
             guard let ref = matching,
                   let rId = ref.attribute(localName: "id"),
-                  let rel = mainRels.first(where: { $0.id == rId && !$0.isExternal }) else {
+                  let rel = mainReader.relationships[rId], !rel.isExternal else {
                 return nil
             }
             let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: mainPath)
