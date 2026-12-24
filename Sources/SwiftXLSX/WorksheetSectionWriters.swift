@@ -495,7 +495,8 @@ extension Worksheet {
                 uniqueAttrID: uniqueAttrID,
                 finalTableName: finalTableName,
                 colNames: table.columnNames,
-                totals: table.totals(in: cells)
+                totals: table.totals(in: cells),
+                oldTotals: table.totals(in: original?.cells ?? [:])
             )
             try package.setXMLPart(
                 tablePart,
@@ -525,7 +526,8 @@ extension Worksheet {
         uniqueAttrID: Int,
         finalTableName: String,
         colNames: [String],
-        totals: [CellValue?]
+        totals: [TableTotal],
+        oldTotals: [TableTotal]
     ) -> SwiftOfficeCore.XMLDocument {
         let normRange = table.range.normalized
         let existingCols = table.sourceTableElement?
@@ -539,20 +541,18 @@ extension Worksheet {
         }, uniquingKeysWith: { first, _ in first })
         func encoded(_ text: String) -> String { SpreadsheetXML.escape(text).replacingOccurrences(of: "\n", with: "_x000a_") }
         let colElements = colNames.enumerated().map { index, name in
-            let encodedName = encoded(name)
-            if var column = byName[encodedName.lowercased()] {
-                column[attribute: "name"] = encodedName
-                // The label is in the cell as well. Excel refuses a file in which they differ.
-                if column[attribute: "totalsRowLabel"] != nil, index < totals.count {
-                    var label: String?
-                    if case .text(let text)? = totals[index] { label = encoded(text) }
-                    column[attribute: "totalsRowLabel"] = label
-                }
-                return column
+            let encodedName = encoded(name), known = byName[encodedName.lowercased()]
+            var column = known ?? SwiftOfficeCore.XMLElement("tableColumn")
+            if known == nil {
+                while used.contains(nextID) { nextID += 1 }
+                used.insert(nextID)
+                column[attribute: "id"] = String(nextID)
             }
-            while used.contains(nextID) { nextID += 1 }
-            used.insert(nextID)
-            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encodedName)])
+            column[attribute: "name"] = encodedName
+            if index < totals.count, known == nil || totals[index] != oldTotals[index] {
+                totals[index].write(to: &column, name: name, table: finalTableName, label: totals[index].label.map(encoded))
+            }
+            return column
         }
 
         let autoFilterEl: SwiftOfficeCore.XMLElement?
