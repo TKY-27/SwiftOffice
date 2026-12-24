@@ -250,6 +250,7 @@ extension PackageSerializer {
 
         try writeRootRelationshipsAndDocumentProperties(presentationPart: presentationPart)
         pruneUnreachableParts()
+        try package.repairChartReferences(keepsFileLinks: false, limits: options.limits)
 
         package.removeMacros(savingAs: presentation.variant)
         return try package.serialize(

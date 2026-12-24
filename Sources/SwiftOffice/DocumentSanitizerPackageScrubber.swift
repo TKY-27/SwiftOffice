@@ -22,7 +22,6 @@ struct DocumentSanitizerPackageScrubber {
     private var package = OPCPackage()
     private var format = OfficeFormat.word
     private var modified = false
-    private var removedIDs: [String: Set<String>] = [:]
 
     var stripsHidden: Bool { options.removesHiddenContent }
 
@@ -109,7 +108,6 @@ struct DocumentSanitizerPackageScrubber {
             }
             guard !removed.isEmpty else { continue }
             package.relationshipsByPart[source] = relationships.filter { !removed.contains($0.id) }
-            removedIDs[normalized.lowercased()] = removed
             modified = true
             if options.removesComments, normalized.lowercased().hasPrefix("/ppt/slides/"),
                var slide = try package.xmlPart(normalized, limits: limits), ModernComments.removeLink(from: &slide.root) {
@@ -145,7 +143,7 @@ struct DocumentSanitizerPackageScrubber {
                   !path.lowercased().hasPrefix("/customxml/") else { continue }
             var markup = SanitizerMarkup(
                 options: options,
-                removedIDs: removedIDs[path.lowercased()] ?? [],
+                relationshipIDs: Set(package.relationships(for: path).map(\.id)),
                 sheetNames: sheetNames,
                 reducedSheets: reducedSheets
             )

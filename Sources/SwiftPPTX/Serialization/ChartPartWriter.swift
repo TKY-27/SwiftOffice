@@ -28,10 +28,31 @@ extension PackageSerializer {
         return uses
     }
 
-    /// Whether the part of the source is in this package, and not another one with its name.
+    /// Whether this package has the part of the source with everything behind it, and not another one with its name.
+    /// Two files can have the same chart with different workbooks.
     private func isAtHome(_ source: ChartSource) -> Bool {
         guard let store = presentation.preservedStore, package.hasPart(source.path) else { return false }
-        return store.partData(source.path) == source.package.partData(source.originalPath)
+        var pending = [(source.path, source.originalPath)]
+        var seen: Set<String> = []
+        while let (here, there) = pending.popLast() {
+            guard seen.insert(there).inserted else { continue }
+            guard store.entryPayload(for: here) == source.package.entryPayload(for: there)
+                || store.partData(here) == source.package.partData(there) else { return false }
+            let own = store.preservedRelationshipsByPart[OPCPackage.normalizePartPath(here)] ?? []
+            let read = source.package.relationships(for: there)
+            guard own.count == read.count else { return false }
+            for (own, read) in zip(own, read) {
+                guard own.id == read.id, own.type == read.type, own.isExternal == read.isExternal else { return false }
+                if own.isExternal {
+                    guard own.target == read.target else { return false }
+                } else {
+                    pending.append((
+                        OPCPackage.resolveTarget(own.target, relativeTo: here), OPCPackage.resolveTarget(read.target, relativeTo: there)
+                    ))
+                }
+            }
+        }
+        return true
     }
 
     /// The part for a chart, with its workbook. An opened chart keeps everything that did not change.
@@ -66,5 +87,25 @@ extension PackageSerializer {
         )
         try package.setXMLPart(path, contentType: OPCContentTypes.chart, document: document)
         return path
+    }
+}
+
+extension [PageElement] {
+    /// Stricter than `==`, which does not see that an equal chart was read from another file and has other data behind it.
+    func isAsRead(_ read: Self) -> Bool {
+        self == read && zip(self, read).allSatisfy { $0.hasSameCharts(as: $1) }
+    }
+}
+
+extension PageElement {
+    func isAsRead(_ read: Self) -> Bool { self == read && hasSameCharts(as: read) }
+
+    /// A chart without a source is one that the caller made. If it is equal, the original stands for it.
+    fileprivate func hasSameCharts(as other: Self) -> Bool {
+        switch (self, other) {
+        case (.chart(let lhs), .chart(let rhs)): lhs.source == nil || lhs.source?.id == rhs.source?.id
+        case (.group(let lhs), .group(let rhs)): zip(lhs.elements, rhs.elements).allSatisfy { $0.hasSameCharts(as: $1) }
+        default: true
+        }
     }
 }
