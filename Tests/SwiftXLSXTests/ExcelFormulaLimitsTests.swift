@@ -89,6 +89,42 @@ struct ExcelFormulaLimitsTests {
         }
     }
 
+    @Test func richErrorsFollowIndirectReferencesAndKeepOtherTypes() throws {
+        var sheet = Worksheet(name: "S")
+        sheet["A1"] = Cell(.error(.calc))
+        var package = try OPCPackage(data: Workbook(sheets: [sheet]).data())
+        let structures = "/xl/richData/rdrichvaluestructure.xml"
+        let values = "/xl/richData/rdrichvalue.xml"
+        let ns = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata"
+        let schema = """
+        <r:rvStructures xmlns:r="\(ns)" count="2">
+          <r:s t="_entity"><r:k n="Label" t="s"/></r:s>
+          <r:s t="_error"><r:k n="subType" t="i"/><r:k n="errorType" t="i"/></r:s>
+        </r:rvStructures>
+        """
+        let records = """
+        <rvData xmlns="\(ns)" count="2">
+          <rv s="1"><fb t="e">#VALUE!</fb><v>3</v><v>13</v></rv>
+          <rv s="0"><v>Keep me</v></rv>
+        </rvData>
+        """
+        package.setBinaryPart(structures, data: Data(schema.utf8))
+        package.setBinaryPart(values, data: Data(records.utf8))
+        var book = try Workbook(data: package.serialize())
+        #expect(book.sheets[0]["A1"]?.value == .error(.calc))
+        book.sheets[0]["B1"] = Cell(.error(.connect))
+        book.sheets[0]["C1"] = book.sheets[0]["A1"]
+        let saved = try book.data()
+        let merged = try OPCPackage(data: saved)
+        let all = try #require(merged.xmlPart(values)?.root.children(localName: "rv"))
+        #expect(all.count == 4)
+        #expect(all[1].textContent == "Keep me")
+        #expect(all[3].children(localName: "v").map(\.textContent) == ["13", "3"])
+        let reopened = try Workbook(data: saved)
+        #expect(reopened.sheets[0]["A1"]?.value == .error(.calc))
+        #expect(reopened.sheets[0]["B1"]?.value == .error(.connect))
+    }
+
     @Test func optionalLambdaAndShortFunctions() throws {
         let formula = "LAMBDA(a,[b],IF(ISOMITTED(b),0,b))(1)"
         let saved = "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),0,_xlpm.b))(1)"

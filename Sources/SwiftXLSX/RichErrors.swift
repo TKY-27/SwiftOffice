@@ -27,16 +27,23 @@ struct RichError: Hashable, Sendable {
               let typeIndex = types.firstIndex(where: { $0[attribute: "name"] == type }),
               let future = metadata.children(localName: "futureMetadata").first(where: { $0[attribute: "name"] == type }),
               let blocks = metadata.firstChild(localName: "valueMetadata")?.children(localName: "bk") else { return [:] }
-        let keys = structures.children(localName: "s").map { structure -> [String] in
-            guard structure[attribute: "t"] == "_error" else { return [] }
-            return structure.children(localName: "k").map { $0[attribute: "n"] ?? "" }
+        let keys = structures.children(localName: "s").map { structure -> [String: Int] in
+            guard structure[attribute: "t"] == "_error" else { return [:] }
+            var indices = [String: Int]()
+            for (i, key) in structure.children(localName: "k").enumerated() where key[attribute: "t"] == "i" {
+                if let name = key[attribute: "n"] { indices[name] = i }
+            }
+            return indices
         }
         let records = values.children(localName: "rv").map { value -> RichError? in
             guard let s = value[attribute: "s"].flatMap(Int.init), keys.indices.contains(s), !keys[s].isEmpty else { return nil }
-            var fields = [String: Int]()
-            for (name, child) in zip(keys[s], value.children(localName: "v")) { fields[name] = Int(child.textContent) }
-            guard let code = fields["errorType"], let error = errors[code] else { return nil }
-            return RichError(error: error, column: fields["colOffset"] ?? 0, row: fields["rwOffset"] ?? 0, subtype: fields["subType"])
+            let fields = value.children(localName: "v")
+            func integer(_ key: String) -> Int? {
+                guard let i = keys[s][key], fields.indices.contains(i) else { return nil }
+                return Int(fields[i].textContent)
+            }
+            guard let code = integer("errorType"), let error = errors[code] else { return nil }
+            return RichError(error: error, column: integer("colOffset") ?? 0, row: integer("rwOffset") ?? 0, subtype: integer("subType"))
         }
         let links = future.children(localName: "bk").map { block -> Int? in
             let extensions = block.firstChild(localName: "extLst")?.children(localName: "ext") ?? []
@@ -134,7 +141,12 @@ final class RichErrorWriter {
         var structures = parts[.structures] ?? Part.structures.root()
         let valueStart = values.children(localName: "rv").count
         var schemas = [[String]: Int]()
-        var next = structures.children(localName: "s").count
+        let existing = structures.children(localName: "s")
+        for (index, structure) in existing.enumerated() where structure[attribute: "t"] == "_error" {
+            let keys = structure.children(localName: "k")
+            if keys.allSatisfy({ $0[attribute: "t"] == "i" }) { schemas[keys.map { $0[attribute: "n"] ?? "" }] = index }
+        }
+        var next = existing.count
         for (offset, record) in records.enumerated() {
             guard let code = record.code else { continue }
             var fields = [("errorType", code)]
@@ -144,12 +156,16 @@ final class RichErrorWriter {
             let schema = schemas[names] ?? next
             if schema == next {
                 let keys = names.map { Node("k", [("n", $0), ("t", "i")]) }
-                structures.append(Node("s", [("t", "_error")], elements: keys))
+                var structure = Node("s", [("t", "_error")], elements: keys)
+                if structures[attribute: "xmlns"] != RichError.namespace { structure[attribute: "xmlns"] = RichError.namespace }
+                structures.append(structure)
                 schemas[names] = next
                 next += 1
             }
             let items = fields.map { Node("v", text: String($0.1)) }
-            values.append(Node("rv", [("s", String(schema))], elements: items))
+            var value = Node("rv", [("s", String(schema))], elements: items)
+            if values[attribute: "xmlns"] != RichError.namespace { value[attribute: "xmlns"] = RichError.namespace }
+            values.append(value)
             let link = Node("xlrd:rvb", [("xmlns:xlrd", RichError.namespace), ("i", String(valueStart + offset))])
             let ext = Node("ext", [("uri", "{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}")], elements: [link])
             groups[group].append(Node("bk", elements: [Node("extLst", elements: [ext])]))
