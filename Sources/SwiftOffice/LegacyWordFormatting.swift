@@ -41,6 +41,10 @@ struct LegacyWordFormatting {
 
     init(word: Data, papx: Data, chpx: Data, fonts: Data) {
         let names = Self.fontNames(fonts)
+        let toggles: [UInt16: WritableKeyPath<WordRunFormat, Bool?>] = [
+            0x0835: \.isBold, 0x0836: \.isItalic, 0x0837: \.isStrikethrough, 0x083A: \.isSmallCaps, 0x083B: \.isAllCaps,
+            0x083C: \.isHidden
+        ]
         Self.readRuns(word, plc: papx, paragraph: true) { range, page, start, end in
             guard start + 2 <= end, let style = try? BinaryCursor.uint16LE(page, at: start) else { return }
             var format = Paragraph()
@@ -63,8 +67,12 @@ struct LegacyWordFormatting {
             var symbol: (font: Int, scalar: Unicode.Scalar)?
             Self.properties(page, start, end) { key, pos in
                 switch key {
-                case 0x0835 where page[pos] <= 1: format.isBold = page[pos] == 1
-                case 0x0836 where page[pos] <= 1: format.isItalic = page[pos] == 1
+                case 0x0835...0x083C:
+                    // Other values refer to the style, which is not read.
+                    if let toggle = toggles[key], page[pos] <= 1 { format[keyPath: toggle] = page[pos] == 1 }
+                case 0x2A3E: format.isUnderlined = page[pos] != 0
+                case 0x2A48 where (1...2).contains(page[pos]):
+                    format.verticalPosition = page[pos] == 1 ? .superscript : .subscript
                 case 0x4A43:
                     if let size = try? BinaryCursor.uint16LE(page, at: pos), (2...1638).contains(size) {
                         format.fontSize = Double(size) / 2

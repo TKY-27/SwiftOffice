@@ -38,7 +38,7 @@ Parts that SwiftOffice does not model, such as custom XML and macros in files yo
 
 | Format | What is read | What is not |
 |---|---|---|
-| `.xls` and `.xlsb` | Values, formulas, names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
+| `.xls` and `.xlsb` | Values, formulas (`.xls` from Excel 97 on), names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
 | `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
 | `.ppt` | Slide text, tables, headers, footers, notes and embedded JPEG, PNG, WMF and EMF pictures at their slide anchors | PICT images, picture fills, editable embedded objects, comments, drawn shapes and design |
 | `.odt` | Text, paragraph styles and formatting, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |

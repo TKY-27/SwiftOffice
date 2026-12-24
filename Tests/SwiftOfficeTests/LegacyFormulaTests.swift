@@ -177,12 +177,13 @@ extension LegacyFormulaTests {
 }
 
 extension LegacyFormulaTests {
-    private func workbook(version: UInt16, format: [UInt8], rows: [UInt8] = []) throws -> Workbook {
-        func record(_ id: UInt16, _ payload: [UInt8]) -> [UInt8] {
-            Bytes.u16(id) + Bytes.u16(UInt16(payload.count)) + payload
-        }
+    private func record(_ id: UInt16, _ payload: [UInt8]) -> [UInt8] {
+        Bytes.u16(id) + Bytes.u16(UInt16(payload.count)) + payload
+    }
+
+    private func workbook(version: UInt16, format: [UInt8], styles: [UInt8] = [], rows: [UInt8] = []) throws -> Workbook {
         let bof = record(0x809, Bytes.u16(version) + [5, 0]), eof = record(10, [])
-        let globals = bof + record(0x42, Bytes.u16(1252)) + record(0x41E, format)
+        let globals = bof + record(0x42, Bytes.u16(1252)) + record(0x41E, format) + styles
         let name: [UInt8] = version == 0x500 ? [1, 83] : [1, 0, 83]
         let offset = Bytes.u32(UInt32(globals.count + 10 + name.count + eof.count))
         let tabs = record(0x85, offset + [0, 0] + name)
@@ -202,6 +203,75 @@ extension LegacyFormulaTests {
     func badCustomFormat() throws {
         let book = try workbook(version: 0x600, format: [42, 0, 51, 0, 0, 95])
         #expect(book.sheets.first?["A1"]?.value == .text("OK!"))
+    }
+
+    @Test("Cell formats keep lines, places and fonts", arguments: [UInt16(0x500), 0x600])
+    func cellFormats(version: UInt16) throws {
+        let isBIFF8 = version == 0x600
+        // Italic and struck through at 11 points, underlined.
+        let font = [220, 0x0A, 0x7FFF, 400, 0].flatMap(Bytes.u16) + [1, 0, 0, 0, 1] + (isBIFF8 ? [0] : []) + [65]
+        // Unlocked, centered both ways, wrapped.
+        let common = Bytes.u16(0) + Bytes.u16(164) + Bytes.u16(0) + [0x1A]
+        let colors: (red: UInt32, blue: UInt32, automatic: UInt32) = (10, 12, 64)
+        let format: [UInt8]
+        if isBIFF8 {
+            let edges: UInt32 = 1 | 2 << 4 | 3 << 8 | 6 << 12 | colors.red << 16 | colors.automatic << 23 | 1 << 30
+            let rest: UInt32 = colors.blue | colors.automatic << 7 | colors.red << 14 | 1 << 21 | 1 << 26
+            format = common + [135, 0x13, 0] + Bytes.u32(edges) + Bytes.u32(rest) + Bytes.u16(13)
+        } else {
+            let area: UInt32 = 13 | 1 << 16 | 6 << 22 | colors.automatic << 25
+            let edges: UInt32 = 3 | 1 << 3 | 2 << 6 | colors.blue << 9 | colors.red << 16 | colors.automatic << 23
+            format = common + [3] + Bytes.u32(area) + Bytes.u32(edges)
+        }
+        let number: [UInt8] = [164, 0, 3] + (isBIFF8 ? [0, 0] : []) + Array("0.0".utf8)
+        let book = try workbook(version: version, format: number, styles: record(0x31, font) + record(0xE0, format))
+        let expected = CellStyle(
+            fontName: "A", fontSize: 11, backgroundColor: .hex("FFFF00"), isItalic: true, isUnderlined: true, isStrikethrough: true,
+            wrapsText: true, shrinksToFit: isBIFF8, alignment: .center, verticalAlignment: .center, indent: isBIFF8 ? 3 : nil,
+            textRotation: isBIFF8 ? -45 : -90,
+            borders: CellBorders(
+                top: CellBorderEdge(style: .dashed, color: .hex("0000FF")), bottom: CellBorderEdge(style: .double),
+                left: CellBorderEdge(style: .thin, color: .hex("FF0000")), right: CellBorderEdge(style: .medium),
+                diagonal: isBIFF8 ? CellBorderEdge(style: .thin, color: .hex("FF0000")) : nil, hasDiagonalDown: isBIFF8
+            ),
+            protection: CellProtection(isLocked: false), numberFormat: "0.0"
+        )
+        #expect(book.sheets[0]["A1"]?.style == expected)
+        let saved = try Workbook(data: book.data())
+        #expect(saved.sheets[0]["A1"]?.style.borders == expected.borders)
+    }
+
+    @Test("XLSB cell formats keep lines, places and the colors of the theme")
+    func binaryCellFormats() throws {
+        func color(_ kind: UInt8, _ index: UInt8, _ rgb: [UInt8]? = nil) -> [UInt8] {
+            [kind << 1 | (rgb == nil ? 0 : 1), index, 0, 0] + (rgb ?? [0, 0, 0]) + [255]
+        }
+        let font = [220, 0x0A, 400, 0].flatMap(Bytes.u16) + [1, 0, 0, 0] + color(3, 4, [0x11, 0x22, 0x33]) + [0] + XLSBFixture.wide("A")
+        let none = [UInt8](repeating: 0, count: 10)
+        let border = [2] + [3, 0] + color(1, 12) + none + [1, 0] + color(1, 64) + none + [7, 0] + color(2, 0, [1, 2, 3])
+        // To the right, at the top, wrapped, shrunk, not locked, hidden formula.
+        let format = [0xFFFF, 0, 0, 0, 0].flatMap(Bytes.u16) + [135, 2] + Bytes.u16(3 | 0x40 | 0x100 | 0x2000) + [0, 0]
+        var pkg = OPCPackage()
+        pkg.parts = [
+            "/xl/workbook.bin": Data(XLSBFixture.bundleSheet(name: "Data", relID: "", hiddenState: 0)),
+            "/xl/worksheets/sheet1.bin": Data(XLSBFixture.sheet(text: "x")),
+            "/xl/styles.bin": Data(
+                XLSBFixture.record(0x2B, font) + XLSBFixture.record(0x2D, Bytes.u32(1) + color(1, 13) + color(0, 0))
+                    + XLSBFixture.record(0x2E, border) + XLSBFixture.record(0x269, []) + XLSBFixture.record(0x2F, format)
+                    + XLSBFixture.record(0x26A, [])
+            )
+        ]
+        let style = try LegacyBinaryImporter.importXLSB(from: pkg).sheets[0]["A1"]?.style
+        #expect(style == CellStyle(
+            fontName: "A", fontSize: 11, fontColor: .hex("112233"), backgroundColor: .hex("FFFF00"), isItalic: true, isUnderlined: true,
+            isStrikethrough: true, wrapsText: true, shrinksToFit: true, alignment: .right, verticalAlignment: .top, indent: 2,
+            textRotation: -45,
+            borders: CellBorders(
+                top: CellBorderEdge(style: .dashed, color: .hex("0000FF")), left: CellBorderEdge(style: .thin),
+                diagonal: CellBorderEdge(style: .hair, color: .hex("010203")), hasDiagonalUp: true
+            ),
+            protection: CellProtection(isLocked: false, isHidden: true)
+        ))
     }
 
     @Test("BIFF dimensions exceeding SpreadsheetML limits are capped on import")
