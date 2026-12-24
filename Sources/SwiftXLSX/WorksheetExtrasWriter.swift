@@ -16,10 +16,10 @@ extension Worksheet {
             if dv.allowsBlank { attrs.append(("allowBlank", "1")) }
             if dv.showsInputMessage { attrs.append(("showInputMessage", "1")) }
             if dv.showsErrorMessage { attrs.append(("showErrorMessage", "1")) }
-            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", et)) }
-            if let err = dv.error, !err.isEmpty { attrs.append(("error", err)) }
-            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", pt)) }
-            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", pr)) }
+            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", SpreadsheetXML.escapeAttribute(et))) }
+            if let err = dv.error, !err.isEmpty { attrs.append(("error", SpreadsheetXML.escapeAttribute(err))) }
+            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", SpreadsheetXML.escapeAttribute(pt))) }
+            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", SpreadsheetXML.escapeAttribute(pr))) }
             attrs.append(("sqref", sqref))
 
             var children: [SwiftOfficeCore.XMLElement] = []
@@ -43,62 +43,6 @@ extension Worksheet {
             [("count", String(dvNodes.count))],
             elements: dvNodes
         )
-    }
-
-    func buildConditionalFormattingElements(styles: inout SpreadsheetStyles) throws -> [SwiftOfficeCore.XMLElement] {
-        guard !conditionalFormats.isEmpty else { return [] }
-        var elements: [SwiftOfficeCore.XMLElement] = []
-        for (idx, rule) in conditionalFormats.enumerated() where !rule.ranges.isEmpty {
-            let sqref = SpreadsheetXML.formatSqref(rule.ranges)
-            guard !sqref.isEmpty else { continue }
-            let xmlType: String = switch rule.type {
-            case .blanks: "containsBlanks"
-            case .notBlanks: "notContainsBlanks"
-            default: rule.type.rawValue
-            }
-            var attrs: [(String, String)] = [
-                ("type", xmlType),
-                ("priority", String(max(1, rule.priority > 0 ? rule.priority : (idx + 1))))
-            ]
-            if let ruleStyle = rule.style {
-                let dxfId = try styles.dxfID(for: ruleStyle)
-                attrs.append(("dxfId", String(dxfId)))
-            }
-            if let op = rule.textOperator ?? rule.operator?.rawValue { attrs.append(("operator", op)) }
-            if let txt = rule.text, !txt.isEmpty { attrs.append(("text", txt)) }
-            if let rank = rule.rank { attrs.append(("rank", String(rank))) }
-            if rule.isPercent { attrs.append(("percent", "1")) }
-            if rule.type == .aboveAverage {
-                if rule.isBottom { attrs.append(("aboveAverage", "0")) }
-            } else if rule.isBottom {
-                attrs.append(("bottom", "1"))
-            }
-
-            var ruleChildren: [SwiftOfficeCore.XMLElement] = []
-            for f in rule.formulas where !f.isEmpty {
-                let clean = f.hasPrefix("=") ? String(f.dropFirst()) : f
-                ruleChildren.append(
-                    SwiftOfficeCore.XMLElement("formula", text: ExcelNameNormalizer.qualifyFormulaForXML(clean))
-                )
-            }
-            if ruleChildren.isEmpty, let formula = rule.standardFormula {
-                ruleChildren.append(SwiftOfficeCore.XMLElement("formula", text: formula))
-            }
-            if rule.type == .colorScale && rule.colorScaleColors.count >= 2 {
-                let cfvos = rule.usedColorScaleStops.map { stop in
-                    SwiftOfficeCore.XMLElement("cfvo", [("type", stop.kind.rawValue)] + (stop.value.map { [("val", $0)] } ?? []))
-                }
-                var colors: [SwiftOfficeCore.XMLElement] = []
-                for hex in rule.colorScaleColors.prefix(3) {
-                    colors.append(SwiftOfficeCore.XMLElement("color", [("rgb", try SpreadsheetStyles.argb(hex))]))
-                }
-                ruleChildren.append(SwiftOfficeCore.XMLElement("colorScale", elements: cfvos + colors))
-            }
-
-            let cfRule = SwiftOfficeCore.XMLElement("cfRule", attrs, elements: ruleChildren)
-            elements.append(SwiftOfficeCore.XMLElement("conditionalFormatting", [("sqref", sqref)], elements: [cfRule]))
-        }
-        return elements
     }
 
     func buildCommentsXML() -> SwiftOfficeCore.XMLDocument {
@@ -160,8 +104,8 @@ extension Worksheet {
             let shapeID = maxUsedID + 1 + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
-            let anchorCol1 = min(CellAddress.maxColumn - 1, col0 + 1)
-            let anchorCol2 = min(CellAddress.maxColumn - 1, col0 + 3)
+            // Excel refuses a box that reaches beyond the last row.
+            let boxRow = min(row0, CellAddress.maxRow - 5), boxColumn = min(col0 + 1, CellAddress.maxColumn - 3)
             shapes += """
             <v:shape id="_x0000_s\(shapeID)" type="#_x0000_t202" \
             style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;\
@@ -170,7 +114,7 @@ extension Worksheet {
             <v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/>\
             <v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/></v:textbox>\
             <x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/>\
-            <x:Anchor>\(anchorCol1), 15, \(row0), 2, \(anchorCol2), 15, \(row0 + 4), 4</x:Anchor>\
+            <x:Anchor>\(boxColumn), 15, \(boxRow), 2, \(boxColumn + 2), 15, \(boxRow + 4), 4</x:Anchor>\
             <x:AutoFill>False</x:AutoFill><x:Row>\(row0)</x:Row><x:Column>\(col0)</x:Column></x:ClientData></v:shape>
             """
         }
@@ -276,9 +220,7 @@ extension Worksheet {
             }
             return SwiftOfficeCore.XMLDocument(root: root)
         }
-        for preserved in preservedDrawingAnchors {
-            anchorNodes.append(Self.remapPreservedAnchor(preserved, drawingPart: drawingPart, package: &package))
-        }
+        anchorNodes += preservedDrawingAnchors.map(\.element)
         let wsDr = SwiftOfficeCore.XMLElement(
             "xdr:wsDr",
             [
@@ -303,39 +245,24 @@ extension Worksheet {
         return ids
     }
 
-    private static func remapPreservedAnchor(
-        _ preserved: PreservedDrawingAnchor,
-        drawingPart: String,
-        package: inout OPCPackage
-    ) -> SwiftOfficeCore.XMLElement {
-        guard !preserved.relationships.isEmpty else { return preserved.element }
-        var idMap: [String: String] = [:]
-        for rel in preserved.relationships {
-            let target = rel.target(from: drawingPart)
-            let newId = package.addRelationship(
-                from: drawingPart,
-                type: rel.type,
-                target: target,
-                isExternal: rel.isExternal
+    /// Relates `part` to the parts that preserved content uses, under the same names, so that the content stays as it is.
+    /// A copy of a sheet gets copies of them: Excel refuses a workbook in which two sheets share a SmartArt.
+    func relatePreserved(
+        _ relationships: [PreservedPartRelationship], to part: String, isCopy: Bool, package: inout OPCPackage, limits: SecurityLimits
+    ) throws {
+        let source = home?.package ?? package
+        var copies: [String: String] = [:]
+        var written = Set<String>()
+        for var link in relationships where written.insert(link.oldId).inserted {
+            if isCopy, let old = link.part, !link.type.hasSuffix("/hyperlink") {
+                guard source.hasPart(old) else { continue }
+                let isShared = link.type.hasSuffix("/image") && package.partData(old) == source.partData(old)
+                if !isShared { link.part = try package.copyPart(old, of: source, copies: &copies, limits: limits) }
+            }
+            _ = package.addRelationship(
+                from: part, type: link.type, target: link.target(from: part), isExternal: link.isExternal, preferredId: link.oldId
             )
-            idMap[rel.oldId] = newId
         }
-        func rewrite(_ el: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
-            var copy = el
-            for idx in copy.attributes.indices where copy.attributes[idx].name.hasPrefix("r:") {
-                if let mapped = idMap[copy.attributes[idx].value] {
-                    copy.attributes[idx].value = mapped
-                }
-            }
-            copy.children = copy.children.map { child in
-                if case .element(let childEl) = child {
-                    return .element(rewrite(childEl))
-                }
-                return child
-            }
-            return copy
-        }
-        return rewrite(preserved.element)
     }
 
     private static func buildAnchorMarker(
@@ -459,5 +386,62 @@ extension Worksheet {
                 ])
             ])
         ])
+    }
+}
+
+extension ConditionalFormatRule {
+    var xmlType: String {
+        switch type {
+        case .blanks: "containsBlanks"
+        case .notBlanks: "notContainsBlanks"
+        default: type.rawValue
+        }
+    }
+
+    /// Without the type and the number of the style. Each attribute stands only where the type has a use for it.
+    func xmlAttributes(isExtended: Bool) -> [(String, String)] {
+        var attrs: [(String, String)] = [("priority", String(max(1, priority)))]
+        if stopsIfTrue { attrs.append(("stopIfTrue", "1")) }
+        let details = details?.attributes ?? [:]
+        switch type {
+        case .cellIs: if let name = self.operator?.rawValue { attrs.append(("operator", name)) }
+        case .containsText, .notContainsText, .beginsWith, .endsWith:
+            // Only the main part has operators for text.
+            if !isExtended { attrs.append(("operator", type == .notContainsText ? "notContains" : type.rawValue)) }
+            if let text, !text.isEmpty { attrs.append(("text", text)) }
+        case .top10:
+            if let rank { attrs.append(("rank", String(rank))) }
+            if isPercent { attrs.append(("percent", "1")) }
+            if isBottom { attrs.append(("bottom", "1")) }
+        case .aboveAverage:
+            if isBottom { attrs.append(("aboveAverage", "0")) }
+            for name in ["stdDev", "equalAverage"] { if let value = details[name] { attrs.append((name, value)) } }
+        case .timePeriod: attrs.append(("timePeriod", details["timePeriod"] ?? "today"))
+        default: break
+        }
+        return attrs
+    }
+
+    var xmlFormulas: [String] {
+        let own = formulas.filter { !$0.isEmpty }.map {
+            ExcelNameNormalizer.qualifyFormulaForXML($0.hasPrefix("=") ? String($0.dropFirst()) : $0)
+        }
+        return own.isEmpty ? standardFormula.map { [$0] } ?? [] : own
+    }
+
+    /// In the extension, all elements have its prefix, and the values are elements.
+    func colorScaleElement(isExtended: Bool) throws -> SwiftOfficeCore.XMLElement {
+        let prefix = isExtended ? "x14:" : ""
+        let cfvos = usedColorScaleStops.map { stop -> SwiftOfficeCore.XMLElement in
+            let value = isExtended ? nil : stop.value
+            let formula = isExtended ? stop.value.map { SwiftOfficeCore.XMLElement("xm:f", text: $0) } : nil
+            return SwiftOfficeCore.XMLElement(
+                prefix + "cfvo", [("type", stop.kind.rawValue)] + (value.map { [("val", $0)] } ?? []), elements: formula.map { [$0] } ?? []
+            )
+        }
+        let colors = try colorScaleColors.prefix(3).map {
+            SwiftOfficeCore.XMLElement(prefix + "color", [("rgb", try SpreadsheetStyles.argb($0))])
+        }
+        return SwiftOfficeCore.XMLElement(prefix + "colorScale", elements: cfvos + colors)
     }
 }

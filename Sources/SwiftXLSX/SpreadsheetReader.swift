@@ -7,14 +7,14 @@ struct DefinedNameKey: Hashable, Sendable {
 }
 
 struct SpreadsheetSource: Sendable {
-    let package: OPCPackage
+    let home: SpreadsheetImport
+    var package: OPCPackage { home.package }
     let workbookPath: String
     let stylePath: String?
     let sharedStringsPath: String?
     let themePalette: [String]
     var renames = SheetRenames()
     var originals: [String: Worksheet]
-    var originalRoots: [String: SwiftOfficeCore.XMLElement] = [:]
     var originalPivots: [ImportedPivot]
     var originalNames: [String: String]
     let originalProperties: DocumentProperties
@@ -27,6 +27,17 @@ struct SpreadsheetSource: Sendable {
     /// Every `<sheet>` tab in original order, so chartsheets, dialogsheets and macrosheets keep their position.
     var tabs: [WorkbookTab] = []
     @OnHeap var appearance = WorkbookAppearance()
+}
+
+extension SpreadsheetSource {
+    /// The part that `sheet` was read from. `nil` for a sheet of another file, which can have a part of the same name.
+    func path(of sheet: Worksheet) -> String? {
+        sheet.home === home ? sheet.sourcePath : nil
+    }
+
+    func original(of sheet: Worksheet) -> Worksheet? {
+        path(of: sheet).flatMap { originals[$0] }
+    }
 }
 
 /// One `<sheet>` entry of `xl/workbook.xml`. Non-worksheet tabs keep their element (name, sheetId, r:id,
@@ -73,6 +84,7 @@ enum SpreadsheetXML {
             try body(item.detached(from: readNamespaces()))
         }
         guard let root else { return false }
+        guard root.localName == "sst" else { throw OfficeError.invalidWorkbook("The shared strings part has other content") }
         // Some early producers name the items <sstItem>.
         if isEmpty { try root.children(localName: "sstItem").forEach { try body($0.detached(from: root)) } }
         return true
@@ -225,6 +237,7 @@ enum SpreadsheetXML {
     static func unescape(_ text: String) -> String {
         var copy = text
         let hasEscapePrefix = copy.withUTF8 { buf -> Bool in
+            // buf.count >= 7 ensures limit = buf.count - 6 >= 1 and i + 1 < buf.count for all i < limit.
             guard buf.count >= 7 else { return false }
             let limit = buf.count - 6
             var i = 0
@@ -280,6 +293,11 @@ enum SpreadsheetXML {
             i += 1
         }
         return result
+    }
+
+    /// Excel writes line breaks in attributes this way, too.
+    static func escapeAttribute(_ text: String) -> String {
+        escape(text).replacingOccurrences(of: "\n", with: "_x000a_")
     }
 
     private static func isASCIIHex(_ v: UInt32) -> Bool {
@@ -552,6 +570,7 @@ extension Workbook {
         let stylePath: String?
         let sharedStringsPath: String?
         let themePalette: [String]
+        let home: SpreadsheetImport
         let styles: [CellStyle]
         let isDateStyles: [Bool]
         let dxfStyles: [CellStyle]
@@ -560,6 +579,7 @@ extension Workbook {
         let richSIs: [Int: SwiftOfficeCore.XMLElement]
         let appearance: WorkbookAppearance
         let dynamicArrayCMIndices: Set<Int>
+        let richErrors: [Int: RichError]
         let relsByID: [String: OPCRelationship]
     }
 
@@ -623,7 +643,7 @@ extension Workbook {
         let resources = try Self.loadWorkbookResources(
             package: package, workbookPath: path, limits: limits, remaining: &remaining
         )
-        let loaded = try Self.loadWorksheetsAndDrawings(
+        var (loadedSheets, originals, drawingIDs, tabs) = try Self.loadWorksheetsAndDrawings(
             sheetNodes: list.children(localName: "sheet"),
             workbookPath: path,
             package: package,
@@ -633,11 +653,6 @@ extension Workbook {
             limits: limits,
             remaining: &remaining
         )
-        var loadedSheets = loaded.sheets
-        var originals = loaded.originals
-        let originalRoots = loaded.originalRoots
-        let drawingIDs = loaded.drawingIDs
-        let tabs = loaded.tabs
         let parsedNames = Self.parseDefinedNames(
             from: root, tabs: tabs, sheets: &loadedSheets, workbookDefinedNames: &definedNames, workbookKeptNames: &keptNames
         )
@@ -659,13 +674,12 @@ extension Workbook {
             if let sp = sheet.sourcePath { originals[sp] = sheet }
         }
         source = SpreadsheetSource(
-            package: package,
+            home: resources.home,
             workbookPath: path,
             stylePath: resources.stylePath,
             sharedStringsPath: resources.sharedStringsPath,
             themePalette: resources.themePalette,
             originals: originals,
-            originalRoots: originalRoots,
             originalPivots: readPivots,
             originalNames: definedNames,
             originalProperties: properties,
@@ -679,14 +693,6 @@ extension Workbook {
         )
     }
 
-    private struct LoadedWorksheetsResult {
-        var sheets: [Worksheet]
-        var originals: [String: Worksheet]
-        var originalRoots: [String: SwiftOfficeCore.XMLElement]
-        var drawingIDs: [Int: String]
-        var tabs: [WorkbookTab]
-    }
-
     private static func loadWorksheetsAndDrawings(
         sheetNodes: [SwiftOfficeCore.XMLElement],
         workbookPath: String,
@@ -696,10 +702,9 @@ extension Workbook {
         allowMacroSheets: Bool,
         limits: SecurityLimits,
         remaining: inout Int
-    ) throws -> LoadedWorksheetsResult {
+    ) throws -> (sheets: [Worksheet], originals: [String: Worksheet], drawingIDs: [Int: String], tabs: [WorkbookTab]) {
         var loadedSheets: [Worksheet] = []
         var originals: [String: Worksheet] = [:]
-        var originalRoots: [String: SwiftOfficeCore.XMLElement] = [:]
         var drawingIDs: [Int: String] = [:]
         var tabs: [WorkbookTab] = []
 
@@ -736,11 +741,12 @@ extension Workbook {
                 styles: resources.styles,
                 isDateStyles: resources.isDateStyles,
                 dxfStyles: resources.dxfStyles,
-                themePalette: resources.themePalette,
+                home: resources.home,
                 strings: resources.strings,
                 phonetics: resources.phonetics,
                 richSIs: resources.richSIs,
                 dynamicArrayCMIndices: resources.dynamicArrayCMIndices,
+                richErrors: resources.richErrors,
                 epoch1904: epoch1904,
                 limits: limits,
                 remaining: &remaining
@@ -748,8 +754,8 @@ extension Workbook {
             sheet.printLayout.columnWidthUnit = resources.appearance.columnWidthUnit
             sheet.visibility = node[attribute: "state"].flatMap(WorksheetVisibility.init) ?? .visible
             sheet.sourcePath = sheetPath
+            sheet.home = resources.home
             originals[sheetPath] = sheet
-            originalRoots[sheetPath] = sheetRoot
             if let drawID = sheetRoot.firstChild(localName: "drawing")?.attribute(localName: "id") {
                 drawingIDs[loadedSheets.count] = drawID
             }
@@ -759,13 +765,20 @@ extension Workbook {
         guard !loadedSheets.isEmpty || tabs.contains(where: \.isVisibleSheet) else {
             throw OfficeError.invalidWorkbook("No worksheets")
         }
-        return LoadedWorksheetsResult(
-            sheets: loadedSheets,
-            originals: originals,
-            originalRoots: originalRoots,
-            drawingIDs: drawingIDs,
-            tabs: tabs
-        )
+        return (loadedSheets, originals, drawingIDs, tabs)
+    }
+
+    /// Saving writes each of these parts for its purpose. With two purposes, one content would replace the other.
+    private static func checkPurposes(of relationships: [OPCRelationship], workbookPath: String) throws {
+        let kinds: Set<Substring> = ["worksheet", "styles", "sharedStrings", "sheetMetadata", "calcChain", "theme"]
+        var purposes: [String: Substring] = [OPCPackage.canonicalKey(OPCPackage.normalizePartPath(workbookPath)): "workbook"]
+        for relationship in relationships {
+            guard let kind = relationship.type.split(separator: "/").last, kinds.contains(kind),
+                  let path = OPCPackage.resolveInternalTarget(of: relationship, relativeTo: workbookPath) else { continue }
+            guard purposes.updateValue(kind, forKey: OPCPackage.canonicalKey(path)) ?? kind == kind else {
+                throw OfficeError.invalidWorkbook("The part \(path) has two purposes")
+            }
+        }
     }
 
     private static func loadWorkbookResources(
@@ -775,6 +788,7 @@ extension Workbook {
         remaining: inout Int
     ) throws -> LoadedWorkbookResources {
         let relationships = package.relationships(for: workbookPath)
+        try checkPurposes(of: relationships, workbookPath: workbookPath)
         func target(_ kind: String) throws -> String? {
             try relationships.first { $0.type.hasSuffix("/" + kind) }
                 .map { try SpreadsheetXML.path($0, from: workbookPath) }
@@ -783,9 +797,15 @@ extension Workbook {
         let themePalette = SpreadsheetStyles.parseThemePalette(themeRoot)
         let stylePath = try target("styles")
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits).withDefaultNamespace() }
+        guard styleRoot == nil || styleRoot?.localName == "styleSheet" else {
+            throw OfficeError.invalidWorkbook("The styles part has other content")
+        }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
         let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
-        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, themePalette: themePalette)
+        let home = SpreadsheetImport(
+            package: package, theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot)
+        )
+        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, home: home)
 
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
@@ -818,6 +838,13 @@ extension Workbook {
         }
         let metaRoot = try target("sheetMetadata").flatMap { try? SpreadsheetXML.part(package, $0, limits) }
         let dynamicArrayCMIndices = parseDynamicArrayCMIndices(metaRoot)
+        func richPart(_ kind: String) throws -> SwiftOfficeCore.XMLElement? {
+            guard let path = try target(kind) else { return nil }
+            return try package.xmlPart(path, limits: limits)?.root
+        }
+        let richErrors = try RichError.read(
+            metadata: metaRoot, structures: richPart("rdRichValueStructure"), values: richPart("rdRichValue")
+        )
         var relsByID = [String: OPCRelationship]()
         for rel in relationships {
             guard relsByID.updateValue(rel, forKey: rel.id) == nil else {
@@ -828,6 +855,7 @@ extension Workbook {
             stylePath: stylePath,
             sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
+            home: home,
             styles: styles,
             isDateStyles: isDateStyles,
             dxfStyles: dxfStyles,
@@ -838,6 +866,7 @@ extension Workbook {
                 styles: styleRoot, dxfs: dxfStyles, theme: themeRoot, palette: themePalette
             ),
             dynamicArrayCMIndices: dynamicArrayCMIndices,
+            richErrors: richErrors,
             relsByID: relsByID
         )
     }

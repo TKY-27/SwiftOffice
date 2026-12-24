@@ -181,10 +181,8 @@ struct StreamingAndPivotTests {
         var combined = Data()
         for c in chunks { combined.append(c) }
 
-        // Verify ZIP64 Local File Header versionNeeded == 45 (0x2D) on streamed sink entry
-        #expect(combined.count > 30)
-        let versionNeeded = UInt16(combined[4]) | (UInt16(combined[5]) << 8)
-        #expect(versionNeeded == 45)
+        // Excel refuses ZIP64 here. A header for version 2.0 with flag 3 says that the sizes follow the data.
+        #expect(Array(combined[4..<8]) == [20, 0, 0x08, 0x08])
 
         // Inspect raw sheet1.xml to verify OOXML prefix qualification
         let pkg = try OPCPackage(data: combined)
@@ -192,7 +190,7 @@ struct StreamingAndPivotTests {
         let wsXML = String(decoding: sheetData, as: UTF8.self)
         #expect(wsXML.contains("_xlfn.LET(_xlpm.x,"))
         #expect(wsXML.contains("_xlfn._xlws.FILTER("))
-        #expect(wsXML.contains("_xlfn.BYROW(B1:C1,_xlfn._xleta.SUM)"))
+        #expect(wsXML.contains("_xlfn.BYROW(B1:C1,_xleta.SUM)"))
 
         // Round-trip through both `StreamingXLSXReader(data:)` and full `Workbook(data:)`
         let reader = try StreamingXLSXReader(data: combined)
@@ -366,14 +364,14 @@ struct StreamingAndPivotTests {
         #expect(b1Node?[attribute: "cm"] == "2")
     }
 
-    // MARK: - 5. Single-Quoted 3D Sheet Ranges `'Sheet 1:Sheet 3'!A1` & Eta-Reduced `_xlfn._xleta.SUM`
+    // MARK: - 5. Single-Quoted 3D Sheet Ranges `'Sheet 1:Sheet 3'!A1` & Eta-Reduced `_xleta.SUM`
 
     @Test func quoted3DSheetRangeSerializationAndEvaluation() throws {
         let qualified = ExcelNameNormalizer.qualifyFormulaForXML("SUM('Sheet 1':'Sheet 3'!A1)")
         #expect(qualified == "SUM('Sheet 1:Sheet 3'!A1)")
 
         let etaQualified = ExcelNameNormalizer.qualifyFormulaForXML("BYROW(A1:B2, SUM)")
-        #expect(etaQualified == "_xlfn.BYROW(A1:B2,_xlfn._xleta.SUM)")
+        #expect(etaQualified == "_xlfn.BYROW(A1:B2,_xleta.SUM)")
 
         var s1 = Worksheet(name: "Sheet 1")
         var s2 = Worksheet(name: "Sheet 2")

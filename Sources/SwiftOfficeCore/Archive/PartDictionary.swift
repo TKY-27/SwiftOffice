@@ -39,3 +39,7 @@ package struct PartDictionary<Value: Sendable>: Sendable, Sequence, ExpressibleB
         return AnyIterator { iterator.next() }
     }
 }
+
+extension PartDictionary: Equatable where Value: Equatable {
+    package static func == (lhs: Self, rhs: Self) -> Bool { lhs.byCanonicalKey == rhs.byCanonicalKey }
+}

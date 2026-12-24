@@ -11,8 +11,11 @@ struct WordFrame: Sendable, Hashable {
     let width: Double?
     let height: Double?
     let heightRule: HeightRule
-    let horizontalSpace: Double
-    let verticalSpace: Double
+    /// Distances of the text on each side.
+    let topSpace: Double
+    let bottomSpace: Double
+    let leftSpace: Double
+    let rightSpace: Double
     let horizontalAnchor: WordHorizontalAnchor
     let verticalAnchor: WordVerticalAnchor
     let x: Double
@@ -44,7 +47,9 @@ struct WordFrame: Sendable, Hashable {
         }
         (width, height) = (points("w"), points("h"))
         (x, y) = (points("x", from: -1_584) ?? 0, points("y", from: -1_584) ?? 0)
-        (horizontalSpace, verticalSpace) = (points("hSpace") ?? 0, points("vSpace") ?? 0)
+        let (horizontal, vertical) = (points("hSpace") ?? 0, points("vSpace") ?? 0)
+        (topSpace, bottomSpace) = (points("topFromText") ?? vertical, points("bottomFromText") ?? vertical)
+        (leftSpace, rightSpace) = (points("leftFromText") ?? horizontal, points("rightFromText") ?? horizontal)
         heightRule = switch attributes["hRule"] {
         case "exact": .exact
         case "auto": .auto
@@ -78,6 +83,18 @@ struct WordFrame: Sendable, Hashable {
         isFrame = width != nil || height != nil || x != 0 || y != 0 || dropCap != nil
             || (horizontalAlignment ?? "left") != "left" || (verticalAlignment ?? "inline") != "inline"
             || horizontalAnchor != .column || verticalAnchor != .margin || !["auto", nil].contains(attributes["wrap"])
+    }
+
+    /// The place of a table, which says the same in other words.
+    init(table position: SwiftOfficeCore.XMLElement) {
+        let names = [
+            "tblpX": "x", "tblpXSpec": "xAlign", "tblpY": "y", "tblpYSpec": "yAlign", "horzAnchor": "hAnchor", "vertAnchor": "vAnchor"
+        ]
+        var attributes = ["wrap": "around"]
+        for attribute in position.attributes {
+            attributes[names[attribute.localName] ?? attribute.localName] = attribute.value
+        }
+        self.init(attributes)
     }
 
     /// The frame stands at the height of the paragraph below it.
@@ -126,16 +143,13 @@ extension WordFlow {
                 frames.objects.append(object)
                 continue
             }
-            for (position, paragraph) in paragraphs.enumerated() {
-                let following = paragraphs.dropFirst(position + 1).first.map(WordBlock.paragraph)
-                try compose(paragraph, with: &frames, nextBlock: following ?? (end < blocks.count ? blocks[end] : nil))
-            }
+            for paragraph in paragraphs { try compose(paragraph, with: &frames) }
         }
         return end
     }
 
     /// The frame as a floating object, or `nil` if its paragraphs have to stay in the text: with a page break or a
-    /// footnote in them, or higher than the page.
+    /// footnote in them, or higher than the text of a page.
     private mutating func object(
         for frame: WordFrame, _ paragraphs: [WordParagraph], with frames: inout WordPendingFrames
     ) throws -> WordInline? {
@@ -170,16 +184,43 @@ extension WordFlow {
             content.elements = [.group(group)]
         }
         content = WordParagraphBreakRules(
-            keepsLinesTogether: true, widowControl: false, keepsWithNext: false, shading: nil, borders: borders,
+            keepsLinesTogether: true, widowControl: false, shading: nil, borders: borders,
             left: 0, right: frameWidth
         ).decorate([content])
-        let place = try stacked(WordFloatingObject(frame, width: frameWidth, height: frameHeight), in: &frames)
         frames.headings += flow.recordedHeadings
+        return try inline(content, width: frameWidth, in: frame, with: &frames)
+    }
+
+    /// `content` as an object in the paragraph below it.
+    private mutating func inline(
+        _ content: WordColumn, width frameWidth: Double, in frame: WordFrame, with frames: inout WordPendingFrames
+    ) throws -> WordInline {
+        let frameHeight = content.height
+        let place = try stacked(WordFloatingObject(frame, width: frameWidth, height: frameHeight), in: &frames)
         var node = WordPreservedElement(xml: SwiftOfficeCore.XMLElement("w:framePr"))
         node.drawing.value = WordKeptDrawing(WordDrawnObject(
             root: WordDrawnObject.Part(width: frameWidth, height: frameHeight, content: .placed(content.elements)), floating: place
         ))
         return .preserved(node)
+    }
+
+    /// Puts a table that has a place of its own (`w:tblpPr`) with the frames. `false` if it has to stay in the text: with a
+    /// footnote in it, or higher than the text of a page.
+    mutating func takeTable(_ table: WordTable, into frames: inout WordPendingFrames) throws -> Bool {
+        let properties = table.source.value?.firstChild("tblPr")
+        guard pageSetup != nil, let position = properties?.firstChild(localName: "tblpPr") else { return false }
+        var hasFootnote = false
+        WordNoteNumbers.visitReferences(in: [.table(table)]) { if case .footnoteReference = $0 { hasFootnote = true } }
+        guard !hasFootnote else { return false }
+        var flow = frameFlow(width: width)
+        guard let tableWidth = try flow.composeAtEdge(table), flow.completed.isEmpty,
+              flow.current.height <= fullHeight else { return false }
+        counters = flow.counters
+        var content = WordColumn(height: max(1, flow.current.height))
+        content.elements = flow.current.placedBackground(x: 0, y: 0) + flow.current.placed(x: 0, y: 0)
+        frames.headings += flow.recordedHeadings
+        frames.objects.append(try inline(content, width: tableWidth, in: WordFrame(table: position), with: &frames))
+        return true
     }
 
     /// Moves a frame that stands right at the text below those above it. A long row of them goes on in the next column.
@@ -235,18 +276,25 @@ extension WordFlow {
     }
 
     /// Lays out a paragraph with the frames above it.
-    mutating func compose(_ paragraph: WordParagraph, with frames: inout WordPendingFrames, nextBlock: WordBlock?) throws {
-        guard !frames.objects.isEmpty else {
-            try compose(paragraph, nextBlock: nextBlock)
-            return
-        }
+    @discardableResult
+    mutating func compose(_ paragraph: WordParagraph, with frames: inout WordPendingFrames) throws -> Int {
+        guard !frames.objects.isEmpty else { return try compose(paragraph) }
         defer { frames = WordPendingFrames() }
+        let (before, text) = ([self], paragraph)
         var paragraph = paragraph
         // The frames move to the next page with the text of the paragraph.
         let start = paragraph.content.prefix { $0 == .pageBreak || $0 == .columnBreak }.count
         paragraph.content.insert(contentsOf: frames.objects, at: start < paragraph.content.count ? start : 0)
         let (headingCount, areaCount) = (recordedHeadings.count, wrapAreas[0]?.count ?? 0)
-        let column = try compose(paragraph, nextBlock: nextBlock)
+        let column = try compose(paragraph)
+        let page = column / max(1, fieldContext.columnsPerPage)
+        if !isMargin, !(column < completed.count ? completed[column] : current).fits(in: height(ofPage: page)), let start = before.first {
+            // The frames alone fill the column, so the text goes to the next one without them.
+            self = start
+            try place(&frames)
+            try nextColumn()
+            return try compose(text)
+        }
         record(frames.headings, at: headingCount, column: column)
         if isMargin, let areas = wrapAreas[0]?.dropFirst(areaCount), !areas.isEmpty {
             // Of the text in a header or footer, only this paragraph makes way for them.
@@ -254,6 +302,7 @@ extension WordFlow {
             wrapAreas[0]?.removeSubrange(own.indices)
             wrapAreas[Self.bodyOnly, default: []] += own
         }
+        return column
     }
 
     /// Places frames that no paragraph follows.
@@ -264,7 +313,7 @@ extension WordFlow {
             guard case .preserved(let node) = inline, let root = node.drawing.value?.object?.root,
                   let object = WordFloatingObject(inline) else { continue }
             let isTooHigh = object.vertical == .paragraph && current.height + spacing + object.height > effectiveColumnLimit(adding: [])
-            if current.height > 0, isTooHigh || (object.movesText && pushedAnchors.contains(anchorCount)) { try nextColumn() }
+            if !isAtTop, isTooHigh || (object.movesText && pushedAnchors.contains(anchorCount)) { try nextColumn() }
             let top = current.height + spacing
             reserveAreas(for: [inline], paragraphTop: top, lead: 0)
             if object.movesText {
@@ -282,7 +331,7 @@ extension WordFlow {
 
     private mutating func record(_ headings: [WordRecordedHeading], at index: Int, column: Int) {
         recordedHeadings.insert(contentsOf: headings.map {
-            WordRecordedHeading(level: $0.level, title: $0.title, bookmark: $0.bookmark, columnIndex: column)
+            WordRecordedHeading(level: $0.level, title: $0.title, bookmarks: $0.bookmarks, columnIndex: column, isRead: $0.isRead)
         }, at: index)
     }
 }

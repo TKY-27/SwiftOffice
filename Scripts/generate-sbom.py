@@ -1,181 +1,168 @@
 #!/usr/bin/env python3
-"""Deterministic CycloneDX 1.5 & SPDX 2.3 SBOM generator for SwiftOffice."""
-import argparse, datetime, hashlib, json, os, pathlib, re, uuid
+"""Write the software bills of materials of a release in the formats CycloneDX 1.5 and SPDX 2.3.
+
+generate-sbom.py --version 1.0.0 --out-dir <folder> [--linux-swift 6.0.3] [--windows-swift 6.3.3] [release files...]
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import uuid
+from pathlib import Path
 
 REPO = "https://github.com/TKY-27/SwiftOffice"
-DEFAULT_TARGETS = [
-    "SwiftOfficeCore", "SwiftOfficeRender", "SwiftDOCX", "SwiftXLSX",
-    "SwiftPPTX", "SwiftOffice", "SwiftOfficeC", "SwiftOfficeCLIKit", "SwiftOfficeCLI",
-]
+# The library contains tables of the Unicode Character Database.
+LICENSE = "MIT AND Unicode-3.0"
+SWIFT = "Apache-2.0 WITH Swift-exception"
+# A new version of Swift can come with another ICU and other notices: also update Scripts/SWIFT_RUNTIME_LICENSES.txt.
+ICU_OF_SWIFT = {"6.0.3": "74.1", "6.3.3": "76.1"}
 
 
-def parse_targets(pkg_path: pathlib.Path) -> list[str]:
-    if not pkg_path.is_file():
-        return list(DEFAULT_TARGETS)
-    text = pkg_path.read_text(encoding="utf-8")
-    found = re.findall(r'\.(?:executableTarget|target)\(\s*name:\s*"([^"]+)"', text)
-    ordered = [t for t in DEFAULT_TARGETS if t in found]
-    return ordered or list(DEFAULT_TARGETS)
-
-
-def sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def deterministic_timestamp(version: str) -> str:
-    epoch = os.environ.get("SOURCE_DATE_EPOCH")
-    if epoch:
-        dt = datetime.datetime.fromtimestamp(int(epoch), tz=datetime.timezone.utc)
-        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return "2026-01-01T00:00:00Z"
-
-
-def build_cyclonedx(version: str, targets: list[str], binaries: list[tuple[str, str]]) -> dict:
-    ns = uuid.uuid5(uuid.NAMESPACE_URL, f"{REPO}@{version}")
-    root_ref = f"pkg:swift/github.com/TKY-27/SwiftOffice@{version}"
-    components = [
-        {
-            "bom-ref": f"{root_ref}#{t}",
-            "type": "application" if t == "SwiftOfficeCLI" else "library",
-            "name": t,
-            "version": version,
-            "licenses": [{"license": {"id": "MIT"}}],
-            "purl": f"{root_ref}#{t}",
-        }
-        for t in targets
+def swift_runtime(swift: str) -> list[dict]:
+    """The libraries of Swift that the files for Linux and Windows contain."""
+    source = "https://github.com/swiftlang/"
+    tag = f"swift-{swift}-RELEASE"
+    return [
+        {"name": name, "version": version, "license": license, "url": f"{source}{repository}/tree/{tag}"}
+        for name, version, license, repository in (
+            ("Swift runtime and standard library", swift, SWIFT, "swift"),
+            # The notices of swift-foundation name parts under BSD-2-Clause and MIT.
+            ("swift-foundation", swift, f"{SWIFT} AND BSD-2-Clause AND MIT", "swift-foundation"),
+            ("swift-corelibs-foundation", swift, SWIFT, "swift-corelibs-foundation"),
+            ("libdispatch", swift, SWIFT, "swift-corelibs-libdispatch"),
+            ("ICU", ICU_OF_SWIFT[swift], "Unicode-3.0", "swift-foundation-icu"),
+        )
     ]
-    for name, digest in binaries:
-        components.append({
-            "bom-ref": f"{root_ref}?artifact={name}",
-            "type": "file",
-            "name": name,
-            "version": version,
-            "hashes": [{"alg": "SHA-256", "content": digest}],
-        })
+
+
+def describe(file: Path, runtimes: dict[str, list[dict]]) -> dict:
+    # The npm package holds the libraries for all systems.
+    contents = [part for system, parts in runtimes.items() if system in file.name or file.suffix == ".tgz" for part in parts]
+    licenses = dict.fromkeys(name for text in (LICENSE, *(part["license"] for part in contents)) for name in text.split(" AND "))
     return {
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.5",
-        "serialNumber": f"urn:uuid:{ns}",
-        "version": 1,
-        "metadata": {
-            "timestamp": deterministic_timestamp(version),
-            "component": {
-                "bom-ref": root_ref,
-                "type": "library",
-                "name": "SwiftOffice",
-                "version": version,
-                "licenses": [{"license": {"id": "MIT"}}],
-                "purl": root_ref,
-            },
-        },
-        "components": components,
-        "dependencies": [{"ref": root_ref, "dependsOn": [c["bom-ref"] for c in components]}],
+        "name": file.name,
+        "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+        "license": " AND ".join(licenses),
+        "contents": contents,
     }
 
 
-def build_spdx(version: str, targets: list[str], binaries: list[tuple[str, str]]) -> dict:
-    ns = uuid.uuid5(uuid.NAMESPACE_URL, f"{REPO}/spdx@{version}")
-    pkgs = [{
-        "SPDXID": "SPDXRef-Package-SwiftOffice",
-        "name": "SwiftOffice",
-        "versionInfo": version,
-        "downloadLocation": f"{REPO}/releases/tag/v{version}",
-        "filesAnalyzed": False,
-        "licenseConcluded": "MIT",
-        "licenseDeclared": "MIT",
-        "copyrightText": "Copyright (c) 2026 TKY-27",
-    }]
-    rels = [{
-        "spdxElementId": "SPDXRef-DOCUMENT",
-        "relationshipType": "DESCRIBES",
-        "relatedSpdxElement": "SPDXRef-Package-SwiftOffice",
-    }]
-    for t in targets:
-        sid = f"SPDXRef-Target-{t}"
-        pkgs.append({
-            "SPDXID": sid,
-            "name": t,
-            "versionInfo": version,
-            "downloadLocation": REPO,
-            "filesAnalyzed": False,
-            "licenseConcluded": "MIT",
-            "licenseDeclared": "MIT",
-            "copyrightText": "NOASSERTION",
-        })
-        rels.append({
-            "spdxElementId": "SPDXRef-Package-SwiftOffice",
-            "relationshipType": "CONTAINS",
-            "relatedSpdxElement": sid,
-        })
-    for idx, (name, digest) in enumerate(binaries):
-        sid = f"SPDXRef-Artifact-{idx}"
-        pkgs.append({
-            "SPDXID": sid,
+def identifier(part: dict) -> str:
+    return re.sub(r"[^A-Za-z0-9.]+", "-", f"{part['name']}-{part['version']}")
+
+
+def cyclonedx(version: str, created: str, files: list[dict], parts: list[dict]) -> dict:
+    root = f"pkg:github/tky-27/swiftoffice@{version}"
+    components = [
+        {
+            "bom-ref": identifier(part),
+            "type": "library",
+            "name": part["name"],
+            "version": part["version"],
+            "licenses": [{"expression": part["license"]}],
+            "externalReferences": [{"type": "vcs", "url": part["url"]}],
+        }
+        for part in parts
+    ] + [
+        {
+            "bom-ref": file["name"],
+            "type": "file",
+            "name": file["name"],
+            "version": version,
+            "licenses": [{"expression": file["license"]}],
+            "hashes": [{"alg": "SHA-256", "content": file["sha256"]}],
+        }
+        for file in files
+    ]
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'{REPO}@{version}')}",
+        "version": 1,
+        "metadata": {
+            "timestamp": created,
+            "component": {
+                "bom-ref": root,
+                "type": "library",
+                "name": "SwiftOffice",
+                "version": version,
+                "licenses": [{"expression": LICENSE}],
+                "purl": root,
+            },
+        },
+        "components": components,
+        "dependencies": [{"ref": root}] + [
+            {"ref": file["name"], "dependsOn": [root, *map(identifier, file["contents"])]} for file in files
+        ],
+    }
+
+
+def spdx(version: str, created: str, files: list[dict], parts: list[dict]) -> dict:
+    def package(reference: str, name: str, version: str, url: str, license: str, **more: object) -> dict:
+        return {
+            "SPDXID": reference,
             "name": name,
             "versionInfo": version,
-            "downloadLocation": f"{REPO}/releases/tag/v{version}",
+            "downloadLocation": url,
             "filesAnalyzed": False,
-            "licenseConcluded": "MIT",
-            "licenseDeclared": "MIT",
+            "licenseConcluded": license,
+            "licenseDeclared": license,
             "copyrightText": "NOASSERTION",
-            "checksums": [{"algorithm": "SHA256", "checksumValue": digest}],
-        })
-        rels.append({
-            "spdxElementId": "SPDXRef-Package-SwiftOffice",
-            "relationshipType": "GENERATED_FROM",
-            "relatedSpdxElement": sid,
-        })
+            **more,
+        }
+
+    def relation(element: str, kind: str, related: str) -> dict:
+        return {"spdxElementId": element, "relationshipType": kind, "relatedSpdxElement": related}
+
+    root = "SPDXRef-SwiftOffice"
+    release = f"{REPO}/releases/tag/{version}"
+    packages = [package(root, "SwiftOffice", version, release, LICENSE, copyrightText="Copyright (c) 2026 TKY-27")]
+    relations = [relation("SPDXRef-DOCUMENT", "DESCRIBES", root)]
+    for part in parts:
+        packages.append(package(f"SPDXRef-{identifier(part)}", part["name"], part["version"], part["url"], part["license"]))
+    for number, file in enumerate(files):
+        reference = f"SPDXRef-File-{number}"
+        packages.append(package(
+            reference, file["name"], version, f"{REPO}/releases/download/{version}/{file['name']}", file["license"],
+            checksums=[{"algorithm": "SHA256", "checksumValue": file["sha256"]}],
+        ))
+        relations.append(relation("SPDXRef-DOCUMENT", "DESCRIBES", reference))
+        relations.append(relation(reference, "CONTAINS", root))
+        relations.extend(relation(reference, "CONTAINS", f"SPDXRef-{identifier(part)}") for part in file["contents"])
     return {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
         "name": f"SwiftOffice-{version}",
-        "documentNamespace": f"{REPO}/spdx/{ns}",
-        "creationInfo": {
-            "created": deterministic_timestamp(version),
-            "creators": ["Tool: SwiftOffice-generate-sbom-1.0"],
-        },
-        "packages": pkgs,
-        "relationships": rels,
+        "documentNamespace": f"{REPO}/spdx/{uuid.uuid5(uuid.NAMESPACE_URL, f'{REPO}/spdx@{version}')}",
+        "creationInfo": {"created": created, "creators": ["Tool: SwiftOffice-generate-sbom"]},
+        "packages": packages,
+        "relationships": relations,
     }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Generate deterministic SwiftOffice SBOMs.")
-    ap.add_argument("--version", required=True)
-    ap.add_argument("--out-dir", default=None)
-    ap.add_argument("--output", default=None)
-    ap.add_argument("--package-swift", default="Package.swift")
-    ap.add_argument("--binary", action="extend", nargs="+", default=[])
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--linux-swift", choices=ICU_OF_SWIFT)
+    parser.add_argument("--windows-swift", choices=ICU_OF_SWIFT)
+    parser.add_argument("files", nargs="*", type=Path)
+    options = parser.parse_args()
 
-    if not args.out_dir and not args.output:
-        ap.error("At least one of --out-dir or --output is required.")
-
-    targets = parse_targets(pathlib.Path(args.package_swift))
-    binaries = sorted(
-        (pathlib.Path(b).name, sha256_file(pathlib.Path(b)))
-        for b in args.binary
-        if pathlib.Path(b).is_file()
-    )
-    cdx_json = json.dumps(build_cyclonedx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n"
-    spdx_json = json.dumps(build_spdx(args.version, targets, binaries), indent=2, sort_keys=True) + "\n"
-
-    if args.out_dir:
-        out_dir = pathlib.Path(args.out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"swiftoffice-{args.version}.cdx.json").write_text(cdx_json, encoding="utf-8")
-        (out_dir / f"swiftoffice-{args.version}.spdx.json").write_text(spdx_json, encoding="utf-8")
-
-    if args.output:
-        out_path = pathlib.Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = spdx_json if out_path.name.endswith(".spdx.json") else cdx_json
-        out_path.write_text(payload, encoding="utf-8")
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "1767225600"))
+    created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Python calls Windows win_amd64.
+    versions = {"linux": options.linux_swift, "-win": options.windows_swift}
+    runtimes = {system: swift_runtime(swift) for system, swift in versions.items() if swift}
+    files = [describe(file, runtimes) for file in sorted(options.files, key=lambda file: file.name)]
+    parts = list({identifier(part): part for runtime in runtimes.values() for part in runtime}.values())
+    options.out_dir.mkdir(parents=True, exist_ok=True)
+    for kind, build in (("cdx", cyclonedx), ("spdx", spdx)):
+        text = json.dumps(build(options.version, created, files, parts), indent=2, sort_keys=True) + "\n"
+        (options.out_dir / f"swiftoffice-{options.version}.{kind}.json").write_text(text, encoding="utf-8")
 
 
 if __name__ == "__main__":

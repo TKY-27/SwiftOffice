@@ -14,7 +14,8 @@ extension WordDocument {
                 severity: .warning,
                 code: "DOCX_UNREFERENCED_NOTE",
                 location: nil,
-                message: "A copied note or comment has no reference in the text, so readers do not see it."
+                message: "A new note or a copied comment has no reference in the text, so readers do not see it. "
+                    + "Saving leaves out such notes."
             ))
         }
         if hasStray {
@@ -30,7 +31,7 @@ extension WordDocument {
     }
 
     private func issues(limits: SecurityLimits) -> [ValidationIssue] {
-        var issues = importIssues + colorIssues()
+        var issues = importIssues + colorIssues() + nestedTextBoxIssues()
         let allSections = sections
         let footnoteIDs = Set(footnotes.map(\.id))
         let endnoteIDs = Set(endnotes.map(\.id))
@@ -141,7 +142,7 @@ extension WordDocument {
         var reportedDuplicateIDs: Set<String> = []
     }
 
-    private static func collectAllBookmarks(
+    static func collectAllBookmarks(
         sections: [WordSection],
         footnotes: [WordNote],
         endnotes: [WordNote],
@@ -210,10 +211,11 @@ extension WordDocument {
                         ))
                     }
                 }
+                p.content.forEachShape {
+                    collectBookmarks(in: $0.textBlocks, location: location, collector: &collector, into: &issues)
+                }
                 for inline in p.content {
-                    if case .shape(let shape) = inline {
-                        collectBookmarks(in: shape.textBlocks, location: location, collector: &collector, into: &issues)
-                    } else if case .preserved(let node) = inline {
+                    if case .preserved(let node) = inline {
                         collectPreservedBookmarks(in: node.xml, location: location, collector: &collector, into: &issues)
                     }
                 }

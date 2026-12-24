@@ -105,8 +105,8 @@ enum SanitizerDecoys {
 /// Removes links, active references and hidden workbook data from one XML part.
 struct SanitizerMarkup {
     let options: SanitizeOptions
-    /// IDs of this part's relationships that were removed.
-    let removedIDs: Set<String>
+    /// IDs of this part's remaining relationships. A reference to any other one is lost, whoever removed it.
+    let relationshipIDs: Set<String>
     /// Lowercased names of the remaining sheets when hidden content is stripped from a workbook.
     let sheetNames: Set<String>?
     /// Lowercased names of the sheets that were removed or lost rows or columns.
@@ -119,9 +119,9 @@ struct SanitizerMarkup {
 
     private var stripsHidden: Bool { options.removesHiddenContent }
 
-    init(options: SanitizeOptions, removedIDs: Set<String>, sheetNames: Set<String>?, reducedSheets: Set<String>) {
+    init(options: SanitizeOptions, relationshipIDs: Set<String>, sheetNames: Set<String>?, reducedSheets: Set<String>) {
         self.options = options
-        self.removedIDs = removedIDs
+        self.relationshipIDs = relationshipIDs
         self.sheetNames = sheetNames
         self.reducedSheets = reducedSheets
     }
@@ -184,7 +184,7 @@ struct SanitizerMarkup {
     /// Containers that are invalid once their last entry is gone.
     private static let containers: Set<String> = [
         "hyperlinks", "oleObjects", "externalReferences", "definedNames", "dataValidations", "conditionalFormatting",
-        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst"
+        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "childTnLst", "ext", "extLst"
     ]
 
     private static func isEmptied(_ element: CoreXMLElement) -> Bool {
@@ -330,7 +330,7 @@ struct SanitizerMarkup {
 
     /// Elements that are invalid or meaningless once the relationship they name is gone.
     private static let relationshipCarriers: Set<String> = [
-        "OLEObject", "oleObject", "videoFile", "audioFile", "quickTimeFile", "externalData", "htmlPubPr", "picture"
+        "OLEObject", "oleObject", "videoFile", "audioFile", "quickTimeFile", "externalData", "htmlPubPr", "picture", "picAttrSrcUrl"
     ]
 
     private mutating func linkVerdict(for child: inout CoreXMLElement, in parent: CoreXMLElement, scope: [String: String]) -> Verdict {
@@ -353,6 +353,10 @@ struct SanitizerMarkup {
         case "OLEObject" where child[attribute: "Type"] == "Link", "oleObject" where child[attribute: "link"] != nil:
             if !lost { removedLinks += 1 }
             return .drop
+        case "audio":
+            // The sound of a slide animation. Its target is invalid without the file.
+            let target = child.firstChild(localName: "cMediaNode")?.firstChild(localName: "tgtEl")?.firstChild(localName: "sndTgt")
+            if let target, lostRelationship(target, scope: scope) { return .drop }
         case "media" where lost && child.attribute(localName: "embed") == nil:
             return .drop
         case "graphicFrame":
@@ -398,7 +402,7 @@ struct SanitizerMarkup {
         var links = 0
         element.attributes.removeAll { attribute in
             guard !attribute.isNamespaceDeclaration else { return false }
-            if removedIDs.contains(attribute.value), Self.isRelationshipReference(attribute, scope: scope) { return true }
+            if isLost(attribute, scope: scope) { return true }
             let name = attribute.localName
             let isAddress = Self.addressAttributes.contains(name.lowercased())
                 && !attribute.value.isEmpty && !attribute.value.hasPrefix("#")
@@ -418,7 +422,11 @@ struct SanitizerMarkup {
     }
 
     private func lostRelationship(_ element: CoreXMLElement, scope: [String: String]) -> Bool {
-        element.attributes.contains { removedIDs.contains($0.value) && Self.isRelationshipReference($0, scope: scope) }
+        element.attributes.contains { isLost($0, scope: scope) }
+    }
+
+    private func isLost(_ attribute: XMLAttribute, scope: [String: String]) -> Bool {
+        !attribute.value.isEmpty && !relationshipIDs.contains(attribute.value) && Self.isRelationshipReference(attribute, scope: scope)
     }
 
     static func isRelationshipReference(_ attribute: XMLAttribute, scope: [String: String]) -> Bool {

@@ -407,7 +407,7 @@ extension FormulaEvaluationEngine {
         "p": .init(.pressure, 1.0, si: true),
         "atm": .init(.pressure, 101_325.0, si: true),
         "at": .init(.pressure, 101_325.0, si: true),
-        "mmHg": .init(.pressure, 133.322387415),
+        "mmHg": .init(.pressure, 133.322),
         "Torr": .init(.pressure, 101_325.0 / 760.0),
         "psi": .init(.pressure, 6_894.757293168361),
         "N": .init(.force, 1.0, si: true),
@@ -460,8 +460,7 @@ extension FormulaEvaluationEngine {
         "m2": .init(.area, 1.0),
         "ha": .init(.area, 10_000.0),
         "ar": .init(.area, 100.0, si: true),
-        "acre": .init(.area, 4_046.8564224),
-        "us_stat_acre": .init(.area, 4_046.8564224),
+        "us_acre": .init(.area, 4_046.872609874251),
         "uk_acre": .init(.area, 4_046.8564224),
         "ft2": .init(.area, 0.09290304),
         "in2": .init(.area, 0.00064516),
@@ -480,7 +479,8 @@ extension FormulaEvaluationEngine {
         "admkn": .init(.speed, 1_853.184 / 3_600.0)
     ]
 
-    private static func resolveUnit(_ code: String) -> (category: UnitCategory, scale: Double, tempKind: String?)? {
+    private static func resolveUnit(_ raw: String) -> (category: UnitCategory, scale: Double, tempKind: String?)? {
+        let code = raw.hasSuffix("^2") || raw.hasSuffix("^3") ? String(raw.dropLast(2) + raw.suffix(1)) : raw
         switch code {
         case "C", "cel": return (.temperature, 1.0, "C")
         case "F", "fah": return (.temperature, 1.0, "F")
@@ -495,9 +495,11 @@ extension FormulaEvaluationEngine {
             }
         }
         for (pfx, mult) in siPrefixes where code.hasPrefix(pfx) {
-            if let unit = baseUnits[String(code.dropFirst(pfx.count))], unit.si {
-                return (unit.category, unit.toBase * mult, nil)
-            }
+            let base = String(code.dropFirst(pfx.count))
+            guard let unit = baseUnits[base] else { continue }
+            if base == "m2" { return (.area, unit.toBase * mult * mult, nil) }
+            if base == "m3" { return (.volume, unit.toBase * mult * mult * mult, nil) }
+            if unit.si { return (unit.category, unit.toBase * mult, nil) }
         }
         return nil
     }

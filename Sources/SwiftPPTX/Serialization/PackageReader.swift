@@ -106,7 +106,7 @@ enum PackageReader {
         let (properties, propertyParts) = try readDocumentProperties(
             package: package, rootRels: rootRels, limits: limits
         )
-        let presRels = package.relationships(for: presPath)
+        let presRels = mastersInOrder(package.relationships(for: presPath), of: presDoc.root)
         let theme = try readTheme(package: package, presPath: presPath, presRels: presRels, limits: limits)
         let (commentAuthors, consumedCommentAuthorPart) = readCommentAuthors(
             package: package, presPath: presPath, presRels: presRels, limits: limits
@@ -220,6 +220,17 @@ enum PackageReader {
         return presentation
     }
 
+    /// The first master decides the theme. Its place among the relationships means nothing, and a save sorts them.
+    private static func mastersInOrder(
+        _ relationships: [OPCRelationship], of presentation: SwiftOfficeCore.XMLElement
+    ) -> [OPCRelationship] {
+        let identifiers = presentation.firstChild(localName: "sldMasterIdLst")?.elementChildren.compactMap { relIdAttribute(on: $0) }
+        guard let first = identifiers?.first, let index = relationships.firstIndex(where: { $0.id == first }) else {
+            return relationships
+        }
+        return [relationships[index]] + relationships[..<index] + relationships[(index + 1)...]
+    }
+
     private static func originalPart(
         _ path: String?, in package: OPCPackage, limits: SecurityLimits
     ) throws(OfficeError) -> PreservedPackageStore.OriginalPart? {
@@ -234,7 +245,7 @@ enum PackageReader {
         package: OPCPackage,
         limits: SecurityLimits
     ) throws(OfficeError) -> ([SlideEntry], [String: SlideID], [String: SlideID]) {
-        let presRelsById = Dictionary(uniqueKeysWithValues: presRels.map { ($0.id, $0) })
+        let presRelsById = Dictionary(presRels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sldIdElements = presRoot.firstChild(localName: "sldIdLst")?.children(localName: "sldId") ?? []
         if sldIdElements.count > limits.maxSlideCount {
             throw .limitExceeded(
@@ -249,9 +260,10 @@ enum PackageReader {
 
         for (index, sldIdEl) in sldIdElements.enumerated() {
             guard let rId = relIdAttribute("id", on: sldIdEl),
-                  let rel = presRelsById[rId],
-                  !rel.isExternal else { continue }
+                  let rel = presRelsById[rId], !rel.isExternal,
+                  isRelType(rel.type, matching: OPCRelationshipTypes.slide, suffix: "/slide") else { continue }
             let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: presPath)
+            guard slideIDByPartPath[partPath] == nil else { continue }
             let numericID = sldIdEl[attribute: "id"]
             var customNameID: SlideID?
             if let slideDoc = try package.xmlPart(partPath, limits: limits),

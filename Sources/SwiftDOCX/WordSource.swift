@@ -24,6 +24,12 @@ struct WordOpaque<Value: Sendable>: Sendable, Hashable {
     func hash(into hasher: inout Hasher) {}
 }
 
+/// A value on the heap, for structures that the layout keeps on the stack.
+final class WordBoxed<Value: Sendable>: Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
 /// How far the content of a `w:p` reaches after its first `childEnd` children. Counted in units: one per
 /// Unicode scalar of run text, one per other inline.
 struct WordParagraphSegment: Sendable {
@@ -162,16 +168,20 @@ final class WordSectionSource: Sendable {
     let original: WordSection
     /// The empty paragraph that ended the section, when `w:sectPr` had one to itself.
     let breakParagraph: SwiftOfficeCore.XMLElement?
+    /// The content control around the paragraph that ends the section.
+    let breakControl: WordContentControlInfo?
     /// `original` with the settings that a tracked change replaced.
     let previous: WordSection?
     let token: WordImportToken
 
     init(
-        original: WordSection, breakParagraph: SwiftOfficeCore.XMLElement?, previous: WordSection? = nil, token: WordImportToken
+        original: WordSection, breakParagraph: SwiftOfficeCore.XMLElement?, breakControl: WordContentControlInfo? = nil,
+        previous: WordSection? = nil, token: WordImportToken
     ) {
         self.token = token
         self.original = original
         self.breakParagraph = breakParagraph
+        self.breakControl = breakControl
         self.previous = previous
     }
 }
@@ -237,6 +247,8 @@ enum WordRangeMarkup {
             if edge == .start { before.append(element) } else { after.append(element) }
             return
         }
+        // The markers of a text box stay in it.
+        guard element.localName != "txbxContent" else { return }
         for case .element(let child) in element.children { collectOutliving(in: child, before: &before, after: &after) }
     }
 

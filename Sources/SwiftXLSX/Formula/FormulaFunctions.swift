@@ -254,15 +254,17 @@ extension FormulaEvaluationEngine {
             guard !arguments.isEmpty else { return .scalar(.error(.value)) }
             var paramNames: [String] = [], seen = Set<String>()
             for idx in 0..<(arguments.count - 1) {
-                guard case .named(nil, let rawParam) = arguments[idx] else { return .scalar(.error(.value)) }
-                let clean = ExcelNameNormalizer.normalizeIdentifier(rawParam).uppercased()
+                guard let parameter = arguments[idx].lambdaParameter else { return .scalar(.error(.value)) }
+                let clean = parameter.name.uppercased()
                 guard !clean.isEmpty, seen.insert(clean).inserted else { return .scalar(.error(.value)) }
                 paramNames.append(clean)
             }
-            return .lambda(LambdaClosure(
+            var closure = LambdaClosure(
                 parameters: paramNames, body: arguments[arguments.count - 1],
                 capturedSheetIndex: context.sheetIndex, capturedBindings: context.localBindings
-            ))
+            )
+            closure.capturedOrigin = context.origin
+            return .lambda(closure)
         case "ISOMITTED":
             guard arguments.count == 1 else { return .scalar(.error(.value)) }
             if arguments[0] == .omitted { return .scalar(.boolean(true)) }

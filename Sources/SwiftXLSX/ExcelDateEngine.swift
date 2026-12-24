@@ -646,6 +646,14 @@ package enum ExcelDateEngine {
     }
 
     private static func parseDateOnlyTokens(_ s: String, defaultYear: Int? = nil) -> (Int, Int, Int)? {
+        if let year = defaultYear, s.contains("/") || s.contains("-") {
+            let parts = s.split(separator: s.contains("/") ? "/" : "-", omittingEmptySubsequences: false)
+            if parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) {
+                if parts[0].count == 4, (1900...9999).contains(a), (1...12).contains(b) { return (a, b, 1) }
+                if (1...12).contains(a) { return (year, a, b) }
+                if (13...31).contains(a), (1...12).contains(b) { return (year, b, a) }
+            }
+        }
         if (s.contains("-") || s.contains(" ")) && !s.contains(",") {
             let separator: Character = s.contains("-") ? "-" : " "
             let parts = s.split(separator: separator, omittingEmptySubsequences: false).map(String.init)
@@ -665,9 +673,6 @@ package enum ExcelDateEngine {
         }
         if s.contains("/") {
             let parts = s.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-            if parts.count == 2, let y = defaultYear, let m = Int(parts[0]), (1...12).contains(m), let d = Int(parts[1]) {
-                return (y, m, d)
-            }
             guard parts.count == 3,
                   let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]) else { return nil }
             if parts[0].count == 4 {
@@ -722,22 +727,22 @@ package enum ExcelDateEngine {
         guard parts.count == 2 || parts.count == 3,
               var hr = Int(parts[0]),
               let mn = Int(parts[1]),
-              hr >= 0, mn >= 0, mn < 60 else { return nil }
+              hr >= 0, mn >= 0, mn <= 9999 else { return nil }
 
         if let ampm {
-            guard hr >= 1 && hr <= 12 else { return nil }
+            guard hr >= 1 && hr <= 12 && mn < 60 else { return nil }
             if ampm == 0 {
                 if hr == 12 { hr = 0 }
             } else if hr < 12 {
                 hr += 12
             }
         } else {
-            guard hr < 24 else { return nil }
+            guard hr <= 9999 else { return nil }
         }
 
         var sec = 0.0
         if parts.count == 3 {
-            guard let sVal = Double(parts[2]), sVal >= 0.0 && sVal < 60.0 else { return nil }
+            guard let sVal = Double(parts[2]), sVal >= 0, sVal < (ampm == nil ? 10000 : 60) else { return nil }
             sec = sVal
         }
         return (Double(hr * 3600 + mn * 60) + sec) / secondsPerDay

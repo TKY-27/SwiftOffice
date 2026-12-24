@@ -289,13 +289,13 @@ enum EastAsianTextTables {
             let startIdx = max(0, endIdx - 6)
             let slice = Array(chars[startIdx..<endIdx])
             let groupVal = slice.reduce(0) { $0 * 10 + (Int(String($1)) ?? 0) }
-            if groupVal > 0 { output += spellThaiSixDigitGroup(slice, groupVal: groupVal) }
+            if groupVal > 0 { output += spellThaiSixDigitGroup(slice, hasHigherDigits: grp > 0 || groupVal > 1) }
             if grp < numGroups - 1 { output += "ล้าน" }
         }
         return output
     }
 
-    private static func spellThaiSixDigitGroup(_ slice: [Character], groupVal: Int) -> String {
+    private static func spellThaiSixDigitGroup(_ slice: [Character], hasHigherDigits: Bool) -> String {
         var text = ""
         let len = slice.count
         for idx in 0..<len {
@@ -305,7 +305,7 @@ enum EastAsianTextTables {
             if pos == 1 {
                 text += digit == 1 ? "สิบ" : (digit == 2 ? "ยี่สิบ" : thaiDigits[digit] + "สิบ")
             } else if pos == 0 {
-                text += (digit == 1 && groupVal > 1) ? "เอ็ด" : thaiDigits[digit]
+                text += (digit == 1 && hasHigherDigits) ? "เอ็ด" : thaiDigits[digit]
             } else {
                 text += thaiDigits[digit] + thaiPositions[pos]
             }
@@ -439,7 +439,8 @@ extension FormulaEvaluationEngine {
             let maxCode = (name == "CHAR") ? 255 : 0x10FFFF
             return try liftArgs(arguments, arity: 1...1, context: context) { a throws(ExcelError) in
                 let n = try a.int(0)
-                guard n >= 1 && n <= maxCode, let scalar = UnicodeScalar(n) else { throw .value }
+                guard n >= 1 && n <= maxCode else { throw .value }
+                guard let scalar = UnicodeScalar(n) else { throw .na }
                 return .text(String(scalar))
             }
         case "CODE", "UNICODE":
@@ -459,6 +460,7 @@ extension FormulaEvaluationEngine {
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in
                 if case .error(let e) = a.values[0] { throw e }
                 let fmt = try a.str(1)
+                guard !ParsedFormat.parse(fmt).sections.allSatisfy(\.isDirectiveOnly) else { throw .value }
                 var valToFormat = a.values[0]
                 if case .text = valToFormat, !SpreadsheetFormat.isPureTextFormat(fmt),
                    case .success(let n) = Self.staticCoerceNumber(valToFormat, uses1904: uses1904) {
@@ -482,6 +484,7 @@ extension FormulaEvaluationEngine {
         context: EvaluationContext
     ) throws(ExcelError) -> FormulaValue {
         let uses1904 = workbook.uses1904DateSystem
+        let now = options.nowProvider
         return try liftArgs(arguments, arity: 1...1, context: context) { a throws(ExcelError) in
             switch a.values[0] {
             case .error(let e): throw e
@@ -489,10 +492,14 @@ extension FormulaEvaluationEngine {
             case .date(let d): return .number(ExcelDateConverter.dateToSerial(d, uses1904: uses1904))
             case .blank: return .number(0.0)
             case .boolean: throw .value
-            case .text:
+            case .text(let text):
                 switch Self.staticCoerceNumber(a.values[0], uses1904: uses1904) {
                 case .success(let n): return .number(n)
-                case .failure(let e): throw e
+                case .failure:
+                    let year = Calendar(identifier: .gregorian).component(.year, from: now())
+                    guard let date = ExcelDateEngine.parseDateString(text, uses1904: uses1904, defaultYear: year)
+                    else { throw .value }
+                    return .number(date)
                 }
             }
         }

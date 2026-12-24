@@ -272,6 +272,7 @@ struct FormatSection: Sendable, Equatable {
     let kind: SectionKind
     let containsTextPlaceholder: Bool
     let isGeneralOnly: Bool
+    let isDirectiveOnly: Bool
 }
 
 struct ParsedFormat: Sendable, Equatable {
@@ -397,9 +398,8 @@ struct ParsedFormat: Sendable, Equatable {
         }
         flushUnquoted()
 
-        if rawTokens.isEmpty && transliteration != nil {
-            rawTokens.append(.general)
-        }
+        let isDirectiveOnly = rawTokens.isEmpty && (colorHex != nil || condition != nil) && !sectionString.contains("\"")
+        if rawTokens.isEmpty && (transliteration != nil || isDirectiveOnly) { rawTokens.append(.general) }
         let hasTextPlaceholder = rawTokens.contains(.textPlaceholder)
         let hasGeneral = rawTokens.contains(.general)
         let kind = classifySectionKind(rawTokens)
@@ -418,7 +418,8 @@ struct ParsedFormat: Sendable, Equatable {
             rawTokens: rawTokens,
             kind: kind,
             containsTextPlaceholder: hasTextPlaceholder,
-            isGeneralOnly: isGeneralOnly
+            isGeneralOnly: isGeneralOnly,
+            isDirectiveOnly: isDirectiveOnly
         )
     }
 
@@ -583,8 +584,7 @@ struct ParsedFormat: Sendable, Equatable {
                 switch token {
                 case .hour(let n) where hours: state.tokens[index] = .elapsedHours(n)
                 case .second(let n) where seconds: state.tokens[index] = .elapsedSeconds(n)
-                case .minute(let n) where n <= 2, .month(let n) where n <= 2:
-                    state.tokens[index] = minutes ? .elapsedMinutes(n) : .minute(n)
+                case .minute(let n) where minutes: state.tokens[index] = .elapsedMinutes(n)
                 default: break
                 }
             }
@@ -734,32 +734,25 @@ struct ParsedFormat: Sendable, Equatable {
             }
         }
 
-        for idx in tokens.indices {
-            guard case .month(let count) = tokens[idx], count <= 2 else { continue }
-            var prevField: DateToken?
-            if idx > 0 {
-                for j in stride(from: idx - 1, through: 0, by: -1) where isDateTimeField(tokens[j]) {
-                    prevField = tokens[j]; break
+        var afterHour = false
+        for index in tokens.indices {
+            switch tokens[index] {
+            case .hour, .elapsedHours: afterHour = true
+            case .year, .eraYear, .elapsedMinutes: afterHour = false
+            case .month(let count):
+                defer { afterHour = false }
+                guard count <= 2 else { continue }
+                let next = tokens[(index + 1)...].first(where: isDateTimeField)
+                let afterSeconds = index >= 2 && tokens[index - 1] == .literal(":") && {
+                    if case .second = tokens[index - 2] { return true }
+                    return false
+                }()
+                if afterHour || afterSeconds {
+                    tokens[index] = .minute(count)
+                } else if case .second = next {
+                    tokens[index] = .minute(count)
                 }
-            }
-            var nextField: DateToken?
-            if idx + 1 < tokens.count {
-                for j in (idx + 1)..<tokens.count where isDateTimeField(tokens[j]) {
-                    nextField = tokens[j]; break
-                }
-            }
-            let precededByHour: Bool = {
-                if case .hour = prevField { return true }
-                if case .elapsedHours = prevField { return true }
-                return false
-            }()
-            let followedBySecond: Bool = {
-                if case .second = nextField { return true }
-                if case .elapsedSeconds = nextField { return true }
-                return false
-            }()
-            if precededByHour || followedBySecond {
-                tokens[idx] = .minute(count)
+            default: break
             }
         }
     }

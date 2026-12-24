@@ -41,6 +41,34 @@ struct AutoFitColumnsTests {
         #expect(sheet["C3"]?.value == .blank, "cells stay as they are")
     }
 
+    /// Accounting formats have the currency at the left edge of the cell. `*` repeats what comes behind it, as in Excel.
+    @Test func formatsFillTheCell() throws {
+        let formats = ["_($* #,##0.00_)", "0*-", "@*."]
+        var sheet = Worksheet(name: "S", rows: formats.enumerated().map { index, format in
+            [Cell(index < 2 ? 12 : "ab", style: CellStyle(numberFormat: format))]
+        })
+        sheet.columnWidths[1] = 30
+        let wide = try Self.texts(Workbook(sheets: [sheet]))
+        #expect(wide[0].hasPrefix(" $     ") && wide[0].hasSuffix("     12.00"))
+        #expect(wide[1].hasPrefix("12-----") && wide[1].allSatisfy { "12-".contains($0) })
+        #expect(wide[2].hasPrefix("ab.....") && wide[2].allSatisfy { "ab.".contains($0) })
+        sheet.columnWidths[1] = 60
+        #expect(try zip(Self.texts(Workbook(sheets: [sheet])), wide).allSatisfy { $0.count > $1.count + 20 })
+        sheet.columnWidths[1] = 2
+        #expect(try Self.texts(Workbook(sheets: [sheet]))[0].allSatisfy { $0 == "#" })
+    }
+
+    /// `_)` leaves room for the parenthesis that negative numbers end with.
+    @Test func numbersStandBelowEachOther() throws {
+        let style = CellStyle(numberFormat: "0_);(0)")
+        let sheet = Worksheet(name: "S", rows: [[Cell(5, style: style)], [Cell(-5, style: style)]])
+        let boxes = try Workbook(sheets: [sheet]).pages().page(at: 0).elements.compactMap { element in
+            if case .textBox(let box) = element { box.text } else { nil }
+        }
+        #expect(boxes.map(\.plainText) == ["5", "(5)"])
+        #expect(boxes[0].insets.trailing.points > boxes[1].insets.trailing.points + 2)
+    }
+
     @Test func onlyTheColumnsAskedFor() {
         var sheet = Self.sheet()
         sheet.columnWidths = [1: 30]

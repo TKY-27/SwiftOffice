@@ -78,6 +78,14 @@ enum DocumentSanitizer {
         } else {
             doc.sections = sections
         }
+        // What referred to a note may have been removed above. Nobody would see the note.
+        if shouldFlattenRevisions, !doc.footnotes.isEmpty || !doc.endnotes.isEmpty,
+           let rest = try WordDocument.withoutUnreferencedNotes(doc.data(limits: limits), limits: limits) {
+            let variant = doc.variant
+            doc = try WordDocument(data: rest.data, limits: limits, allowMacros: true)
+            doc.variant = variant
+            report.removedHiddenItems += rest.count
+        }
         var scrubber = DocumentSanitizerPackageScrubber(options: options, limits: limits, depth: depth)
         if let clean = try scrubber.scrub(doc.data(limits: limits)) {
             let variant = doc.variant
@@ -128,7 +136,7 @@ enum DocumentSanitizer {
                 isRightToLeft: sec.isRightToLeft
             )
         }
-        return WordDocument(
+        var clean = WordDocument(
             sections: cleanSections,
             hasDifferentEvenPages: doc.hasDifferentEvenPages,
             footnotes: doc.footnotes,
@@ -137,6 +145,9 @@ enum DocumentSanitizer {
             properties: doc.properties,
             variant: .docx
         )
+        // Other programs write text boxes where Word does not open them.
+        _ = clean.unpackNestedTextBoxes()
+        return clean
     }
 
     static func sanitizeWorkbook(
@@ -145,6 +156,15 @@ enum DocumentSanitizer {
         var report = SanitizeReport()
         let shouldStripHidden = options.removesHiddenContent
         let shouldStripUnmodeled = options.removesUnsupportedObjects || options.rebuildsFile
+        let needsPivotReconcile = shouldStripHidden || options.removesExternalLinks || shouldStripUnmodeled
+        let prePivotState = needsPivotReconcile
+            ? PivotTableEngine.capturePreSanitizeState(in: book)
+            : nil
+
+        // Remove formulas with external targets before the first intermediate save.
+        report.removedExternalLinks += dropReferences(
+            toWorkbooksAfter: book.externalLinkCount, in: &book, removeExternal: options.removesExternalLinks
+        )
         report.removedUnsupportedItems += try countUnmodeledPackageParts(
             data: book.data(isReproducible: true, limits: limits),
             enabled: shouldStripUnmodeled,
@@ -154,11 +174,6 @@ enum DocumentSanitizer {
         if options.removesMetadata {
             report.clearedMetadataFields = clearMetadata(&book.properties)
         }
-
-        let needsPivotReconcile = shouldStripHidden || options.removesExternalLinks || shouldStripUnmodeled
-        let prePivotState = needsPivotReconcile
-            ? PivotTableEngine.capturePreSanitizeState(in: book)
-            : nil
 
         var reducedSheets = Set<String>()
         if shouldStripHidden {
@@ -179,20 +194,18 @@ enum DocumentSanitizer {
             book.sheets = keptSheets
         }
 
-        if options.removesExternalLinks {
-            for (name, expr) in book.definedNames where spreadsheetFormulaHasExternalTarget(expr) {
-                book.definedNames.removeValue(forKey: name)
-                report.removedExternalLinks += 1
-            }
-        }
-
         for idx in book.sheets.indices {
             if options.removesComments {
                 report.removedComments += book.sheets[idx].comments.count
                 book.sheets[idx].comments.removeAll()
             }
             if options.removesExternalLinks {
-                report.removedExternalLinks += stripSheetLinks(&book.sheets[idx])
+                for (address, cell) in book.sheets[idx].cells {
+                    if let link = cell.hyperlink, UnsafeLinkDetector.isUnsafeOrExternal(link) {
+                        book.sheets[idx].cells[address]?.hyperlink = nil
+                        report.removedExternalLinks += 1
+                    }
+                }
             }
             if shouldStripHidden {
                 let removed = stripHiddenSheetRowsAndColumns(&book.sheets[idx])
@@ -218,6 +231,8 @@ enum DocumentSanitizer {
         // Before the rebuild, because the rebuild copies cached chart text and table definitions into the model.
         try scrub(&book, options: options, limits: limits, depth: depth, reducedSheets: reducedSheets, report: &report)
         if options.rebuildsFile {
+            // The rebuilt file has no links to other workbooks.
+            report.removedExternalLinks += dropReferences(toWorkbooksAfter: 0, in: &book)
             let cleanSheets: [Worksheet] = book.sheets.map(rebuildCleanWorksheet)
             var clean = Workbook(
                 sheets: cleanSheets.isEmpty ? [Worksheet(name: "Sheet1")] : cleanSheets,
@@ -227,6 +242,7 @@ enum DocumentSanitizer {
                 variant: .xlsx,
                 pivotTables: book.pivotTables
             )
+            report.removedUnsupportedItems += clean.dropUnsupportedRuleFormulas()
             clean.iteration = book.iteration
             clean.precisionAsShown = book.precisionAsShown
             book = clean
@@ -234,6 +250,31 @@ enum DocumentSanitizer {
             try scrub(&book, options: options, limits: limits, depth: depth, reducedSheets: [], report: &report)
         }
         return report
+    }
+
+    /// Keeps only the values of formulas that name a workbook by a higher number, or not by its number. `[0]` is the file itself.
+    private static func dropReferences(toWorkbooksAfter links: Int, in book: inout Workbook, removeExternal: Bool = false) -> Int {
+        var dropped = 0
+        func leavesFile(_ formula: String) -> Bool {
+            (removeExternal && spreadsheetFormulaHasExternalTarget(formula)) ||
+                Cell.externalWorkbooks(in: formula).contains { !(0...links).contains(Int($0) ?? -1) }
+        }
+        func drop(from names: inout [String: String]) {
+            for (name, formula) in names where leavesFile(formula) {
+                names[name] = nil
+                dropped += 1
+            }
+        }
+        drop(from: &book.definedNames)
+        for index in book.sheets.indices {
+            drop(from: &book.sheets[index].definedNames)
+            dropped += book.sheets[index].dropRules(where: leavesFile)
+            for (address, cell) in book.sheets[index].cells where cell.formula.map(leavesFile) == true {
+                book.sheets[index].cells[address]?.formula = nil
+                dropped += 1
+            }
+        }
+        return dropped
     }
 
     private static func scrub(
@@ -287,6 +328,7 @@ enum DocumentSanitizer {
         dst.hiddenRows = src.hiddenRows
         dst.hiddenColumns = src.hiddenColumns
         dst.visibility = src.visibility
+        dst.recordArrayResults()
         return dst
     }
 

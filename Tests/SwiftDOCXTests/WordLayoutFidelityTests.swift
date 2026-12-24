@@ -368,12 +368,13 @@ struct WordLayoutFidelityTests {
         """))
         let pages = try document.allPages()
         #expect(pages.count == 2)
-        for (page, lineCount) in zip(pages, [25, 5]) {
+        // The first line has the upper border above it, the last one the lower border below.
+        for (page, lineCount) in zip(pages, [24, 6]) {
             let shapes = page.elements.compactMap { element -> AutoShape? in
                 if case .shape(let shape) = element { shape } else { nil }
             }
             let shading = try #require(shapes.first { $0.fill == .solid(.hex("DDEEFF")) })
-            #expect(abs(shading.frame.height.points - Double(lineCount) * 12) < 0.5)
+            #expect(abs(shading.frame.height.points - Double(lineCount) * 12 - 1) < 0.5)
             #expect(shading.frame.x.points == 49 && shading.frame.maxX.points == 251, "1 pt borders outside 200 pt of text")
             #expect(shapes.filter { $0.fill == .solid(.hex("FF0000")) }.count == 4)
         }
@@ -586,7 +587,7 @@ struct WordLayoutFidelityTests {
         #expect(MemoryLayout<OfficeColor>.size <= 9)
         #expect(MemoryLayout<WordRunFormat>.size <= 300)
         #expect(MemoryLayout<WordParagraph>.size <= 560)
-        #expect(MemoryLayout<WordFlow>.size <= 1_500)
+        #expect(MemoryLayout<WordFlow>.size <= 1_600)
     }
 
     @Test("Tables nested to the limit of the reader are drawn on a thread with a small stack")

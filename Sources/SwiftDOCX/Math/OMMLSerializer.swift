@@ -250,27 +250,31 @@ package enum OMMLSerializer {
     }
 
     private static func serializeRun(text: String, style: OMMLRunStyle) -> SwiftOfficeCore.XMLElement {
-        var rPrChildren: [SwiftOfficeCore.XMLElement] = []
-        if style.isNormalText {
-            rPrChildren.append(SwiftOfficeCore.XMLElement("m:nor"))
-        }
-        if let scr = style.script, !scr.isEmpty {
-            rPrChildren.append(valEl("m:scr", scr))
-        }
-        if let sty = style.styleCode, !sty.isEmpty {
-            rPrChildren.append(valEl("m:sty", sty))
-        } else if style.isBold && style.isItalic == false {
-            rPrChildren.append(valEl("m:sty", "b"))
-        } else if style.isBold && style.isItalic == true {
-            rPrChildren.append(valEl("m:sty", "bi"))
-        } else if style.isBold {
-            rPrChildren.append(valEl("m:sty", "b"))
-        } else if style.isItalic == false && !style.isNormalText {
-            rPrChildren.append(valEl("m:sty", "p"))
-        }
         var children: [SwiftOfficeCore.XMLElement] = []
-        if !rPrChildren.isEmpty {
-            children.append(SwiftOfficeCore.XMLElement("m:rPr", elements: rPrChildren))
+        if style.isNormalText {
+            // `m:nor` excludes `m:scr` and `m:sty`. Normal text is bold or italic as in any other run.
+            children.append(SwiftOfficeCore.XMLElement("m:rPr", elements: [SwiftOfficeCore.XMLElement("m:nor")]))
+            let isBold = style.isBold || style.styleCode == "b" || style.styleCode == "bi"
+            let isItalic = style.isItalic == true || style.styleCode == "i" || style.styleCode == "bi"
+            if isBold || isItalic {
+                let marks = (isBold ? ["w:b"] : []) + (isItalic ? ["w:i"] : [])
+                children.append(SwiftOfficeCore.XMLElement("w:rPr", elements: marks.map { SwiftOfficeCore.XMLElement($0) }))
+            }
+        } else {
+            var rPrChildren: [SwiftOfficeCore.XMLElement] = []
+            if let scr = style.script, !scr.isEmpty {
+                rPrChildren.append(valEl("m:scr", scr))
+            }
+            if let sty = style.styleCode, !sty.isEmpty {
+                rPrChildren.append(valEl("m:sty", sty))
+            } else if style.isBold {
+                rPrChildren.append(valEl("m:sty", style.isItalic == true ? "bi" : "b"))
+            } else if style.isItalic == false {
+                rPrChildren.append(valEl("m:sty", "p"))
+            }
+            if !rPrChildren.isEmpty {
+                children.append(SwiftOfficeCore.XMLElement("m:rPr", elements: rPrChildren))
+            }
         }
         children.append(SwiftOfficeCore.XMLElement("m:t", [("xml:space", "preserve")], text: text))
         return SwiftOfficeCore.XMLElement("m:r", elements: children)

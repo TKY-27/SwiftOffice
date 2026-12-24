@@ -1,5 +1,6 @@
 import Foundation
 import SwiftOfficeCore
+import SwiftOfficeRender
 
 /// Repairs ECMA-376 5th Ed. schema violations that producers such as Pages and python-docx leave
 /// in parts `WordDocument` patches in place for text-only edits (unedited imports stay
@@ -39,6 +40,8 @@ enum WordConformance {
             try package.setXMLPart(path, contentType: nil, document: document)
             changed = true
         }
+        // Word files keep all links of a chart.
+        try package.repairChartReferences(keepsFileLinks: true, limits: limits)
         return changed
     }
 
@@ -49,7 +52,7 @@ enum WordConformance {
         var used = Set<String>()
         collectPrefixes(in: root, into: &used)
         let declared = Set(root.attributes.compactMap { $0.prefix == "xmlns" ? $0.localName : nil })
-        let ignorableIndex = root.attributes.firstIndex { $0.name == "mc:Ignorable" }
+        let ignorableIndex = root.attributes.firstIndex { $0.hasLocalName("Ignorable") }
         var tokens = ignorableIndex.map {
             root.attributes[$0].value.split(whereSeparator: \.isWhitespace).map(String.init)
         } ?? []

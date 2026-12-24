@@ -61,6 +61,102 @@ extension StructuredReference {
     }
 }
 
+extension SpreadsheetTable {
+    struct ReferenceFailure: Error { let error: ExcelError }
+
+    /// The cells that a reference to this table means in a formula of `row`.
+    func cells(of reference: StructuredReference, row: Int?) -> Result<CellRange, ReferenceFailure> {
+        func cells(_ rows: ClosedRange<Int>, _ columns: ClosedRange<Int>) -> Result<CellRange, ReferenceFailure> {
+            .success(CellRange(
+                uncheckedStart: CellAddress(uncheckedRow: rows.lowerBound, column: columns.lowerBound),
+                end: CellAddress(uncheckedRow: rows.upperBound, column: columns.upperBound)
+            ))
+        }
+        let missing = Result<CellRange, ReferenceFailure>.failure(ReferenceFailure(error: .ref))
+        let area = range.normalized
+        let firstRow = area.start.row + (hasHeaderRow ? 1 : 0), lastRow = area.end.row - (hasTotalsRow ? 1 : 0)
+        var columns = area.start.column...area.end.column
+        if let name = reference.startColumn {
+            func place(_ name: String) -> Int? {
+                columnNames.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }.map { area.start.column + $0 }
+            }
+            guard let first = place(name), let last = place(reference.endColumn ?? name) else { return missing }
+            columns = min(first, last)...max(first, last)
+        }
+        if reference.items.contains(.thisRow) {
+            guard let row, row >= firstRow, row <= lastRow else { return .failure(ReferenceFailure(error: .value)) }
+            return cells(row...row, columns)
+        }
+        var rows: ClosedRange<Int>?
+        for item in reference.items.isEmpty ? [.data] : reference.items {
+            let part: ClosedRange<Int>
+            switch item {
+            case .all: part = area.start.row...area.end.row
+            case .data where firstRow <= lastRow: part = firstRow...lastRow
+            case .headers where hasHeaderRow: part = area.start.row...area.start.row
+            case .totals where hasTotalsRow: part = area.end.row...area.end.row
+            default: return missing
+            }
+            rows = rows.map { min($0.lowerBound, part.lowerBound)...max($0.upperBound, part.upperBound) } ?? part
+        }
+        return rows.map { cells($0, columns) } ?? missing
+    }
+}
+
+extension Workbook {
+    /// For formats that know neither references to tables nor numbered links: the first become plain references, and formulas
+    /// with the second lose their text and keep their result. `isComplete` is `false` if there were such formulas.
+    package func withPlainReferences() -> (workbook: Workbook, isComplete: Bool) {
+        var tables: [String: (sheet: String, table: SpreadsheetTable)] = [:]
+        for sheet in sheets {
+            for table in sheet.tables { tables[table.name.lowercased()] = (sheet.name, table) }
+        }
+        var isComplete = true
+        func plain(_ formula: String, on sheet: Worksheet?, at address: CellAddress?) -> String? {
+            let isStructured = formula.utf8.contains(UInt8(ascii: "["))
+            guard isStructured || !tables.isEmpty else { return formula }
+            var isLost = Cell.externalWorkbooks(in: formula).contains { $0 != "0" }
+            let text = isLost ? formula : FormulaLexer.mapReferences(in: formula, tables: true, table: { name, token in
+                let own = address.flatMap { address in sheet?.tables.first { $0.range.contains(address) }?.name }
+                guard let (home, table) = (name ?? own).flatMap({ tables[$0.lowercased()] }) else {
+                    isLost = isLost || token.contains("[")
+                    return nil
+                }
+                let body = token.drop { $0 != "[" }.dropFirst().dropLast()
+                let reference = StructuredReference.parseLexicalBody(String(body), tableName: name)
+                guard case .success(let range) = table.cells(of: reference, row: address?.row) else {
+                    isLost = true
+                    return nil
+                }
+                let isRow = reference.items.contains(.thisRow)
+                func cell(_ address: CellAddress) -> String { address.formattedA1(isColumnAbsolute: true, isRowAbsolute: !isRow) }
+                let prefix = home == sheet?.name ? "" : ExcelNameNormalizer.formatSheetPrefix(.single(home))
+                return prefix + (range.start == range.end ? cell(range.start) : cell(range.start) + ":" + cell(range.end))
+            }, sheet: { _ in nil })
+            if isLost { isComplete = false }
+            return isLost ? nil : text
+        }
+        var copy = self
+        copy.definedNames = allNames.compactMapValues { plain($0, on: nil, at: nil) }
+        copy.keptNames = []
+        for index in sheets.indices {
+            let sheet = sheets[index]
+            copy.sheets[index].definedNames = sheet.allNames.compactMapValues { plain($0, on: sheet, at: nil) }
+            copy.sheets[index].keptNames = []
+            var cells = sheet.cells
+            for (address, cell) in sheet.cells {
+                guard let formula = cell.formula, !formula.isEmpty else { continue }
+                let text = plain(formula, on: sheet, at: address)
+                guard text != formula else { continue }
+                cells[address]?.formula = text
+                cells[address]?.legacyArrayRange = cell.legacyArrayRange
+            }
+            copy.sheets[index].cells = cells
+        }
+        return (copy, isComplete)
+    }
+}
+
 extension SheetRenames {
     func scope(on sheet: String, at address: CellAddress) -> String? {
         tables.values.first { $0.sheet.caseInsensitiveCompare(sheet) == .orderedSame && $0.range.contains(address) }?.oldName
@@ -219,7 +315,55 @@ extension Worksheet {
     }
 }
 
+/// What a table says about a cell of its totals row. Excel refuses a file in which it differs from the cell.
+struct TableTotal: Equatable {
+    private(set) var label: String?
+    private(set) var formula: String?
+
+    init(_ cell: Cell?) {
+        formula = cell?.formula
+        if formula == nil, case .text(let text)? = cell?.value { label = text }
+    }
+
+    /// The names of `SUBTOTAL(101,…)` and so on.
+    private static let functions = [
+        101: "average", 102: "countNums", 103: "count", 104: "max", 105: "min", 107: "stdDev", 109: "sum", 110: "var"
+    ]
+
+    /// `label` is the text as XML has it.
+    func write(to column: inout SwiftOfficeCore.XMLElement, name: String, table: String, label: String?) {
+        column[attribute: "totalsRowLabel"] = label
+        let function = function(ofColumn: name, table: table)
+        column[attribute: "totalsRowFunction"] = formula == nil ? nil : function ?? "custom"
+        let custom = function == nil ? formula.map(ExcelNameNormalizer.qualifyFormulaForXML) : nil
+        column.replaceOrderedChild(
+            "totalsRowFormula", with: custom.map { SwiftOfficeCore.XMLElement("totalsRowFormula", text: $0) },
+            order: ["calculatedColumnFormula": 10, "totalsRowFormula": 20, "xmlColumnPr": 30, "extLst": 40]
+        )
+    }
+
+    /// `sum` for `SUBTOTAL(109,[Amount])` in the column `Amount`.
+    private func function(ofColumn name: String, table: String) -> String? {
+        guard let formula, case .functionCall(let call, let arguments)? = try? FormulaParser().parse(formula),
+              call.uppercased() == "SUBTOTAL", arguments.count == 2, case .number(let number) = arguments[0],
+              case .structuredReference(let reference) = arguments[1], let function = Self.functions[Int(exactly: number) ?? 0],
+              (reference.tableName ?? table).caseInsensitiveCompare(table) == .orderedSame,
+              reference.items.isEmpty || reference.items == [.data], reference.endColumn ?? name == reference.startColumn ?? "",
+              reference.startColumn?.caseInsensitiveCompare(name) == .orderedSame else { return nil }
+        return function
+    }
+}
+
 extension SpreadsheetTable {
+    /// The totals row, one for each column.
+    func totals(in cells: [CellAddress: Cell]) -> [TableTotal] {
+        guard hasTotalsRow else { return [] }
+        let area = range.normalized
+        return (area.start.column...area.end.column).map { column in
+            TableTotal(cells[CellAddress(uncheckedRow: area.end.row, column: column)])
+        }
+    }
+
     func syncHeaders(in cells: inout [CellAddress: Cell]) {
         for (offset, value) in columnNames.prefix(range.columnCount).enumerated() {
             let address = CellAddress(uncheckedRow: range.start.row, column: range.start.column + offset)

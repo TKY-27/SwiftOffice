@@ -178,8 +178,10 @@ extension WordFlow {
         let merge: WordVerticalMerge?
         /// The cell's content per page chunk; empty for cells that belong to a vertical merge.
         var chunks: [WordColumn]
+        /// Height of the line above the row, below which the content starts.
+        var ruleAbove = 0.0
 
-        var verticalPadding: Double { padding.top + padding.bottom }
+        var verticalPadding: Double { ruleAbove + padding.top + padding.bottom }
     }
 
     /// A vertically merged cell whose rows are being placed.
@@ -196,17 +198,42 @@ extension WordFlow {
         var elementIndex: Int
     }
 
+    /// Rows that have to stand on one page with the row below them.
+    private struct KeptRows {
+        /// The layout above the first of them; empty if they cannot go anywhere.
+        let start: [WordFlow]
+        let merges: [Int: OpenMerge]
+        let hasPendingHeader: Bool
+        let index: Int
+        let column: Int
+    }
+
     private struct TableGeometry {
-        let x: Double
+        var x: Double
         let columnWidths: [Double]
         let cascade: WordTableStyleCascade
         /// Per row and grid column: the last row of the vertical merge starting there.
         let mergeEnds: [[Int: Int]]
+        /// Heights of the lines above each row, and of the one below the last. Word makes room for them.
+        var rules: [Double] = []
     }
 
     mutating func compose(_ table: WordTable) throws {
         guard let geometry = try makeGeometry(table) else { return }
         skipAreas(from: geometry.x, to: geometry.x + geometry.columnWidths.reduce(0, +))
+        try compose(table, geometry: geometry)
+    }
+
+    /// Lays out a table from the left edge, whatever its alignment, and returns its width.
+    mutating func composeAtEdge(_ table: WordTable) throws -> Double? {
+        guard var geometry = try makeGeometry(table) else { return nil }
+        let tableWidth = geometry.columnWidths.reduce(0, +)
+        geometry.x = table.isRightToLeft ? width - tableWidth : 0
+        try compose(table, geometry: geometry)
+        return tableWidth
+    }
+
+    private mutating func compose(_ table: WordTable, geometry: TableGeometry) throws {
         let headerCount = table.rows.prefix { $0.isHeader }.count
         var header = WordColumn()
         var firstRow = 0
@@ -224,9 +251,14 @@ extension WordFlow {
                 header = sub.current
                 counters = sub.counters
                 firstRow = headerCount
+            } else if sub.completed.isEmpty, !isAtTop {
+                // It stays together with the row below it all the same.
+                let needed = sub.current.height + (table.rows[headerCount].height ?? 0)
+                if current.height + spacing + needed > effectiveColumnLimit(adding: []) { try nextColumn() }
             }
         }
         try composeRows(firstRow..<table.rows.count, of: table, geometry: geometry, header: header)
+        current.height += geometry.rules[table.rows.count]
         spacing = 0
     }
 
@@ -249,17 +281,22 @@ extension WordFlow {
         let explicit = table.columnWidths
         let valid = explicit.count == count && explicit.allSatisfy { $0.isFinite && $0 > 0 }
         let total = valid ? explicit.reduce(0, +) : 0
-        let factor = total > 0 ? min(1, width / total) : 1
+        // Word keeps the columns of the file where they are wider than the text. A table can have 22 inches.
+        let factor = total > 0 ? min(1, 1_584 / total) : 1
         let widths = valid && total.isFinite
             ? explicit.map { $0 * factor }
             : Array(repeating: width / Double(count), count: count)
 
-        let slack = max(0, width - widths.reduce(0, +))
+        let slack = width - widths.reduce(0, +)
         let indent = table.source.value?.firstChild("tblPr")?.firstChild(localName: "tblInd")
+        let cascade = WordTableStyleCascade(table: table, resolvedStyles: resolvedStyles)
+        // Until Word 2010 the text of the first column stands where the text of the page does. Since then the edge does.
+        let firstPadding = table.rows.first?.cells.first?.padding ?? cascade.defaultPadding
+        let outdent = resolvedStyles.layout.compatibilityMode < 15 ? firstPadding.left : 0
         let x: Double = switch table.alignment {
         case .center: slack / 2
         case .right: slack
-        default: min(slack, max(0, indent?.attribute(localName: "type") == "pct" ? 0 : indent?.points("w") ?? 0))
+        default: (indent?.attribute(localName: "type") == "pct" ? 0 : indent?.points("w") ?? 0) - outdent
         }
 
         // Walk upwards so that each `restart` knows how far the `continue` cells below it reach.
@@ -278,10 +315,43 @@ extension WordFlow {
             }
             reach = next
         }
-        return TableGeometry(
-            x: x, columnWidths: widths,
-            cascade: WordTableStyleCascade(table: table, resolvedStyles: resolvedStyles), mergeEnds: mergeEnds
+        var geometry = TableGeometry(
+            x: x, columnWidths: widths, cascade: cascade, mergeEnds: mergeEnds
         )
+        geometry.rules = ruleHeights(of: table, geometry: geometry)
+        return geometry
+    }
+
+    private func ruleHeights(of table: WordTable, geometry: TableGeometry) -> [Double] {
+        var rules = Array(repeating: 0.0, count: table.rows.count + 1)
+        for (index, row) in table.rows.enumerated() {
+            var column = min(geometry.columnWidths.count, row.gridBefore)
+            for cell in row.cells {
+                let end = min(geometry.columnWidths.count, column + cell.columnSpan)
+                let (_, borders) = look(of: cell, in: row, at: index, columns: column..<end, geometry: geometry)
+                if cell.verticalMerge != .continue { rules[index] = max(rules[index], WordBorder.thickness(borders.top)) }
+                if geometry.mergeEnds[index][column] ?? index == index {
+                    rules[index + 1] = max(rules[index + 1], WordBorder.thickness(borders.bottom))
+                }
+                column = end
+            }
+        }
+        return rules
+    }
+
+    /// What the table style and its borders give a cell.
+    private func look(
+        of cell: WordTableCell, in row: WordTableRow, at index: Int, columns: Range<Int>, geometry: TableGeometry
+    ) -> (condition: WordResolvedTableCondition, borders: WordBorders) {
+        let (rowCount, columnCount) = (geometry.mergeEnds.count, geometry.columnWidths.count)
+        let condition = geometry.cascade.resolveCondition(for: WordTableCellCascadeInput(
+            rowIdx: index, totalRows: rowCount, isHeaderRow: row.isHeader,
+            colStart: columns.lowerBound, colEnd: columns.upperBound, totalCols: columnCount
+        ))
+        return (condition, resolveCellBorders(
+            cell: cell, condBorders: condition.borders, rowIdx: index, isLastRow: index == rowCount - 1,
+            colStart: columns.lowerBound, colEnd: columns.upperBound, colCount: columnCount, cascade: geometry.cascade
+        ))
     }
 
     private mutating func composeRows(
@@ -292,11 +362,21 @@ extension WordFlow {
     ) throws {
         var merges: [Int: OpenMerge] = [:]
         var pendingHeader = header.height > 0
-        for index in range {
+        var kept: KeptRows?
+        var index = range.lowerBound
+        while index < range.upperBound {
             let row = table.rows[index]
+            // LibreOffice found in documents of Word that the first paragraph decides for the whole row.
+            let keepsWithNext = depth == 0 && index + 1 < range.upperBound
+                && row.cells.first?.blocks.first.map(self.keepsWithNext) == true
+            if keepsWithNext, kept == nil {
+                kept = KeptRows(
+                    start: isAtTop ? [] : [self], merges: merges, hasPendingHeader: pendingHeader, index: index, column: completed.count
+                )
+            }
             let startCounters = counters
             let footnotes = Self.collectRowFootnotes(row) + (pendingHeader ? header.footnoteIDs : [])
-            let freshPage = max(16, height - header.height - footnoteHeight(for: footnotes))
+            let freshPage = max(16, height - header.height - noteHeightOnNextPage(footnotes))
             func slices(pageHeights: [Double]) throws -> [CellSlice] {
                 try makeSlices(
                     row, at: index, of: table, geometry: geometry, openMerges: Set(merges.keys),
@@ -310,22 +390,33 @@ extension WordFlow {
             }
             let needed = try rowHeight(row, cells: cells, merges: merges, index: index, room: .infinity)
             let isSingle = cells.allSatisfy { $0.chunks.count <= 1 }
-            if current.height > 0, !isSingle || needed.height > room + 0.01 {
+            // At the top of a column, `spacing` is what an object above the table takes.
+            if !isAtTop || spacing > 0, !isSingle || needed.height > room + 0.01 {
                 // Word breaks a row across pages by default, as long as every cell gets a line in.
                 counters = startCounters
                 let split = row.keepsTogether || row.isExactHeight || room < 8 ? nil : try slices(pageHeights: [room])
                 let grows = isSingle && cells.allSatisfy { $0.merge != nil || $0.chunks[0].height + $0.verticalPadding <= room }
                 if let split, split.allSatisfy({ slice in
-                    slice.merge != nil || slice.chunks[0].height + slice.verticalPadding <= room + 0.01
+                    slice.merge != nil || (slice.chunks[0].height + slice.verticalPadding <= room + 0.01
+                        && (slice.chunks[0].height > 0 || slice.chunks.count == 1))
                 }), split.contains(where: { $0.chunks.count > 1 }) || (grows && !merges.isEmpty && needed.isDrivenByMerge) {
                     cells = split
                 } else {
+                    if let rows = kept, let start = rows.start.first, rows.index < index, rows.column == completed.count {
+                        // The rows above belong to the one that does not fit, so all of them go to the next page.
+                        (self, merges, index) = (start, rows.merges, rows.index)
+                        try breakTable(merges: &merges, header: rows.hasPendingHeader ? WordColumn() : header, geometry: geometry)
+                        pendingHeader = rows.hasPendingHeader
+                        kept = KeptRows(start: [], merges: [:], hasPendingHeader: false, index: index, column: completed.count)
+                        continue
+                    }
                     try breakTable(merges: &merges, header: header, geometry: geometry)
                     pendingHeader = false
                     counters = startCounters
                     cells = try slices(pageHeights: [])
                 }
             }
+            firstTableColumn = firstTableColumn ?? completed.count
             if pendingHeader {
                 pendingHeader = false
                 try placeDirectly(header)
@@ -342,6 +433,8 @@ extension WordFlow {
                 merges[cell.column]?.bottomBorder = cell.borders.bottom
             }
             try placeRow(row, index: index, cells: cells, merges: &merges, header: header, geometry: geometry, footnotes: footnotes)
+            if !keepsWithNext { kept = nil }
+            index += 1
         }
     }
 
@@ -384,6 +477,7 @@ extension WordFlow {
             merges[column] = nil
             try close(merge, others: &merges)
         }
+        if merges.isEmpty { endRow() }
     }
 
     /// Ends the page in the middle of the table: merged cells get the part that fits, then go on below.
@@ -416,11 +510,13 @@ extension WordFlow {
         chunk: Int = 0,
         room: Double
     ) throws -> (height: Double, isDrivenByMerge: Bool, leavesMergedContent: Bool) {
+        // The line above a row is part of an exact height, but comes on top of one that is only a minimum.
         if row.isExactHeight, let exact = row.height { return (exact, false, false) }
+        let rule = cells.first?.ruleAbove ?? 0
         let tallest = cells.map { cell -> Double in
             cell.chunks.indices.contains(chunk) ? cell.chunks[chunk].height + cell.verticalPadding : 0
         }.max() ?? 0
-        var height = max(tallest, chunk == 0 ? min(row.height ?? 0, room) : 0)
+        var height = max(tallest, chunk == 0 ? min((row.height ?? 0) + rule, room) : 0)
         if tallest == 0, row.height == nil { height = max(height, 14) }
         var isDrivenByMerge = false
         var leavesContent = false
@@ -478,7 +574,8 @@ extension WordFlow {
     private func layOut(
         _ content: CellContent,
         pageHeights: [Double],
-        height: Double
+        height: Double,
+        isBelowRows: Bool = false
     ) throws -> (columns: [WordColumn], counters: WordListCounters) {
         var flow = WordFlow(
             width: content.isVertical ? max(2, height) : content.width,
@@ -488,15 +585,17 @@ extension WordFlow {
             depth: depth + 1,
             resolvedStyles: resolvedStyles,
             numberingMap: numberingMap,
-            footnotesByID: footnotesByID,
             noteNumbers: noteNumbers,
             defaultCellTextDirection: content.direction,
             fieldContext: fieldContext,
             linePitch: resolvedStyles.layout.gridAppliesInTables ? linePitch : nil,
+            isInCell: true,
             tableStyle: content.textStyle,
             counters: content.counters
         )
         flow.fieldContext.columnsPerPage = 1
+        // What does not fit into the rest of a page can go to the next one as a whole.
+        if isBelowRows { flow.spacingAbove = 0 }
         try flow.composeCell(content.blocks)
         var columns = flow.completed + [flow.current]
         if content.isVertical {
@@ -518,17 +617,13 @@ extension WordFlow {
         height: Double
     ) throws -> [CellSlice] {
         let columnCount = geometry.columnWidths.count
-        let isLastRow = index == table.rows.count - 1
         var slices: [CellSlice] = []
         var column = min(columnCount, row.gridBefore)
         var x = geometry.x + geometry.columnWidths[..<column].reduce(0, +)
         for cell in row.cells {
             let end = min(columnCount, column + cell.columnSpan)
             let cellWidth = geometry.columnWidths[column..<end].reduce(0, +)
-            let condition = geometry.cascade.resolveCondition(for: WordTableCellCascadeInput(
-                rowIdx: index, totalRows: table.rows.count, isHeaderRow: row.isHeader,
-                colStart: column, colEnd: end, totalCols: columnCount
-            ))
+            let (condition, borders) = look(of: cell, in: row, at: index, columns: column..<end, geometry: geometry)
             let padding = cell.padding ?? condition.padding ?? geometry.cascade.defaultPadding
             let content = CellContent(
                 blocks: cell.blocks,
@@ -545,10 +640,10 @@ extension WordFlow {
             }
             var chunks: [WordColumn] = spansRows ? [] : [WordColumn()]
             if cell.verticalMerge != .continue {
-                let vertical = padding.top + padding.bottom
+                let vertical = geometry.rules[index] + padding.top + padding.bottom
                 let result = try layOut(
                     content, pageHeights: spansRows ? [] : pageHeights.map { max(2, $0 - vertical) },
-                    height: max(2, height - vertical)
+                    height: max(2, height - vertical), isBelowRows: !spansRows && !pageHeights.isEmpty
                 )
                 counters = result.counters
                 if !spansRows { chunks = result.columns }
@@ -558,11 +653,8 @@ extension WordFlow {
                 column: column, x: table.isRightToLeft ? width - x - cellWidth : x, width: cellWidth, padding: padding,
                 verticalAlignment: cell.verticalAlignment ?? condition.verticalAlignment ?? .top,
                 fill: fillColor.map { .solid($0) } ?? .none,
-                borders: resolveCellBorders(
-                    cell: cell, condBorders: condition.borders, rowIdx: index, isLastRow: isLastRow,
-                    colStart: column, colEnd: end, colCount: columnCount, cascade: geometry.cascade
-                ).mirrored(table.isRightToLeft),
-                content: content, merge: spansRows ? cell.verticalMerge : nil, chunks: chunks
+                borders: borders.mirrored(table.isRightToLeft),
+                content: content, merge: spansRows ? cell.verticalMerge : nil, chunks: chunks, ruleAbove: geometry.rules[index]
             ))
             x += cellWidth
             column = end
@@ -614,10 +706,11 @@ extension WordFlow {
 
         if let content {
             let free = max(0, height - cell.verticalPadding - content.height)
+            let top = cell.ruleAbove + cell.padding.top
             let y: Double = switch cell.verticalAlignment {
-            case .top: cell.padding.top
-            case .center: cell.padding.top + free / 2
-            case .bottom: cell.padding.top + free
+            case .top: top
+            case .center: top + free / 2
+            case .bottom: top + free
             }
             fragment.backgroundElements += content.backgroundTranslated(x: cell.x + cell.padding.left, y: y)
             fragment.elements += content.translated(x: cell.x + cell.padding.left, y: y)

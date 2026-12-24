@@ -322,6 +322,10 @@ struct WordStyleSheet {
             .attribute(localName: "val").flatMap(WordPartReader.alignment)
         if let spacing = pPr.firstChild(localName: "spacing") {
             res.spacingBefore = spacing.points("before")
+            res.linesBefore = spacing.attribute(localName: "beforeLines").flatMap(Double.init).map { $0 / 100 }
+            res.linesAfter = spacing.attribute(localName: "afterLines").flatMap(Double.init).map { $0 / 100 }
+            res.hasAutomaticSpaceBefore = spacing.attribute(localName: "beforeAutospacing").map(WordXML.isOn)
+            res.hasAutomaticSpaceAfter = spacing.attribute(localName: "afterAutospacing").map(WordXML.isOn)
             res.spacingAfter = spacing.points("after")
             let parsedLine = WordPartReader.parseLineSpacing(spacing)
             res.lineSpacing = parsedLine.spacing
@@ -352,6 +356,7 @@ struct WordStyleSheet {
         res.contextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
         res.widowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
         res.snapToGrid = pPr.firstChild(localName: "snapToGrid").map { WordXML.isOn($0) }
+        res.hangsPunctuation = pPr.firstChild(localName: "overflowPunct").map { WordXML.isOn($0) }
         if let numPr = pPr.firstChild(localName: "numPr"), let numID = numPr.firstChild(localName: "numId")?.intValue {
             res.numbering = WordStyleNumbering(numID: numID, level: numPr.firstChild(localName: "ilvl")?.intValue ?? 0)
         }
@@ -609,45 +614,40 @@ enum WordReader {
         var activeComments: [Int] = []
         var seenOverrideNums: Set<Int> = []
 
-        var currentSlice: [SwiftOfficeCore.XMLElement] = []
-        for element in rawBodyChildren {
-            if element.localName == "sectPr" {
-                continue
-            }
-            if element.localName == "p",
-               let pPr = element.firstChild(localName: "pPr"),
-               let inlineSectPr = pPr.firstChild(localName: "sectPr") {
-                var strippedElement = element
-                var remainingPPrChildrenCount = 0
-                if let pPrIdx = strippedElement.children.firstIndex(where: {
-                    if case .element(let child) = $0 { return child.localName == "pPr" }
-                    return false
-                }), case .element(var pPrCopy) = strippedElement.children[pPrIdx] {
-                    pPrCopy.children.removeAll {
-                        if case .element(let sub) = $0 { return sub.localName == "sectPr" }
-                        return false
-                    }
-                    remainingPPrChildrenCount = pPrCopy.elementChildren.count
-                    if remainingPPrChildrenCount == 0 && pPrCopy.attributes.isEmpty {
-                        strippedElement.children.remove(at: pPrIdx)
-                    } else {
-                        strippedElement.children[pPrIdx] = .element(pPrCopy)
-                    }
+        var slice: [SwiftOfficeCore.XMLElement] = []
+        var blocks: [WordBlock] = []
+        func readSlice(in control: WordContentControlInfo?) throws(OfficeError) {
+            blocks += try mainReader.blocks(
+                in: slice, activeSDT: control, activeComments: &activeComments, seenOverrideNums: &seenOverrideNums
+            )
+            slice.removeAll(keepingCapacity: true)
+        }
+        func readSections(_ elements: [SwiftOfficeCore.XMLElement], in control: WordContentControlInfo?) throws(OfficeError) {
+            for element in elements where element.localName != "sectPr" {
+                if element.localName == "sdt", control != nil || WordPartReader.holdsSectionBreak(element) {
+                    // Cover pages, for example, end their section inside a content control, which can go on in the next one.
+                    try readSlice(in: control)
+                    let children = element.firstChild(localName: "sdtContent")?.elementChildren ?? []
+                    try readSections(
+                        children.flatMap { WordPartReader.unwrappedShallowly($0, inScopeNamespaces: inScopeNS) },
+                        in: mainReader.parseSDTInfo(element, parent: control)
+                    )
+                    continue
                 }
-
-                let isPureBreakCarrier = strippedElement.elementChildren.isEmpty
-                    && remainingPPrChildrenCount == 0
-                if !isPureBreakCarrier {
-                    currentSlice.append(strippedElement)
+                guard element.localName == "p",
+                      let sectPr = element.firstChild(localName: "pPr")?.firstChild(localName: "sectPr") else {
+                    slice.append(element)
+                    continue
                 }
-                let breakParagraph = isPureBreakCarrier ? strippedElement : nil
-                let sectionBlocks = try mainReader.blocks(
-                    in: currentSlice, activeComments: &activeComments, seenOverrideNums: &seenOverrideNums
-                )
+                let paragraph = WordPartReader.withoutSectionBreak(element)
+                let isOnlyBreak = paragraph.elementChildren.isEmpty
+                if !isOnlyBreak { slice.append(paragraph) }
+                try readSlice(in: control)
                 parsedSections.append(try parseSection(
-                    blocks: sectionBlocks,
-                    breakParagraph: breakParagraph,
-                    sectPr: inlineSectPr,
+                    blocks: blocks,
+                    breakParagraph: isOnlyBreak ? paragraph : nil,
+                    breakControl: control,
+                    sectPr: sectPr,
                     package: package,
                     mainPath: mainPath,
                     mainReader: mainReader,
@@ -655,18 +655,14 @@ enum WordReader {
                     theme: theme,
                     readerFactory: readerFactory
                 ))
-                currentSlice.removeAll(keepingCapacity: true)
-            } else {
-                currentSlice.append(element)
+                blocks.removeAll(keepingCapacity: true)
             }
+            try readSlice(in: control)
         }
-
-        let finalBlocks = try mainReader.blocks(
-            in: currentSlice, activeComments: &activeComments, seenOverrideNums: &seenOverrideNums
-        )
+        try readSections(rawBodyChildren, in: nil)
         let finalSectPr = body?.firstChild(localName: "sectPr")
         parsedSections.append(try parseSection(
-            blocks: finalBlocks,
+            blocks: blocks,
             sectPr: finalSectPr,
             package: package,
             mainPath: mainPath,
@@ -681,6 +677,7 @@ enum WordReader {
     private static func parseSection(
         blocks: [WordBlock],
         breakParagraph: SwiftOfficeCore.XMLElement? = nil,
+        breakControl: WordContentControlInfo? = nil,
         sectPr: SwiftOfficeCore.XMLElement?,
         package: OPCPackage,
         mainPath: String,
@@ -702,7 +699,7 @@ enum WordReader {
             return previous
         }
         section.source.value = WordSectionSource(
-            original: original, breakParagraph: breakParagraph, previous: previous, token: mainReader.token
+            original: original, breakParagraph: breakParagraph, breakControl: breakControl, previous: previous, token: mainReader.token
         )
 
         func readRefBlocks(kind: String, refType: String) throws(OfficeError) -> [WordBlock]? {
@@ -846,5 +843,35 @@ enum WordReader {
             )
         }
         return setup
+    }
+}
+
+// MARK: - Section Breaks
+
+extension WordPartReader {
+    /// Whether a section ends in a content control, but not in a table in it, where Word allows none.
+    fileprivate static func holdsSectionBreak(_ control: SwiftOfficeCore.XMLElement) -> Bool {
+        (control.firstChild(localName: "sdtContent")?.elementChildren ?? []).contains { element in
+            switch element.localName {
+            case "p": element.firstChild(localName: "pPr")?.firstChild(localName: "sectPr") != nil
+            case "sdt": holdsSectionBreak(element)
+            default: false
+            }
+        }
+    }
+
+    /// The paragraph without `w:sectPr`, and without `w:pPr` if there is nothing else in it.
+    fileprivate static func withoutSectionBreak(_ paragraph: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+        var result = paragraph
+        for index in result.children.indices.reversed() {
+            guard case .element(var properties) = result.children[index], properties.localName == "pPr" else { continue }
+            properties.children.removeAll { if case .element(let child) = $0 { child.localName == "sectPr" } else { false } }
+            if properties.elementChildren.isEmpty && properties.attributes.isEmpty {
+                result.children.remove(at: index)
+            } else {
+                result.children[index] = .element(properties)
+            }
+        }
+        return result
     }
 }

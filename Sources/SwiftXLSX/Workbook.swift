@@ -93,7 +93,9 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     var dataTables: [CellAddress: SwiftOfficeCore.XMLElement] = [:]
     /// What array formulas, spilling formulas and data tables gave last for the cells that they fill.
     var formulaResults: [CellAddress: FormulaResult] = [:]
+    /// The part of `home` that this sheet was read from. Ask `SpreadsheetSource.path(of:)` for a sheet of a workbook.
     var sourcePath: String?
+    var home: SpreadsheetImport?
     var sourceRowsAscending = true
     // Members can precede their shared-formula master in the XML.
     var sourceSharedMasters: [Int: [(CellAddress, String)]] = [:]
@@ -256,6 +258,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
             && preservedDrawingAnchors == original.preservedDrawingAnchors
             && preservedNonNoteVMLFragments == original.preservedNonNoteVMLFragments
             && preservedVMLRelationships == original.preservedVMLRelationships
+            && hasSameConditionalFormats(as: original)
             && drawings.allSatisfy { !$0.isAuthored }
             && drawings.map(\.chartXML) == original.drawings.map(\.chartXML)
             && cells.allSatisfy { address, cell in cell.isUnchanged(from: original.cells[address]) }
@@ -615,8 +618,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 
     private func hasNewData(for pivot: PivotTable) -> Bool {
-        guard let sheet = self[sheet: pivot.sourceSheetName], let path = sheet.sourcePath,
-              let original = source?.originals[path] else { return true }
+        guard let sheet = self[sheet: pivot.sourceSheetName], let original = source?.original(of: sheet) else { return true }
         return sheet.values(in: pivot.sourceRange) != original.values(in: pivot.sourceRange)
     }
 
@@ -1062,7 +1064,7 @@ extension PivotTableEngine {
         guard let src = workbook.source else { return [] }
         var results: [PreSanitizePivotFootprint] = []
         for (partPath, origSheet) in src.originals {
-            let sheetName = workbook.sheets.first(where: { $0.sourcePath == partPath })?.name ?? origSheet.name
+            let sheetName = workbook.sheets.first(where: { src.path(of: $0) == partPath })?.name ?? origSheet.name
             for rel in src.package.relationships(for: partPath)
             where !rel.isExternal && rel.type.hasSuffix("/pivotTable") {
                 let pivotPart = OPCPackage.resolveTarget(rel.target, relativeTo: partPath)

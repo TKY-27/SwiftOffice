@@ -36,6 +36,29 @@ struct StyleProvenance: Sendable {
     let fillElement: SwiftOfficeCore.XMLElement?
     let borderElement: SwiftOfficeCore.XMLElement?
     let baseline: CellStyleSnapshot
+    /// Only for a `dxf` element.
+    var differential: DifferentialFormat?
+    var home: SpreadsheetImport?
+
+}
+
+extension CellStyle {
+    /// What the `dxf` element of this style says beyond its properties, with the changes since it was read.
+    var differentialFormat: DifferentialFormat? {
+        guard let differential = sourceProvenance?.differential else { return nil }
+        let current = differential.current(for: self)
+        return current.isCoveredByStyle ? nil : current
+    }
+}
+
+extension StyleProvenance {
+    /// For a style from JSON.
+    init(_ format: DifferentialFormat, of style: CellStyle) {
+        self.init(
+            xfIndex: -1, xfElement: SwiftOfficeCore.XMLElement("dxf"), fontElement: nil, fillElement: nil, borderElement: nil,
+            baseline: style.snapshot, differential: format
+        )
+    }
 }
 
 /// Font, fill, borders, alignment and number format of a cell. `nil` means the default of the workbook. A cell read

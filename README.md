@@ -95,7 +95,15 @@ Run `swiftoffice --help` for all commands and `swiftoffice <command> --help` for
 
 ## Use it from C, Python or Node.js
 
-The Python wheels and the npm package of a release contain the native library for macOS 14 or later and for Linux with glibc 2.35 or later, on arm64 and x86-64. For other systems, or from a checkout, build it with `swift build -c release --product SwiftOfficeC` and set `SWIFTOFFICE_LIB_PATH` to its path.
+A release has an archive with the command-line tool and the C library, a Python wheel and an npm package for these systems. You do not need to install Swift.
+
+| System | Processor | Also needed |
+|---|---|---|
+| macOS 14 or later | arm64, x86-64 | |
+| Linux with glibc 2.35 or later, such as Ubuntu 22.04 | arm64, x86-64 | zlib, libgcc and libstdc++ |
+| Windows, checked on Windows Server 2022 | x86-64 | [Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+For other systems, or from a checkout, build the library with `swift build -c release --product SwiftOfficeC` and set `SWIFTOFFICE_LIB_PATH` to its path.
 
 | Language | Package | Notes |
 |---|---|---|
@@ -117,7 +125,7 @@ Macro-enabled files open only when you allow them. [Compatibility](docs/COMPATIB
 ## Know before you use it
 
 - Page layout is close to Word and PowerPoint but not identical. Line and page breaks can differ, most often when a font is missing.
-- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text and tables. Styles, pictures and slide design are not recovered.
+- Importing `.doc` recovers text, tables, headers, footers, notes and formatting applied directly to text. Importing `.ppt` recovers slide text, tables and most pictures. Styles, slide design and the pictures of `.doc` files are not recovered.
 - Saving loads the whole sheet into memory. Reading with `StreamingXLSXReader` does not.
 - Saved files have not been systematically opened in Microsoft Office. They were checked with LibreOffice, the official schemas and other libraries.
 - Windows and Intel Linux were last tested on 23 December 2026, before many later changes. macOS and Linux on ARM are tested with every change. WebAssembly is compiled, but the tests do not run there.

@@ -37,12 +37,18 @@ extension FormulaEvaluationEngine {
 
     private static func unaryTrigOrHyperbolicKernel(for name: String) -> ((Double) throws(ExcelError) -> Double)? {
         switch name {
-        case "SIN": return { sin($0) }
-        case "COS": return { cos($0) }
-        case "TAN": return { tan($0) }
-        case "COT": return { x throws(ExcelError) in let t = tan(x); guard t != 0 else { throw .div0 }; return 1.0 / t }
-        case "CSC": return { x throws(ExcelError) in let s = sin(x); guard s != 0 else { throw .div0 }; return 1.0 / s }
-        case "SEC": return { x throws(ExcelError) in let c = cos(x); guard c != 0 else { throw .div0 }; return 1.0 / c }
+        case "SIN", "COS", "TAN", "COT", "CSC", "SEC":
+            return { x throws(ExcelError) in
+                guard abs(x) < 134_217_728 else { throw .num }
+                let value: Double = switch name {
+                case "SIN", "CSC": sin(x)
+                case "COS", "SEC": cos(x)
+                default: tan(x)
+                }
+                if name == "SIN" || name == "COS" || name == "TAN" { return value }
+                guard value != 0 else { throw .div0 }
+                return 1 / value
+            }
         case "ASIN": return { x throws(ExcelError) in guard abs(x) <= 1.0 else { throw .num }; return asin(x) }
         case "ACOS": return { x throws(ExcelError) in guard abs(x) <= 1.0 else { throw .num }; return acos(x) }
         case "ATAN": return { atan($0) }
@@ -283,7 +289,7 @@ extension FormulaEvaluationEngine {
             return try liftBinaryNumber(arguments, context: context) { x, mult throws(ExcelError) in
                 if mult == 0.0 || x == 0.0 { return 0.0 }
                 if (x > 0 && mult < 0) || (x < 0 && mult > 0) { throw .num }
-                return ExcelMathHelpers.roundHalfAwayFromZero(x / mult, digits: 0) * mult
+                return (x / mult).rounded() * mult
             }
         case "CEILING", "FLOOR":
             let isFloor = (name == "FLOOR")
@@ -308,7 +314,8 @@ extension FormulaEvaluationEngine {
         switch name {
         case "LOG":
             return try liftBinaryNumber(arguments, minArgs: 1, defaultSecond: 10.0, context: context) { num, base throws(ExcelError) in
-                guard num > 0 && base > 0 && base != 1.0 else { throw .num }
+                guard num > 0 && base > 0 else { throw .num }
+                guard base != 1 else { throw .div0 }
                 return Foundation.log(num) / Foundation.log(base)
             }
         case "ATAN2":
@@ -319,7 +326,10 @@ extension FormulaEvaluationEngine {
         case "MOD":
             return try liftBinaryNumber(arguments, context: context) { n, d throws(ExcelError) in
                 guard d != 0.0 else { throw .div0 }
-                return n - d * floor(n / d)
+                // Excel accepts 1,125,899,999,999 and rejects the next integer quotient.
+                guard abs(n / d) < 1_125_900_000_000 else { throw .num }
+                let remainder = n.truncatingRemainder(dividingBy: d)
+                return remainder != 0 && remainder.sign != d.sign ? remainder + d : remainder
             }
         case "QUOTIENT":
             return try liftBinaryNumber(arguments, context: context) { n, d throws(ExcelError) in
@@ -426,6 +436,7 @@ extension FormulaEvaluationEngine {
             let cols = try argInt(arguments, 1, default: 1, context: context)
             var cur = try argNumber(arguments, 2, default: 1.0, context: context)
             let step = try argNumber(arguments, 3, default: 1.0, context: context)
+            if rows == 0 || cols == 0 { throw .calc }
             guard rows >= 1 && cols >= 1 && rows <= CellAddress.maxRow && cols <= CellAddress.maxColumn else {
                 throw .value
             }

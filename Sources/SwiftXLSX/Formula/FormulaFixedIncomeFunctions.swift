@@ -18,7 +18,7 @@ enum FixedIncomeDayCount {
 
     static func daysInMonth(year: Int, month: Int) -> Int {
         switch month {
-        case 2: return isLeapYear(year) ? 29 : 28
+        case 2: return year == 1900 || isLeapYear(year) ? 29 : 28
         case 4, 6, 9, 11: return 30
         default: return 31
         }
@@ -475,16 +475,17 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> Double {
         let f = Double(frequency), c = 100.0 * rate / f, e = schedule.daysInPeriod
         guard e > 0.0 else { throw .num }
-        let w = schedule.daysNC / e, accrued = c * (schedule.daysBS / e)
+        let accrued = c * (schedule.daysBS / e)
 
         if schedule.count == 1 {
-            let denom = 1.0 + w * (yld / f)
+            let denom = 1.0 + (e - schedule.daysBS) / e * (yld / f)
             guard denom > 0.0 else { throw .num }
             let res = (redemption + c) / denom - accrued
             guard res.isFinite else { throw .num }
             return res
         }
 
+        let w = (e - schedule.daysBS) / e
         let g = 1.0 + yld / f
         guard g > 0.0 else { throw .num }
         var pv = redemption / pow(g, Double(schedule.count - 1) + w)
@@ -498,7 +499,10 @@ extension FormulaEvaluationEngine {
         schedule: FixedIncomeDayCount.CouponSchedule, rate: Double, price: Double,
         redemption: Double, frequency: Int
     ) throws(ExcelError) -> Double {
-        let f = Double(frequency), e = schedule.daysInPeriod, dsc = schedule.daysNC
+        let f = Double(frequency)
+        // For a single coupon YIELD uses the full coupon span, including a leap day.
+        let e = schedule.count == 1 ? schedule.daysBS + schedule.daysNC : schedule.daysInPeriod
+        let dsc = schedule.daysNC
         guard e > 0.0, dsc > 0.0 else { throw .num }
 
         if schedule.count == 1 {
@@ -511,7 +515,7 @@ extension FormulaEvaluationEngine {
             return y
         }
 
-        let c = 100.0 * rate / f, w = dsc / e
+        let c = 100.0 * rate / f, w = (e - schedule.daysBS) / e
         let dirtyTarget = price + c * (schedule.daysBS / e), n = schedule.count
         let guess = max(0.0001, rate > 0.0 ? rate : 0.05)
 
@@ -578,41 +582,46 @@ extension FormulaEvaluationEngine {
             )
         }
 
-        // [MS-OI29500] §2.1.874(a): calc_method applies only after the first coupon.
-        let accrualStart = !calcMethodFromIssue && settlement > firstInterest ? max(issue, firstInterest) : issue
-
-        var totalPeriods = 0.0
-        if accrualStart < firstInterest {
-            var k = 0, qEnd = firstInterest
-            while qEnd > accrualStart {
+        // FALSE skips completed coupons, but keeps the issue stub and measures settlement
+        // from one period before firstInterest. This can give a negative fraction.
+        let referenceStart = try quasiDate(-1)
+        let denominator: Double = switch basis {
+        case 1: Double(firstInterest - referenceStart)
+        case 3: 365 / Double(frequency)
+        default: 360 / Double(frequency)
+        }
+        guard denominator > 0 else { throw .num }
+        var k = -1, end = referenceStart
+        if calcMethodFromIssue && settlement > firstInterest {
+            let date = try FixedIncomeDayCount.civilFromSerial(settlement, uses1904: uses1904)
+            k = ((date.year - fi.year) * 12 + date.month - fi.month) / stepMonths
+            guard k <= 2400 else { throw .num }
+            end = try quasiDate(k)
+            if end >= settlement {
                 k -= 1
-                if k < -2400 { throw .num }
-                let qStart = try quasiDate(k)
-                if qStart < settlement {
-                    totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
-                        periodStart: qStart, periodEnd: qEnd,
-                        accrualStart: accrualStart, accrualEnd: settlement,
-                        frequency: frequency, basis: basis, uses1904: uses1904
-                    )
-                }
-                qEnd = qStart
+                end = try quasiDate(k)
             }
         }
-        if settlement > firstInterest {
-            var k = 0, qStart = firstInterest
-            while qStart < settlement {
-                k += 1
-                if k > 2400 { throw .num }
-                let qEnd = try quasiDate(k)
-                if qEnd > accrualStart {
-                    totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
-                        periodStart: qStart, periodEnd: qEnd,
-                        accrualStart: accrualStart, accrualEnd: settlement,
-                        frequency: frequency, basis: basis, uses1904: uses1904
-                    )
-                }
-                qStart = qEnd
+        let start = max(issue, end)
+        let days: Int = switch basis {
+        case 0: try FixedIncomeDayCount.days360NASD(startSerial: start, endSerial: settlement, uses1904: uses1904)
+        case 4: try FixedIncomeDayCount.days360(startSerial: start, endSerial: settlement, european: true, uses1904: uses1904)
+        default: settlement - start
+        }
+        var totalPeriods = Double(days) / denominator
+        while end > issue {
+            k -= 1
+            guard k >= -2400 else { throw .num }
+            let previous = try quasiDate(k)
+            if previous >= issue {
+                if calcMethodFromIssue { totalPeriods += 1 }
+            } else {
+                totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
+                    periodStart: previous, periodEnd: end, accrualStart: issue, accrualEnd: end,
+                    frequency: frequency, basis: basis, uses1904: uses1904
+                )
             }
+            end = previous
         }
         let res = par * (rate / Double(frequency)) * totalPeriods
         guard res.isFinite else { throw .num }

@@ -48,9 +48,11 @@ extension Cell {
         }
     }
 
-    /// The cell's text as Excel shows it at `width`, given the empty `room` left and right of the cell.
+    /// The cell's text as Excel shows it at `width`, given the empty `room` left and right of the cell. An icon takes
+    /// `iconWidth` at its start.
     func renderedBody(
-        width: Double, room: (left: Double, right: Double), zoom: Double, epoch1904: Bool, appearance: WorkbookAppearance
+        width: Double, room: (left: Double, right: Double), zoom: Double, epoch1904: Bool, appearance: WorkbookAppearance,
+        iconWidth: Double = 0
     ) -> TextBody {
         let verticalAnchor: VerticalTextAnchor
         switch style.verticalAlignment {
@@ -83,8 +85,8 @@ extension Cell {
         let indent = Double(max(0, style.indent ?? 0)) * 7
         // Excel leaves 5 pixels beside the text, so a column made for one digit shows one digit.
         let padding = 5 * 0.75 / 2
-        let insets = OfficeInsets(
-            top: .zero, leading: .pt((alignment == .leading ? padding + indent : padding) * zoom),
+        var insets = OfficeInsets(
+            top: .zero, leading: .pt((alignment == .leading ? padding + indent : padding) * zoom + iconWidth),
             bottom: .zero, trailing: .pt((alignment == .trailing ? padding + indent : padding) * zoom)
         )
         // Justified text always wraps; numbers and dates never do.
@@ -111,12 +113,22 @@ extension Cell {
             autofit = .shrinkText()
         } else {
             let available = max(1, width - insets.leading.points - insets.trailing.points)
+            if runs.count == 1, style.numberFormat?.contains("*") == true {
+                runs = filled(runs[0], width: available, epoch1904: epoch1904)
+            }
             for index in runs.indices { runs[index].text.removeAll(where: \.isNewline) }
             // Text is cut where it runs out of its cell: at its end, unless it is aligned to the other side.
             let isOnRight = (alignment == .trailing) != appearance.isRightToLeft
             (runs, autofit) = fitted(
                 runs, available: available, room: room, alignment: alignment, isCutAtStart: isOnRight != isTextRightToLeft
             )
+            // Formats such as `0_)` end with a space, so that numbers with and without parentheses stand below each other.
+            // A line does not count spaces at its end.
+            if alignment == .trailing, autofit == .none, let last = runs.last, last.text.last == " " {
+                let spaces = CellTextRun(text: String(last.text.reversed().prefix { $0 == " " }), style: last.style)
+                runs[runs.count - 1].text.removeLast(spaces.text.count)
+                insets.trailing = .pt(insets.trailing.points + spaces.advances.reduce(0, +))
+            }
         }
         var body = runs.count == 1
             ? TextBody(
@@ -134,6 +146,11 @@ extension Cell {
 
     var isRotated: Bool { rotatedDirection != nil }
 
+    /// Where the link of the cell leads outside this workbook, if pages may contain it.
+    var webAddress: String? {
+        hyperlink.flatMap { Worksheet.isExternalLink($0) ? LinkSafety.pageAddress($0) : nil }
+    }
+
     private var isNumeric: Bool {
         switch value {
         case .number, .date: true
@@ -148,6 +165,28 @@ extension Cell {
         case 255: .stacked
         default: nil
         }
+    }
+
+    /// The text with the character behind `*` in its number format repeated until the cell is full. Accounting formats put
+    /// the currency at one side of the cell and the number at the other in this way.
+    private func filled(_ run: CellTextRun, width: Double, epoch1904: Bool) -> [CellTextRun] {
+        func length(_ text: String) -> Double { CellTextRun(text: text, style: run.style).advances.reduce(0, +) }
+        func text(filling count: Int) -> String {
+            SpreadsheetFormat.format(self, epoch1904: epoch1904, fillWidth: run.text.count + count).text
+        }
+        let natural = length(run.text), step = length(text(filling: 1)) - natural
+        guard step > 0.1, natural + step <= width else { return [run] }
+        let count = Int((width - natural) / step), full = text(filling: count)
+        let start = zip(full, run.text).prefix { $0 == $1 }.count
+        guard start + count <= full.count else { return [run] }
+        // What is left is spread out between the repeated characters. A hair less, so that the text counts as fitting.
+        var style = run.style
+        style.characterSpacing = max(0, width - natural - Double(count) * step - 0.01) / Double(count)
+        return [
+            CellTextRun(text: String(full.prefix(start)), style: run.style),
+            CellTextRun(text: String(full.dropFirst(start).prefix(count)), style: style),
+            CellTextRun(text: String(full.dropFirst(start + count)), style: run.style)
+        ].filter { !$0.text.isEmpty }
     }
 
     /// What of a single line fits: text is cut at the next filled cell, numbers lose decimals or turn into `###`.

@@ -33,15 +33,33 @@ extension Workbook {
             ))
         }
 
+        issues += invalidLengths()
+        issues += invalidNames().map { sheet, name in
+            ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_NAME", location: sheet.map { .sheet($0, name: sheets[$0].name) }, elementName: name,
+                message: "The defined name '\(name)' is used twice, looks like a cell, or has characters that Excel does not allow."
+            )
+        }
+
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
         let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")
-        let targets = ReferenceTargets(self)
+        let targets = ReferenceTargets(self), externalLinks = externalLinkCount
         var formulaParseErrors: [String: String?] = [:]
 
+        issues += nonCellFormulaIssues()
+        issues += incompleteFormatIssues()
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
             if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
+            if let source, !sheet.hasSameConditionalFormats(as: source.original(of: sheet)),
+               sheet.losesConditionalFormatExtensions(in: source.home) {
+                issues.append(ValidationIssue(
+                    severity: .warning, code: "XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST", location: sheetLoc,
+                    message: "Saving drops an extension or an alternative version of conditional formats, because it belonged to rules "
+                        + "that stood together and were changed, moved or removed."
+                ))
+            }
             Self.validateSheetName(
                 sheet.name,
                 length: sheetNameLength(sheet),
@@ -61,10 +79,11 @@ extension Workbook {
                 sheetIndex: sheetIdx,
                 targets: targets,
                 formulaParseErrors: &formulaParseErrors,
+                externalLinks: externalLinks,
                 into: &issues
             )
             Self.validateSheetSizes(
-                on: sheet, original: sheet.sourcePath.flatMap { source?.originals[$0] }, sheetLoc: sheetLoc, into: &issues
+                on: sheet, original: source?.original(of: sheet), sheetLoc: sheetLoc, into: &issues
             )
             Self.validateSheetDrawings(
                 on: sheet,
@@ -99,7 +118,7 @@ extension Workbook {
 
     // An unchanged imported tab name retains its original ST_Xstring spelling in workbook.xml.
     func sheetNameLength(_ sheet: Worksheet) -> Int {
-        if let path = sheet.sourcePath, source?.originals[path]?.name == sheet.name {
+        if source?.original(of: sheet)?.name == sheet.name {
             return SpreadsheetXML.unescape(sheet.name).utf16.count
         }
         return sheet.name.utf16.count
@@ -169,41 +188,26 @@ extension Workbook {
         seenTableNames: inout Set<String>,
         into issues: inout [ValidationIssue]
     ) {
-        for idxA in sheet.mergedRanges.indices {
-            let a = sheet.mergedRanges[idxA]
-            for idxB in (idxA + 1)..<sheet.mergedRanges.count {
-                let b = sheet.mergedRanges[idxB]
-                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
-                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
-                if rowsOverlap && colsOverlap {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "XLSX_OVERLAPPING_MERGES",
-                        location: sheetLoc,
-                        elementName: sheet.name,
-                        message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
-                    ))
-                }
-            }
+        for (earlier, later) in overlaps(among: sheet.mergedRanges) {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_OVERLAPPING_MERGES",
+                location: sheetLoc,
+                elementName: sheet.name,
+                message: "Merged ranges \(sheet.mergedRanges[earlier]) and \(sheet.mergedRanges[later]) "
+                    + "overlap on worksheet '\(sheet.name)'."
+            ))
         }
-        for idxA in sheet.tables.indices {
-            let a = sheet.tables[idxA].range.normalized
-            for idxB in (idxA + 1)..<sheet.tables.count {
-                let b = sheet.tables[idxB].range.normalized
-                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
-                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
-                if rowsOverlap && colsOverlap {
-                    let msg = "Tables '\(sheet.tables[idxA].name)' (\(a)) and "
-                        + "'\(sheet.tables[idxB].name)' (\(b)) overlap on worksheet '\(sheet.name)'."
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "XLSX_OVERLAPPING_TABLES",
-                        location: sheetLoc,
-                        elementName: sheet.tables[idxB].name,
-                        message: msg
-                    ))
-                }
-            }
+        for (earlier, later) in overlaps(among: sheet.tables.map(\.range)) {
+            let (a, b) = (sheet.tables[earlier], sheet.tables[later])
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_OVERLAPPING_TABLES",
+                location: sheetLoc,
+                elementName: b.name,
+                message: "Tables '\(a.name)' (\(a.range.normalized)) and '\(b.name)' (\(b.range.normalized)) "
+                    + "overlap on worksheet '\(sheet.name)'."
+            ))
         }
         for tbl in sheet.tables {
             let lowerTbl = tbl.name.lowercased()
@@ -225,6 +229,34 @@ extension Workbook {
                 ))
             }
         }
+    }
+
+    /// Indices of ranges that share cells. Names each range at most once as the second of a pair: a small file can hold
+    /// thousands of equal ranges, and all their pairs would fill the memory.
+    private static func overlaps(among ranges: [CellRange]) -> [(Int, Int)] {
+        let ranges = ranges.map(\.normalized)
+        var found: [(Int, Int)] = []
+        // Goes down the sheet. `open` holds ranges without a column in common, from left to right.
+        var open: [Int] = []
+        for index in ranges.indices.sorted(by: { (ranges[$0].start.row, $0) < (ranges[$1].start.row, $1) }) {
+            let range = ranges[index]
+            var low = 0, high = open.count
+            while low < high {
+                let middle = (low + high) / 2
+                if ranges[open[middle]].end.column < range.start.column { low = middle + 1 } else { high = middle }
+            }
+            var isFree = true
+            while low < open.count, ranges[open[low]].start.column <= range.end.column {
+                if ranges[open[low]].end.row >= range.start.row {
+                    found.append((min(open[low], index), max(open[low], index)))
+                    isFree = false
+                    break
+                }
+                open.remove(at: low)
+            }
+            if isFree { open.insert(index, at: low) }
+        }
+        return found.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
     }
 
     /// Sizes that are still as in the source file are kept when saving.
@@ -282,6 +314,7 @@ extension Workbook {
         sheetIndex: Int,
         targets: ReferenceTargets,
         formulaParseErrors: inout [String: String?],
+        externalLinks: Int,
         into issues: inout [ValidationIssue]
     ) {
         if let part = sheet.changedArrayPart() {
@@ -323,7 +356,7 @@ extension Workbook {
                 if let cached = formulaParseErrors[formula] {
                     errMessage = cached
                 } else {
-                    errMessage = Cell.formulaProblem(formula)
+                    errMessage = Cell.formulaProblem(formula, externalLinks: externalLinks)
                     formulaParseErrors[formula] = errMessage
                 }
                 if let errMessage {
@@ -592,6 +625,22 @@ extension Workbook {
     }
 }
 
+extension Workbook {
+    /// One warning for each sheet whose conditional formats need too much calculation to appear on pages and in HTML.
+    package func incompleteFormatIssues() -> [ValidationIssue] {
+        guard sheets.contains(where: { !$0.conditionalFormats.isEmpty }) else { return [] }
+        let book = withMissingResults()
+        let evaluator = ConditionalFormatEvaluator(book, palette: appearance.palette)
+        for index in sheets.indices { _ = evaluator.looks(ofSheetAt: index, printed: printAreas(of: book.sheets[index])) }
+        return evaluator.incompleteSheets.sorted().map { index in
+            ValidationIssue(
+                severity: .warning, code: "XLSX_CONDITIONAL_FORMATS_NOT_SHOWN", location: .sheet(index, name: sheets[index].name),
+                message: "Pages and HTML do not show all conditional formats, because they need too much calculation. The file keeps them."
+            )
+        }
+    }
+}
+
 extension Worksheet {
     /// The first color that saving refuses, with the cell if it belongs to one.
     func invalidColor(sheetIndex: Int) -> ValidationIssue? {
@@ -612,6 +661,101 @@ extension Worksheet {
                 severity: .error, code: "XLSX_INVALID_COLOR",
                 location: .sheet(sheetIndex, name: name, cell: address?.description), message: OfficeColor.message(forInvalid: $0)
             )
+        }
+    }
+}
+
+extension Workbook {
+    /// Source formats without an XLSX package cannot preserve a formula that Excel cannot read.
+    package mutating func dropUnsupportedRuleFormulas() -> Int {
+        let links = externalLinkCount
+        func invalid(_ formula: String) -> Bool {
+            !formula.isEmpty && (formula.utf16.count > 8192 || Cell.formulaProblem(formula, externalLinks: links) != nil)
+        }
+        let before = definedNames.count
+        definedNames = definedNames.filter { !invalid($0.value) }
+        var removed = before - definedNames.count
+        for index in sheets.indices {
+            let count = sheets[index].definedNames.count
+            sheets[index].definedNames = sheets[index].definedNames.filter { !invalid($0.value) }
+            removed += count - sheets[index].definedNames.count
+            removed += sheets[index].dropRules(where: invalid)
+        }
+        return removed
+    }
+
+    /// Match by scope, target and formula slot so inserting or reordering rules leaves imported formulas alone.
+    func nonCellFormulaIssues() -> [ValidationIssue] {
+        var issues: [ValidationIssue] = []
+        let links = externalLinkCount
+        func check(_ formula: String, at target: String, location: DocumentLocation? = nil) {
+            let clean = formula.hasPrefix("=") ? String(formula.dropFirst()) : formula
+            do {
+                try Cell.checkFormula(clean, at: target, externalLinks: links)
+            } catch {
+                issues.append(ValidationIssue(
+                    severity: .error, code: "XLSX_INVALID_FORMULA", location: location, elementName: target,
+                    message: error.localizedDescription
+                ))
+            }
+        }
+        for (name, formula) in definedNames where !formula.isEmpty && !formula.isExactly(source?.originalNames[name] ?? "") {
+            check(formula, at: "defined name \(name)")
+        }
+        for (index, sheet) in sheets.enumerated() {
+            let original = sheet.sourcePath.flatMap { source?.originals[$0] }
+            let location = DocumentLocation.sheet(index, name: sheet.name)
+            for (name, formula) in sheet.definedNames where !formula.isEmpty && !formula.isExactly(original?.definedNames[name] ?? "") {
+                check(formula, at: "defined name \(sheet.name)!\(name)", location: location)
+            }
+            var remaining: [String: [ExactText: Int]] = [:]
+            original?.forEachRuleFormula { target, formula in
+                remaining[target, default: [:]][ExactText(formula), default: 0] += 1
+            }
+            sheet.forEachRuleFormula { target, formula in
+                if let count = remaining[target]?[ExactText(formula)], count > 0 {
+                    remaining[target]?[ExactText(formula)] = count - 1
+                } else {
+                    check(formula, at: "\(sheet.name) \(target)", location: location)
+                }
+            }
+        }
+        return issues
+    }
+}
+
+extension Worksheet {
+    package mutating func dropRules(where reject: (String) -> Bool) -> Int {
+        let count = dataValidations.count + conditionalFormats.count
+        dataValidations.removeAll { rule in
+            rule.formula1.map(reject) == true || rule.formula2.map(reject) == true
+        }
+        conditionalFormats.removeAll { $0.allFormulas.contains(where: reject) }
+        var removed = count - dataValidations.count - conditionalFormats.count
+        for index in sparklineGroups.indices {
+            let before = sparklineGroups[index].items.count
+            sparklineGroups[index].items.removeAll { reject($0.formula) }
+            removed += before - sparklineGroups[index].items.count
+        }
+        sparklineGroups.removeAll { $0.items.isEmpty }
+        return removed
+    }
+
+    fileprivate func forEachRuleFormula(_ visit: (String, String) -> Void) {
+        for rule in dataValidations {
+            let ranges = rule.ranges.map(\.description).joined(separator: " ")
+            for (index, formula) in [rule.formula1, rule.formula2].enumerated() {
+                if let formula, !formula.isEmpty { visit("validation \(ranges) formula\(index + 1)", formula) }
+            }
+        }
+        for rule in conditionalFormats {
+            let ranges = rule.ranges.map(\.description).joined(separator: " ")
+            for (index, formula) in rule.allFormulas.enumerated() where !formula.isEmpty {
+                visit("conditional format \(ranges) formula\(index + 1)", formula)
+            }
+        }
+        for group in sparklineGroups {
+            for item in group.items { visit("sparkline \(item.location)", item.formula) }
         }
     }
 }

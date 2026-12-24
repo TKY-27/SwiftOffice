@@ -179,14 +179,20 @@ extension Workbook {
     }
 
     /// Copies of a sheet come from the same part, which only one of them can keep: the sheet that still has the name, or the
-    /// first one. The others are written like new sheets.
+    /// first one. The others, and sheets of other files, are written like new sheets.
     private mutating func keepSourceWithOriginals() {
+        for index in sheets.indices where source?.path(of: sheets[index]) == nil { sheets[index].sourcePath = nil }
         guard let source else { return }
         let owners = Dictionary(grouping: sheets.indices.filter { sheets[$0].sourcePath != nil }) { sheets[$0].sourcePath ?? "" }
         for (path, copies) in owners where copies.count > 1 {
             let name = source.originals[path].map { source.renames.name($0.name) }
             let original = copies.first { sheets[$0].name == name } ?? copies[0]
             for index in copies where index != original { sheets[index].sourcePath = nil }
+        }
+        for index in sheets.indices where sheets[index].sourcePath == nil {
+            sheets[index].preservedDrawingAnchors.removeAll(where: \.belongsToControl)
+            // The parts of this file are in the package that is written, where names of sheets are up to date.
+            if sheets[index].home === source.home { sheets[index].home = nil }
         }
     }
 
@@ -222,7 +228,7 @@ extension Workbook {
         }
         let themePalette = source?.themePalette ?? SpreadsheetStyles.defaultThemePalette
         let styleRoot = try package.xmlPart(stylePath, limits: limits)?.root.withDefaultNamespace()
-        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette)
+        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette, home: source?.home)
 
         let hasPreservedNonWorksheetTabs = source?.tabs.contains {
             if case .preserved = $0 { return true }
@@ -241,13 +247,15 @@ extension Workbook {
             }
             return "/xl/metadata.xml"
         }()
-        let existingMetaRoot = try? package.xmlPart(metadataPath, limits: limits)?.root
-        let plannedMetadata = Self.resolveOrPlanXLDAPRMetadata(existingRoot: existingMetaRoot)
+        let existingMetaRoot = try package.xmlPart(metadataPath, limits: limits)?.root.withDefaultNamespace()
+        let richErrors = RichErrorWriter(metadata: existingMetaRoot)
+        var plannedMetadata = Self.resolveOrPlanXLDAPRMetadata(existingRoot: existingMetaRoot)
 
         let written = try writeAllWorksheets(
             workbookPath: path,
             sheetMap: sheetMap,
             cellMetaIndex: plannedMetadata.cellMetaIndex,
+            richErrors: richErrors,
             limits: limits,
             package: &package,
             styles: &styles,
@@ -272,13 +280,14 @@ extension Workbook {
         }
         root.replaceOrderedChild("calcPr", with: calc, order: wbOrder)
 
+        try richErrors.write(to: &package, workbook: path, metadata: &plannedMetadata.mergedDocument.root, limits: limits)
         try finalizeWorkbookParts(
             workbookPath: path,
             root: &root,
             usedPaths: written.usedPaths,
             metadataPath: metadataPath,
             metadataDocument: plannedMetadata.mergedDocument,
-            wroteDynamicArrayMetadata: written.wroteDynamicArrayMetadata,
+            wroteDynamicArrayMetadata: written.wroteDynamicArrayMetadata || !richErrors.isEmpty,
             sstPath: sstPath,
             sst: sst,
             stylePath: stylePath,
@@ -371,6 +380,7 @@ extension Workbook {
         workbookPath: String,
         sheetMap: RetainedWorksheetMap,
         cellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         limits: SecurityLimits,
         package: inout OPCPackage,
         styles: inout SpreadsheetStyles,
@@ -428,8 +438,10 @@ extension Workbook {
                 sst: &sst,
                 epoch1904: uses1904DateSystem,
                 sameEpoch: source?.epoch1904 == uses1904DateSystem,
+                externalLinks: externalLinkCount,
                 limits: limits,
                 dynamicArrayCellMetaIndex: cellMetaIndex,
+                richErrors: richErrors,
                 nextTableFileID: &nextTableFileID,
                 usedTableNumericIDs: &usedTableNumericIDs,
                 usedTableNamesLower: &usedTableNamesLower,
@@ -773,6 +785,11 @@ extension Workbook {
         }
     }
 
+    /// How many other workbooks this one has links to.
+    package var externalLinkCount: Int {
+        source.map { $0.package.relationships(for: $0.workbookPath).filter { $0.type.hasSuffix("/externalLink") }.count } ?? 0
+    }
+
     private func shouldGarbageCollectOrphanParts(source src: SpreadsheetSource, usedPaths: Set<String>) -> Bool {
         if src.originals.keys.contains(where: { !usedPaths.contains($0) }) {
             return true
@@ -801,7 +818,7 @@ extension Workbook {
         }
         let stagePrefixes: [[String]] = [
             ["/xl/drawings/", "/xl/comments", "/xl/tables/"],
-            ["/xl/charts/"],
+            ["/xl/charts/", "/xl/diagrams/"],
             ["/xl/media/"]
         ]
         for prefixes in stagePrefixes {
@@ -818,6 +835,8 @@ extension Workbook {
 
     static func purgePart(_ part: String, from package: inout OPCPackage) {
         let norm = OPCPackage.normalizePartPath(part)
+        // An address outside the file resolves to the package itself, whose relationships must stay.
+        guard norm != "/" else { return }
         package.removePart(norm)
         package.overrideContentTypes[norm] = nil
         package.relationshipsByPart[norm] = nil
@@ -834,7 +853,7 @@ extension Workbook {
         return ids
     }
 
-    static func sanitizeTableIdentifier(_ raw: String, fallbackIndex: Int) -> String {
+    package static func sanitizeTableIdentifier(_ raw: String, fallbackIndex: Int) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var chars: [Character] = []
         chars.reserveCapacity(trimmed.count + 2)
@@ -852,7 +871,7 @@ extension Workbook {
         if let first = candidate.first, first.isNumber || first == "." {
             candidate = "_" + candidate
         }
-        if CellAddress.parseA1Cell(candidate) != nil {
+        if isReadAsCell(candidate) {
             candidate = "_" + candidate
         }
         if candidate.count > 250 {
@@ -861,7 +880,7 @@ extension Workbook {
         return candidate
     }
 
-    private static let metadataSchemaOrder: [String: Int] = [
+    static let metadataSchemaOrder: [String: Int] = [
         "metadataTypes": 10,
         "metadataStrings": 20,
         "mdxMetadata": 30,
@@ -871,7 +890,7 @@ extension Workbook {
         "extLst": 70
     ]
 
-    private static func makeXLDAPRTypeElement() -> SwiftOfficeCore.XMLElement {
+    static func makeXLDAPRTypeElement() -> SwiftOfficeCore.XMLElement {
         SwiftOfficeCore.XMLElement("metadataType", [
             ("name", "XLDAPR"),
             ("minSupportedVersion", "120000"),
@@ -1011,6 +1030,8 @@ extension Workbook {
     }
 
     private func validateWorkbook() throws {
+        let issues = nonCellFormulaIssues()
+        if !issues.isEmpty { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
         guard sheets.contains(where: { !$0.isHidden }) || source?.tabs.contains(where: \.isVisibleSheet) == true else {
             throw OfficeError.invalidWorkbook("At least one visible worksheet is required")
         }
@@ -1027,6 +1048,11 @@ extension Workbook {
             guard !pName.isEmpty, SpreadsheetXML.unescape(pName).utf16.count <= 31, !pName.hasPrefix("'"), !pName.hasSuffix("'"),
                   pName.rangeOfCharacter(from: CharacterSet(charactersIn: "[]:*?/\\\r\n")) == nil,
                   names.insert(pName.lowercased()).inserted else { throw OfficeError.invalidSheetName(pName) }
+        }
+        let tooLong = invalidLengths()
+        guard tooLong.isEmpty else { throw OfficeError.invalidContent(ValidationReport(issues: tooLong)) }
+        if let invalid = invalidNames().first {
+            throw OfficeError.invalidWorkbook("Excel does not accept the defined name '\(invalid.name)'")
         }
     }
 }

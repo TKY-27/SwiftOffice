@@ -61,3 +61,8 @@ Office Open XML File Formats, so that documents look as the standard describes t
 - `Sources/SwiftXLSX/BuiltInTableStyles.swift`: the values of the preset table and pivot table styles, from the file
   `presetTableStyles.xml` published with Part 1.
 - `Sources/SwiftDOCX/WordNumberFormats.swift`: the characters and rules of the numbering formats, from Part 1, §17.18.59.
+
+## Swift runtime
+
+The files of a release for Linux and Windows contain the runtime libraries of Swift, Foundation, libdispatch and ICU. Their
+licenses are in `SWIFT_RUNTIME_LICENSES.txt` in every release archive, Python wheel and npm package.

@@ -13,22 +13,37 @@ private enum NormalizedKeyAtom: Hashable, Sendable {
     case blank, number(UInt64), text(String), boolean(Bool), error(ExcelError)
 }
 
-private struct GroupEntry: Sendable {
-    let displayKey: [ScalarValue]
+private struct GroupEntry {
+    var displayKey: [ScalarValue]
     var rowIndices: [Int]
+    let parent: [Int]
 }
 
-private struct GroupByConfig: Sendable {
-    let rowFields: [[ScalarValue]], values: [[ScalarValue]], aggregator: CallableAggregator
-    let showHeaders: Bool, rowHeaders: [ScalarValue], valHeaders: [ScalarValue]
-    let totalDepth: Int, sortSpecs: [Int]
+private struct Aggregation {
+    let function: CallableAggregator
+    let label: ScalarValue
+    let vertical: Bool
 }
 
-private struct PivotByConfig: Sendable {
-    let rowFields: [[ScalarValue]], colFields: [[ScalarValue]], values: [[ScalarValue]]
-    let aggregator: CallableAggregator, showHeaders: Bool
-    let rowHeaders: [ScalarValue], colHeaders: [ScalarValue], valHeaders: [ScalarValue]
-    let rowTotalDepth: Int, rowSortSpecs: [Int], colTotalDepth: Int, colSortSpecs: [Int]
+private struct GroupData {
+    let values: [[ScalarValue]]
+    let indices: [Int]
+    let functions: [Aggregation]
+    let relative: Int
+}
+
+private struct GroupHeadings {
+    let show: Bool
+    let rows: [ScalarValue], columns: [ScalarValue], values: [ScalarValue]
+}
+
+private extension CallableAggregator {
+    var needsTotal: Bool {
+        switch self {
+        case .etaFunction(let name): name == "PERCENTOF"
+        case .lambda(let closure): closure.parameters.count == 2
+        }
+    }
 }
 
 extension FormulaEvaluationEngine {
@@ -55,8 +70,7 @@ extension FormulaEvaluationEngine {
             return try evalWrapVector(arguments: arguments, byRows: name == "WRAPROWS", context: context)
         case "EXPAND": return try evalExpand(arguments: arguments, context: context)
         case "PERCENTOF": return try evalPercentOf(arguments: arguments, context: context)
-        case "GROUPBY": return try evalGroupBy(arguments: arguments, context: context)
-        case "PIVOTBY": return try evalPivotBy(arguments: arguments, context: context)
+        case "GROUPBY", "PIVOTBY": return try evalGrouping(arguments, pivot: name == "PIVOTBY", context: context)
         default: return nil
         }
     }
@@ -171,7 +185,9 @@ extension FormulaEvaluationEngine {
                 throw .value
             }
             var ord = 1
-            if idx + 1 < arguments.count {
+            if idx + 1 < arguments.count && arguments[idx + 1] == .omitted {
+                idx += 2
+            } else if idx + 1 < arguments.count {
                 let nMat = valueToMatrix(evaluateAST(arguments[idx + 1], context: context))
                 if nMat.count == 1 && nMat[0].count == 1 {
                     ord = try ScalarArgs(values: [nMat[0][0]], uses1904: workbook.uses1904DateSystem).int(0)
@@ -409,369 +425,222 @@ extension FormulaEvaluationEngine {
         return .scalar(.number(subSum / allSum))
     }
 
-    private mutating func evalGroupBy(arguments: [FormulaAST], context: EvaluationContext) throws(ExcelError) -> FormulaValue {
-        try requireArgs(arguments, 3...7)
-        let rawRowFields = valueToMatrix(evaluateAST(arguments[0], context: context))
-        let rawValues = valueToMatrix(evaluateAST(arguments[1], context: context))
-        let totalRows = rawRowFields.count
-        guard totalRows >= 1, rawValues.count == totalRows, !rawRowFields[0].isEmpty, !rawValues[0].isEmpty else {
-            throw .value
+    private mutating func evalGrouping(
+        _ args: [FormulaAST], pivot: Bool, context: EvaluationContext
+    ) throws(ExcelError) -> FormulaValue {
+        try requireArgs(args, pivot ? 4...11 : 3...8)
+        let valueIndex = pivot ? 2 : 1
+        let values = valueToMatrix(evaluateAST(args[valueIndex], context: context))
+        let count = values.count
+        guard count > 0, !values[0].isEmpty else { throw .value }
+        let empty = Array(repeating: [ScalarValue](), count: count)
+        let rows = args[0] == .omitted ? empty : valueToMatrix(evaluateAST(args[0], context: context))
+        let cols = !pivot || args[1] == .omitted ? empty : valueToMatrix(evaluateAST(args[1], context: context))
+        guard rows.count == count, cols.count == count, !rows[0].isEmpty || !cols[0].isEmpty else { throw .value }
+        let functions = try aggregationFunctions(args[valueIndex + 1], width: values[0].count, context: context)
+        let mode = try resolveFieldHeadersMode(args: args, idx: valueIndex + 2, values: values, context: context)
+        let hasHeaders = mode == 1 || mode == 3
+        let relationship = pivot ? 0 : try argInt(args, 7, default: 0, context: context)
+        let relative = pivot ? try argInt(args, 10, default: 0, context: context) : 0
+        guard (0...1).contains(relationship), (0...4).contains(relative) else { throw .value }
+        let filter = try parseFilterMask(args: args, idx: pivot ? 9 : 6, expectedCount: count, context: context)
+        let indices = values.indices.filter { (!hasHeaders || $0 > 0) && filter[$0] }
+        guard !indices.isEmpty else { throw .calc }
+        let data = GroupData(values: values, indices: indices, functions: functions, relative: relative)
+        let rowAxis = try groupingAxis(rows, args: args, depthIndex: valueIndex + 3, table: relationship == 1,
+                                       data: data, context: context)
+        let colAxis = try groupingAxis(cols, args: args, depthIndex: 7, table: false, data: data, context: context)
+        func headers(_ fields: [[ScalarValue]], _ name: String) -> [ScalarValue] {
+            hasHeaders ? fields[0] : fields[0].indices.map { .text("\(name) \($0 + 1)") }
         }
-        let rowWidth = rawRowFields[0].count, valWidth = rawValues[0].count
-        let aggregator = try resolveCallableOrEta(arguments[2], context: context)
-        let headerMode = try resolveFieldHeadersMode(args: arguments, idx: 3, values: rawValues, context: context)
-        let totalDepth = try argInt(arguments, 4, default: 1, context: context)
-        guard [-2, -1, 0, 1, 2].contains(totalDepth), !(abs(totalDepth) == 2 && rowWidth < 2) else { throw .value }
-        let sortSpecs = try parseSortOrderSpecs(
-            args: arguments, idx: 5, maxColumn: rowWidth + valWidth, defaultCols: rowWidth, context: context
-        )
-        let filterKeep = try parseFilterMask(args: arguments, idx: 6, expectedCount: totalRows, context: context)
-
-        let hasInputHeader = (headerMode == 1 || headerMode == 3), showHeaders = (headerMode == 2 || headerMode == 3)
-        let startRow = hasInputHeader ? 1 : 0
-        guard startRow < totalRows else { throw .calc }
-
-        var filteredRowFields: [[ScalarValue]] = [], filteredValues: [[ScalarValue]] = []
-        for rIdx in startRow..<totalRows where filterKeep[rIdx] {
-            filteredRowFields.append(rawRowFields[rIdx]); filteredValues.append(rawValues[rIdx])
-        }
-        guard !filteredRowFields.isEmpty else { throw .calc }
-
-        let rowHeaders = hasInputHeader ? rawRowFields[0] : (1...rowWidth).map { .text("Row Field \($0)") }
-        let valHeaders = hasInputHeader ? rawValues[0] : (1...valWidth).map { .text("Value \($0)") }
-        let config = GroupByConfig(
-            rowFields: filteredRowFields, values: filteredValues, aggregator: aggregator,
-            showHeaders: showHeaders, rowHeaders: rowHeaders, valHeaders: valHeaders,
-            totalDepth: totalDepth, sortSpecs: sortSpecs
-        )
-        return .array(buildGroupByMatrix(config: config, context: context))
+        let headings = GroupHeadings(show: mode >= 2, rows: headers(rows, "Row Field"), columns: headers(cols, "Column Field"),
+                                     values: headers(values, "Value"))
+        return try groupedMatrix(data, rows: rowAxis, cols: colAxis, headers: headings, context: context)
     }
 
-    private mutating func buildGroupByMatrix(config: GroupByConfig, context: EvaluationContext) -> [[ScalarValue]] {
+    private mutating func aggregationFunctions(
+        _ ast: FormulaAST, width: Int, context: EvaluationContext
+    ) throws(ExcelError) -> [Aggregation] {
+        var items = [ast], vertical = false
+        if case .functionCall(let raw, let args) = ast {
+            let name = ExcelNameNormalizer.normalizeFunctionName(raw)
+            if (name == "HSTACK" || name == "VSTACK") && context.localBindings[name] == nil {
+                items = args
+                vertical = name == "VSTACK" && args.count > 1
+            }
+        }
+        guard !items.isEmpty, width == 1 || items.count == 1 || items.count == width else { throw .value }
+        var functions: [Aggregation] = []
+        for (index, item) in items.enumerated() {
+            let function = try resolveCallableOrEta(item, context: context)
+            let name: String = switch function {
+            case .etaFunction(let name): name
+            case .lambda: "Custom\(index + 1)"
+            }
+            functions.append(Aggregation(function: function, label: .text(name), vertical: vertical))
+        }
+        return functions
+    }
+
+    /// Each level sorts siblings, including by their aggregate. Table mode sorts complete keys just once.
+    private mutating func groupingAxis(
+        _ fields: [[ScalarValue]], args: [FormulaAST], depthIndex: Int, table: Bool, data: GroupData, context: EvaluationContext
+    ) throws(ExcelError) -> [GroupEntry] {
+        let width = fields[0].count
+        let root = GroupEntry(displayKey: [], rowIndices: data.indices, parent: data.indices)
+        guard width > 0 else { return [root] }
+        let depth = try argInt(args, depthIndex, default: 1, context: context)
+        guard abs(depth) <= (table ? 1 : width) else { throw .value }
+        guard abs(depth) <= Self.maxArrayCells / width else { throw .num }
+        let specs = try parseSortOrderSpecs(
+            args: args, idx: depthIndex + 1, maxColumn: width + data.values[0].count, defaultCols: width, context: context
+        )
         let uses1904 = workbook.uses1904DateSystem
-        let rowWidth = config.rowFields[0].count, valWidth = config.values[0].count
-        let allIndices = Array(0..<config.rowFields.count)
-        let allCols: [[ScalarValue]] = (0..<valWidth).map { col in config.values.map { $0[col] } }
-        let entries = Self.collectUniqueGroups(fields: config.rowFields, uses1904: uses1904)
-
-        var computedRows: [(key: [ScalarValue], vals: [ScalarValue], full: [ScalarValue])] = []
-        computedRows.reserveCapacity(entries.count)
-        for entry in entries {
-            let aggVals = (0..<valWidth).map { vCol in
-                let subset = entry.rowIndices.map { config.values[$0][vCol] }
-                return applyAggregator(config.aggregator, subset: subset, allValues: allCols[vCol], context: context)
+        var output: [GroupEntry] = []
+        var pending = [(entry: root, level: 0, emit: false)]
+        while let (entry, level, emit) = pending.popLast() {
+            if emit || level == width {
+                guard output.count < Self.maxArrayCells / width else { throw .num }
+                var result = entry
+                if level == 0 { result.displayKey = [.text(abs(depth) > 1 ? "Grand Total" : "Total")] }
+                result.displayKey += Array(repeating: .text(""), count: width - result.displayKey.count)
+                output.append(result)
+                continue
             }
-            computedRows.append((entry.displayKey, aggVals, entry.displayKey + aggVals))
-        }
-        computedRows.sort {
-            Self.compareRowsBySpecs(lhs: $0.full, rhs: $1.full, specs: config.sortSpecs, uses1904: uses1904)
-        }
-
-        var output: [[ScalarValue]] = []
-        if config.showHeaders { output.append(config.rowHeaders + config.valHeaders) }
-
-        let grandTotalRow: [ScalarValue]? = config.totalDepth != 0 ? {
-            var gt = [ScalarValue](repeating: .text(""), count: rowWidth); gt[0] = .text("Total")
-            for vCol in 0..<valWidth {
-                gt.append(applyAggregator(config.aggregator, subset: allCols[vCol], allValues: allCols[vCol], context: context))
-            }
-            return gt
-        }() : nil
-
-        if config.totalDepth < 0, let gt = grandTotalRow { output.append(gt) }
-        if abs(config.totalDepth) == 2 && rowWidth >= 2 {
-            appendHierarchicalGroupBySubtotals(
-                computedRows: computedRows, allIndices: allIndices, allCols: allCols,
-                config: config, uses1904: uses1904, context: context, into: &output
-            )
-        } else {
-            for item in computedRows { output.append(item.full) }
-        }
-        if config.totalDepth > 0, let gt = grandTotalRow { output.append(gt) }
-        return output
-    }
-
-    private mutating func appendHierarchicalGroupBySubtotals(
-        computedRows: [(key: [ScalarValue], vals: [ScalarValue], full: [ScalarValue])],
-        allIndices: [Int],
-        allCols: [[ScalarValue]],
-        config: GroupByConfig,
-        uses1904: Bool,
-        context: EvaluationContext,
-        into output: inout [[ScalarValue]]
-    ) {
-        let rowWidth = config.rowFields[0].count, valWidth = config.values[0].count
-        var outerDataIndices: [NormalizedKeyAtom: [Int]] = [:]
-        for idx in allIndices {
-            outerDataIndices[Self.normalizeKeyAtom(config.rowFields[idx][0], uses1904: uses1904), default: []].append(idx)
-        }
-        var outerOrder: [NormalizedKeyAtom] = []
-        var outerComputedRows: [NormalizedKeyAtom: [[ScalarValue]]] = [:]
-        var outerDisplayKey: [NormalizedKeyAtom: ScalarValue] = [:]
-        for item in computedRows {
-            let atom = Self.normalizeKeyAtom(item.key[0], uses1904: uses1904)
-            if outerComputedRows[atom] == nil {
-                outerOrder.append(atom)
-                outerDisplayKey[atom] = item.key[0]
-            }
-            outerComputedRows[atom, default: []].append(item.full)
-        }
-        let outerSpecs = config.sortSpecs.filter { colSpec in
-            let idx = abs(colSpec) - 1
-            return idx == 0 || idx >= rowWidth
-        }
-        var groups: [(subRow: [ScalarValue], sortRow: [ScalarValue], members: [[ScalarValue]])] = []
-        groups.reserveCapacity(outerOrder.count)
-        for atom in outerOrder {
-            let disp = outerDisplayKey[atom] ?? .text("")
-            var subRow = [ScalarValue](repeating: .text(""), count: rowWidth)
-            subRow[0] = disp; subRow[1] = .text("Total")
-            var sortRow = [ScalarValue](repeating: .text(""), count: rowWidth)
-            sortRow[0] = disp
-            let memberIndices = outerDataIndices[atom] ?? []
-            for vCol in 0..<valWidth {
-                let agg = applyAggregator(
-                    config.aggregator, subset: memberIndices.map { config.values[$0][vCol] },
-                    allValues: allCols[vCol], context: context
-                )
-                subRow.append(agg); sortRow.append(agg)
-            }
-            groups.append((subRow, sortRow, outerComputedRows[atom] ?? []))
-        }
-        let effOuterSpecs = outerSpecs.isEmpty ? [1] : outerSpecs
-        groups.sort {
-            Self.compareRowsBySpecs(lhs: $0.sortRow, rhs: $1.sortRow, specs: effOuterSpecs, uses1904: uses1904)
-        }
-        for grp in groups {
-            if config.totalDepth < 0 { output.append(grp.subRow) }
-            output.append(contentsOf: grp.members)
-            if config.totalDepth > 0 { output.append(grp.subRow) }
-        }
-    }
-
-    private mutating func evalPivotBy(arguments: [FormulaAST], context: EvaluationContext) throws(ExcelError) -> FormulaValue {
-        try requireArgs(arguments, 4...10)
-        let rowOmitted = arguments.isEmpty || arguments[0] == .omitted
-        let colOmitted = arguments.count < 2 || arguments[1] == .omitted
-        guard !(rowOmitted && colOmitted) else { throw .value }
-
-        let rawValues = valueToMatrix(evaluateAST(arguments[2], context: context))
-        let totalRows = rawValues.count
-        guard totalRows >= 1, !rawValues[0].isEmpty else { throw .value }
-
-        let rawRowFields: [[ScalarValue]] = rowOmitted
-            ? Array(repeating: [], count: totalRows) : valueToMatrix(evaluateAST(arguments[0], context: context))
-        let rawColFields: [[ScalarValue]] = colOmitted
-            ? Array(repeating: [], count: totalRows) : valueToMatrix(evaluateAST(arguments[1], context: context))
-        guard rawRowFields.count == totalRows, rawColFields.count == totalRows else { throw .value }
-        let rowWidth = rowOmitted ? 0 : rawRowFields[0].count
-        let colWidth = colOmitted ? 0 : rawColFields[0].count, valWidth = rawValues[0].count
-        let aggregator = try resolveCallableOrEta(arguments[3], context: context)
-        let headerMode = try resolveFieldHeadersMode(args: arguments, idx: 4, values: rawValues, context: context)
-        let rowTotalDepth = try argInt(arguments, 5, default: rowWidth > 0 ? 1 : 0, context: context)
-        let rowSortSpecs = try parseSortOrderSpecs(
-            args: arguments, idx: 6, maxColumn: max(1, rowWidth + valWidth), defaultCols: rowWidth, context: context
-        )
-        let colTotalDepth = try argInt(arguments, 7, default: colWidth > 0 ? 1 : 0, context: context)
-        let colSortSpecs = try parseSortOrderSpecs(
-            args: arguments, idx: 8, maxColumn: max(1, colWidth + valWidth), defaultCols: colWidth, context: context
-        )
-        guard [-2, -1, 0, 1, 2].contains(rowTotalDepth), [-2, -1, 0, 1, 2].contains(colTotalDepth) else { throw .value }
-        let filterKeep = try parseFilterMask(args: arguments, idx: 9, expectedCount: totalRows, context: context)
-
-        let hasInputHeader = (headerMode == 1 || headerMode == 3), showHeaders = (headerMode == 2 || headerMode == 3)
-        let startRow = hasInputHeader ? 1 : 0
-        guard startRow < totalRows else { throw .calc }
-
-        var filtRows: [[ScalarValue]] = [], filtCols: [[ScalarValue]] = [], filtVals: [[ScalarValue]] = []
-        for rIdx in startRow..<totalRows where filterKeep[rIdx] {
-            filtRows.append(rawRowFields[rIdx]); filtCols.append(rawColFields[rIdx]); filtVals.append(rawValues[rIdx])
-        }
-        guard !filtVals.isEmpty else { throw .calc }
-
-        let config = PivotByConfig(
-            rowFields: filtRows, colFields: filtCols, values: filtVals,
-            aggregator: aggregator, showHeaders: showHeaders,
-            rowHeaders: hasInputHeader ? rawRowFields[0] : (0..<rowWidth).map { .text("Row Field \($0 + 1)") },
-            colHeaders: hasInputHeader ? rawColFields[0] : (0..<colWidth).map { .text("Col Field \($0 + 1)") },
-            valHeaders: hasInputHeader ? rawValues[0] : (0..<valWidth).map { .text("Value \($0 + 1)") },
-            rowTotalDepth: rowWidth > 0 ? rowTotalDepth : 0, rowSortSpecs: rowSortSpecs,
-            colTotalDepth: colWidth > 0 ? colTotalDepth : 0, colSortSpecs: colSortSpecs
-        )
-        return .array(buildPivotByMatrix(config: config, context: context))
-    }
-
-    private mutating func buildPivotByMatrix(config: PivotByConfig, context: EvaluationContext) -> [[ScalarValue]] {
-        let uses1904 = workbook.uses1904DateSystem
-        let valWidth = config.valHeaders.count, numData = config.values.count
-        let allCols: [[ScalarValue]] = (0..<valWidth).map { vCol in config.values.map { $0[vCol] } }
-
-        let (rowGroups, colGroups, rowTotalsByGroup) = prepareSortedPivotGroups(
-            config: config, allCols: allCols, uses1904: uses1904, context: context
-        )
-        let cellBuckets = Self.buildPivotCellBuckets(
-            config: config, rowGroups: rowGroups, colGroups: colGroups, numData: numData, uses1904: uses1904
-        )
-        var output: [[ScalarValue]] = []
-        appendPivotHeaders(config: config, colGroups: colGroups, into: &output)
-
-        if config.rowTotalDepth < 0 {
-            output.append(makePivotRow(
-                rPosOpt: nil, config: config, rowGroups: rowGroups, colGroups: colGroups,
-                rowTotalsByGroup: rowTotalsByGroup, cellBuckets: cellBuckets, allCols: allCols, context: context
-            ))
-        }
-        for rPos in 0..<rowGroups.count {
-            output.append(makePivotRow(
-                rPosOpt: rPos, config: config, rowGroups: rowGroups, colGroups: colGroups,
-                rowTotalsByGroup: rowTotalsByGroup, cellBuckets: cellBuckets, allCols: allCols, context: context
-            ))
-        }
-        if config.rowTotalDepth > 0 {
-            output.append(makePivotRow(
-                rPosOpt: nil, config: config, rowGroups: rowGroups, colGroups: colGroups,
-                rowTotalsByGroup: rowTotalsByGroup, cellBuckets: cellBuckets, allCols: allCols, context: context
-            ))
-        }
-        return output
-    }
-
-    private mutating func prepareSortedPivotGroups(
-        config: PivotByConfig, allCols: [[ScalarValue]], uses1904: Bool, context: EvaluationContext
-    ) -> (rowGroups: [GroupEntry], colGroups: [GroupEntry], rowTotals: [[ScalarValue]]) {
-        let rowWidth = config.rowHeaders.count, colWidth = config.colHeaders.count
-        let valWidth = config.valHeaders.count, numData = config.values.count
-        var rowGroups = rowWidth > 0
-            ? Self.collectUniqueGroups(fields: config.rowFields, uses1904: uses1904)
-            : [GroupEntry(displayKey: [], rowIndices: Array(0..<numData))]
-        var colGroups = colWidth > 0
-            ? Self.collectUniqueGroups(fields: config.colFields, uses1904: uses1904)
-            : [GroupEntry(displayKey: [], rowIndices: Array(0..<numData))]
-
-        var rowTotals: [[ScalarValue]] = rowGroups.map { entry in
-            (0..<valWidth).map { vCol in
-                applyAggregator(
-                    config.aggregator, subset: entry.rowIndices.map { config.values[$0][vCol] },
-                    allValues: allCols[vCol], context: context
-                )
-            }
-        }
-        if rowWidth > 0 {
-            var order = Array(0..<rowGroups.count)
-            order.sort {
-                Self.compareRowsBySpecs(
-                    lhs: rowGroups[$0].displayKey + rowTotals[$0],
-                    rhs: rowGroups[$1].displayKey + rowTotals[$1],
-                    specs: config.rowSortSpecs, uses1904: uses1904
-                )
-            }
-            rowGroups = order.map { rowGroups[$0] }; rowTotals = order.map { rowTotals[$0] }
-        }
-        if colWidth > 0 {
-            let colTotals: [[ScalarValue]] = colGroups.map { entry in
-                (0..<valWidth).map { vCol in
-                    applyAggregator(
-                        config.aggregator, subset: entry.rowIndices.map { config.values[$0][vCol] },
-                        allValues: allCols[vCol], context: context
-                    )
-                }
-            }
-            var order = Array(0..<colGroups.count)
-            order.sort {
-                Self.compareRowsBySpecs(
-                    lhs: colGroups[$0].displayKey + colTotals[$0],
-                    rhs: colGroups[$1].displayKey + colTotals[$1],
-                    specs: config.colSortSpecs, uses1904: uses1904
-                )
-            }
-            colGroups = order.map { colGroups[$0] }
-        }
-        return (rowGroups, colGroups, rowTotals)
-    }
-
-    private static func buildPivotCellBuckets(
-        config: PivotByConfig, rowGroups: [GroupEntry], colGroups: [GroupEntry], numData: Int, uses1904: Bool
-    ) -> [Int: [Int]] {
-        var cellBuckets: [Int: [Int]] = [:]
-        guard !config.rowHeaders.isEmpty && !config.colHeaders.isEmpty else { return cellBuckets }
-        var rKeyToPos: [GroupKey: Int] = [:], cKeyToPos: [GroupKey: Int] = [:]
-        for (pos, grp) in rowGroups.enumerated() { rKeyToPos[makeGroupKey(grp.displayKey, uses1904: uses1904)] = pos }
-        for (pos, grp) in colGroups.enumerated() { cKeyToPos[makeGroupKey(grp.displayKey, uses1904: uses1904)] = pos }
-        let cCount = colGroups.count
-        for idx in 0..<numData {
-            if let rPos = rKeyToPos[makeGroupKey(config.rowFields[idx], uses1904: uses1904)],
-               let cPos = cKeyToPos[makeGroupKey(config.colFields[idx], uses1904: uses1904)] {
-                cellBuckets[rPos * cCount + cPos, default: []].append(idx)
-            }
-        }
-        return cellBuckets
-    }
-
-    private mutating func makePivotRow(
-        rPosOpt: Int?, config: PivotByConfig, rowGroups: [GroupEntry], colGroups: [GroupEntry],
-        rowTotalsByGroup: [[ScalarValue]], cellBuckets: [Int: [Int]],
-        allCols: [[ScalarValue]], context: EvaluationContext
-    ) -> [ScalarValue] {
-        let rowWidth = config.rowHeaders.count, colWidth = config.colHeaders.count, valWidth = config.valHeaders.count
-        var line: [ScalarValue] = []
-        if let rPos = rPosOpt {
-            line.append(contentsOf: rowGroups[rPos].displayKey)
-        } else if rowWidth > 0 {
-            var gt = [ScalarValue](repeating: .text(""), count: rowWidth); gt[0] = .text("Total")
-            line.append(contentsOf: gt)
-        }
-        let colTotalsSlice: [ScalarValue] = (0..<valWidth).map { vCol in
-            if let rPos = rPosOpt { return rowTotalsByGroup[rPos][vCol] }
-            return applyAggregator(config.aggregator, subset: allCols[vCol], allValues: allCols[vCol], context: context)
-        }
-        if config.colTotalDepth < 0 { line.append(contentsOf: colTotalsSlice) }
-        for (cPos, cGrp) in colGroups.enumerated() {
-            let indices: [Int] = if let rPos = rPosOpt {
-                colWidth > 0 ? (cellBuckets[rPos * colGroups.count + cPos] ?? []) : rowGroups[rPos].rowIndices
-            } else {
-                cGrp.rowIndices
-            }
-            for vCol in 0..<valWidth {
-                if indices.isEmpty {
-                    line.append(.text(""))
+            let show = level < abs(depth)
+            if show && depth > 0 { pending.append((entry, level, true)) }
+            let next = table ? width : level + 1
+            var groups: [GroupEntry] = [], positions: [GroupKey: Int] = [:]
+            for index in entry.rowIndices {
+                let key = table ? fields[index] : [fields[index][level]]
+                let normalized = Self.makeGroupKey(key, uses1904: uses1904)
+                if let position = positions[normalized] {
+                    groups[position].rowIndices.append(index)
                 } else {
-                    let sub = indices.map { config.values[$0][vCol] }
-                    line.append(applyAggregator(config.aggregator, subset: sub, allValues: allCols[vCol], context: context))
+                    positions[normalized] = groups.count
+                    groups.append(GroupEntry(displayKey: entry.displayKey + key, rowIndices: [index], parent: entry.rowIndices))
                 }
             }
+            let order = table ? specs : specs.filter { abs($0) == next || abs($0) > width }
+            let sortSpecs = order.isEmpty ? [next] : order
+            var keys = groups.map(\.displayKey)
+            if sortSpecs.contains(where: { abs($0) > width }) {
+                for i in groups.indices {
+                    keys[i] += Array(repeating: .text(""), count: width - next)
+                    for column in data.values[0].indices {
+                        let fn = data.functions[data.functions.count == 1 ? 0 : column].function
+                        keys[i].append(aggregate(fn, data: data, column: column, indices: groups[i].rowIndices,
+                                                 total: data.indices, context: context))
+                    }
+                }
+            }
+            let sorted = groups.indices.sorted {
+                Self.compareRowsBySpecs(lhs: keys[$0], rhs: keys[$1], specs: sortSpecs, uses1904: uses1904)
+            }
+            for i in sorted.reversed() { pending.append((groups[i], next, false)) }
+            if show && depth < 0 { pending.append((entry, level, true)) }
         }
-        if config.colTotalDepth > 0 { line.append(contentsOf: colTotalsSlice) }
-        return line
+        return output
     }
 
-    private func appendPivotHeaders(
-        config: PivotByConfig, colGroups: [GroupEntry], into output: inout [[ScalarValue]]
-    ) {
-        let rowWidth = config.rowHeaders.count, colWidth = config.colHeaders.count, valWidth = config.valHeaders.count
-        let needValHeaderRow = config.showHeaders && (valWidth > 1 || colWidth == 0)
-        if colWidth > 0 {
-            for level in 0..<colWidth {
-                let isBottom = (level == colWidth - 1) && !needValHeaderRow
-                var hRow: [ScalarValue] = isBottom && config.showHeaders
-                    ? config.rowHeaders : Array(repeating: .text(""), count: rowWidth)
-                if config.colTotalDepth < 0 {
-                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .text("")) }
+    private mutating func aggregate(
+        _ fn: CallableAggregator, data: GroupData, column: Int, indices: [Int], total: [Int], context: EvaluationContext
+    ) -> ScalarValue {
+        let subset = indices.map { data.values[$0][column] }
+        let all = fn.needsTotal ? total.map { data.values[$0][column] } : []
+        return applyAggregator(fn, subset: subset, allValues: all, context: context)
+    }
+
+    private mutating func groupedMatrix(
+        _ data: GroupData, rows: [GroupEntry], cols: [GroupEntry], headers: GroupHeadings, context: EvaluationContext
+    ) throws(ExcelError) -> FormulaValue {
+        let vertical = data.functions[0].vertical
+        let width = vertical ? 1 : max(data.functions.count, headers.values.count)
+        let height = vertical ? data.functions.count : 1
+        let valueLabels = vertical && headers.show && headers.values.count > 1
+        let offset = headers.rows.count + (vertical ? 1 : 0) + (valueLabels ? 1 : 0)
+        let columns = offset + cols.count * width
+        let extraRows = headers.columns.count + (headers.show && !headers.columns.isEmpty ? 1 : 0)
+            + (headers.show && (!valueLabels || headers.columns.isEmpty) ? 1 : 0) + (!vertical && data.functions.count > 1 ? 1 : 0)
+        guard allowsArray(rows: rows.count * height + extraRows, columns: columns) else { throw .num }
+        var output = groupingHeaders(headers, data: data, cols: cols, width: width, offset: offset, valueLabels: valueLabels)
+        // A source row belongs to one leaf column and possibly several subtotals.
+        var memberships = Array(repeating: [Int](), count: data.values.count)
+        for (pos, col) in cols.enumerated() {
+            for index in col.rowIndices { memberships[index].append(pos) }
+        }
+        for row in rows {
+            var buckets: [Int: [Int]] = [:]
+            for index in row.rowIndices {
+                for pos in memberships[index] { buckets[pos, default: []].append(index) }
+            }
+            for r in 0..<height {
+                var line = row.displayKey
+                if vertical { line.append(data.functions[r].label) }
+                if valueLabels { line.append(headers.values[r]) }
+                for (pos, col) in cols.enumerated() {
+                    guard let subset = buckets[pos] else {
+                        line += Array(repeating: .text(""), count: width)
+                        continue
+                    }
+                    let total: [Int]
+                    switch data.relative {
+                    case 1: total = row.rowIndices
+                    case 2: total = data.indices
+                    case 3: total = Self.intersection(row.rowIndices, col.parent)
+                    case 4: total = Self.intersection(col.rowIndices, row.parent)
+                    default: total = col.rowIndices
+                    }
+                    for c in 0..<width {
+                        let slot = vertical ? r : c
+                        let fn = data.functions[data.functions.count == 1 ? 0 : slot].function
+                        let column = headers.values.count == 1 ? 0 : slot
+                        line.append(aggregate(fn, data: data, column: column, indices: subset, total: total, context: context))
+                    }
                 }
-                for grp in colGroups {
-                    for vIdx in 0..<valWidth { hRow.append(vIdx == 0 ? grp.displayKey[level] : .text("")) }
-                }
-                if config.colTotalDepth > 0 {
-                    for vIdx in 0..<valWidth { hRow.append((level == 0 && vIdx == 0) ? .text("Total") : .text("")) }
-                }
-                output.append(hRow)
+                output.append(line)
             }
         }
-        if needValHeaderRow {
-            var vRow: [ScalarValue] = config.showHeaders ? config.rowHeaders : Array(repeating: .text(""), count: rowWidth)
-            let slotCount = colGroups.count + (config.colTotalDepth != 0 ? 1 : 0)
-            for _ in 0..<slotCount { vRow.append(contentsOf: config.valHeaders) }
-            output.append(vRow)
+        return .array(output)
+    }
+
+    private static func intersection(_ lhs: [Int], _ rhs: [Int]) -> [Int] {
+        let set = Set(rhs)
+        return lhs.filter { set.contains($0) }
+    }
+
+    private func groupingHeaders(
+        _ headers: GroupHeadings, data: GroupData, cols: [GroupEntry], width: Int, offset: Int, valueLabels: Bool
+    ) -> [[ScalarValue]] {
+        let blanks = [ScalarValue](repeating: .text(""), count: offset + cols.count * width)
+        var output: [[ScalarValue]] = []
+        if headers.show && !headers.columns.isEmpty {
+            var line = blanks
+            line[offset] = headers.columns.count == 1 ? headers.columns[0]
+                : .text(headers.columns.map { (try? coerceToString($0).get()) ?? "" }.joined(separator: ", "))
+            output.append(line)
         }
+        for level in headers.columns.indices {
+            var line = blanks
+            for (pos, col) in cols.enumerated() {
+                for c in 0..<width { line[offset + pos * width + c] = col.displayKey[level] }
+            }
+            output.append(line)
+        }
+        if data.functions.count > 1 && !data.functions[0].vertical {
+            var line = blanks
+            for c in offset..<line.count { line[c] = data.functions[(c - offset) % width].label }
+            output.append(line)
+        }
+        if headers.show {
+            if !valueLabels || output.isEmpty { output.append(blanks) }
+            let last = output.count - 1
+            for i in headers.rows.indices { output[last][i] = headers.rows[i] }
+            if !valueLabels {
+                for c in offset..<blanks.count { output[last][c] = headers.values[(c - offset) % headers.values.count] }
+            }
+        }
+        return output
     }
 
     mutating func applyAggregator(
@@ -779,14 +648,10 @@ extension FormulaEvaluationEngine {
     ) -> ScalarValue {
         switch aggregator {
         case .lambda(let closure):
-            let subArr = FormulaValue.array(subset.map { [$0] })
-            let firstTry = invokeLambda(closure, arguments: [subArr], currentAddress: context.currentAddress)
-            if case .scalar(.error(.value)) = firstTry, !subset.contains(.error(.value)) {
-                let allArr = FormulaValue.array(allValues.map { [$0] })
-                let secondTry = invokeLambda(closure, arguments: [subArr, allArr], currentAddress: context.currentAddress)
-                return singleScalar(from: secondTry, context: context)
-            }
-            return singleScalar(from: firstTry, context: context)
+            var arguments = [FormulaValue.array(subset.map { [$0] })]
+            if aggregator.needsTotal { arguments.append(.array(allValues.map { [$0] })) }
+            let result = invokeLambda(closure, arguments: arguments, currentAddress: context.currentAddress)
+            return singleScalar(from: result, context: context)
         case .etaFunction(let fnName):
             return evaluateBuiltInEta(fnName: fnName, subset: subset, allValues: allValues)
         }
@@ -911,21 +776,6 @@ extension FormulaEvaluationEngine {
 
     private static func makeGroupKey(_ tuple: [ScalarValue], uses1904: Bool) -> GroupKey {
         GroupKey(normalized: tuple.map { normalizeKeyAtom($0, uses1904: uses1904) })
-    }
-
-    private static func collectUniqueGroups(fields: [[ScalarValue]], uses1904: Bool) -> [GroupEntry] {
-        var entries: [GroupEntry] = []
-        var lookup: [GroupKey: Int] = [:]
-        for (rIdx, row) in fields.enumerated() {
-            let key = makeGroupKey(row, uses1904: uses1904)
-            if let existing = lookup[key] {
-                entries[existing].rowIndices.append(rIdx)
-            } else {
-                lookup[key] = entries.count
-                entries.append(GroupEntry(displayKey: row, rowIndices: [rIdx]))
-            }
-        }
-        return entries
     }
 
     private static func compareRowsBySpecs(

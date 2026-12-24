@@ -18,6 +18,8 @@ package final class SFNTFontFace: Sendable {
 
     package let familyName: String
     package let typographicFamilyName: String
+    /// The families in which the face is the regular, bold or italic one: name ID 1, and the name it was registered with.
+    package let styleFamilyNames: [String]
     package let subfamilyName: String
     package let fullName: String
     package let postScriptName: String
@@ -144,6 +146,7 @@ package final class SFNTFontFace: Sendable {
         (self.italicAngle, self.isFixedPitch) = (metrics.italicAngle, metrics.isFixedPitch)
 
         let names = Self.parseNames(in: data, nameSlice: dir[0x6E61_6D65], alias: familyAlias)
+        self.styleFamilyNames = names.styleFamilies
         (self.familyName, self.typographicFamilyName, self.subfamilyName) = (
             names.family, names.typoFamily, names.subfamily
         )
@@ -167,6 +170,7 @@ extension SFNTFontFace {
 
     private struct ExtractedNames {
         let family, typoFamily, subfamily, full, postScript: String
+        let styleFamilies: [String]
         let localized: [String]
     }
 
@@ -331,8 +335,8 @@ extension SFNTFontFace {
         let full = entries[4] ?? "\(fam) \(sub)"
         let cleanPS = sanitizePostScriptName(entries[6] ?? fam)
         return ExtractedNames(
-            family: fam, typoFamily: typo, subfamily: sub,
-            full: full, postScript: cleanPS, localized: localized
+            family: fam, typoFamily: typo, subfamily: sub, full: full, postScript: cleanPS,
+            styleFamilies: [alias, entries[1] ?? fam].compactMap { $0 }, localized: localized
         )
     }
 
@@ -630,10 +634,11 @@ extension SFNTFontFace {
     /// Glyph outline in font units, memoized per face so repeated characters skip `glyf`/CFF decoding.
     package func outlineSegments(for glyphID: UInt16) -> [CanvasPathSegment]? {
         if let cached = outlineCache.value(for: glyphID) { return cached }
+        var budget = 65_536
         let decoded: [CanvasPathSegment]? = if let cff = cffTable {
             cff.outlineSegments(forGlyphID: glyphID)
         } else {
-            parseTrueTypeGlyph(glyphID: Int(glyphID), depth: 0)?.segments
+            parseTrueTypeGlyph(glyphID: Int(glyphID), depth: 0, budget: &budget)?.segments
         }
         outlineCache.store(decoded, for: glyphID)
         return decoded
@@ -662,15 +667,18 @@ extension SFNTFontFace {
         return (glyf.offset + sRel, glyf.offset + eRel)
     }
 
-    private func parseTrueTypeGlyph(glyphID gid: Int, depth: Int) -> TrueTypeOutline? {
-        guard depth <= 16, let range = locaGlyphRange(for: gid) else { return nil }
+    /// `budget` counts points and components. Components that name each other would multiply at every level.
+    private func parseTrueTypeGlyph(glyphID gid: Int, depth: Int, budget: inout Int) -> TrueTypeOutline? {
+        guard depth <= 16, budget > 0, let range = locaGlyphRange(for: gid) else { return nil }
         if range.start == range.end { return TrueTypeOutline() }
         guard range.start + 10 <= range.end else { return nil }
         let contourCount = Int(i16At(range.start))
         if contourCount >= 0 {
-            return parseSimpleTrueTypeGlyph(start: range.start, end: range.end, contourCount: contourCount)
+            let outline = parseSimpleTrueTypeGlyph(start: range.start, end: range.end, contourCount: contourCount)
+            budget -= outline?.points.count ?? 0
+            return outline
         }
-        return parseCompoundTrueTypeGlyph(start: range.start + 10, end: range.end, depth: depth)
+        return parseCompoundTrueTypeGlyph(start: range.start + 10, end: range.end, depth: depth, budget: &budget)
     }
 
     private func parseSimpleTrueTypeGlyph(start: Int, end: Int, contourCount: Int) -> TrueTypeOutline? {
@@ -785,18 +793,19 @@ extension SFNTFontFace {
         out.append(.close)
     }
 
-    private func parseCompoundTrueTypeGlyph(start: Int, end: Int, depth: Int) -> TrueTypeOutline? {
+    private func parseCompoundTrueTypeGlyph(start: Int, end: Int, depth: Int, budget: inout Int) -> TrueTypeOutline? {
         var cursor = start
         var out = TrueTypeOutline()
 
-        while cursor + 4 <= end {
+        while cursor + 4 <= end, budget > 0 {
+            budget -= 16
             let (compFlags, childGID) = (u16At(cursor), Int(u16At(cursor + 2)))
             cursor += 4
             guard let args = readCompoundArguments(flags: compFlags, cursor: &cursor, end: end),
                   let (m00, m01, m10, m11) = readCompoundMatrix(flags: compFlags, cursor: &cursor, end: end) else {
                 break
             }
-            if let child = parseTrueTypeGlyph(glyphID: childGID, depth: depth + 1) {
+            if let child = parseTrueTypeGlyph(glyphID: childGID, depth: depth + 1, budget: &budget) {
                 let transformed = child.points.map { (x: m00 * $0.x + m10 * $0.y, y: m01 * $0.x + m11 * $0.y) }
                 let (dx, dy): (Double, Double)
                 if (compFlags & 0x0002) != 0 {

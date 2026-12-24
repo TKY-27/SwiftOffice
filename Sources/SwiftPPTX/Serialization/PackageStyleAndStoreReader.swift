@@ -252,13 +252,18 @@ extension PackageReader {
         excludedParts.formUnion(consumedNotesParts)
         excludedParts.formUnion(consumedCommentParts)
 
+        let modernComments = Set(package.relationshipsByPart.flatMap { source, relationships in
+            relationships.filter(ModernComments.isThread).map {
+                OPCPackage.canonicalKey(OPCPackage.resolveTarget($0.target, relativeTo: source))
+            }
+        })
         var lazySource = package
         var keptNormalizedPaths: Set<String> = []
         for rawPath in package.partPaths {
             let norm = OPCPackage.normalizePartPath(rawPath)
             if excludedParts.contains(norm) || norm.hasSuffix(".rels")
                 || norm == "/ppt/commentAuthors.xml"
-                || norm.hasPrefix("/ppt/comments/") && package.overrideContentTypes[norm] != ModernComments.contentType {
+                || norm.hasPrefix("/ppt/comments/") && !modernComments.contains(OPCPackage.canonicalKey(norm)) {
                 lazySource.removePart(norm)
             } else {
                 keptNormalizedPaths.insert(norm)
@@ -266,14 +271,17 @@ extension PackageReader {
         }
         lazySource.relationshipsByPart.removeAll()
 
-        var preservedRelationshipsByPart: [String: [OPCRelationship]] = [:]
+        var preservedRelationshipsByPart: PartDictionary<[OPCRelationship]> = [:]
         for (sourcePart, rels) in package.relationshipsByPart where !rels.isEmpty {
             let normSource = (sourcePart.isEmpty || sourcePart == "/") ? "" : OPCPackage.normalizePartPath(sourcePart)
             if normSource.isEmpty || !keptNormalizedPaths.contains(normSource) { continue }
             preservedRelationshipsByPart[normSource] = rels
         }
 
-        var contentTypesByPart: [String: String] = [:]
+        var contentTypesByPart: PartDictionary<String> = [:]
+        for path in keptNormalizedPaths where modernComments.contains(OPCPackage.canonicalKey(path)) {
+            contentTypesByPart[path] = ModernComments.contentType
+        }
         for (partPath, ct) in package.overrideContentTypes {
             let norm = OPCPackage.normalizePartPath(partPath)
             if keptNormalizedPaths.contains(norm) { contentTypesByPart[norm] = ct }

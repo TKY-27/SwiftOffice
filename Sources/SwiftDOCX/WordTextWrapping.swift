@@ -283,13 +283,13 @@ struct WordFloatingObject: Sendable {
         (self.width, self.height, rotation) = (width, height, 0)
         let isInMargin = frame.dropCap == .margin
         (horizontal, vertical) = (isInMargin ? .column : frame.horizontalAnchor, frame.isAtText ? .paragraph : frame.verticalAnchor)
-        horizontalOffset = isInMargin ? -width - frame.horizontalSpace : frame.x
+        horizontalOffset = isInMargin ? -width - frame.rightSpace : frame.x
         verticalOffset = frame.verticalAlignment == nil ? frame.y : 0
         horizontalAlignment = isInMargin ? nil : frame.horizontalAlignment
         verticalAlignment = frame.isAtText ? nil : frame.verticalAlignment
         // The space above does not reach into the paragraph above, which would move the frame together with its own paragraph.
-        let above = frame.isAtText ? min(frame.verticalSpace, max(0, verticalOffset)) : frame.verticalSpace
-        distances = (above, frame.verticalSpace, frame.horizontalSpace, frame.horizontalSpace)
+        let above = frame.isAtText ? min(frame.topSpace, max(0, verticalOffset)) : frame.topSpace
+        distances = (above, frame.bottomSpace, frame.leftSpace, frame.rightSpace)
         wrap = switch frame.wrap {
         case .around, .largerSide: isInMargin ? .inFrontOfText : .square
         case .below: .topAndBottom
@@ -389,24 +389,39 @@ extension WordFlow {
         guard !marginAreas.isEmpty else { return own }
         let columns = max(1, fieldContext.columnsPerPage)
         let page = index / columns
-        let (x, y) = (-Double(index % columns) * columnDistance, -top(ofColumn: index))
-        return own + marginAreas[page == 0 ? 0 : 2 - page % 2].map { $0.moved(x: x, y: y) }
+        let (x, y) = (-columnStart(index % columns), -top(ofColumn: index))
+        return own + marginAreas[WordPageBody.index(ofPage: page)].map { $0.moved(x: x, y: y) }
     }
 
     var currentWrapAreas: [WordWrapArea] { areas(ofColumn: completed.count) }
 
+    /// The areas on the last page of the text, from the corner of that page.
+    func areasOnLastPage(leftMargin: Double) -> [WordWrapArea] {
+        let columns = max(1, fieldContext.columnsPerPage)
+        let first = completed.count - completed.count % columns
+        var result: [WordWrapArea] = []
+        for column in first..<(first + columns) {
+            let (x, y) = (leftMargin + columnStart(column - first), top(ofColumn: column))
+            for area in (wrapAreas[column] ?? []).lazy.map({ $0.moved(x: x, y: y) }) where !result.contains(area) { result.append(area) }
+        }
+        return result
+    }
+
     /// Where a column begins on its page.
     private func top(ofColumn index: Int) -> Double {
         let page = index / max(1, fieldContext.columnsPerPage)
-        return bodyTop + (page < leadingPageHeights.count ? height - leadingPageHeights[page] : 0)
+        guard !bodies.isEmpty else { return marginTop }
+        let body = bodies[WordPageBody.index(ofPage: page)]
+        return body.start + (page < leadingPageHeights.count ? body.height - leadingPageHeights[page] : 0)
     }
 
     private var columnTop: Double { top(ofColumn: completed.count) }
 
-    /// From one column of a page to the next.
-    private var columnDistance: Double {
+    /// Where a column of the page starts, from the left edge of the text.
+    func columnStart(_ index: Int) -> Double {
+        if !columnStarts.isEmpty { return columnStarts[index % columnStarts.count] }
         let columns = Double(max(1, fieldContext.columnsPerPage))
-        return columns > 1 ? width + max(0, fullPageTextWidth - width * columns) / (columns - 1) : 0
+        return columns > 1 ? Double(index) * (width + max(0, fullPageTextWidth - width * columns) / (columns - 1)) : 0
     }
 
     /// The frame of an object that counts from `paragraphTop`, where its paragraph starts: from there, or from the top of the
@@ -420,7 +435,7 @@ extension WordFlow {
             let y = max(0, object.y(in: 0, size: 0))
             return WordFloatingFrame(x: max(0, min(width - drawW, x)), y: y, width: drawW, height: drawH)
         }
-        let textLeft = -Double(completed.count % max(1, fieldContext.columnsPerPage)) * columnDistance
+        let textLeft = -columnStart(completed.count % max(1, fieldContext.columnsPerPage))
         let pageLeft = textLeft - page.margins.left
         let area: (start: Double, length: Double) = switch object.horizontal {
         case .column, .character: (0, width)
@@ -485,7 +500,8 @@ extension WordFlow {
             // Text above the paragraph, and in the other columns of the page, goes around the object too.
             let firstColumn = index - index % columns
             for column in firstColumn..<(firstColumn + columns) where column == index || pageSetup != nil {
-                let own = area.moved(x: Double(index - column) * columnDistance, y: 0)
+                let own = area.moved(x: columnStart(index - firstColumn) - columnStart(column - firstColumn), y: 0)
+                let width = columnWidths.isEmpty ? width : columnWidths[column - firstColumn]
                 guard own.left < width, own.right > 0, column == index || object.wrap != .topAndBottom else { continue }
                 if wrapAreas[column]?.contains(own) != true { wrapAreas[column, default: []].append(own) }
                 let isAbove = column < index || (column == index && own.top < min(paragraphTop, current.height) - 0.5)

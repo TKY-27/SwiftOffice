@@ -21,24 +21,32 @@ struct WordListMarker {
 }
 
 struct WordParagraphLayoutState {
-    let usableWidth: Double
-    let fullColumnWidth: Double
+    var usableWidth: Double
+    var fullColumnWidth: Double
     let maxColumnHeight: Double
-    let firstIndent: Double
-    let indent: Double
+    var firstIndent: Double
+    var indent: Double
     let pointSize: Double
     let effectiveAlignment: WordAlignment?
     let effectiveRTL: Bool
     let cascade: WordTextCascade
     let defaultStyle: TextStyle
+    /// Height of a line without text.
+    let emptyHeight: Double
     let lineSpacing: Double
     let lineSpacingRule: WordLineSpacingRule
     /// Distance between grid lines the text snaps to (`w:docGrid`).
     let linePitch: Double?
     let tabStops: [WordTabStop]
-    let marker: WordListMarker?
+    var marker: WordListMarker?
+    let hangsPunctuation: Bool
 
     var lineColumns: [WordColumn] = []
+    /// Where the text goes on behind each of them.
+    var lineEnds: [WordLinePosition] = []
+    /// The inline behind the last one that is in `runs` or on a line, and what is left of the text before it.
+    var nextInline = 0
+    var unitsLeft = 0
     var line: WordLine
     var firstLine = true
     var pendingTab: WordPendingTabStop?
@@ -59,6 +67,8 @@ struct WordParagraphLayoutState {
     /// Whether a page or column break comes before all lines.
     var startsWithBreak = false
     var hasObjects = false
+    /// What the lines above and below the paragraph take.
+    var borderRoom = (above: 0.0, below: 0.0)
 
     /// The line, or the paragraph so far, has something to show.
     var hasContent: Bool { !line.isEmpty || !parts.isEmpty || hasObjects }
@@ -74,6 +84,7 @@ struct WordParagraphLayoutState {
         effectiveRTL: Bool,
         cascade: WordTextCascade,
         defaultStyle: TextStyle,
+        emptyHeight: Double,
         metrics: WordParagraphMetrics,
         linePitch: Double?,
         tabStops: [WordTabStop],
@@ -89,12 +100,14 @@ struct WordParagraphLayoutState {
         self.effectiveRTL = effectiveRTL
         self.cascade = cascade
         self.defaultStyle = defaultStyle
+        self.emptyHeight = emptyHeight
         self.lineSpacingRule = metrics.lineSpacingRule
         self.lineSpacing = metrics.lineSpacingRule == .multiple
             ? min(10, max(0.5, metrics.lineSpacing)) : metrics.lineSpacing
         self.linePitch = metrics.snapsToGrid ? linePitch : nil
         self.tabStops = tabStops
         self.marker = marker
+        self.hangsPunctuation = metrics.hangsPunctuation
         self.line = WordLine(left: firstIndent, right: usableWidth)
     }
 
@@ -149,6 +162,7 @@ struct WordParagraphLayoutState {
             skipped = lower.skipped
         }
         var result = WordColumn(height: skipped + height)
+        result.leading = parts.lazy.map(\.leading).min() ?? 0
         for part in parts {
             // Parts of different height stand on the same base.
             let y = result.height - part.height
@@ -169,12 +183,23 @@ struct WordParagraphLayoutState {
     /// Adds something that takes the whole width.
     mutating func appendBlock(_ column: WordColumn) {
         lineColumns.append(column)
+        lineEnds.append(WordLinePosition(inline: nextInline, units: unitsLeft))
         space?.advance(by: column.height)
         startLine()
     }
 
-    /// The finished lines, with the objects at the first one.
-    mutating func takeLines() -> [WordColumn] {
+    /// The finished lines, with the objects at the first one. The paragraph's borders stand above its first line and below
+    /// its last.
+    mutating func takeLines(isEnd: Bool = false) -> [WordColumn] {
+        if borderRoom.above > 0, let first = lineColumns.first {
+            var moved = WordColumn(footnoteIDs: first.footnoteIDs, height: first.height + borderRoom.above)
+            moved.backgroundElements = first.backgroundTranslated(x: 0, y: borderRoom.above)
+            moved.elements = first.translated(x: 0, y: borderRoom.above)
+            moved.leading = first.leading
+            lineColumns[0] = moved
+            borderRoom.above = 0
+        }
+        if isEnd, !lineColumns.isEmpty { lineColumns[lineColumns.count - 1].height += borderRoom.below }
         if hasObjects, !lineColumns.isEmpty {
             lineColumns[0].backgroundElements = objects.backgroundElements + lineColumns[0].backgroundElements
             lineColumns[0].elements += objects.elements
@@ -240,22 +265,28 @@ struct WordParagraphLayoutState {
     private var isNarrowed: Bool { space != nil && (!gaps.isEmpty || !parts.isEmpty || line.shift > 0 || line.right < usableWidth) }
 
     mutating func flushRuns() {
+        if cascade.sheet.layout.compressesPunctuation { runs = WordPunctuation.compressed(runs) }
         if let pending = pendingTab {
             pendingTab = nil
             flushPendingTab(pending)
             return
         }
         guard !runs.isEmpty else { return }
-        var text = WordTypesetter(runs)
+        var text = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         var pStyle = ParagraphStyle()
         pStyle.isRightToLeft = effectiveRTL
+        defer { unitsLeft = 0 }
         while !text.finished {
+            unitsLeft = text.unitsLeft
             let space = line.right - line.left - line.advance
             if space < 1 && !line.isEmpty { finishLine(); continue }
             // A word that is too long for the gap beside an object is not cut there.
             if isNarrowed, !text.nextWordFits(space) { finishLine(); continue }
             let piece = text.take(width: max(1, space))
-            let natural = min(maxColumnHeight, max(piece.height, 1))
+            // Spaces alone do not make a line higher than an empty one.
+            let height = piece.runs.allSatisfy { $0.plainText.allSatisfy(WordLineBreaker.isSpace) }
+                ? min(piece.height, emptyHeight) : piece.height
+            let natural = min(maxColumnHeight, max(height, 1))
             let frame = OfficeFrame.pt(x: line.advance, y: 0, width: piece.width, height: natural)
             var body = TextBody(
                 paragraphs: [TextParagraph(runs: piece.runs, style: pStyle)],
@@ -264,6 +295,7 @@ struct WordParagraphLayoutState {
             )
             if piece.height > maxColumnHeight { body.autofit = .shrinkText() }
             line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+            unitsLeft = text.unitsLeft
             if !text.finished { finishLine(justified: true) }
         }
         runs.removeAll(keepingCapacity: true)
@@ -276,7 +308,7 @@ struct WordParagraphLayoutState {
             return
         }
         let fullAvailable = max(1, line.right - line.left)
-        var ts = WordTypesetter(runs)
+        var ts = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         let piece = ts.take(width: fullAvailable)
         let desiredX: Double
         switch pending.stop.alignment {
@@ -312,7 +344,9 @@ struct WordParagraphLayoutState {
             wrapsText: false
         )
         line.append(.textBox(TextBox(body, frame: frame)), frame: frame, isText: true)
+        defer { unitsLeft = 0 }
         if !ts.finished {
+            unitsLeft = ts.unitsLeft
             finishLine(justified: false)
             while !ts.finished {
                 let space = line.right - line.left - line.advance
@@ -325,6 +359,7 @@ struct WordParagraphLayoutState {
                     wrapsText: false
                 )
                 line.append(.textBox(TextBox(nBody, frame: nFrame)), frame: nFrame, isText: true)
+                unitsLeft = ts.unitsLeft
                 if !ts.finished { finishLine(justified: true) }
             }
         }
@@ -352,6 +387,9 @@ struct WordLine {
     var ascentHeight = 0.0
     var extraDescent = 0.0
     var hasMultiLayerItems = false
+    /// Drawings on the baseline, by their place among the elements, and the height of the tallest.
+    var drawings: Set<Int> = []
+    var drawingHeight = 0.0
 
     var isEmpty: Bool {
         elements.isEmpty && footnoteIDs.isEmpty
@@ -371,7 +409,11 @@ struct WordLine {
     }
 
     mutating func append(_ element: PageElement, frame: OfficeFrame, isText: Bool = false) {
-        if isText { textHeight = max(textHeight, frame.height.points) }
+        if isText {
+            textHeight = max(textHeight, frame.height.points)
+        } else if drawings.contains(elements.count) {
+            drawingHeight = max(drawingHeight, frame.height.points)
+        }
         elements.append(element)
         elementBottomOffsets.append(0)
         elementBlocks.append((frame.x.points, frame.width.points))
@@ -404,17 +446,23 @@ struct WordLine {
     }
 
     func column(in state: WordParagraphLayoutState, justify: Bool, marker: WordListMarker?) -> WordColumn {
-        let contentHeight = max(height, ascentHeight + extraDescent)
-        let emptyHeight = OfficeTextFont.lineHeight(of: state.defaultStyle)
+        // Drawings stand on the baseline. About a fifth of a line of text is below it.
+        let textDescent = drawings.isEmpty ? 0 : textHeight / 5
+        let contentHeight = max(height, ascentHeight + extraDescent, drawingHeight + textDescent)
         // Furigana and formulas belong to the text. A line that holds only pictures is at least as high as an empty one.
         // Floating objects are not on the line: it is as high as without them.
-        let natural = textHeight == 0 && !hasMultiLayerItems ? emptyHeight : max(textHeight, hasMultiLayerItems ? contentHeight : 0)
-        // Text on a grid takes whole grid lines, however small it is.
-        let snapped = state.linePitch.map { pitch in max(1, ((natural - 0.05) / pitch).rounded(.up)) * pitch } ?? natural
+        let natural = textHeight == 0 && !hasMultiLayerItems ? state.emptyHeight : max(textHeight, hasMultiLayerItems ? contentHeight : 0)
+        // Text and pictures on a grid take whole grid lines, however small they are.
+        func snap(_ height: Double) -> Double {
+            state.linePitch.map { pitch in max(1, ((height - 0.05) / pitch).rounded(.up)) * pitch } ?? height
+        }
+        let snapped = snap(natural)
+        // Line spacing scales the text. Below a higher picture stands what it adds to a line of text.
         let lineHeight: Double = switch state.lineSpacingRule {
-        case .multiple: max(contentHeight > natural ? contentHeight : 0, snapped * state.lineSpacing)
+        case .multiple where contentHeight > natural: max(snap(contentHeight), snapped) + max(0, state.lineSpacing - 1) * snapped
+        case .multiple: snapped * state.lineSpacing
         case .exact: max(1, state.lineSpacing)
-        case .atLeast: max(contentHeight, max(snapped, state.lineSpacing))
+        case .atLeast: max(snap(contentHeight), max(snapped, state.lineSpacing))
         }
         let h = min(state.maxColumnHeight, max(1, lineHeight))
         // Room above and below the text. LibreOffice puts the baseline at four fifths of an exact height.
@@ -431,6 +479,7 @@ struct WordLine {
         // Lines are laid out from where they start, which is the right edge if text runs from right to left.
         func mirrored(_ x: Double, width: Double) -> Double { state.effectiveRTL ? state.fullColumnWidth - x - width : x }
         var result = WordColumn(footnoteIDs: footnoteIDs, height: h)
+        if state.lineSpacingRule == .multiple, state.lineSpacing > 1 { result.leading = max(0, h - max(snapped, contentHeight)) }
         let isSingleText = elements.count == 1 && !hasMultiLayerItems && elementBottomOffsets.first == 0
             && textHeight > 0
         if let marker {
@@ -448,7 +497,7 @@ struct WordLine {
         }
         for (idx, var element) in elements.enumerated() {
             guard var box = element.frame else { continue }
-            let bottomOffset = idx < elementBottomOffsets.count ? elementBottomOffsets[idx] : 0
+            let bottomOffset = drawings.contains(idx) ? textDescent : elementBottomOffsets[idx]
             var block = idx < elementBlocks.count ? elementBlocks[idx] : (start: box.x.points, width: box.width.points)
             if isSingleText, case .textBox(var text) = element {
                 box.y = .pt(above)
@@ -490,8 +539,9 @@ struct WordTypesetter {
     private var breaker: WordLineBreaker
 
     var finished: Bool { offset >= text.length }
+    var unitsLeft: Int { text.length - offset }
 
-    init(_ runs: [TextRun]) {
+    init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
         self.runs = runs
         var end = 0
         runEnds = runs.map { run in
@@ -499,7 +549,7 @@ struct WordTypesetter {
             return end
         }
         text = runs.map(\.plainText).joined() as NSString
-        breaker = WordLineBreaker(runs)
+        breaker = WordLineBreaker(runs, hangsPunctuation: hangsPunctuation)
     }
 
     /// The runs of `range`, cut to it; `first` is a run at or before its start.
@@ -532,10 +582,67 @@ struct WordTypesetter {
     mutating func take(width: Double) -> (runs: [TextRun], width: Double, height: Double) {
         let (length, advance, height) = breaker.next(width: width)
         let limit = min(offset + length, text.length)
-        let result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        let isBroken = limit < text.length
+        var result = Self.slice(runs, ends: runEnds, of: text, in: offset..<limit, startingAt: index)
+        for index in result.indices where result[index].plainText.contains(KinsokuTextLayout.softHyphen) {
+            var shown = result[index].plainText
+            let endsLine = isBroken && index == result.indices.last && shown.last == KinsokuTextLayout.softHyphen
+            shown.removeAll { $0 == KinsokuTextLayout.softHyphen }
+            result[index].content = .text(endsLine ? shown + "-" : shown)
+        }
         offset = limit
         while index < runs.count, runEnds[index] <= offset { index += 1 }
         return (result, min(width, max(1, advance)), height)
+    }
+}
+
+/// Brackets, commas and full stops of East Asian text fill half of their square. Next to each other, one blank half is left out.
+enum WordPunctuation {
+    private static let closing: Set<Character> = [
+        "\u{3001}", "\u{3002}", "\u{FF0C}", "\u{FF0E}", "\u{FF09}", "\u{FF3D}", "\u{FF5D}", "\u{300D}", "\u{300F}", "\u{3011}", "\u{3015}",
+        "\u{3009}", "\u{300B}"
+    ]
+    private static let opening: Set<Character> = [
+        "\u{FF08}", "\u{FF3B}", "\u{FF5B}", "\u{300C}", "\u{300E}", "\u{3010}", "\u{3014}", "\u{3008}", "\u{300A}"
+    ]
+
+    static func compressed(_ runs: [TextRun]) -> [TextRun] {
+        // The first character behind each run, however many empty ones follow it.
+        var following: [Character?] = [nil]
+        for run in runs.dropFirst().reversed() { following.append(run.plainText.first ?? following.last ?? nil) }
+        var result: [TextRun] = []
+        for (run, following) in zip(runs, following.reversed()) {
+            let text = run.plainText
+            var part = ""
+            func close(narrowed: Bool) {
+                guard !part.isEmpty else { return }
+                var piece = run
+                piece.content = .text(part)
+                if narrowed { piece.style.characterSpacing = (run.style.characterSpacing ?? 0) - (run.style.fontSize ?? 11) / 2 }
+                result.append(piece)
+                part = ""
+            }
+            for (character, next) in zip(text, text.dropFirst().map(Optional.init) + [following]) {
+                guard let next, isPair(character, next), isFullWidth(character, in: run.style) else {
+                    part.append(character)
+                    continue
+                }
+                close(narrowed: false)
+                part = String(character)
+                close(narrowed: true)
+            }
+            close(narrowed: false)
+        }
+        return result
+    }
+
+    private static func isPair(_ first: Character, _ second: Character) -> Bool {
+        closing.contains(first) ? closing.contains(second) || opening.contains(second) : opening.contains(first) && opening.contains(second)
+    }
+
+    /// Proportional fonts have no blank halves.
+    private static func isFullWidth(_ character: Character, in style: TextStyle) -> Bool {
+        OfficeTextFont.resolve(style, theme: .office).advanceFactor(character) > 0.95
     }
 }
 
@@ -547,12 +654,16 @@ struct WordLineBreaker {
         let height: Double
         /// A dictionary finds a word starting here, in a script that writes no spaces.
         let startsWord: Bool
+        /// Width of the hyphen that a soft hyphen turns into at the end of a line.
+        let hyphen: Double
     }
 
     private let glyphs: [Glyph]
+    private let hangsPunctuation: Bool
     private var cursor = 0
 
-    init(_ runs: [TextRun]) {
+    init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
+        self.hangsPunctuation = hangsPunctuation
         var glyphs: [Glyph] = []
         var font = OfficeTextFont.resolve(runs.first?.style ?? TextStyle(), theme: .office)
         var (runIndex, fontRun) = (0, 0)
@@ -578,7 +689,9 @@ struct WordLineBreaker {
                     ? font.advance(character, style: style, fontSize: size, fontScale: 1) : shaped[glyphs.count],
                 height: size * (HeuristicTextMeasurer.isCJKOrFullwidthCharacter(character)
                     ? OfficeTextFont.standardLineHeight : font.lineHeight),
-                startsWord: wordStarts.contains(offset)
+                startsWord: wordStarts.contains(offset),
+                hyphen: character == KinsokuTextLayout.softHyphen
+                    ? font.advance("-", style: style, fontSize: size, fontScale: 1) : 0
             ))
             offset += character.utf16.count
         }
@@ -630,24 +743,29 @@ struct WordLineBreaker {
             advance += glyphs[end].advance
             end += 1
         }
+        if end > start, end < glyphs.count, hangsPunctuation, Self.canHang(glyphs[end].character) { end += 1 }
+        while end < glyphs.count, Self.isSpace(glyphs[end].character) { end += 1 }
         if end < glyphs.count {
             var candidate = end
-            while candidate > start, !canBreak(before: candidate) { candidate -= 1 }
+            func fits(_ hyphen: Double) -> Bool {
+                hyphen == 0 || glyphs[start..<candidate].reduce(hyphen) { $0 + $1.advance } <= width
+            }
+            while candidate > start, !canBreak(before: candidate) || !fits(glyphs[candidate - 1].hyphen) { candidate -= 1 }
             if candidate > start { end = candidate }
         }
         cursor = end
         let line = glyphs[start..<end]
-        return (
-            line.reduce(0) { $0 + $1.character.utf16.count },
-            line.reduce(0) { $0 + $1.advance },
-            line.reduce(0) { max($0, $1.height) }
-        )
+        // The size of spaces does not matter next to other characters.
+        var height = line.reduce(0) { Self.isSpace($1.character) ? $0 : max($0, $1.height) }
+        if height == 0 { height = line.reduce(0) { max($0, $1.height) } }
+        let length = line.reduce(0) { $0 + $1.character.utf16.count }
+        return (length, line.reduce(end < glyphs.count ? glyphs[end - 1].hyphen : 0) { $0 + $1.advance }, height)
     }
 
     private func canBreak(before index: Int) -> Bool {
         let previous = glyphs[index - 1].character
         let next = glyphs[index].character
-        if Self.isSpace(next) { return false }
+        if Self.isSpace(next) || next == KinsokuTextLayout.softHyphen { return false }
         if Self.isSpace(previous) { return true }
         if HeuristicTextMeasurer.isLineStartProhibited(next) || HeuristicTextMeasurer.isLineEndProhibited(previous) {
             return false
@@ -656,7 +774,7 @@ struct WordLineBreaker {
         // Long addresses break behind a slash; dates and fractions do not.
         if previous == "/" { return next != "/" && !next.isNumber }
         return glyphs[index].startsWord
-            || "-\u{2010}\u{2013}\u{2014}".contains(previous)
+            || "-\u{00AD}\u{2010}\u{2013}\u{2014}".contains(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(previous)
             || HeuristicTextMeasurer.isCJKOrFullwidthCharacter(next)
     }
@@ -685,8 +803,11 @@ struct WordLineBreaker {
         #endif
     }
 
+    /// Punctuation that stands in the margin instead of on the next line.
+    private static func canHang(_ character: Character) -> Bool { "\u{3001}\u{3002}\u{FF0C}\u{FF0E}".contains(character) }
+
     /// Whitespace that a line may end with; no-break spaces hold their neighbours together.
-    private static func isSpace(_ character: Character) -> Bool {
+    static func isSpace(_ character: Character) -> Bool {
         character.isWhitespace && character != "\u{00A0}" && character != "\u{202F}"
     }
 }

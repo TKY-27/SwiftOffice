@@ -71,10 +71,11 @@ public final class OfficeFontRegistry: @unchecked Sendable {
         return true
     }
 
-    /// Returns `true` for zero-width characters and unconsumed variation selectors that should never render `.notdef` tofu.
+    /// Returns `true` for zero-width characters and unconsumed variation selectors that should never render `.notdef` tofu, and
+    /// for soft hyphens: where a line ends with one, line breaking puts a real hyphen.
     package static func isZeroWidthIgnorable(_ scalar: UInt32) -> Bool {
         switch scalar {
-        case 0x200B...0x200D, 0x2060, 0xFEFF, 0xFE00...0xFE0F, 0xE0100...0xE01EF:
+        case 0x00AD, 0x200B...0x200D, 0x2060, 0xFEFF, 0xFE00...0xFE0F, 0xE0100...0xE01EF:
             return true
         default:
             return BidirectionalText.isControl(scalar)
@@ -120,7 +121,7 @@ extension OfficeFontRegistry {
         }
         lock.unlock()
         guard !matches.isEmpty else { return nil }
-        return Self.selectBestStyle(from: matches, bold: bold, italic: italic)
+        return Self.selectBestStyle(from: matches, family: key, bold: bold, italic: italic)
     }
 
     /// Memoized because layout resolves a font per character and a miss scans every system font path.
@@ -155,7 +156,7 @@ extension OfficeFontRegistry {
         defer { lock.unlock() }
         ensureDiscoveredLocked()
         let key = Self.normalizeKey(family)
-        return Self.selectBestStyle(from: facesLocked(named: key), bold: bold, italic: italic)
+        return Self.selectBestStyle(from: facesLocked(named: key), family: key, bold: bold, italic: italic)
     }
 
     private func resolveFontLocked(family: String?, bold: Bool, italic: Bool) -> SFNTFontFace? {
@@ -174,7 +175,7 @@ extension OfficeFontRegistry {
             ensureFallbackPoolLocked()
             candidates = customFaces.map(\.face) + orderedFallbacks
         }
-        return Self.selectBestStyle(from: candidates, bold: bold, italic: italic)
+        return Self.selectBestStyle(from: candidates, family: Self.normalizeKey(family ?? ""), bold: bold, italic: italic)
     }
 
     package func resolveGlyph(
@@ -376,13 +377,18 @@ extension OfficeFontRegistry {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    fileprivate static func selectBestStyle(from faces: [SFNTFontFace], bold: Bool, italic: Bool) -> SFNTFontFace? {
+    /// Faces such as Arial Black share the typographic family "Arial" with others, but are the regular face of a family of
+    /// their own.
+    fileprivate static func selectBestStyle(
+        from faces: [SFNTFontFace], family: String, bold: Bool, italic: Bool
+    ) -> SFNTFontFace? {
         guard !faces.isEmpty else { return nil }
         var (bestFace, bestScore): (SFNTFontFace?, Int) = (nil, Int.min)
         for face in faces {
             var score = 0
             score += (face.isBoldFace == bold) ? 10 : -5
             score += (face.isItalicFace == italic) ? 8 : -4
+            if faces.count > 1, face.styleFamilyNames.contains(where: { normalizeKey($0) == family }) { score += 30 }
             if !bold && !italic && face.subfamilyName.lowercased() == "regular" { score += 3 }
             if score > bestScore {
                 bestScore = score

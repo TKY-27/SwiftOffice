@@ -421,6 +421,8 @@ struct ODSContentWriter {
     func write(_ workbook: Workbook, report: ConversionIssues? = nil) throws(OfficeError) -> Data {
         var registry = ODFWriterRegistry(report: report)
         var children: [XMLElement] = []
+        let (workbook, isComplete) = workbook.withPlainReferences()
+        if !isComplete { registry.dropped("Formulas with links to other workbooks or to missing parts of tables") }
         let names = workbook.allNames
         let workbookDefinedNames = Set(names.keys)
 
@@ -509,7 +511,10 @@ struct ODSContentWriter {
         }
 
         var originsByRow: [Int: [Int: MergeSpan]] = [:]
-        var coveredByRow: [Int: Set<Int>] = [:]
+        var merges: [CellRange] = []
+        // Rows between two of these numbers look alike. Merged ranges can cover the whole sheet, so nothing here visits
+        // their cells one by one.
+        var boundaries = Set(activeRowSet.flatMap { [$0, $0 + 1] })
         for range in sheet.mergedRanges {
             let norm = range.normalized
             let rSpan = max(1, norm.end.row - norm.start.row + 1)
@@ -517,41 +522,42 @@ struct ODSContentWriter {
             if norm.end.column > maxCol { maxCol = norm.end.column }
             guard rSpan > 1 || cSpan > 1 else { continue }
             originsByRow[norm.start.row, default: [:]][norm.start.column] = MergeSpan(colSpan: cSpan, rowSpan: rSpan)
-            for row in norm.start.row ... norm.end.row {
-                activeRowSet.insert(row)
-                for col in norm.start.column ... norm.end.column where row != norm.start.row || col != norm.start.column {
-                    coveredByRow[row, default: []].insert(col)
-                }
-            }
+            merges.append(norm)
+            boundaries.formUnion([norm.start.row, norm.start.row + 1, norm.end.row + 1])
         }
+        merges.sort { $0.start < $1.start }
 
         var nodes = buildSparseColumnNodes(sheet: sheet, maxCol: max(1, maxCol), registry: &registry)
-        let activeRows = activeRowSet.sorted()
-        if activeRows.isEmpty {
+        if boundaries.isEmpty {
             nodes.append(XMLElement(odfName: "table:table-row", [:], elements: [
                 XMLElement(odfName: "table:table-cell", [:], elements: [])
             ]))
-        } else {
-            var rowCursor = 1
-            for activeRow in activeRows {
-                if activeRow > rowCursor {
-                    let gap = activeRow - rowCursor
-                    let gapAttrs = gap > 1 ? ["table:number-rows-repeated": "\(gap)"] : [:]
-                    nodes.append(XMLElement(odfName: "table:table-row", gapAttrs, elements: [
-                        XMLElement(odfName: "table:table-cell", [:], elements: [])
-                    ]))
-                }
-                nodes.append(serializeSparseRow(
-                    row: activeRow,
-                    sheet: sheet,
-                    rowCells: cellsByRow[activeRow] ?? [:],
-                    rowOrigins: originsByRow[activeRow] ?? [:],
-                    rowCovered: coveredByRow[activeRow] ?? [],
-                    definedNames: definedNames,
-                    registry: &registry
-                ))
-                rowCursor = activeRow + 1
+        }
+        var pendingMerges = merges[...]
+        var openMerges: [CellRange] = []
+        var budget = 4 * CellAddress.maxRow
+        let bands = boundaries.union([1]).sorted()
+        for (row, nextRow) in zip(bands, bands.dropFirst()) {
+            openMerges.removeAll { $0.end.row < row }
+            while let merge = pendingMerges.first, merge.start.row <= row {
+                openMerges.append(merge)
+                pendingMerges = pendingMerges.dropFirst()
             }
+            budget -= openMerges.count
+            guard budget >= 0 else { throw .outputTooLarge }
+            var node = serializeSparseRow(
+                row: row,
+                sheet: sheet,
+                rowCells: cellsByRow[row] ?? [:],
+                rowOrigins: originsByRow[row] ?? [:],
+                covered: Self.coveredColumns(inRow: row, by: openMerges),
+                definedNames: definedNames,
+                registry: &registry
+            )
+            if nextRow - row > 1 {
+                node.attributes.append(XMLAttribute("table:number-rows-repeated", "\(nextRow - row)"))
+            }
+            nodes.append(node)
         }
 
         let names = sheet.allNames
@@ -588,29 +594,50 @@ struct ODSContentWriter {
             return [XMLElement(odfName: "table:table-column", attrs, elements: [])]
         }
 
-        var nodes: [XMLElement] = []
+        // Equal neighbours share one element: a file can set the width of all 16,384 columns. A width that repeats for more
+        // than 256 columns is the unused rest of a sheet to our reader.
+        var runs: [(attributes: [String: String], count: Int)] = []
+        func add(_ attributes: [String: String], count: Int = 1) {
+            guard count > 0 else { return }
+            if let last = runs.indices.last, runs[last].attributes == attributes, attributes.isEmpty || runs[last].count < 256 {
+                runs[last].count += count
+            } else {
+                runs.append((attributes, count))
+            }
+        }
         var cursor = 1
         for col in specialCols {
-            if col > cursor {
-                let gap = col - cursor
-                let gapAttrs = gap > 1 ? ["table:number-columns-repeated": "\(gap)"] : [:]
-                nodes.append(XMLElement(odfName: "table:table-column", gapAttrs, elements: []))
-            }
+            add([:], count: col - cursor)
             var attrs: [String: String] = [:]
             if sheet.hiddenColumns.contains(col) || (sheet.columnWidths[col] ?? 1) <= 0 {
                 attrs["table:visibility"] = "collapse"
             } else if let chars = sheet.columnWidths[col], chars > 0 {
                 attrs["table:style-name"] = registry.internColumnStyle(widthPt: chars * 7.0)
             }
-            nodes.append(XMLElement(odfName: "table:table-column", attrs, elements: []))
+            add(attrs)
             cursor = col + 1
         }
-        if cursor <= maxCol {
-            let tail = maxCol - cursor + 1
-            let tailAttrs = tail > 1 ? ["table:number-columns-repeated": "\(tail)"] : [:]
-            nodes.append(XMLElement(odfName: "table:table-column", tailAttrs, elements: []))
+        add([:], count: maxCol - cursor + 1)
+        return runs.map { run in
+            var attributes = run.attributes
+            if run.count > 1 { attributes["table:number-columns-repeated"] = "\(run.count)" }
+            return XMLElement(odfName: "table:table-column", attributes, elements: [])
         }
-        return nodes
+    }
+
+    /// The columns that merged ranges hide in a row, as sorted runs with gaps between them.
+    private static func coveredColumns(inRow row: Int, by merges: [CellRange]) -> [ClosedRange<Int>] {
+        var runs: [ClosedRange<Int>] = []
+        for merge in merges.sorted(by: { $0.start.column < $1.start.column }) {
+            let first = merge.start.row == row ? merge.start.column + 1 : merge.start.column
+            guard first <= merge.end.column else { continue }
+            if let last = runs.last, first <= last.upperBound + 1 {
+                runs[runs.count - 1] = last.lowerBound...max(last.upperBound, merge.end.column)
+            } else {
+                runs.append(first...merge.end.column)
+            }
+        }
+        return runs
     }
 
     private func serializeSparseRow(
@@ -618,7 +645,7 @@ struct ODSContentWriter {
         sheet: Worksheet,
         rowCells: [Int: Cell],
         rowOrigins: [Int: MergeSpan],
-        rowCovered: Set<Int>,
+        covered: [ClosedRange<Int>],
         definedNames: Set<String>,
         registry: inout ODFWriterRegistry
     ) -> XMLElement {
@@ -629,31 +656,40 @@ struct ODSContentWriter {
             rowAttrs["table:style-name"] = registry.internRowStyle(heightPt: height)
         }
 
-        let commentCols = Set(sheet.comments.keys.compactMap { $0.row == row ? $0.column : nil })
-        let activeCols = Set(rowCells.keys).union(rowOrigins.keys).union(rowCovered).union(commentCols).sorted()
-        guard !activeCols.isEmpty else {
-            return XMLElement(odfName: "table:table-row", rowAttrs, elements: [
-                XMLElement(odfName: "table:table-cell", [:], elements: [])
-            ])
-        }
-
         var cells: [XMLElement] = []
         var colCursor = 1
-        for activeCol in activeCols {
-            if activeCol > colCursor {
-                let gap = activeCol - colCursor
-                let gapAttrs = gap > 1 ? ["table:number-columns-repeated": "\(gap)"] : [:]
-                cells.append(XMLElement(odfName: "table:table-cell", gapAttrs, elements: []))
+        var runs = covered[...]
+        /// Adds the cells before `column` that have no content.
+        func addEmptyCells(upTo column: Int) {
+            func add(_ name: String, _ count: Int) {
+                guard count > 0 else { return }
+                let repeats = count > 1 ? ["table:number-columns-repeated": "\(count)"] : [:]
+                cells.append(XMLElement(odfName: name, repeats, elements: []))
             }
+            while let run = runs.first, run.lowerBound < column {
+                add("table:table-cell", run.lowerBound - colCursor)
+                let start = max(colCursor, run.lowerBound), end = min(run.upperBound + 1, column)
+                add("table:covered-table-cell", end - start)
+                colCursor = max(colCursor, end)
+                guard run.upperBound < column else { return }
+                runs = runs.dropFirst()
+            }
+            add("table:table-cell", column - colCursor)
+            colCursor = column
+        }
+        for activeCol in Set(rowCells.keys).union(rowOrigins.keys).sorted() {
+            addEmptyCells(upTo: activeCol)
             let comment = (try? CellAddress(row: row, column: activeCol)).flatMap { sheet.comments[$0] }
             var node = serializeCell(
                 rowCells[activeCol] ?? Cell(.blank), span: rowOrigins[activeCol], comment: comment,
                 definedNames: definedNames, registry: &registry
             )
-            if rowCovered.contains(activeCol) { node.name = "table:covered-table-cell" }
+            if runs.first?.contains(activeCol) == true { node.name = "table:covered-table-cell" }
             cells.append(node)
             colCursor = activeCol + 1
         }
+        if let last = covered.last?.upperBound, last >= colCursor { addEmptyCells(upTo: last + 1) }
+        if cells.isEmpty { cells = [XMLElement(odfName: "table:table-cell", [:], elements: [])] }
         return XMLElement(odfName: "table:table-row", rowAttrs, elements: cells)
     }
 
@@ -741,7 +777,9 @@ struct ODSContentWriter {
     }
 
     private func buildCellParagraphs(text: String, hyperlink: String?) -> [XMLElement] {
-        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+        // Excel can store control characters, OpenDocument cannot.
+        let text = String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        return text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             let segs = ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
             if let href = hyperlink, !href.isEmpty {
                 let inner = segs.isEmpty ? [XMLElement.odfText("text:span", [:], href)] : segs

@@ -16,9 +16,11 @@ let files = try pages.exportPages(.svg, to: folder)
 | `.pdf` | All pages, with text that can be selected and searched |
 | `.svg` | One page. Text stays text, and pictures are inside the file. |
 | `.png(scale:)`, `.jpeg(scale:quality:)` | One page as a picture. A scale of 1 gives 72 pixels to an inch. |
-| `.html` | Word and Excel as HTML text and tables, presentations as one drawing for each slide |
+| `.html` | Word and Excel as HTML text and tables, presentations as one drawing for each slide. The tables of a workbook show conditional formats, but no other cell styles. |
 
 `exportPages(_:to:)` writes one numbered file for each page. `pageCount()` counts pages, and for workbooks and presentations it does so without building them. `markdown()` and `plainText(options:)` give the text without pages. Apple platforms also have `thumbnail(at:maxPixelSize:)`.
+
+Web, mail and phone links work in PDF, SVG and HTML, also those of worksheet cells. Links to files are left out, and so are links to places inside a workbook. Links between slides work in PDF and HTML; an SVG file has only one slide.
 
 All of this works on every platform. On Apple platforms Core Graphics draws the pictures. Elsewhere SwiftOffice draws them itself.
 
@@ -50,13 +52,24 @@ Text is ordered with the Unicode bidirectional algorithm (UAX #9), and letters a
 - Arabic lines are not stretched with kashidas, and digits do not change with the text around them.
 - Japanese lines do not begin with a closing bracket or end with an opening one. Furigana and vertical text are drawn.
 
+On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among them, inside its own apps. SwiftOffice does not look there. If pages must look as in Word, install these fonts or call `registerFontData(_:)` for each font file.
+
 ## Word documents
+
+**Lines and pages** follow rules that were measured in Word 16.112 for Mac: line heights, distances between paragraphs, table rows and borders, sections and columns, and what moves to the next page. [Compatibility](COMPATIBILITY.md#how-this-was-checked) has the results. These differences are known:
+
+- Neighbouring punctuation marks of Chinese and Japanese text stand closer together if the file asks for it. Single marks and the spaces of justified lines do not shrink, so a line can hold a character or a word less than in Word.
+- The lines of a page that is aligned to both edges are not spread out.
+
+**Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text or style, the entries are made anew.
+
+**Footnotes** stand at the bottom of the page in as many columns as its text. A long one goes on on the next pages, and text follows where it ends. As in Word, a page with a footnote ignores the vertical alignment of its section. Where columns differ in width, notes are as wide as the narrowest one. References in headers, footers and text boxes keep their number, but their notes are not shown.
 
 **Text around objects.** Text goes around pictures, shapes and charts as the document says: on both sides, on one side, along the outline, or above and below. This also works in table cells and for objects in headers and footers.
 
 - Text does not enter holes in an object. Gaps narrower than 15 points stay empty.
 - An object that does not fit below its paragraph moves up. If it would then push its paragraph to the next page, both go there.
-- Tables that Word places freely on the page stand in the text instead. So do paragraph frames in table cells, notes and text boxes, and frames that hold a footnote or a page break.
+- Positioned tables and paragraph frames stand in the text instead if they are in table cells, notes or text boxes, or if they hold a footnote. So do frames with a page break and tables higher than the text area of a page.
 
 **Drawings.** Shapes, groups and text boxes are drawn, also in the older VML form that Word 2007 and earlier wrote. This includes watermarks, horizontal rules and the preview pictures of embedded objects. [Compatibility](COMPATIBILITY.md#rendering) lists what is left out.
 
@@ -76,6 +89,15 @@ Sheets look as Excel prints them. Paper size, orientation, margins, print areas,
 - Pictures, charts and shapes that cross the edge of a page continue on the next one.
 - Shapes lie above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not drawn.
 - Pattern fills have their average color.
+
+### Conditional formats
+
+Rules follow Excel. The one with the lowest number decides on each part of the look, "Stop If True" ends the list for a cell, and relative references count from the top-left corner of the area around all ranges of a rule. A blank cell compares as 0, and text is greater than any number.
+
+- `TODAY()` and rules about dates use the time of the export, like `&D`.
+- Icons are simple shapes in the colors of recent versions of Excel, not Microsoft's pictures.
+- Empty cells are painted as far as the content or the print area reaches. A rule alone does not add pages. Where a range covers more than 100,000 cells, only cells that the file stores are painted.
+- Functions that give the same for every cell, such as `MAX($A$1:$A$9)`, are calculated once. A rule is left out if the rules of the workbook would then cover more than 50 million cells, or their formulas read about 500 million. `SUM($A$1:$A1)` does that in about 30,000 rows. A sheet shows at most 200,000 painted cells that the file does not store. `validate()` reports `XLSX_CONDITIONAL_FORMATS_NOT_SHOWN` for a sheet where such a limit leaves something out.
 
 ## Slides
 

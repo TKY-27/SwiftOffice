@@ -156,8 +156,8 @@ extension FormulaEvaluationEngine {
         let coefficient: Double
         if degressive {
             let life = 1 / rate
-            // As documented: no assets with a life of less than 3 years, or between 4 and 5.
-            guard life >= 3, !(life > 4 && life < 5) else { throw .num }
+            // Excel uses the next whole year for a fractional asset life.
+            guard life > 2 else { throw .num }
             coefficient = life <= 4 ? 1.5 : life <= 6 ? 2 : 2.5
         } else {
             coefficient = 1
@@ -170,10 +170,11 @@ extension FormulaEvaluationEngine {
         if period == 0 { return .number(degressive ? first.rounded() : first) }
         if !degressive { return .number(max(0, min(cost * rate, cost - salvage - first - cost * rate * (period - 1)))) }
 
-        // Half of the rest in the period before the last one, all of it in the last. Only the result is rounded.
+        // Excel rounds the first charge and divides the remaining balance between the last two periods.
         let last = (1 / rate).rounded(.up) - (share == 0 ? 2 : 1)
         guard period <= last else { return .number(0) }
-        var (book, amount, index) = (cost - first, 0.0, 1.0)
+        _ = try stepCount(period)
+        var (book, amount, index) = (cost - first.rounded(), 0.0, 1.0)
         while index <= period, book > 0 {
             let part = index == last ? 1 : index == last - 1 ? 0.5 : rate * coefficient
             amount = book < salvage ? 0 : book * part

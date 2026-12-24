@@ -126,8 +126,10 @@ struct PackageSerializer {
     var mediaByInputHash: [String: CachedMedia] = [:]
     var mediaPartByNormalizedKey: [String: CachedMedia] = [:]
     var binaryMediaPartByHash: [String: String] = [:]
+    /// What the slides, layouts and masters of the source play the media parts as.
+    var preservedMediaKinds: [String: MediaKind] = [:]
     var preservedMediaPaths: [String] = []
-    var preservedMediaPathByHash: [String: String] = [:]
+    var preservedMediaPathsByHash: [String: [String]] = [:]
     var didHashPreservedMedia = false
 
     var nextImageIndex = 1
@@ -250,6 +252,7 @@ extension PackageSerializer {
 
         try writeRootRelationshipsAndDocumentProperties(presentationPart: presentationPart)
         pruneUnreachableParts()
+        try package.repairChartReferences(keepsFileLinks: false, limits: options.limits)
 
         package.removeMacros(savingAs: presentation.variant)
         return try package.serialize(
@@ -549,7 +552,7 @@ extension PackageSerializer {
         }
 
         copyPreservedStoreParts(from: store)
-        copyPreservedPartRelationships(from: store)
+        try copyPreservedPartRelationships(from: store)
         let outcome = try restorePresentationLevelRelationships(from: store)
         try syncMutatedPreservedThemeIfNeeded(from: store, slideMasterRelIds: outcome.slideMasterRelIds)
         return outcome
@@ -592,7 +595,7 @@ extension PackageSerializer {
 
         if importedTheme.usesDarkMasterBackground != presentation.theme.usesDarkMasterBackground,
            let masterPath = primaryMasterPath,
-           let masterBytes = store.partData(masterPath),
+           let masterBytes = package.partData(masterPath),
            var masterDoc = try? XMLTreeParser.parse(masterBytes, partName: masterPath) {
             let newClrMap = ThemeAndMasterSerializer.buildColorMapElement(
                 isDarkMaster: presentation.theme.usesDarkMasterBackground
@@ -652,25 +655,27 @@ extension PackageSerializer {
         }
     }
 
-    private mutating func copyPreservedPartRelationships(from store: PreservedPackageStore) {
+    private mutating func copyPreservedPartRelationships(from store: PreservedPackageStore) throws(OfficeError) {
         for sourceKey in store.preservedRelationshipsByPart.keys.sorted() {
             guard let rels = store.preservedRelationshipsByPart[sourceKey], !rels.isEmpty else { continue }
             let normSource = OPCPackage.normalizePartPath(sourceKey)
             guard normSource != "/", package.hasPart(normSource) else { continue }
             var existing = package.relationshipsByPart[normSource] ?? []
             var seenIds = Set(existing.map(\.id))
+            var lostSlide = false
             for var rel in rels where seenIds.insert(rel.id).inserted {
-                if rel.isExternal, normSource.hasPrefix("/ppt/charts/") {
-                    guard let safe = LinkSafety.exportAddress(rel.target) else { continue }
-                    rel.target = safe
-                } else if !rel.isExternal {
+                if !rel.isExternal {
                     let path = OPCPackage.resolveTarget(rel.target, relativeTo: normSource)
-                    guard let destination = resolveOutputPartPath(path) else { continue }
+                    guard let destination = resolveOutputPartPath(path) else {
+                        lostSlide = true
+                        continue
+                    }
                     if destination != path { rel.target = OPCPackage.relativeTarget(to: destination, from: normSource) }
                 }
                 existing.append(rel)
             }
             package.relationshipsByPart[normSource] = existing
+            if lostSlide { try package.removeLostReferences(from: normSource, limits: options.limits) }
         }
     }
 
@@ -786,12 +791,13 @@ extension PackageSerializer {
 
     mutating func buildPresentationDocument(
         slideMasterRelIds: [String],
+        masterIDs: [String],
         notesMasterRelId: String?,
         handoutMasterRelId: String?,
         slideRelIds: [String]
     ) throws(OfficeError) -> SwiftOfficeCore.XMLDocument {
         var children: [SwiftOfficeCore.XMLElement] = []
-        let sldMasterEntries = try masterEntries(slideMasterRelIds)
+        let sldMasterEntries = try masterEntries(slideMasterRelIds, keeping: masterIDs)
         children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
         if let notesMasterRelId {

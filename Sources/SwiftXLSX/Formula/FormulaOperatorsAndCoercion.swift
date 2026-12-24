@@ -33,6 +33,8 @@ extension FormulaEvaluationEngine {
         }
     }
 
+    private static let nameOrigin = CellAddress(uncheckedRow: 1, column: 1)
+
     func lookupDefinedNameFormula(_ name: String, scopedSheetIndex: Int?) -> String? {
         let lower = name.lowercased()
         if let sIdx = scopedSheetIndex, let expr = sheetDefinedNamesByLower[sIdx]?[lower] {
@@ -66,7 +68,7 @@ extension FormulaEvaluationEngine {
                 guard activeNamedStack.insert(key).inserted else { return .scalar(.error(.calc)) }
                 defer { activeNamedStack.remove(key) }
                 var named = context.arrayContext
-                named.isDefinedName = true
+                named.origin = Self.nameOrigin
                 return evaluateFormulaString(expression, context: named)
             }
             guard case .single(let sName) = sheetQual, let sIdx = findSheetIndex(named: sName) else {
@@ -89,7 +91,7 @@ extension FormulaEvaluationEngine {
         if let expr = foundFormula {
             activeNamedStack.insert(cycleKey)
             var namedCtx = EvaluationContext(sheetIndex: targetSheetIndex, currentAddress: context.currentAddress)
-            namedCtx.isDefinedName = true
+            namedCtx.origin = Self.nameOrigin
             let value = evaluateFormulaString(expr, context: namedCtx)
             activeNamedStack.remove(cycleKey)
             return value
@@ -162,70 +164,13 @@ extension FormulaEvaluationEngine {
             return .scalar(.error(.ref))
         }
 
-        let norm = table.range.normalized
-        let firstDataRow = norm.start.row + (table.hasHeaderRow ? 1 : 0)
-        let lastDataRow = norm.end.row - (table.hasTotalsRow ? 1 : 0)
-
-        let colStart: Int
-        let colEnd: Int
-        if let startColName = sref.startColumn {
-            guard let c1Offset = table.columnNames.firstIndex(where: { $0.caseInsensitiveCompare(startColName) == .orderedSame }) else {
-                return .scalar(.error(.ref))
-            }
-            let endColName = sref.endColumn ?? startColName
-            guard let c2Offset = table.columnNames.firstIndex(where: { $0.caseInsensitiveCompare(endColName) == .orderedSame }) else {
-                return .scalar(.error(.ref))
-            }
-            colStart = norm.start.column + min(c1Offset, c2Offset)
-            colEnd = norm.start.column + max(c1Offset, c2Offset)
-        } else {
-            colStart = norm.start.column
-            colEnd = norm.end.column
-        }
-
-        let items = sref.items.isEmpty ? [.data] : sref.items
-        if items.contains(.thisRow) {
-            guard let curAddr = context.currentAddress,
-                  curAddr.row >= firstDataRow && curAddr.row <= lastDataRow else {
-                return .scalar(.error(.value))
-            }
-            let r = CellRange(
-                uncheckedStart: CellAddress(uncheckedRow: curAddr.row, column: colStart),
-                end: CellAddress(uncheckedRow: curAddr.row, column: colEnd)
-            )
+        switch table.cells(of: sref, row: context.currentAddress?.row) {
+        case .failure(let failure): return .scalar(.error(failure.error))
+        case .success(let range):
             return .reference(EvaluatedReference(area: ReferenceArea(
-                startSheetIndex: tableSheetIdx, endSheetIndex: tableSheetIdx, rawRange: r
+                startSheetIndex: tableSheetIdx, endSheetIndex: tableSheetIdx, rawRange: range
             )))
         }
-
-        var rowMin = Int.max, rowMax = Int.min
-        for spec in items {
-            switch spec {
-            case .all:
-                rowMin = min(rowMin, norm.start.row); rowMax = max(rowMax, norm.end.row)
-            case .data:
-                guard firstDataRow <= lastDataRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, firstDataRow); rowMax = max(rowMax, lastDataRow)
-            case .headers:
-                guard table.hasHeaderRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, norm.start.row); rowMax = max(rowMax, norm.start.row)
-            case .totals:
-                guard table.hasTotalsRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, norm.end.row); rowMax = max(rowMax, norm.end.row)
-            case .thisRow:
-                break
-            }
-        }
-
-        guard rowMin <= rowMax else { return .scalar(.error(.ref)) }
-        return .reference(EvaluatedReference(area: ReferenceArea(
-            startSheetIndex: tableSheetIdx,
-            endSheetIndex: tableSheetIdx,
-            rawRange: CellRange(
-                uncheckedStart: CellAddress(uncheckedRow: rowMin, column: colStart),
-                end: CellAddress(uncheckedRow: rowMax, column: colEnd)
-            )
-        )))
     }
 
     mutating func resolveSpillOperator(on base: FormulaValue) -> FormulaValue {
@@ -423,12 +368,14 @@ extension FormulaEvaluationEngine {
     }
 
     static func parseFormattedNumber(_ trimmed: String) -> Double? {
-        var s = trimmed
+        var s = trimmed.unicodeScalars.contains { $0.value >= 0xFF01 } ? EastAsianTextTables.convertToASC(trimmed) : trimmed
         var negative = false
         if s.hasPrefix("(") && s.hasSuffix(")") {
             negative = true
             s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         }
+        let percent = s.hasSuffix("%")
+        if percent { s = String(s.dropLast()).trimmingCharacters(in: .whitespaces) }
         if s.hasPrefix("-") {
             negative.toggle()
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
@@ -437,6 +384,16 @@ extension FormulaEvaluationEngine {
         }
         if s.hasPrefix("$") || s.hasPrefix("¥") || s.hasPrefix("€") || s.hasPrefix("£") {
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        if s.contains("/") {
+            guard !percent else { return nil }
+            let parts = s.split(separator: " ")
+            guard parts.count == 2, let whole = UInt(parts[0]) else { return nil }
+            let fraction = parts[1].split(separator: "/", omittingEmptySubsequences: false)
+            guard fraction.count == 2, let numerator = UInt(fraction[0]),
+                  let denominator = UInt(fraction[1]), denominator > 0 else { return nil }
+            let value = Double(whole) + Double(numerator) / Double(denominator)
+            return negative ? -value : value
         }
         if s.contains(",") {
             let parts = s.split(separator: ".", omittingEmptySubsequences: false)
@@ -450,7 +407,7 @@ extension FormulaEvaluationEngine {
             s = s.replacingOccurrences(of: ",", with: "")
         }
         guard let val = Double(s), val.isFinite else { return nil }
-        return negative ? -val : val
+        return (negative ? -val : val) / (percent ? 100 : 1)
     }
 
     static func staticCoerceNumber(_ scalar: ScalarValue, uses1904: Bool) -> Result<Double, ExcelError> {
@@ -463,10 +420,6 @@ extension FormulaEvaluationEngine {
         case .text(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return .failure(.value) }
-            if trimmed.hasSuffix("%") {
-                let sub = trimmed.dropLast().trimmingCharacters(in: .whitespaces)
-                if let n = Double(sub), n.isFinite { return .success(n / 100.0) }
-            }
             if let d = Double(trimmed), d.isFinite { return .success(d) }
             if let f = parseFormattedNumber(trimmed) { return .success(f) }
             if let ds = ExcelDateConverter.parseDateString(trimmed, uses1904: uses1904) { return .success(ds) }
@@ -483,8 +436,7 @@ extension FormulaEvaluationEngine {
         case .boolean(let b): return .success(b ? "TRUE" : "FALSE")
         case .number(let n):
             guard n.isFinite else { return .failure(.num) }
-            if abs(n) >= 1e-9 && abs(n) < 1e-4 { return .success(SpreadsheetFormat.formatGeneralNumber(n)) }
-            return .success(SpreadsheetFormat.canonicalNumberString(n))
+            return .success(SpreadsheetFormat.formulaNumberString(n))
         case .date(let d):
             let serial = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)
             return .success(SpreadsheetFormat.canonicalNumberString(serial))
@@ -494,7 +446,7 @@ extension FormulaEvaluationEngine {
     // MARK: - Array Broadcasting and Operators
 
     /// One short formula over a whole sheet would otherwise need several gigabytes. Four full columns fit.
-    private static let maxArrayCells = 4 * CellAddress.maxRow
+    static let maxArrayCells = 4 * CellAddress.maxRow
 
     /// A cell keeps its saved value when its formula needs a larger array.
     func allowsArray(rows: Int, columns: Int) -> Bool {

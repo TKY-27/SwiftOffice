@@ -28,7 +28,9 @@ WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.r
 
 When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
-PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays.
+PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays. The link from a chart to its workbook is kept, wherever the workbook is, also in copies of the chart. Other links in a chart to such places, for example from its background to a picture, are dropped. The shapes that someone drew on top of a chart keep theirs. Word saves keep all links of a chart. `sanitize` with the `strict` or `maximum` profile removes links to workbooks too.
+
+If a chart names a link or file that the document does not have, PowerPoint asks to repair the document. Saving a presentation or an edited Word document removes such references from charts, and links to deleted slides from layouts and masters. A Word document without edits is saved byte for byte.
 
 Parts that SwiftOffice does not model, such as custom XML and macros in files you allow, are copied unchanged.
 
@@ -49,7 +51,7 @@ ODT and DOCX conversions keep named paragraph styles and their parents, includin
 
 When reading ODT, SwiftOffice ignores cached soft page boundaries. Explicit page and column breaks come from paragraph or table styles. Changes of master page start a page. When writing ODT, breaks inside a paragraph split it into paragraphs within the same list item. All ODT master pages use the first Word section’s paper size and four page margins. Different fonts, later section layouts and columns can still change pagination.
 
-LibreOffice can refuse a DOCX containing comment references in notes, headers or footers. ODT imports keep the comment texts and anchor them beside the note reference or at the start of the main text for headers and footers. `ODT_COMMENT_MOVED` reports this change.
+LibreOffice can refuse a DOCX containing comment references in notes, headers or footers. ODT imports keep the comment texts and anchor them beside the note reference or at the start of the main text for headers and footers. `ODT_COMMENT_MOVED` reports this change. Word does not open a document with a text box in a note, a comment or another text box. The text of such boxes is put behind their paragraph, which `ODT_TEXT_BOX_UNPACKED` reports.
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
@@ -76,17 +78,42 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Renaming a table or editing a column name or header cell updates structured references such as `Sales[Amount]` and `[@Amount]`. Header cells become unique text. Tables without headers keep their first data row. External pivot sources stay in the package and are excluded from local refresh.
 - When a table or column is removed, `validate()` warns about structured references that still name it (`XLSX_MISSING_TABLE_REFERENCE` or `XLSX_MISSING_TABLE_COLUMN`). An unqualified reference such as `[@Amount]` outside a single identifiable table stays unchanged and produces `XLSX_AMBIGUOUS_TABLE_REFERENCE`.
 - Charts created from a cell range follow the cells. Saving refreshes the caches of direct A1 references when their cells change. A newly added range chart needs its source sheet when saving or drawing. Passing an `OfficeChart` instead stores literal values. When opening a linked chart, SwiftOffice reads the cells if available and falls back to the cache. Rendering reads the cells again. Assign `.chart(editedChart)` to `sheet.drawings[index].content` to edit the title, series colors, names or values. Changed data becomes literal and unchanged ranges stay linked. Changing the chart type, series structure or other chart settings can rebuild the chart with literal data.
-- Pages do not show conditional formats with a formula of their own, data bars and icon sets. The file keeps them.
+- Pages show conditional formats of all kinds, also those that Excel 2010 and later store in an extension. Their formulas are calculated by the engine for cells and see the values that the cells show. [Rendering](Rendering.md#conditional-formats) lists the differences from Excel.
+- `Worksheet.conditionalFormats` contains data bars, icon sets and rules about dates. You can move, reorder, copy and remove them. In a file that you edit, saving changes only what you changed in a rule: its other attributes, theme colors and unknown extensions stay, and all other rules keep their XML. In another workbook and in JSON, colors of the theme become fixed colors, and unknown extensions are lost.
+- Rules that share one element of the file stay together in it, with its extension, as long as they cover the same cells. If you separate them, or change a rule in an element with alternative versions (`mc:AlternateContent`), the extension or the other versions are dropped, and `validate()` reports `XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST`. A pivot table follows when its rules get another priority or are removed.
+- Some parts of a conditional format come only from a file and have no property yet: the period of a rule about dates, "Stop If True", the number of standard deviations and whether the average itself counts, the thresholds, colors and icons of bars and icon sets, the thresholds of a color scale, a formula that hides bars or icons, looks that turn something off, patterns and gradients, and the mark of a rule that belongs to a pivot table. They stay when you change other properties. A new `type` drops those that belong to the old type.
 - New range charts plot visible cells only. Empty cells leave gaps in lines. In a value range, a number with the text format `@` keeps its value, while a string such as `"42"` plots as zero.
 - Charts in Word and PowerPoint store their values twice: in the chart and in its embedded workbook. If the two disagree, nobody can tell which is right, so saving a changed chart overwrites a cell only if it holds what the chart showed, and puts new values only into empty cells. Otherwise the chart gets the change, the workbook stays as it is, and `validate()` reports `PPTX_CHART_WORKBOOK_NOT_UPDATED` or `DOCX_CHART_WORKBOOK_NOT_UPDATED`. "Edit Data" then shows the data from before the change.
 - LibreOffice Calc 26.8 can omit a named series when its values are stored as chart literals. This includes series whose values you change in SwiftOffice. Editing only a title or color keeps the original data references.
 - In a copied sheet, formulas that name the sheet itself refer to the copy, in the same workbook and in another one. The copy also has the print area and hidden names of the sheet, and charts of its own.
+- SwiftOffice checks new and edited formulas in cells, defined names, validation rules, conditional formats and sparklines before saving. It rejects known errors such as extra arguments to `ABS`. Unchanged formulas from the original XLSX file can still be saved. When importing XLS, XLSB or ODS, SwiftOffice omits names and rules whose formulas Excel cannot read and reports `XLSX_LEGACY_FORMULA_LOST`.
 - An array formula with a fixed range, or a what-if data table, fills several cells. As in Excel, you cannot change only some of them: saving throws an error, and `validate()` reports `XLSX_ARRAY_PART_CHANGED`. Change or remove the formula in the first cell instead. `recalculate()` keeps the values of data tables but does not calculate them anew.
 
 ## Excel calculation
 
 - More than 450 functions are implemented. Unknown functions return `#NAME?`.
-- Results were compared with SciPy, the Python `formulas` package and values saved by other applications. Not every function has been checked against Excel itself.
+Excel 16.112 for Mac calculated the following formulas with Japanese regional settings. The first column of results shows agreement before we used each recording to change the engine. The last column shows regression results after tuning. All cells in a spill must agree, with a relative tolerance of 1e-9 or an absolute tolerance of 1e-12 for numbers.
+
+| Recording | First comparison | Current engine |
+|---|---:|---:|
+| [Initial formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelResults.json) | 1,605/1,670 (96.1%) | 1,643/1,670 (98.4%) |
+| [Boundary cases](../Tests/SwiftOfficeTests/Fixtures/ExcelBoundaries.json) | 295/346 (85.3%) | 339/346 (98.0%) |
+| [Coupon periods, distributions, dates and other boundaries](../Tests/SwiftOfficeTests/Fixtures/ExcelIntervals.json) | 338/398 (84.9%) | 386/398 (97.0%) |
+| [Other boundaries and ordinary formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelCommon.json) | 396/400 (99.0%) | 400/400 (100%) |
+| [Grouping, lookups and sorting](../Tests/SwiftOfficeTests/Fixtures/ExcelGroups.json) | 133/358 (37.2%) | 209/358 (58.4%) |
+
+We wrote these sets. The fourth set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+
+The 149 remaining differences in the grouping set are Japanese labels for totals or generated headers. All 5,306 cells match after translating those labels. `GROUPBY` and `PIVOTBY` accept a vector of aggregations written directly with `HSTACK` or `VSTACK`. In this Excel version, automatic headers can hide field names even with several row levels. Use `field_headers=3` to show existing headers.
+
+The initial comparison counts the rich error in `SEQUENCE(0)` as `#CALC!`. The first two sets previously reached 1,645 and 340 matches. Three of those matches came from rejecting the English format name `General` on a Japanese installation. SwiftOffice now accepts it. Each fixture records the reason and both results for every remaining difference.
+
+- SwiftOffice uses month/day/year for ambiguous short dates and English format names and totals labels. The Japanese recording interprets some dates as year/month/day. In formats combining dates and elapsed hours, SwiftOffice shows the elapsed hours even when this version of Excel displays 12.
+- With a perfect exponential fit, `LOGEST` treats the residual as zero and returns `#DIV/0!` for the F statistic. Excel's tiny rounding residuals produced finite F statistics. Decimal midpoints in `MROUND` can round differently.
+- Six Bessel results and the roots found by `RATE` and `XIRR` are more accurate in SwiftOffice. For the recorded `XIRR`, the remaining net present value is about 1e-12 in SwiftOffice and 1e-5 in Excel. The last digit printed by `IMSEC` also differs.
+- `DOLLAR` uses US currency formatting, `CODE` uses Unicode and `CHAR(10)` returns a line feed. The recording has yen, Mac character codes and a CRLF line ending. This Excel installation returned `#NAME?` for `ENCODEURL` and `JIS`. Five `GROUPBY` and `PIVOTBY` formulas in the recording had an extra `_xlfn.` before `_xleta.`. New files use Excel's spelling.
+- For bonds with one coupon left, `PRICE` and `YIELD` can use different period lengths on Actual/360 and Actual/365. They need not be exact inverses.
+- Newer errors such as `#SPILL!` and `#CALC!` are stored as [rich values](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/) with a `#VALUE!` fallback for older readers.
 - A formula from a file without dynamic arrays is calculated with implicit intersection, as Excel does. Formulas that you assign are dynamic. If one can fill several cells, it is saved as a dynamic array, even while it gives one value. LibreOffice shows such formulas in braces.
 - In about 66,000 formulas of real `.xlsx` files, all but 140 results match the saved ones, not counting one file whose saved values are not consistent. The known causes of the rest are missing sheets or names, and values that were never calculated. OpenDocument files and some bond functions differ more often.
 - One array holds at most about four million cells. A formula that needs more gives `#NUM!`, or keeps its saved value.
@@ -97,7 +124,7 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Page layout is close to Word and PowerPoint, not identical. Install or register the document's fonts for the best match.
 - Arabic, Hebrew, Thai and Devanagari text is shaped and put in order. Khmer, Burmese and most other Indic scripts lack the reordering they need. See [Rendering](Rendering.md#right-to-left-text--complex-scripts).
 - Thai, Lao, Khmer and Burmese lines break between words on Apple platforms. On Linux and Windows they can break inside a word.
-- Text in Word files flows around pictures, shapes, charts, paragraph frames and drop caps (`w:framePr`). It does not flow around positioned tables (`w:tblpPr`): they stand in the text. Frames in table cells, notes and text boxes stand in the text too.
+- Text in Word files flows around pictures, shapes, charts, positioned tables (`w:tblpPr`), paragraph frames and drop caps (`w:framePr`). Tables and frames inside table cells, notes and text boxes stand in the text.
 - Word pages show VML shapes (`w:pict`), previews of embedded objects, and groups and canvases of DrawingML. Gradients take the color in their middle. Shadows, arcs, polylines, linked text boxes and shapes whose outline needs formulas are left out; if such a shape has text, the text stands in a plain box. WordArt is neither bent nor stretched. Of text boxes inside more than three others, only the text is shown.
 - Excel pages show shapes, lines, groups and text boxes above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not shown.
 - More than 100 preset shapes are drawn with their own geometry.
@@ -122,6 +149,7 @@ XML with a `DOCTYPE` is rejected in Office files. OpenDocument files may contain
 
 ## How this was checked
 
+- The pages of 261 real Word files were compared with Word 16.112 for Mac on the same computer, up to 150 paragraphs in each. 247 have as many pages as in Word, and so have 68 of the 80 with two or more. Of 6,075 paragraphs, 93 % are on the same page, 61 % within 1 point of the same height and 67 % within 3 points. One difference moves everything below it, so distances say more: of the 4,546 steps from one paragraph down to the next on a page in Word, 89 % are right within 1.3 points. A step counts as wrong too if the two paragraphs are on different pages here or do not go down. Fonts that Word keeps for itself were available for this. Without them, 246 files have as many pages, and 59 % of the paragraphs are within 1 point.
 - Saved files are validated against the official ECMA-376 and OpenDocument schemas as part of the Linux checks.
 - In December 2026, about 6,200 real files from the Apache POI, LibreOffice, Open XML SDK, ClosedXML, python-docx and python-pptx projects were opened, converted, validated and exported to PDF, again before every larger change. The scripts and files are not part of this repository.
 - Real files were opened and saved without changes, and every element, attribute and text that disappeared was reviewed.

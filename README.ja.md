@@ -95,7 +95,15 @@ swiftoffice diff old.xlsx new.xlsx
 
 ## C、Python、Node.jsから使う
 
-リリースのPython wheelとnpmパッケージには、macOS 14以降とglibc 2.35以降のLinux（arm64、x86-64）用の共有ライブラリが入っています。それ以外の環境やソースから使う場合は、`swift build -c release --product SwiftOfficeC`でビルドし、`SWIFTOFFICE_LIB_PATH`にそのパスを指定してください。
+リリースでは、次の環境向けに、コマンドラインツールとCライブラリのアーカイブ、Python wheel、npmパッケージを配布します。Swiftのインストールは必要ありません。
+
+| 環境 | プロセッサ | 別途必要なもの |
+|---|---|---|
+| macOS 14以降 | arm64、x86-64 | |
+| glibc 2.35以降のLinux（Ubuntu 22.04など） | arm64、x86-64 | zlib、libgcc、libstdc++ |
+| Windows（Windows Server 2022で確認） | x86-64 | [Microsoft Visual C++ランタイム](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+それ以外の環境やソースから使う場合は、`swift build -c release --product SwiftOfficeC`でビルドし、`SWIFTOFFICE_LIB_PATH`にそのパスを指定してください。
 
 | 言語 | パッケージ | 特徴 |
 |---|---|---|
@@ -117,7 +125,7 @@ swiftoffice diff old.xlsx new.xlsx
 ## 使う前に知っておくこと
 
 - ページのレイアウトはWordやPowerPointに近いものの、同一ではありません。特にフォントがない環境では、改行や改ページの位置が変わることがあります。
-- `.doc`からは文字、表、ヘッダー、フッター、脚注と、文字に直接付けた書式を取り込みます。`.ppt`からはスライドの文字と表を取り込みます。スタイル、画像、スライドのデザインは取り込みません。
+- `.doc`からは文字、表、ヘッダー、フッター、脚注と、文字に直接付けた書式を取り込みます。`.ppt`からはスライドの文字、表、ほとんどの画像を取り込みます。スタイル、スライドのデザイン、`.doc`の画像は取り込みません。
 - 保存時にはシート全体をメモリに読み込みます。`StreamingXLSXReader`での読み込みでは、その必要はありません。
 - 保存したファイルをMicrosoft Officeで網羅的に開く確認はしていません。確認にはLibreOffice、公式スキーマ、ほかのライブラリを使っています。
 - WindowsとIntel版Linuxは2026年12月23日を最後にテストしていません。その後も多くの変更があります。macOSとARM版Linuxは変更のたびにテストしています。WebAssemblyはビルドの確認だけで、テストは実行していません。

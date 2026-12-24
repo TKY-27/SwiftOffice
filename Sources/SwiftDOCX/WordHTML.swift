@@ -335,7 +335,7 @@ struct WordHTML {
         if format.isItalic == true { text = "<em>\(text)</em>" }
         if format.isBold == true { text = "<strong>\(text)</strong>" }
         if let link = run.hyperlink, Self.isSafeLink(link) {
-            let href = Self.escapeAttribute(Self.sanitizeHref(link))
+            let href = Self.escapeAttribute(LinkSafety.pageAddress(link) ?? Self.sanitizeHref(link))
             text = "<a href=\"\(href)\">\(text)</a>"
         }
         return text

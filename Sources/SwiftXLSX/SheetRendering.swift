@@ -38,7 +38,7 @@ extension Workbook: OfficeDocumentModel {
         return try OfficePages(workbook.layout([workbook.sheets[index]]))
     }
 
-    private var appearance: WorkbookAppearance { source?.appearance ?? importedAppearance ?? WorkbookAppearance() }
+    var appearance: WorkbookAppearance { source?.appearance ?? importedAppearance ?? WorkbookAppearance() }
 
     private func layout(_ selected: some Sequence<Worksheet>) throws -> [OfficePage] {
         var grids: [(layout: SheetLayout, grid: SheetLayout.Grid)] = []
@@ -72,14 +72,16 @@ extension Workbook: OfficeDocumentModel {
         var remaining = SecurityLimits.standard.maxXMLNodeCount
         var additions = 0
         let appearance = appearance
+        let conditionalFormats = ConditionalFormatEvaluator(self, palette: appearance.palette)
         for sheet in selected {
             guard sheet.cells.count + sheet.drawings.count <= remaining else {
                 throw OfficeError.outputTooLarge
             }
             remaining -= sheet.cells.count + sheet.drawings.count
-            let areas = printReferences("_xlnm.print_area", of: sheet)
+            let areas = printAreas(of: sheet)
             let titles = printReferences("_xlnm.print_titles", of: sheet)
             let tables = tableAreas(of: sheet, styles: appearance.tableStyles)
+            let looks = sheets.firstIndex { $0.name == sheet.name }.map { conditionalFormats.looks(ofSheetAt: $0, printed: areas) }
             var appearance = appearance
             appearance.isRightToLeft = sheet.printLayout.isRightToLeft
             // Every area starts a page of its own. Many small ones stay on one grid, which is read only once.
@@ -90,7 +92,7 @@ extension Workbook: OfficeDocumentModel {
                     printArea: group, isFirstArea: index == 0,
                     titleRows: titles.first(where: \.isWholeRows).map { $0.start.row...$0.end.row },
                     titleColumns: titles.first(where: \.isWholeColumns).map { $0.start.column...$0.end.column },
-                    tables: tables, package: source?.package, limits: source?.limits ?? .standard
+                    tables: tables, looks: looks ?? [:], package: source?.package, limits: source?.limits ?? .standard
                 )
                 let grid = try layout.grid()
                 additions += grid.additions + (index > 0 ? grid.visible.count : 0)
@@ -100,6 +102,8 @@ extension Workbook: OfficeDocumentModel {
         }
     }
 
+    func printAreas(of sheet: Worksheet) -> [CellRange] { printReferences("_xlnm.print_area", of: sheet) }
+
     /// The ranges of a print name; empty if it is missing or not fully understood, which prints the whole sheet.
     private func printReferences(_ name: String, of sheet: Worksheet) -> [CellRange] {
         let formula = sheet.keptNames.first { $0[attribute: "name"]?.lowercased() == name }?.textContent
@@ -107,7 +111,7 @@ extension Workbook: OfficeDocumentModel {
     }
 
     private func headerFooterPictures(of sheet: Worksheet) -> [String: SheetHeaderFooterPicture] {
-        guard let source, let path = sheet.sourcePath,
+        guard let source, let path = source.path(of: sheet),
               let relationship = sheet.printLayout.headerFooter?.pictureRelationship else { return [:] }
         return SheetHeaderFooterPicture.read(source.package, sheetPath: path, relationship: relationship, limits: source.limits)
     }
@@ -124,6 +128,8 @@ struct SheetLayout {
     let titleRows: ClosedRange<Int>?
     let titleColumns: ClosedRange<Int>?
     let tables: [TableStyleArea]
+    /// What conditional formats add.
+    let looks: [CellAddress: ConditionalLook]
     /// Where the pictures in shapes come from.
     let package: OPCPackage?
     let limits: SecurityLimits
@@ -152,7 +158,6 @@ struct SheetLayout {
         let vertical: SheetAxis.Bands
         /// Space for the numbers and letters of rows and columns.
         let headings: (width: Double, height: Double)
-        let cfOverrides: [CellAddress: CellStyle]
         let tableFormats: [CellAddress: CellStyle]
         /// Pages with content, in printing order.
         let tiles: [Tile]
@@ -262,8 +267,7 @@ struct SheetLayout {
 
     func grid() throws -> Grid {
         let page = SheetPageMetrics(sheet.pageSetup)
-        let cfOverrides = evaluateConditionalStyleOverrides()
-        let (visible, tableFormats) = try visibleCells(cfOverrides: cfOverrides)
+        let (visible, tableFormats) = try visibleCells()
         let objects = printedObjects()
         let spans = collectGridSpans(visible: visible, objects: objects)
         var columns = SheetAxis(
@@ -277,7 +281,7 @@ struct SheetLayout {
         var rows = SheetAxis(
             spans: spans.rowEnds,
             ends: spans.rowBoundaries,
-            sizes: rowHeights(of: visible, columns: columns, standard: standardHeight, page: page, cfOverrides: cfOverrides),
+            sizes: rowHeights(of: visible, columns: columns, standard: standardHeight, page: page),
             hidden: sheet.hiddenRows,
             standard: standardHeight
         )
@@ -313,7 +317,7 @@ struct SheetLayout {
         return Grid(
             page: page, zoom: placed.zoom, visible: visible, rowEnds: spans.rowEnds, columnEnds: spans.columnEnds,
             columns: placed.columns, rows: placed.rows, horizontal: placed.horizontal, vertical: placed.vertical,
-            headings: placed.headings, cfOverrides: cfOverrides, tableFormats: tableFormats, tiles: ordered,
+            headings: placed.headings, tableFormats: tableFormats, tiles: ordered,
             objects: objects, parts: parts,
             additions: parts.count + additions(of: ordered, visible: visible, placed: placed, page: page)
         )
@@ -401,8 +405,7 @@ struct SheetLayout {
         of visible: [(CellAddress, CellAddress)],
         columns: SheetAxis,
         standard: Double,
-        page: SheetPageMetrics,
-        cfOverrides: [CellAddress: CellStyle]
+        page: SheetPageMetrics
     ) -> [Int: Double] {
         var heights = sheet.rowHeights.mapValues { $0.isFinite ? min(410, max(0, $0)) : standard }
         for (address, end) in visible where sheet.rowHeights[address.row] == nil && address.row == end.row {
@@ -413,7 +416,7 @@ struct SheetLayout {
             // No glyph is wider than two em, so short text needs no measuring.
             if cell.style.wrapsText, !cell.isRotated, case .text(let text) = cell.value,
                Double(text.utf16.count) * size * 2 > width - 4 || text.contains(where: \.isNewline) {
-                let styled = Self.styled(cell, override: cfOverrides[address])
+                let styled = looks[address]?.applied(to: cell) ?? cell
                 let body = styled.renderedBody(width: width, room: (0, 0), zoom: 1, epoch1904: epoch1904, appearance: appearance)
                 needed = max(needed, KinsokuTextLayout.size(of: body, width: width, defaultFontSize: 11).height + 1)
             }
@@ -573,9 +576,7 @@ struct SheetLayout {
     }
 
     /// Printed cells that show something, with the last cell of their merged range, and the formats that tables give them.
-    private func visibleCells(
-        cfOverrides: [CellAddress: CellStyle]
-    ) throws -> (cells: [(CellAddress, CellAddress)], tableFormats: [CellAddress: CellStyle]) {
+    private func visibleCells() throws -> (cells: [(CellAddress, CellAddress)], tableFormats: [CellAddress: CellStyle]) {
         let ranges = sheet.mergedRanges.sorted { $0.start < $1.start }
         var pending = ranges[...]
         var coveredUntil: [Int: Int] = [:]
@@ -584,7 +585,7 @@ struct SheetLayout {
         cells.reserveCapacity(sheet.cells.count)
         var tableFormats: [CellAddress: CellStyle] = [:]
         var tableCursor = TableStyleCursor(tables, hiddenRows: sheet.hiddenRows)
-        for address in (Array(sheet.cells.keys) + emptyTableCells()).sorted() {
+        for address in (Array(sheet.cells.keys) + emptyPaintedCells()).sorted() {
             var end = address
             while let range = pending.first, range.start <= address {
                 let count = range.end.column - range.start.column + 1
@@ -605,17 +606,18 @@ struct SheetLayout {
             let table = tables.isEmpty ? nil : tableCursor.format(at: address)
             let cell = sheet.cells[address]
             if cell.map({ $0.value == .blank && $0.formula == nil && !$0.style.isVisibleWhenEmpty }) ?? true,
-               cfOverrides[address]?.isVisibleWhenEmpty != true, table?.isVisibleWhenEmpty != true { continue }
+               looks[address]?.isVisibleWhenEmpty != true, table?.isVisibleWhenEmpty != true { continue }
             if let table { tableFormats[address] = table }
             cells.append((address, end))
         }
         return (cells, tableFormats)
     }
 
-    /// Cells of tables that the file does not store but the table style paints. Very large tables paint only stored cells.
-    private func emptyTableCells() -> [CellAddress] {
+    /// Cells that the file does not store, but a conditional format or the style of a table paints. Very large tables paint
+    /// only stored cells.
+    private func emptyPaintedCells() -> [CellAddress] {
         var budget = 100_000
-        var result: [CellAddress] = []
+        var result = looks.keys.filter { sheet.cells[$0] == nil }
         for range in tables.map(\.range) {
             let count = range.rowCount * range.columnCount
             guard count <= budget else { continue }
@@ -623,7 +625,7 @@ struct SheetLayout {
             for row in range.start.row...range.end.row {
                 for column in range.start.column...range.end.column {
                     let address = CellAddress(uncheckedRow: row, column: column)
-                    if sheet.cells[address] == nil { result.append(address) }
+                    if sheet.cells[address] == nil, looks[address] == nil { result.append(address) }
                 }
             }
         }
