@@ -406,42 +406,18 @@ extension FormulaEvaluationEngine {
         guard s >= 0 && n >= s && p >= 0.0 && p <= 1.0 else { throw .num }
         if p == 0.0 { return .number(cum || s == 0 ? 1.0 : 0.0) }
         if p == 1.0 { return .number(s == n ? 1.0 : 0.0) }
-        _ = try stepCount(Double(cum ? s : min(s, n - s)))
-        let success = Foundation.log(p), failure = Foundation.log1p(-p)
-        if !cum {
-            let effK = min(s, n - s)
-            var logC = 0.0
-            for i in 0..<effK {
-                logC += Foundation.log(Double(n - i))
-                logC -= Foundation.log(Double(i + 1))
-            }
-            return .number(exp(logC + Double(s) * success + Double(n - s) * failure))
-        }
-        // Each term follows from the one before it.
-        var logC = 0.0, sum = exp(Double(n) * failure)
-        for k in 0..<s {
-            logC += Foundation.log(Double(n - k))
-            logC -= Foundation.log(Double(k + 1))
-            let logPower: Double = Double(k + 1) * success + Double(n - k - 1) * failure
-            sum += exp(logC + logPower)
-        }
-        return .number(min(1.0, sum))
+        let result = try cum ? SpecialMath.binomialCDF(Double(s), trials: Double(n), p: p)
+            : SpecialMath.binomialMass(Double(s), trials: Double(n), p: p)
+        return .number(result)
     }
 
     private static func computePoissonDist(args a: ScalarArgs) throws(ExcelError) -> ScalarValue {
         let k = try a.int(0), mean = try a.num(1), cum = try a.bool(2)
         guard k >= 0 && mean >= 0.0 else { throw .num }
         if mean == 0.0 { return .number(cum || k == 0 ? 1.0 : 0.0) }
-        _ = try stepCount(Double(k))
-        let logMean = Foundation.log(mean)
-        var logF = 0.0, term = exp(-mean), sum = term
-        for x in 0..<k {
-            logF += Foundation.log(Double(x + 1))
-            guard cum || x + 1 == k else { continue }
-            term = exp(Double(x + 1) * logMean - mean - logF)
-            sum += term
-        }
-        return .number(cum ? min(1.0, sum) : term)
+        let result = try cum ? SpecialMath.incompleteGammaQ(a: Double(k) + 1, x: mean)
+            : SpecialMath.poissonMass(Double(k), mean: mean)
+        return .number(result)
     }
 
     // MARK: - Order and Moment Helpers
