@@ -117,6 +117,7 @@ struct WordResolvedStyle: Sendable, Hashable {
     var keepsLinesTogether: Bool?
     var startsNewPage: Bool?
     var shadingColor: OfficeColor?
+    var clearsShading = false
     var borders: WordBorders?
     var contextualSpacing: Bool?
     var widowControl: Bool?
@@ -175,6 +176,42 @@ struct WordResolvedStyleSheet: Sendable, Hashable {
     var tableStylesByID: [String: WordResolvedTableStyle] = [:]
     /// The import that the styles come from; see `completed(home:)`.
     var home = WordOpaque<WordImportToken>()
+
+    /// Every paragraph walks up its chain of styles. Real files stay below a dozen; a longer chain ends here.
+    private static let maxChain = 64
+
+    /// Returns the styles that lost what they are based on.
+    @discardableResult
+    mutating func shortenChains() -> Set<String> {
+        var parents = stylesByID.compactMapValues(\.basedOn)
+        parents.merge(tableStylesByID.compactMapValues(\.basedOn)) { own, _ in own }
+        guard parents.count > Self.maxChain else { return [] }
+        var depths: [String: Int] = [:]
+        var ends: Set<String> = []
+        for start in parents.keys.sorted() {
+            var path: [String] = []
+            var onPath: Set<String> = []
+            var current: String? = start
+            while let id = current, depths[id] == nil, onPath.insert(id).inserted {
+                path.append(id)
+                current = parents[id]
+            }
+            var depth = current.flatMap { depths[$0] } ?? 0
+            for id in path.reversed() {
+                if depth == Self.maxChain {
+                    ends.insert(id)
+                    depth = 0
+                }
+                depth += 1
+                depths[id] = depth
+            }
+        }
+        for id in ends {
+            stylesByID[id]?.basedOn = nil
+            tableStylesByID[id]?.basedOn = nil
+        }
+        return ends
+    }
 
     /// The styles as saving writes them: with those that paragraphs and tables can use without the file having them.
     func completed(home: WordImportToken?) -> WordResolvedStyleSheet {

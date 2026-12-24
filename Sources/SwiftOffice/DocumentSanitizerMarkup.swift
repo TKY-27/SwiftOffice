@@ -281,7 +281,7 @@ struct SanitizerMarkup {
     // MARK: Word
 
     private static let droppedWordElements: Set<String> = [
-        "attachedTemplate", "mailMerge", "frameset", "altChunk", "subDoc", "saveThroughXslt"
+        "attachedTemplate", "mailMerge", "frameset", "altChunk", "subDoc", "saveThroughXslt", "smartTagType"
     ]
 
     private mutating func wordVerdict(for child: inout CoreXMLElement, scope: [String: String]) -> Verdict? {
@@ -344,7 +344,11 @@ struct SanitizerMarkup {
             if leavesWorkbook { removedLinks += 1 }
             if leavesWorkbook || (lost && location == nil) { return .drop }
             if lost { child.attributes.removeAll { $0.hasLocalName("display") } }
-        case "externalReferences", "webVideoPr", "webPublishItem":
+        case "externalReferences", "webVideoPr", "webPublishItem", "schemaLibrary":
+            return .drop
+        case let name where name.hasPrefix("Fmla") && DocumentSanitizer.spreadsheetFormulaHasExternalTarget(child.textContent):
+            // Form controls in VML: `x:FmlaMacro`, `x:FmlaLink` and others.
+            removedLinks += 1
             return .drop
         case "OLEObject" where child[attribute: "Type"] == "Link", "oleObject" where child[attribute: "link"] != nil:
             if !lost { removedLinks += 1 }
@@ -431,7 +435,7 @@ enum SanitizerSVG {
     private static let rasterPrefixes = ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp"]
 
     /// Keeps drawing content; removes scripts, event handlers and every reference that leaves the file.
-    static func scrub(_ element: inout CoreXMLElement) {
+    static func scrub(_ element: inout CoreXMLElement, scope outer: [String: String] = [:]) {
         element.attributes.removeAll { attribute in
             let name = attribute.localName.lowercased()
             if attribute.isNamespaceDeclaration { return false }
@@ -439,14 +443,16 @@ enum SanitizerSVG {
             if name == "href" || name == "src" { return !isLocal(attribute.value) }
             return stylesReachOutside(attribute.value)
         }
+        let scope = SanitizerNamespace.scope(of: element, in: outer)
         element.children = element.children.compactMap { node in
             guard case .element(var child) = node else { return node }
             let name = child.localName.lowercased()
-            if droppedElements.contains(name) { return nil }
+            let namespace = SanitizerNamespace.name(of: child, in: SanitizerNamespace.scope(of: child, in: scope))
+            if droppedElements.contains(name) || namespace == "http://www.w3.org/1999/xhtml" { return nil }
             if name == "style", stylesReachOutside(child.textContent) { return nil }
             // An animation can set an address after the file is opened.
             if child.attribute(localName: "attributeName")?.lowercased().hasSuffix("href") == true { return nil }
-            scrub(&child)
+            scrub(&child, scope: scope)
             return .element(child)
         }
     }
@@ -460,6 +466,8 @@ enum SanitizerSVG {
         let compact = css.lowercased().filter { !$0.isWhitespace && $0 != "\"" && $0 != "'" }
         // A backslash can spell `url` or `@import` in escapes, and a comment can split them.
         if compact.contains("@import") || compact.contains("\\") && compact.contains("(") || compact.contains("/*") { return true }
+        // These take an address without `url()`.
+        if compact.contains("image-set(") || compact.contains("image(") || compact.contains("src(") { return true }
         return compact.components(separatedBy: "url(").dropFirst().contains { !$0.hasPrefix("#") }
     }
 }

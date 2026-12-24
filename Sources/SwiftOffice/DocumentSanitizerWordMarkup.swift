@@ -82,7 +82,10 @@ enum SanitizerFields {
                 stack.append(OpenField(start: token, tokens: [token]))
                 return
             }
+            // Everything before the separator is code, also ordinary text.
+            let isText = child.localName == "t" || child.localName == "delText" || child.localName == "tab"
             let isCode = child.localName == "instrText" || child.localName == "delInstrText"
+                || isText && stack.last.map { $0.separator == nil } == true
             guard kind != nil || isCode else { return }
             guard let top = stack.indices.last else {
                 // Outside a field an instruction is neither shown nor run.
@@ -93,7 +96,7 @@ enum SanitizerFields {
             // Readers pick one branch; a field that changes inside a branch has two meanings.
             if stack.count <= floor { stack[top].isTampered = true }
             if isCode {
-                if stack[top].separator == nil { stack[top].code += child.textContent }
+                if stack[top].separator == nil { stack[top].code += child.localName == "tab" ? " " : child.textContent }
             } else if kind == "separate" {
                 stack[top].separator = stack[top].separator ?? token
             } else if kind == "end", stack.count > floor {
@@ -348,7 +351,8 @@ enum WordXMLVanishStripper {
         let stylesPath = try stylesPartPath(in: package)
         let styles = stripsHidden ? try resolveAndScrubStyles(at: stylesPath, in: &package, limits: limits) : ResolvedVanishStyles()
         var modified = styles.stylesModified
-        for path in package.partPaths where !path.lowercased().hasPrefix("/customxml/") {
+        let customXML = package.customXMLParts()
+        for path in package.partPaths where !customXML.contains(path.lowercased()) {
             guard var document = try package.sanitizerXMLPart(path, limits: limits) else { continue }
             var changed = SanitizerDecoys.remove(from: &document.root)
             // Before revisions: a deleted paragraph mark moves text into a paragraph whose style may show or hide it.
@@ -415,9 +419,7 @@ enum WordXMLVanishStripper {
                 basedOn: styleEl.firstChild(localName: "basedOn")?.attribute(localName: "val"), explicitVanish: explicit
             )
         }
-        for styleID in rawStyles.keys {
-            resolved.styleStates[styleID] = resolveTransitiveState(for: styleID, in: rawStyles)
-        }
+        resolved.styleStates = resolvedStates(of: rawStyles)
         resolved.defaultParagraphStyle = defaultParaID.flatMap { resolved.styleStates[$0] } ?? false
         if resolved.stylesModified { try package.setXMLPart(path, contentType: nil, document: stylesDoc) }
         return resolved
@@ -441,20 +443,26 @@ enum WordXMLVanishStripper {
         return true
     }
 
-    private static func resolveTransitiveState(
-        for startID: String,
-        in rawStyles: [String: RawStyleRecord]
-    ) -> Bool? {
-        var visited = Set<String>()
-        var currentID: String? = startID
-        while let id = currentID, visited.insert(id).inserted {
-            guard let record = rawStyles[id] else { return nil }
-            if let explicit = record.explicitVanish {
-                return explicit
+    /// Each style has its own state or that of the nearest style it is based on.
+    private static func resolvedStates(of styles: [String: RawStyleRecord]) -> [String: Bool] {
+        var states: [String: Bool?] = [:]
+        for start in styles.keys {
+            var path: [String] = []
+            var onPath = Set<String>()
+            var current: String? = start
+            var state: Bool?
+            while let id = current, onPath.insert(id).inserted, let style = styles[id] {
+                if let known = states[id] ?? style.explicitVanish.map(Optional.some) {
+                    state = known
+                    break
+                }
+                path.append(id)
+                current = style.basedOn
             }
-            currentID = record.basedOn
+            states[start] = .some(state)
+            for id in path { states[id] = .some(state) }
         }
-        return nil
+        return states.compactMapValues { $0 }
     }
 
     static func stripVanishedNodes(in element: inout CoreXMLElement, styles: ResolvedVanishStyles) -> Int {

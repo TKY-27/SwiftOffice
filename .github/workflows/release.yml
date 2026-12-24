@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["[0-9]*"]
+  # A rehearsal: builds and checks every file of a release, but publishes nothing.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,9 +12,14 @@ permissions:
 jobs:
   check-version:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        run: echo "version=$(python3 Scripts/version.py)" >> "$GITHUB_OUTPUT"
       - name: The tag, the sources and the changelog must name the same version
+        if: github.ref_type == 'tag'
         run: |
           test "$(python3 Scripts/version.py)" = "$GITHUB_REF_NAME"
           python3 Scripts/version.py --notes > /dev/null
@@ -22,7 +29,9 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   build-macos:
-    needs: test
+    needs: [check-version, test]
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,31 +78,16 @@ jobs:
             echo "APPLE_CERTIFICATE_BASE64 not configured; skipping codesign and notarization."
           fi
       - name: Package for macOS
-        run: |
-          EPOCH="$(git log -1 --format=%ct)"
-          python3 - "$EPOCH" "dist/swiftoffice-${GITHUB_REF_NAME}-macos-universal.tar.gz" << 'PY'
-          import gzip, os, stat, sys, tarfile
-          from pathlib import Path
-          epoch, out_path = int(sys.argv[1]), Path(sys.argv[2])
-          with open(out_path, "wb") as raw_f, gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
-              with tarfile.open(mode="w", fileobj=gz, format=tarfile.PAX_FORMAT) as tf:
-                  for p in sorted(Path("stage").rglob("*")):
-                      rel = p.relative_to("stage").as_posix()
-                      ti = tf.gettarinfo(str(p), arcname=rel)
-                      ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mtime = epoch
-                      if p.is_file():
-                          ti.mode = 0o755 if (os.access(p, os.X_OK) or p.suffix in (".dylib", ".so", ".dll", ".exe")) else 0o644
-                          with open(p, "rb") as fh: tf.addfile(ti, fh)
-                      elif p.is_dir():
-                          ti.mode = 0o755; tf.addfile(ti)
-          PY
+        run: python3 Scripts/package.py stage "dist/swiftoffice-$VERSION-macos-universal.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
           path: dist/*.tar.gz
 
   build-linux:
-    needs: test
+    needs: [check-version, test]
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     strategy:
       matrix:
         include:
@@ -120,16 +114,17 @@ jobs:
           cp .build/release/swiftoffice stage/bin/
           cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
-          EPOCH="$(git log -1 --format=%ct)"
-          GZIP=-n tar --sort=name --mtime="@${EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -C stage -czf "dist/swiftoffice-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" bin lib include LICENSE THIRD_PARTY_NOTICES.md
+          git config --global --add safe.directory "$PWD"
+          python3 Scripts/package.py stage "dist/swiftoffice-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
 
   build-windows:
-    needs: test
+    needs: [check-version, test]
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -146,42 +141,31 @@ jobs:
           swift build -c release --product swiftoffice -Xswiftc -warnings-as-errors
           swift build -c release --product SwiftOfficeC -Xswiftc -warnings-as-errors
           BIN_DIR="$(cygpath -u "$(swift build -c release --show-bin-path)")"
-          mkdir -p stage/bin stage/lib stage/include dist
-          cp "${BIN_DIR}/swiftoffice.exe" stage/bin/
-          cp "${BIN_DIR}/SwiftOfficeC.dll" stage/lib/
-          if [ -f "${BIN_DIR}/SwiftOfficeC.lib" ]; then cp "${BIN_DIR}/SwiftOfficeC.lib" stage/lib/; fi
+          mkdir -p stage/bin stage/lib stage/include
+          cp "$BIN_DIR/swiftoffice.exe" "$BIN_DIR/SwiftOfficeC.dll" stage/bin/
+          cp "$BIN_DIR/SwiftOfficeC.lib" stage/lib/
+          # Windows has no Swift runtime of its own. Take the DLLs of the toolchain that the two files load.
+          ldd stage/bin/swiftoffice.exe stage/bin/SwiftOfficeC.dll
+          ldd stage/bin/swiftoffice.exe stage/bin/SwiftOfficeC.dll | grep -i '/swift/runtimes/' | sed -E 's/^[^>]*=> (.*) \(0x.*$/\1/' \
+            | sort -u | while read -r dll; do cp "$dll" stage/bin/; done
+          test -f stage/bin/swiftCore.dll
+          ls -l stage/bin
           cp Sources/SwiftOfficeC/include/swiftoffice.h stage/include/
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
-          EPOCH="$(git log -1 --format=%ct)"
-          python - "$EPOCH" "dist/swiftoffice-${GITHUB_REF_NAME}-windows-x86_64.tar.gz" << 'PY'
-          import gzip, sys, tarfile
-          from pathlib import Path
-          epoch, out_path = int(sys.argv[1]), Path(sys.argv[2])
-          with open(out_path, "wb") as raw_f, gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
-              with tarfile.open(mode="w", fileobj=gz, format=tarfile.PAX_FORMAT) as tf:
-                  for p in sorted(Path("stage").rglob("*")):
-                      rel = p.relative_to("stage").as_posix()
-                      ti = tf.gettarinfo(str(p), arcname=rel)
-                      ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mtime = epoch
-                      if p.is_file():
-                          ti.mode = 0o755 if p.suffix in (".exe", ".dll") else 0o644
-                          with open(p, "rb") as fh: tf.addfile(ti, fh)
-                      elif p.is_dir():
-                          ti.mode = 0o755; tf.addfile(ti)
-          PY
+          python Scripts/package.py stage "dist/swiftoffice-$VERSION-windows-x86_64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows-x86_64
           path: dist/*.tar.gz
 
   build-sdks:
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-windows]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: dist-{macos,linux-*}
+          pattern: dist-*
           path: native
           merge-multiple: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -201,9 +185,10 @@ jobs:
 
           # ctypes has no Python ABI dependency. Let wheel pack regenerate RECORD.
           pack_wheel() {
-            local tag="$1" library="$2"
+            local tag="$1"
+            shift
             python -m wheel unpack pure/*.whl -d "$tag"
-            cp "$library" "$tag"/*/swiftoffice/
+            cp "$@" "$tag"/*/swiftoffice/
             sed -i '' -e 's/^Root-Is-Purelib: true/Root-Is-Purelib: false/' \
               -e "s/^Tag: .*/Tag: py3-none-$tag/" "$tag"/*/*.dist-info/WHEEL
             python -m wheel pack "$tag"/* -d dist
@@ -223,9 +208,13 @@ jobs:
             pack_wheel "$tag" "$library"
             auditwheel show --json dist/*-"$tag".whl | jq -e --arg tag "$tag" '.overall_tag == $tag'
           done
+          mkdir -p windows "$prebuilds/win32-x64"
+          tar -xf native/*-windows-x86_64.tar.gz -C windows
+          cp windows/bin/*.dll "$prebuilds/win32-x64/"
+          pack_wheel win_amd64 windows/bin/*.dll
           npm pack ./Bindings/Node --pack-destination dist
           tar -tzf dist/*.tgz > npm-files
-          for library in "$prebuilds"/*/libSwiftOfficeC.*; do
+          for library in "$prebuilds"/*/*SwiftOfficeC.*; do
             grep -Fx "package/${library#Bindings/Node/}" npm-files
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -239,8 +228,11 @@ jobs:
     needs: build-sdks
     strategy:
       matrix:
-        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-2022]
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -258,9 +250,40 @@ jobs:
           npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
           SWIFTOFFICE_REQUIRE_NAPI=1 node --input-type=module -e 'import {version} from "@swiftoffice/sdk"; console.log(version())'
 
+  verify-tools:
+    needs: [build-macos, build-linux, build-windows]
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, archive: macos-universal }
+          - { runner: macos-15-intel, archive: macos-universal }
+          - { runner: ubuntu-24.04, archive: linux-x86_64 }
+          - { runner: ubuntu-22.04-arm, archive: linux-aarch64 }
+          - { runner: windows-2022, archive: windows-x86_64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+      - name: Run the command line tool on a computer without Swift
+        run: |
+          tar -xzf ./*-${{ matrix.archive }}.tar.gz
+          printf 'Item,Price\nDesk,340\n' > prices.csv
+          bin/swiftoffice --version
+          bin/swiftoffice convert prices.csv -o prices.xlsx
+          bin/swiftoffice convert prices.xlsx -o prices.pdf
+          bin/swiftoffice text prices.xlsx | grep Desk
+          head -c 5 prices.pdf | grep %PDF-
+
   publish:
-    needs: [build-windows, verify-sdks]
+    needs: [check-version, verify-sdks, verify-tools]
     runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     permissions:
       contents: write
       id-token: write
@@ -273,21 +296,19 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Write checksums, SBOMs and the Homebrew formula
-        id: meta
         run: |
           set -euo pipefail
-          VER="${GITHUB_REF_NAME}"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
           mkdir -p dist/sbom
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
-            --version "$VER" --out-dir dist/sbom --binary dist/*.tar.gz dist/*.whl dist/*.tgz
+            --version "$VERSION" --out-dir dist/sbom --binary dist/*.tar.gz dist/*.whl dist/*.tgz
 
-          if SRC_SHA="$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" | sha256sum | awk '{print $1}')" && [ -n "$SRC_SHA" ]; then
-            true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            curl -fsSL --retry 5 -o source.tar.gz "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$VERSION.tar.gz"
           else
-            SRC_SHA="$(git archive --format=tar.gz --prefix="SwiftOffice-${VER}/" HEAD | sha256sum | awk '{print $1}')"
+            git archive --format=tar.gz -o source.tar.gz HEAD
           fi
-          sed -e "s|/refs/tags/[0-9A-Za-z._-]*\.tar\.gz|/refs/tags/${VER}.tar.gz|g" \
+          SRC_SHA="$(sha256sum source.tar.gz | cut -d ' ' -f 1)"
+          sed -e "s|/refs/tags/[0-9A-Za-z._-]*\.tar\.gz|/refs/tags/$VERSION.tar.gz|g" \
               -e "s|RELEASE_SHA256 = \"[0-9a-fA-F]*\"|RELEASE_SHA256 = \"${SRC_SHA}\"|g" \
               Formula/swiftoffice.rb > dist/swiftoffice.rb
           grep -q "RELEASE_SHA256 = \"${SRC_SHA}\"" dist/swiftoffice.rb
@@ -300,21 +321,33 @@ jobs:
           )
 
           {
-            python3 Scripts/version.py --notes
+            if [ "$GITHUB_REF_TYPE" = tag ]; then python3 Scripts/version.py --notes; else echo "Rehearsal"; fi
             echo ""
             echo "### SHA-256 checksums"
             echo '```text'
             cat dist/SHA256SUMS.txt
             echo '```'
           } > dist/RELEASE_NOTES.md
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: List the files of a rehearsal
+        if: github.ref_type != 'tag'
+        run: cat dist/RELEASE_NOTES.md && ls -l dist dist/sbom
+      - if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/*.tar.gz"
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.whl
+            dist/*.tgz
+      - if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: "dist/*.tar.gz"
-          sbom-path: "dist/sbom/swiftoffice-${{ steps.meta.outputs.version }}.spdx.json"
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.whl
+            dist/*.tgz
+          sbom-path: "dist/sbom/swiftoffice-${{ env.VERSION }}.spdx.json"
       - name: Publish the GitHub release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

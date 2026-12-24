@@ -85,6 +85,9 @@ enum PackageReader {
         limits: SecurityLimits,
         allowMacros: Bool = false
     ) throws(OfficeError) -> Presentation {
+        let meter = ReadMeter(limits: limits)
+        defer { withExtendedLifetime(meter) {} }
+        let package = package.metered(by: meter)
         let detectedFormat = try package.officeFormat(allowMacros: allowMacros)
         guard detectedFormat == .presentation else {
             throw .wrongFileType("Expected a PresentationML (.pptx) package, found \(detectedFormat.rawValue)")

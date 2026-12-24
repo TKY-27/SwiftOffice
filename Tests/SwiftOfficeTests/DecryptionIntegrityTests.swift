@@ -1,4 +1,5 @@
 import Foundation
+@testable import SwiftOffice
 @testable import SwiftOfficeCore
 import Testing
 
@@ -119,5 +120,21 @@ struct DecryptionIntegrityTests {
         stream.replaceSubrange(0 ..< 8, with: [0xFF, 0xFF, 0xFF, 0x00, 0, 0, 0, 0])
         container.setStream(Data(stream), atPath: "EncryptedPackage")
         #expect(failure(try container.serialize(), password: right) != nil)
+    }
+
+    /// The stream was encrypted by a separate script after [MS-OFFCRYPTO] §2.3.5.2. Exportable versions of Office wrote such keys.
+    @Test("An .xls stream with a 40-bit CryptoAPI key opens")
+    func fortyBitRC4() throws {
+        let hex = Array((
+            "09081000000000000000000000000000000000002f00720001000200020004000000280000000400000000000000016800000480000028"
+            + "000000010000000000000000000000520043003400000010000000000102030405060708090a0b0c0d0e0fdf83769a8b9846bebbda1a08"
+            + "30dfc72214000000eb9b7d43f8ce23805727c1638747bbe8267df1c504020a00ffbe9b8eb316d868ce580a000000"
+        ).utf8)
+        let stream = stride(from: 0, to: hex.count, by: 2).map {
+            UInt8(String(decoding: hex[$0 ..< $0 + 2], as: UTF8.self), radix: 16) ?? 0
+        }
+        let plain = try BIFF8StreamDecryptor.decryptIfNeeded(stream: Data(stream), password: "secret")
+        #expect(plain.range(of: Data("forty bits".utf8)) != nil)
+        #expect(throws: OfficeError.wrongPassword) { try BIFF8StreamDecryptor.decryptIfNeeded(stream: Data(stream), password: "Secret") }
     }
 }

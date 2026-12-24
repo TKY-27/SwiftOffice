@@ -229,6 +229,7 @@ struct WordPartReader {
             let math = makeMath(from: element)
             blocks.append(.paragraph(WordParagraph(content: [.math(math)])))
         case "commentRangeStart":
+            try package.meter?.countCommentLinks(activeComments.count)
             if let id = element.attribute(localName: "id").flatMap(Int.init),
                !activeComments.contains(id) {
                 activeComments.append(id)
@@ -467,6 +468,7 @@ struct WordPartReader {
             segments.append(WordParagraphSegment(childEnd: index + 1, unitEnd: unitCount))
         }
         activeComments = state.activeComments
+        try package.meter?.countCommentLinks(initialComments.count + activeComments.count)
 
         if !state.fieldStack.isEmpty,
            let outer = state.fieldStack.first,
@@ -499,7 +501,8 @@ struct WordPartReader {
             return false
         }
         if !hasTextRun {
-            paragraph.commentIDs = initialComments + activeComments.filter { !initialComments.contains($0) }
+            let known = Set(initialComments)
+            paragraph.commentIDs = initialComments + activeComments.filter { !known.contains($0) }
             paragraph.readComments = WordReadComments.origin(of: paragraph.commentIDs, readBy: token)
         }
         return paragraph
@@ -546,17 +549,21 @@ struct WordPartReader {
             if let keepsLinesTogether = pPr.firstChild(localName: "keepLines") {
                 paragraph.keepsLinesTogether = WordXML.isOn(keepsLinesTogether)
             }
+            paragraph.hasWidowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
+            paragraph.hasContextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
             if let pbBefore = pPr.firstChild(localName: "pageBreakBefore") {
                 paragraph.startsNewPage = WordXML.isOn(pbBefore)
             }
             if let shd = pPr.firstChild(localName: "shd") {
                 paragraph.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+                paragraph.clearsShading = paragraph.shadingColor == nil && shd.attribute(localName: "fill") == "auto"
             }
             if let pBdr = pPr.firstChild(localName: "pBdr") {
                 paragraph.borders = Self.parseBordersStatic(pBdr, theme: theme)
             }
             if let tabs = pPr.firstChild(localName: "tabs") {
                 paragraph.tabStops = Self.parseTabStops(tabs)
+                paragraph.clearedTabStops = Self.parseClearedTabStops(tabs)
             }
             if let bidi = pPr.firstChild(localName: "bidi") {
                 paragraph.isRightToLeft = WordXML.isOn(bidi)
