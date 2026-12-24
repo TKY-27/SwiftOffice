@@ -274,7 +274,9 @@ struct FormulaEvaluationEngine {
     }
 
     mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange) {
-        missingInput.spend(min(range.rowCount * range.columnCount, workbook.sheets[sheetIndex].cells.count) + spillRanges.count)
+        let (area, isHuge) = range.rowCount.multipliedReportingOverflow(by: range.columnCount)
+        let filled = workbook.sheets[sheetIndex].cells.count
+        missingInput.spend((isHuge ? filled : min(area, filled)) + spillRanges.count)
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
                 guard entry.key.sheetIndex == sheetIndex,

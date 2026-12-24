@@ -440,17 +440,21 @@ enum ODFRepeats {
         }
     }
 
+    /// More than any limit, and 64 of them still fit.
+    private static let tooLarge: Int64 = 1 << 40
+
     /// Worksheets are left out, because `ODSContentReader` counts the cells that it repeats.
-    private static func writtenOutSize(of element: SwiftOfficeCore.XMLElement, isText: Bool) -> Int {
+    private static func writtenOutSize(of element: SwiftOfficeCore.XMLElement, isText: Bool) -> Int64 {
         // 64 spaces take about as much memory as an element.
-        if ODFXML.hasLocalName(element, "s") { return 1 + count(element, "text:c", local: "c", max: maxSpaces) / 64 }
-        var size = 1
+        if ODFXML.hasLocalName(element, "s") { return Int64(1 + count(element, "text:c", local: "c", max: maxSpaces) / 64) }
+        var size: Int64 = 1
         for case .element(let child) in element.children {
-            size = size.addingReportingOverflow(writtenOutSize(of: child, isText: isText)).partialValue
-            guard size >= 0, size < 1 << 40 else { return 1 << 40 }
+            size += writtenOutSize(of: child, isText: isText)
+            guard size < tooLarge else { return tooLarge }
         }
         guard isText, ODFXML.hasLocalName(element, "table-cell") || ODFXML.hasLocalName(element, "covered-table-cell") else { return size }
-        return size * count(element, "table:number-columns-repeated", local: "number-columns-repeated", max: maxTextCells)
+        let copies = count(element, "table:number-columns-repeated", local: "number-columns-repeated", max: maxTextCells)
+        return min(tooLarge, size * Int64(copies))
     }
 }
 

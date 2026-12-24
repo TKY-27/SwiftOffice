@@ -426,23 +426,24 @@ extension PackageInspector {
         static let maxTransforms = 4
         static let maxManifestDepth = 8
         /// Parsing and writing XML takes much longer than hashing it.
-        static let canonicalizationCost = 32
+        static let canonicalizationCost: Int64 = 32
 
         /// Relationship parts are only known to the archive.
         let entries: [String: ZIPEntry]
-        private var remaining: Int
+        /// 64 bits also where `Int` has 32.
+        private var remaining: Int64
 
         init(archive: ZIPArchive?, limits: SecurityLimits) {
             entries = Dictionary((archive?.entries ?? []).map { (Self.key($0.path), $0) }) { first, _ in first }
             // Each signature of a file hashes all of it once.
-            let (total, isHuge) = limits.maxTotalUncompressedSize.multipliedReportingOverflow(by: 4)
-            remaining = isHuge ? Int.max : total
+            let (total, isHuge) = Int64(limits.maxTotalUncompressedSize).multipliedReportingOverflow(by: 4)
+            remaining = isHuge ? Int64.max : total
         }
 
         static func key(_ path: String) -> String { OPCPackage.canonicalKey(OPCPackage.normalizePartPath(path)) }
 
-        mutating func spend(_ size: Int) throws(OfficeError) {
-            remaining -= size
+        mutating func spend(_ size: Int, cost: Int64 = 1) throws(OfficeError) {
+            remaining -= Int64(size) * cost
             guard remaining >= 0 else {
                 throw .limitExceeded("Checking the signatures takes more work than maxTotalUncompressedSize allows")
             }
@@ -679,7 +680,7 @@ extension PackageInspector {
                 failedCount += 1
                 return
             }
-            try work.spend(transformed.count * SignatureWork.canonicalizationCost)
+            try work.spend(transformed.count, cost: SignatureWork.canonicalizationCost)
             guard computeDigest(transformed, algorithm: digestMethod) == expectedBytes else {
                 failedCount += 1
                 return
@@ -789,7 +790,7 @@ extension PackageInspector {
         let relationshipTransforms = transforms.count { $0.attribute(localName: "Algorithm") == XMLCanonicalizer.relationshipTransformURI }
         guard relationshipTransforms == 0 || relationshipTransforms == 1 && isRelsPart else { return nil }
         for tr in transforms {
-            try work.spend(payload.count * SignatureWork.canonicalizationCost)
+            try work.spend(payload.count, cost: SignatureWork.canonicalizationCost)
             let alg = tr.attribute(localName: "Algorithm") ?? ""
             if alg == XMLCanonicalizer.relationshipTransformURI {
                 guard let relC14n = try? XMLCanonicalizer.applyRelationshipTransform(
