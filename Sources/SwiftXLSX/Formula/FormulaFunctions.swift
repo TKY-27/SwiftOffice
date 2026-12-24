@@ -917,6 +917,7 @@ extension FormulaEvaluationEngine {
             return isText ? (f.isEmpty ? .error(.na) : .text("=" + f)) : .boolean(!f.isEmpty)
         }
         if norm.start == norm.end { return .scalar(inspect(norm.start)) }
+        guard allowsArray(rows: norm.rowCount, columns: norm.columnCount) else { throw .num }
         return .array((norm.start.row...norm.end.row).map { r in
             (norm.start.column...norm.end.column).map { c in inspect(CellAddress(uncheckedRow: r, column: c)) }
         })

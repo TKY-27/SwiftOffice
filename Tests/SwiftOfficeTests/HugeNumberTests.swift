@@ -147,6 +147,7 @@ struct HugeNumberTests {
         #expect(try book.evaluate("INDIRECT(\"R[9223372036854775807]C1\",FALSE)", at: CellAddress("B2")) == .error(.ref))
         #expect(book.evaluate("BESSELJ(4E9,100000)") == .error(.num))
         // A whole sheet has 2^34 cells.
+        #expect(book.evaluate("ISFORMULA(A1:XFD1048576)") == .error(.num))
         for formula in ["COUNTBLANK(A1:XFD1048576)", "COUNTIF(A1:XFD1048576,\"\")", "COUNTIFS(A1:XFD1048576,\"\",A1:XFD1048576,\"\")"] {
             #expect(book.evaluate(formula) == .number(17_179_869_182), "\(formula)")
         }
