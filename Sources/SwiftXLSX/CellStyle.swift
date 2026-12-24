@@ -38,10 +38,17 @@ struct StyleProvenance: Sendable {
     let baseline: CellStyleSnapshot
     /// Only for a `dxf` element.
     var differential: DifferentialFormat?
-    var colors: ImportedColors?
+    var home: SpreadsheetImport?
 
-    /// What a `dxf` element says beyond the properties of the style.
-    var format: DifferentialFormat? { differential.flatMap { $0.isCoveredByStyle ? nil : $0 } }
+}
+
+extension CellStyle {
+    /// What the `dxf` element of this style says beyond its properties, with the changes since it was read.
+    var differentialFormat: DifferentialFormat? {
+        guard let differential = sourceProvenance?.differential else { return nil }
+        let current = differential.current(for: self)
+        return current.isCoveredByStyle ? nil : current
+    }
 }
 
 extension StyleProvenance {

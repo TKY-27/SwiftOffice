@@ -438,6 +438,74 @@ extension ConditionalFormatTests {
         ))
     }
 
+    /// Prefixes are a matter of the file: `s` is SpreadsheetML here, `e` is known only to one element, and `x` is x14.
+    @Test func rulesWithOtherPrefixesCanBeMoved() throws {
+        let main = """
+        <s:conditionalFormatting xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main" sqref="A1:A3">\
+        <s:cfRule type="expression" dxfId="0" priority="1"><s:formula>TRUE</s:formula></s:cfRule></s:conditionalFormatting>
+        """
+        let extended = """
+        <x:conditionalFormatting xmlns:x="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">\
+        <x:cfRule type="expression" priority="2"><xm:f>TRUE</xm:f><x:dxf><fill><patternFill><bgColor rgb="FF123456"/></patternFill></fill>\
+        </x:dxf></x:cfRule><e:sqref xmlns:e="http://schemas.microsoft.com/office/excel/2006/main">B1:B3</e:sqref></x:conditionalFormatting>
+        """
+        var book = try Fixture(rows: [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]], formats: main, extended: extended).workbook()
+        book.sheets[0].conditionalFormats[0].ranges = [try CellRange("C1:C2")]
+        book.sheets[0].conditionalFormats[1].ranges = [try CellRange("D2:D3")]
+        let xml = try Self.sheetXML(book)
+        #expect(xml.contains("<conditionalFormatting sqref=\"C1:C2\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\"><formula>TRUE"))
+        #expect(xml.contains("<x14:cfRule type=\"expression\" priority=\"2\"><xm:f>TRUE") && xml.contains("<xm:sqref>D2:D3</xm:sqref>"))
+        let page = try Workbook(data: book.data()).page(at: 0)
+        #expect(page.cells(filled: "00FF00") == "C1 C2" && page.cells(filled: "123456") == "D2 D3")
+    }
+
+    @Test func metadataStaysInItsWorkbook() throws {
+        func book(_ metadata: String) throws -> Workbook {
+            let rule = Self.rule("expression", "TRUE", on: "A1:A1").replacingOccurrences(of: "</cfRule>", with: """
+            <extLst><ext uri="{DBDA5102-25F7-4EB0-B050-B040F90D465A}"><r:metadata xmlns:r="urn:example:cf" value="\(metadata)"/></ext>\
+            </extLst></cfRule>
+            """)
+            return try Fixture(rows: [[1]], formats: rule).workbook()
+        }
+        let first = try book("first")
+        var second = try book("second")
+        #expect(first.sheets[0].conditionalFormats == second.sheets[0].conditionalFormats, "nothing that has a property differs")
+        second.sheets[0].conditionalFormats = first.sheets[0].conditionalFormats
+        #expect(try !Self.sheetXML(second).contains("urn:example:cf"), "neither the foreign metadata nor that of the replaced rule")
+
+        // Within a workbook, a copy brings its metadata, although it equals the rule that it replaces.
+        var own = try Fixture(rows: [[1]], formats: ["1", "2"].map { number in
+            Self.rule("expression", "TRUE", on: "A1:A1", priority: 1).replacingOccurrences(
+                of: "</cfRule>", with: "<extLst><ext uri=\"{E}\"><m xmlns=\"urn:m\">\(number)</m></ext></extLst></cfRule>"
+            )
+        }.joined()).workbook()
+        own.sheets[0].conditionalFormats[1] = own.sheets[0].conditionalFormats[0]
+        let xml = try Self.sheetXML(own)
+        #expect(xml.components(separatedBy: "<m xmlns=\"urn:m\">1</m>").count == 3 && !xml.contains(">2</m>"))
+    }
+
+    /// A bar can name an addition that its file does not have. It must not get that of a bar elsewhere.
+    @Test func barWithoutItsAdditionFindsNoOther() throws {
+        let bar = Self.extendedBar("", ("autoMin", nil), ("autoMax", nil))
+        let active = bar.1.replacingOccurrences(of: "id=\"{A}\">", with: "activePresent=\"1\" id=\"{A}\"><xm:f>A1&gt;1</xm:f>")
+        var target = try Fixture(rows: [[1, 1], [2, 2]], formats: bar.0, extended: active).workbook()
+        var orphan = try Fixture(rows: [[1]], formats: bar.0).workbook().sheets[0].conditionalFormats[0]
+        (orphan.ranges, orphan.priority) = ([try CellRange("B1:B2")], 2)
+        target.sheets[0].conditionalFormats.append(orphan)
+        for book in [target, try Workbook(data: target.data())] {
+            let looks = ConditionalFormatEvaluator(book, palette: []).looks(ofSheetAt: 0)
+            #expect(looks.filter { $0.value.bar != nil }.keys.map(\.description).sorted() == ["A2", "B1", "B2"])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func manyRulesInOneElementAreWrittenQuickly() throws {
+        let rules = (1...20_000).map { "<cfRule type=\"expression\" priority=\"\($0)\"><formula>A1=\($0)</formula></cfRule>" }.joined()
+        let formats = "<conditionalFormatting sqref=\"A1:A2\">\(rules)</conditionalFormatting>"
+        var book = try Fixture(rows: [[1], [2]], formats: formats).workbook()
+        book.sheets[0].conditionalFormats[0].priority = 30_000
+        #expect(try Workbook(data: book.data()).sheets[0].conditionalFormats == book.sheets[0].conditionalFormats)
+    }
+
     @Test func colorsOfThePaletteOfTheWorkbook() throws {
         var fixture = Fixture(rows: [[1, 1], [2, 2], [3, 3]], formats: Self.peculiarFormats)
         fixture.palette = "<colors><indexedColors>"

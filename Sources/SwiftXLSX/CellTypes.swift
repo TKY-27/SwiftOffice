@@ -743,11 +743,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
 
     public var ranges: [CellRange]
     public var type: RuleType {
-        didSet {
-            guard type != oldValue else { return }
-            details?.forgetType(from: oldValue, to: type)
-            source.value = nil
-        }
+        didSet { if type != oldValue { details?.forgetType(from: oldValue, to: type) } }
     }
     /// The rule with the lowest number wins where rules disagree. Give each rule of a sheet its own number.
     public var priority: Int
@@ -764,7 +760,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     public var isBottom: Bool
     /// The look to add. Only what differs from a default style is used.
     public var style: CellStyle? {
-        didSet { format = style?.sourceProvenance?.format }
+        didSet { format = style?.differentialFormat }
     }
     /// What the file says about the look beyond `style`.
     var format: DifferentialFormat?
@@ -824,7 +820,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
         self.isPercent = isPercent
         self.isBottom = isBottom
         self.style = style
-        format = style?.sourceProvenance?.format
+        format = style?.differentialFormat
         self.colorScaleColors = colorScaleColors
     }
 }

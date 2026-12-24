@@ -149,7 +149,8 @@ extension Worksheet {
             )
             root.replaceOrderedChild("mergeCells", with: mergeNodes.isEmpty ? nil : merges, order: wsOrder)
         }
-        if original?.conditionalFormats != conditionalFormats {
+        let old = original?.conditionalFormats ?? []
+        if old.count != conditionalFormats.count || !zip(conditionalFormats, old).allSatisfy({ $0.isUnchanged(from: $1) }) {
             try writeConditionalFormats(into: &root, styles: &styles)
         }
         if original?.dataValidations != dataValidations {
@@ -618,10 +619,11 @@ extension Worksheet {
     static func replaceExtension(
         _ uri: String, with element: SwiftOfficeCore.XMLElement?, in root: inout SwiftOfficeCore.XMLElement
     ) {
-        var extensions = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
-            $0[attribute: "uri"]?.uppercased() != uri.uppercased()
-        }
-        if let element { extensions.append(element) }
+        var extensions = root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []
+        let isOwn = { (ext: SwiftOfficeCore.XMLElement) in ext[attribute: "uri"]?.uppercased() == uri.uppercased() }
+        let place = extensions.firstIndex(where: isOwn) ?? extensions.endIndex
+        extensions.removeAll(where: isOwn)
+        if let element { extensions.insert(element, at: place) }
         root.replaceOrderedChild(
             "extLst",
             with: extensions.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: extensions),

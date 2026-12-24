@@ -256,6 +256,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
             && preservedDrawingAnchors == original.preservedDrawingAnchors
             && preservedNonNoteVMLFragments == original.preservedNonNoteVMLFragments
             && preservedVMLRelationships == original.preservedVMLRelationships
+            && zip(conditionalFormats, original.conditionalFormats).allSatisfy { $0.isUnchanged(from: $1) }
             && drawings.allSatisfy { !$0.isAuthored }
             && drawings.map(\.chartXML) == original.drawings.map(\.chartXML)
             && cells.allSatisfy { address, cell in cell.isUnchanged(from: original.cells[address]) }

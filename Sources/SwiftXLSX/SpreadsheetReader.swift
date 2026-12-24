@@ -7,6 +7,7 @@ struct DefinedNameKey: Hashable, Sendable {
 }
 
 struct SpreadsheetSource: Sendable {
+    let home: SpreadsheetImport
     let package: OPCPackage
     let workbookPath: String
     let stylePath: String?
@@ -525,7 +526,7 @@ extension Workbook {
         let stylePath: String?
         let sharedStringsPath: String?
         let themePalette: [String]
-        let colors: ImportedColors
+        let home: SpreadsheetImport
         let styles: [CellStyle]
         let isDateStyles: [Bool]
         let dxfStyles: [CellStyle]
@@ -628,6 +629,7 @@ extension Workbook {
             if let sp = sheet.sourcePath { originals[sp] = sheet }
         }
         source = SpreadsheetSource(
+            home: resources.home,
             package: package,
             workbookPath: path,
             stylePath: resources.stylePath,
@@ -695,7 +697,7 @@ extension Workbook {
                 styles: resources.styles,
                 isDateStyles: resources.isDateStyles,
                 dxfStyles: resources.dxfStyles,
-                colors: resources.colors,
+                home: resources.home,
                 strings: resources.strings,
                 phonetics: resources.phonetics,
                 richSIs: resources.richSIs,
@@ -737,7 +739,8 @@ extension Workbook {
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits).withDefaultNamespace() }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
         let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
-        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, themePalette: themePalette)
+        let home = SpreadsheetImport(theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot))
+        let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, home: home)
 
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
@@ -765,7 +768,7 @@ extension Workbook {
             stylePath: stylePath,
             sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
-            colors: SpreadsheetStyles.importedColors(styleRoot, theme: themePalette),
+            home: home,
             styles: styles,
             isDateStyles: isDateStyles,
             dxfStyles: dxfStyles,

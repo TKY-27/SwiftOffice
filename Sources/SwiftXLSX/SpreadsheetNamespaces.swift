@@ -21,6 +21,43 @@ extension SwiftOfficeCore.XMLElement {
             || elementChildren.contains(where: \.mixesNamespaces)
     }
 
+    /// This element with the prefixes that the writer uses: none for SpreadsheetML, `x14` and `xm` for the extensions of Excel.
+    /// Other names declare what they need. It means the same wherever these three are declared.
+    func selfContained(in outer: [String: String]) -> Self {
+        selfContained(in: outer, shown: [
+            "": SpreadsheetXML.namespace, "x14": SparklineXMLCodec.x14Namespace, "xm": SparklineXMLCodec.xmNamespace
+        ])
+    }
+
+    /// `shown` has the namespaces around the result.
+    private func selfContained(in outer: [String: String], shown around: [String: String]) -> Self {
+        let scope = scope(in: outer)
+        var shown = self.scope(in: around)
+        var copy = self
+        func isShown(_ prefix: String, as namespace: String) -> Bool {
+            shown[prefix] == namespace || Self.mainNamespaces.isSuperset(of: [shown[prefix] ?? "", namespace])
+        }
+        if let namespace = scope[prefix ?? ""], let usual = ["", "x14", "xm"].first(where: { isShown($0, as: namespace) }) {
+            copy.name = usual.isEmpty ? localName : usual + ":" + localName
+        } else {
+            copy.declare(prefix, of: scope, in: &shown)
+        }
+        for attribute in attributes where !attribute.isNamespaceDeclaration && attribute.prefix.map({ $0 != "xml" }) ?? false {
+            copy.declare(attribute.prefix, of: scope, in: &shown)
+        }
+        copy.children = children.map { child in
+            guard case .element(let inner) = child else { return child }
+            return .element(inner.selfContained(in: scope, shown: shown))
+        }
+        return copy
+    }
+
+    private mutating func declare(_ prefix: String?, of scope: [String: String], in shown: inout [String: String]) {
+        guard let namespace = scope[prefix ?? ""], shown[prefix ?? ""] != namespace else { return }
+        self[attribute: prefix.map { "xmlns:" + $0 } ?? "xmlns"] = namespace
+        shown[prefix ?? ""] = namespace
+    }
+
     /// The root with SpreadsheetML elements in the default namespace, so elements the writer adds match the others.
     /// The Open XML SDK writes `<x:styleSheet xmlns:x="...">`.
     func withDefaultNamespace() -> Self {

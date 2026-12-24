@@ -150,36 +150,29 @@ enum ConditionalFormatExtension {
     static let namespaces = [("xmlns:x14", SparklineXMLCodec.x14Namespace), ("xmlns:xm", SparklineXMLCodec.xmNamespace)]
 
     struct Rule {
+        /// `x14:cfRule` as `selfContained` gives it.
         let node: SwiftOfficeCore.XMLElement
         let ranges: [CellRange]
-        /// The namespaces in effect inside `node`.
-        let scope: [String: String]
         let isForPivotTable: Bool
-        let place: ConditionalFormatSource.Place
 
         var id: String? { node[attribute: "id"] }
         /// With a priority it is a rule like any other, and its `id` means nothing. Without, it only says more about the data
         /// bar of the main part with the same `id` ([MS-XLSX] 2.6.27).
         var isIndependent: Bool { node[attribute: "priority"] != nil }
-        var formulas: [String] { node.children(localName: "f").map(\.textContent) }
     }
 
     static func rules(in root: SwiftOfficeCore.XMLElement) -> [Rule] {
         var result: [Rule] = []
-        var number = 0
         for list in root.children(localName: "extLst") {
             for ext in list.children(localName: "ext") {
                 for formats in ext.children(localName: "conditionalFormattings") {
                     for format in formats.children(localName: "conditionalFormatting") {
                         let ranges = SpreadsheetXML.parseSqref(format.firstChild(localName: "sqref")?.textContent)
-                        let around = [root, list, ext, formats].reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
-                        let container = format.withoutChildren("cfRule")
-                        number += 1
+                        let scope = [root, list, ext, formats, format].reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
                         for node in format.children(localName: "cfRule") where !ranges.isEmpty {
                             result.append(Rule(
-                                node: node, ranges: ranges, scope: node.scope(in: format.scope(in: around)),
-                                isForPivotTable: SpreadsheetXML.flag(format[attribute: "pivot"]),
-                                place: .init(rule: node, container: container, number: number, scope: around)
+                                node: node.selfContained(in: scope), ranges: ranges,
+                                isForPivotTable: SpreadsheetXML.flag(format[attribute: "pivot"])
                             ))
                         }
                     }
@@ -195,16 +188,20 @@ enum ConditionalFormatExtension {
             .compactMap { $0.firstChild(localName: "id")?.textContent.trimmingCharacters(in: .whitespacesAndNewlines) }.first
     }
 
-    /// The rule with a link to its addition. Other extensions of the rule stay.
-    static func linking(_ rule: SwiftOfficeCore.XMLElement, to id: String) -> SwiftOfficeCore.XMLElement {
-        let link = SwiftOfficeCore.XMLElement(
-            "ext", [namespaces[0], ("uri", linkURI)], elements: [SwiftOfficeCore.XMLElement("x14:id", text: id)]
-        )
-        var list = rule.firstChild(localName: "extLst") ?? SwiftOfficeCore.XMLElement("extLst")
-        let others = list.elementChildren.filter { $0[attribute: "uri"]?.uppercased() != linkURI }
-        list.children = ([link] + others).map { .element($0) }
+    /// The rule with a link to its addition, or without one. Other extensions of the rule stay.
+    static func linking(_ rule: SwiftOfficeCore.XMLElement, to id: String?) -> SwiftOfficeCore.XMLElement {
+        let link = id.map { id in
+            SwiftOfficeCore.XMLElement(
+                "ext", [namespaces[0], ("uri", linkURI)], elements: [SwiftOfficeCore.XMLElement("x14:id", text: id)]
+            )
+        }
+        let others = rule.firstChild(localName: "extLst")?.elementChildren.filter { $0[attribute: "uri"]?.uppercased() != linkURI } ?? []
+        let list = (link.map { [$0] } ?? []) + others
         var result = rule
-        result.replaceOrderedChild("extLst", with: list, order: ConditionalFormatRule.elementOrder)
+        result.replaceOrderedChild(
+            "extLst", with: list.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: list),
+            order: ConditionalFormatRule.elementOrder
+        )
         return result
     }
 

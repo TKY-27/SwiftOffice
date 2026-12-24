@@ -209,16 +209,15 @@ extension ConditionalFormatRule {
         if var graphic = details?.extendedGraphic { patch(&graphic); details?.extendedGraphic = graphic }
 
         guard let old = source.value else { return }
-        func renamed(_ place: ConditionalFormatSource.Place?) -> ConditionalFormatSource.Place? {
-            guard let place else { return nil }
-            var rule = place.rule
-            patch(&rule)
-            return .init(rule: rule, container: place.container, number: place.number, scope: place.scope)
+        func renamed(_ element: XMLElement?) -> XMLElement? {
+            guard var element else { return nil }
+            patch(&element)
+            return element
         }
         var read = old.read
         read.rename(changes, sheet: sheet)
         source.value = ConditionalFormatSource(
-            main: renamed(old.main), extended: renamed(old.extended), colors: old.colors, read: read
+            home: old.home, id: old.id, main: renamed(old.main), extended: renamed(old.extended), read: read
         )
     }
 }

@@ -30,8 +30,7 @@ struct ConditionalLook {
 
     /// The look that a rule gives. Its format also says what it turns off, which `CellStyle` cannot.
     fileprivate init(_ style: CellStyle, format: DifferentialFormat?, palette: [String]) {
-        // A color that saving refuses leaves the look as it was read.
-        let element = format.flatMap { (try? $0.element(for: style)) ?? (try? $0.element(for: $0.baseline)) }
+        let element = format.map(\.element)
         func isOn(_ name: String, _ value: Bool) -> Bool? {
             value || element?.firstChild(localName: "font")?.firstChild(localName: name) != nil ? value : nil
         }

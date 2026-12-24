@@ -222,7 +222,7 @@ extension Workbook {
         }
         let themePalette = source?.themePalette ?? SpreadsheetStyles.defaultThemePalette
         let styleRoot = try package.xmlPart(stylePath, limits: limits)?.root.withDefaultNamespace()
-        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette)
+        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette, home: source?.home)
 
         let hasPreservedNonWorksheetTabs = source?.tabs.contains {
             if case .preserved = $0 { return true }
