@@ -28,14 +28,26 @@ private func isInvalid(_ color: OfficeColor?) -> Bool { color?.hasInvalidRGB == 
 extension WordBorders? {
     fileprivate var hasInvalidColor: Bool {
         guard let self else { return false }
-        return [self.top, self.bottom, self.left, self.right, self.insideHorizontal, self.insideVertical]
-            .contains { isInvalid($0?.color) }
+        return isInvalid(self.top?.color) || isInvalid(self.bottom?.color)
+            || isInvalid(self.left?.color) || isInvalid(self.right?.color)
+            || isInvalid(self.insideHorizontal?.color) || isInvalid(self.insideVertical?.color)
+    }
+
+    fileprivate var hasThemeColor: Bool {
+        guard let self else { return false }
+        return self.top?.color?.needsTheme == true || self.bottom?.color?.needsTheme == true
+            || self.left?.color?.needsTheme == true || self.right?.color?.needsTheme == true
+            || self.insideHorizontal?.color?.needsTheme == true || self.insideVertical?.color?.needsTheme == true
     }
 }
 
 extension WordRunFormat {
     fileprivate var hasInvalidColor: Bool {
         isInvalid(color) || isInvalid(highlightColor) || isInvalid(underlineColor)
+    }
+
+    fileprivate var hasThemeColor: Bool {
+        color?.needsTheme == true || highlightColor?.needsTheme == true || underlineColor?.needsTheme == true
     }
 }
 
@@ -49,6 +61,22 @@ extension [WordBlock] {
                 table.borders.hasInvalidColor || table.rows.contains { row in
                     row.cells.contains {
                         isInvalid($0.backgroundColor) || $0.borders.hasInvalidColor || $0.blocks.hasInvalidColor
+                    }
+                }
+            case .pageBreak, .preserved: false
+            }
+        }
+    }
+
+    fileprivate var hasThemeColor: Bool {
+        contains { block in
+            switch block {
+            case .paragraph(let paragraph):
+                paragraph.shadingColor?.needsTheme == true || paragraph.borders.hasThemeColor || paragraph.content.hasThemeColor
+            case .table(let table):
+                table.borders.hasThemeColor || table.rows.contains { row in
+                    row.cells.contains {
+                        $0.backgroundColor?.needsTheme == true || $0.borders.hasThemeColor || $0.blocks.hasThemeColor
                     }
                 }
             case .pageBreak, .preserved: false
@@ -72,6 +100,20 @@ extension [WordInline] {
             }
         }
     }
+
+    fileprivate var hasThemeColor: Bool {
+        contains { inline in
+            switch inline {
+            case .text(let run): run.format.hasThemeColor
+            case .field(let field): field.format.hasThemeColor
+            case .ruby(let ruby): ruby.format.hasThemeColor
+            case .revision(let revision): revision.content.hasThemeColor
+            case .shape(let shape):
+                shape.fillColor?.needsTheme == true || shape.strokeColor?.needsTheme == true || shape.textBlocks.hasThemeColor
+            default: false
+            }
+        }
+    }
 }
 
 // MARK: - Theme Colors
@@ -79,14 +121,21 @@ extension [WordInline] {
 /// Word files can refer to colors of the theme, but not with every change that `OfficeColor` allows. Such colors are
 /// written as the RGB color that they stand for.
 extension WordDocument {
-    func withResolvedColors() -> WordDocument {
-        var usesTheme = false
-        var copy = self
-        copy.mapColors { color in
-            usesTheme = usesTheme || color.needsTheme
-            return color
+    private var usesThemeColors: Bool {
+        for section in sections {
+            if section.pageBorders.hasThemeColor || section.blocks.hasThemeColor { return true }
+            for path in WordSection.headersAndFooters where section[keyPath: path]?.hasThemeColor == true {
+                return true
+            }
         }
-        guard usesTheme else { return self }
+        if footnotes.contains(where: \.blocks.hasThemeColor) { return true }
+        if endnotes.contains(where: \.blocks.hasThemeColor) { return true }
+        return comments.contains(where: \.blocks.hasThemeColor)
+    }
+
+    func withResolvedColors() -> WordDocument {
+        guard usesThemeColors else { return self }
+        var copy = self
         let theme = resolvedStyles.theme
         copy.mapColors { $0.resolved(in: theme) }
         return copy

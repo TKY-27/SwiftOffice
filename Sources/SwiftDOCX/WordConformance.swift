@@ -17,7 +17,8 @@ enum WordConformance {
     static func repair(
         _ package: inout OPCPackage,
         mainPath: String,
-        limits: SecurityLimits
+        limits: SecurityLimits,
+        skipping alreadyRepairedCanons: Set<String> = []
     ) throws(OfficeError) -> Bool {
         var changed = false
         var paths = [mainPath]
@@ -26,37 +27,51 @@ enum WordConformance {
             if target.lowercased().hasSuffix(".xml"), !paths.contains(target) { paths.append(target) }
         }
         for path in paths {
+            if !alreadyRepairedCanons.isEmpty,
+               alreadyRepairedCanons.contains(OPCPackage.canonicalKey(OPCPackage.normalizePartPath(path))) {
+                continue
+            }
             guard let bytes = try package.partData(path, limits: limits) else { continue }
             let isSettings = path.lowercased().hasSuffix("/settings.xml")
             let mayNeedRepair = isSettings
                 || (elementRepairMarkers + extensionMarkers).contains { bytes.range(of: $0) != nil }
             guard mayNeedRepair else { continue }
             var document = try XMLTreeParser.parse(bytes, partName: path, limits: limits)
-            var partChanged = declareIgnorableExtensions(on: &document.root)
-            partChanged = repairElements(in: &document.root) || partChanged
-            if isSettings { partChanged = normalizeSettings(&document.root) || partChanged }
-            guard partChanged else { continue }
+            guard repairRoot(&document.root, isSettings: isSettings) else { continue }
             try package.setXMLPart(path, contentType: nil, document: document)
             changed = true
         }
         return changed
     }
 
+    @discardableResult
+    static func repairRoot(_ root: inout SwiftOfficeCore.XMLElement, isSettings: Bool) -> Bool {
+        var partChanged = declareIgnorableExtensions(on: &root)
+        partChanged = repairElements(in: &root) || partChanged
+        if isSettings { partChanged = normalizeSettings(&root) || partChanged }
+        return partChanged
+    }
+
     /// Adds root-declared extension prefixes that are used in the part to `mc:Ignorable`.
     static func declareIgnorableExtensions(on root: inout SwiftOfficeCore.XMLElement) -> Bool {
         // A part made of extension markup, such as `commentsExtended.xml`, must not ignore itself.
         guard root.prefix.map({ !attributeExtensionPrefixes.contains($0) && !$0.hasPrefix("w16") }) ?? true else { return false }
-        var used = Set<String>()
-        collectPrefixes(in: root, into: &used)
-        let declared = Set(root.attributes.compactMap { $0.prefix == "xmlns" ? $0.localName : nil })
         let ignorableIndex = root.attributes.firstIndex { $0.name == "mc:Ignorable" }
         var tokens = ignorableIndex.map {
             root.attributes[$0].value.split(whereSeparator: \.isWhitespace).map(String.init)
         } ?? []
-        let missing = used.filter { prefix in
-            (attributeExtensionPrefixes.contains(prefix) || prefix.hasPrefix("w16"))
-                && declared.contains(prefix) && !tokens.contains(prefix)
-        }.sorted()
+        var candidateExtensions = Set<String>()
+        for attr in root.attributes where attr.prefix == "xmlns" {
+            let nsPrefix = attr.localName
+            let isExtension = attributeExtensionPrefixes.contains(nsPrefix) || nsPrefix.hasPrefix("w16")
+            if isExtension, !tokens.contains(nsPrefix) {
+                candidateExtensions.insert(nsPrefix)
+            }
+        }
+        guard !candidateExtensions.isEmpty else { return false }
+        var used = Set<String>()
+        collectPrefixes(in: root, targets: candidateExtensions, into: &used)
+        let missing = used.sorted()
         guard !missing.isEmpty else { return false }
         tokens += missing
         if root.attributes.firstIndex(where: { $0.name == "xmlns:mc" }) == nil {
@@ -143,11 +158,19 @@ enum WordConformance {
         return true
     }
 
-    private static func collectPrefixes(in element: SwiftOfficeCore.XMLElement, into set: inout Set<String>) {
-        if let prefix = element.prefix { set.insert(prefix) }
+    private static func collectPrefixes(
+        in element: SwiftOfficeCore.XMLElement,
+        targets: Set<String>,
+        into set: inout Set<String>
+    ) {
+        if set.count == targets.count { return }
+        if let prefix = element.prefix, targets.contains(prefix) { set.insert(prefix) }
         for attr in element.attributes {
-            if let prefix = attr.prefix, prefix != "xmlns" { set.insert(prefix) }
+            if let prefix = attr.prefix, prefix != "xmlns", targets.contains(prefix) { set.insert(prefix) }
         }
-        for child in element.elementChildren { collectPrefixes(in: child, into: &set) }
+        for case .element(let child) in element.children {
+            if set.count == targets.count { return }
+            collectPrefixes(in: child, targets: targets, into: &set)
+        }
     }
 }
