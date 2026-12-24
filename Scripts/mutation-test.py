@@ -68,13 +68,18 @@ def sample(count, seed):
     sites = []
     for path, (_, end) in TARGETS.items():
         source = (ROOT / "Sources" / path).read_text()
-        for i, raw in enumerate(source.partition(end or "\0")[0].splitlines()):
+        if end and end not in source:
+            raise ValueError(f"Missing section boundary in {path}: {end}")
+        section = source.partition(end)[0] if end else source
+        for i, raw in enumerate(section.splitlines()):
             line = raw.split("//", 1)[0].rstrip()
             choices = list(alternatives(path, line))
             if choices:
                 kind, start, stop, replacement = rng.choice(choices)
                 sites.append(dict(path=path, line=i + 1, start=start, stop=stop, kind=kind,
                                   original=line[start:stop], replacement=replacement))
+    if count < 1 or count > len(sites):
+        raise ValueError(f"Sample size must be between 1 and {len(sites)}")
     return [dict(id=i, **site) for i, site in enumerate(rng.sample(sites, count), 1)]
 
 
@@ -101,15 +106,25 @@ def run_tests(repo, suite, mid, timeout):
     try:
         log = proc.communicate(timeout=timeout)[0]
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         proc.communicate()
         return "TIMEOUT", ""
-    if proc.returncode == 0 and re.search(r"Test run with [1-9]\d* tests? .*passed", log):
+    return classify(proc.returncode, log)
+
+
+def classify(code, log):
+    if code == 0 and re.search(r"Test run with [1-9]\d* tests? .*passed", log):
         return "SURVIVED", ""
-    if proc.returncode and "Test run started" in log:
+    if code and "Test run started" in log:
         for line in log.splitlines():
-            if re.search(r"recorded an issue|Fatal error|unexpected signal|error: Exited|failed after", line):
+            if re.search(r"recorded an issue|Fatal error|failed after", line):
                 return "KILLED", line[:300]
+            crash = re.search(r"unexpected signal(?: code)? (4|5|6|7|10|11)\b", line)
+            if crash:
+                return "KILLED", crash[0]
     return "ERROR", log[-600:]
 
 

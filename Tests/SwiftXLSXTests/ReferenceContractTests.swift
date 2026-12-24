@@ -21,13 +21,24 @@ import SwiftOfficeCore
         #expect(warnings.contains { $0.code == "XLSX_AMBIGUOUS_TABLE_REFERENCE" })
     }
 
+    @Test func savingWithoutRenamesDoesNotReadUnusedDrawingXML() throws {
+        let book = Workbook(sheets: [Worksheet(name: "Data")])
+        var package = try OPCPackage(data: book.data())
+        let path = "/xl/drawings/unused.xml"
+        let drawing = Data(("<drawing>" + String(repeating: "<shape/>", count: 1000) + "</drawing>").utf8)
+        package.setBinaryPart(path, data: drawing)
+        let loaded = try Workbook(data: package.serialize())
+        let saved = try loaded.data(isReproducible: true, limits: SecurityLimits(maxXMLNodeCount: 500))
+        #expect(try OPCPackage(data: saved).partData(path) == drawing)
+    }
+
     @Test func renameLeavesUnrelatedSheetAndDrawingBytesIntact() throws {
         let book = Workbook(sheets: [Worksheet(name: "Data"), Worksheet(name: "Other", rows: [["Important!"]])])
         var package = try OPCPackage(data: book.data())
         let path = "/xl/worksheets/sheet2.xml"
         let drawing = "/xl/drawings/object.bin"
         let raw = try #require(package.partData(path))
-        let original = raw + Data("\n<!-- preserved -->".utf8)
+        let original = raw + Data("\n<!-- preserved! -->".utf8)
         package.setBinaryPart(path, data: original)
         package.setBinaryPart(drawing, defaultExtensionType: ("bin", "application/octet-stream"), data: Data([1, 2]))
         var loaded = try Workbook(data: package.serialize())

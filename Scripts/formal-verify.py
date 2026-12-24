@@ -22,6 +22,11 @@ class ProofFailureError(RuntimeError):
 
 def require_unsat(solver: z3.Solver, label: str) -> None:
     """Assert that `solver` finds zero counterexamples (`unsat`)."""
+    # Each caller appends its counterexample condition last.
+    domain = z3.Solver()
+    domain.add(*list(solver.assertions())[:-1])
+    if domain.check() != z3.sat:
+        raise ProofFailureError(f"{label}: no witness for the input domain")
     result = solver.check()
     if result != z3.unsat:
         detail = solver.model() if result == z3.sat else result
@@ -654,19 +659,20 @@ def shifts(rng):
                          z3.And(absolute, result != value),
                          z3.And(z3.Not(absolute), result != 0, result-target != relative)))
         require_unsat(solver, f"reference displacement and inverse up to {maximum}")
+    def coord(limit):
+        return rng.choice([1, 2, limit - 1, limit, rng.randint(1, limit)])
+
     cases = []
     for _ in range(1024):
-        def coord(limit):
-            return rng.choice([1, 2, limit-1, limit, rng.randint(1, limit)])
         a, b, c = (coord(16384) for _ in range(3))
         x, y, r = (coord(1048576) for _ in range(3))
         for ca, ra in product((0, 1), repeat=2):
-            cases.append([a, x, b, y, c, r, ca, ra, shift(c, a, b, ca, 16384), shift(r, x, y, ra, 1048576)])
+            cases.append([a, x, b, y, c, r, ca, ra, shift(c, a, b, bool(ca), 16384), shift(r, x, y, bool(ra), 1048576)])
     return cases
 
 
 def emu(rng):
-    # A full signed product needs 128 bits. Compare the overflow path to the exact product.
+    # Compare the Int64 overflow branch with an exact signed product.
     limit = 27_273_042_316_900
     x, y = z3.Ints("emu factor")
     product_value = x * y
