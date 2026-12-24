@@ -85,6 +85,8 @@ public struct WorksheetDrawing: Sendable, Hashable, Codable {
             }
         }
     }
+    var nonVisualProperties: PreservedDrawingAnchor?
+    var compressionState: String?
     var chartSource: WorksheetChartSource?
     var chartPath: String?
     var chartXML: SwiftOfficeCore.XMLElement?
@@ -189,6 +191,7 @@ extension Worksheet {
             var chartXML: SwiftOfficeCore.XMLElement?
             var chartPath: String?
             var crop = ImageCrop.none
+            var compression: String?
             let content: WorksheetDrawing.Content
             if let picture = anchor.firstChild(localName: "pic"),
                let fill = picture.firstChild(localName: "blipFill"),
@@ -199,6 +202,7 @@ extension Worksheet {
                     }
                     continue
                 }
+                compression = blip[attribute: "cstate"]
                 let (part, data) = try resource(id, kind: "image")
                 let asset = ImageAsset(data: data, suggestedFileName: part.split(separator: "/").last.map(String.init))
                 if let rect = fill.firstChild(localName: "srcRect") {
@@ -222,13 +226,20 @@ extension Worksheet {
                 content = .chart(model)
             } else { continue }
             if SpreadsheetXML.flag(metadata?[attribute: "hidden"]) { continue }
-            drawings.append(WorksheetDrawing(
+            var drawing = WorksheetDrawing(
                 from: placement.start.0, fromOffset: placement.start.1,
                 to: placement.end?.0, toOffset: placement.end?.1 ?? .zero,
                 size: placement.size, name: metadata?[attribute: "name"],
                 altText: metadata?[attribute: "descr"], crop: crop,
                 content: content, chartXML: chartXML, chartPath: chartPath, isAbsoluteAnchor: placement.isAbsolute
-            ))
+            )
+            if let metadata {
+                drawing.nonVisualProperties = try Self.preserved(
+                    metadata, of: root, links: links, path: path, package: package, limits: limits
+                )
+            }
+            drawing.compressionState = compression
+            drawings.append(drawing)
         }
     }
 

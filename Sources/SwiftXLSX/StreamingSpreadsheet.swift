@@ -111,7 +111,7 @@ public struct StreamingXLSXReader: Sendable {
     private let sheetPartPaths: [String]
     public let uses1904DateSystem: Bool
     private let sharedStrings: [String]
-    private let dateStyleFlags: [Bool]
+    private let dateFormats: [ParsedFormat?]
     private let richErrors: [Int: RichError]
 
     public var sheetCount: Int {
@@ -144,7 +144,7 @@ public struct StreamingXLSXReader: Sendable {
         self.sheetPartPaths = metadata.sheetPartPaths
         self.uses1904DateSystem = metadata.uses1904DateSystem
         self.sharedStrings = metadata.sharedStrings
-        self.dateStyleFlags = metadata.dateStyleFlags
+        self.dateFormats = metadata.dateFormats
         self.richErrors = metadata.richErrors
     }
 
@@ -158,7 +158,7 @@ public struct StreamingXLSXReader: Sendable {
         let context = StreamingSheetContext(
             uses1904DateSystem: uses1904DateSystem,
             sharedStrings: sharedStrings,
-            dateStyleFlags: dateStyleFlags, richErrors: richErrors
+            dateFormats: dateFormats, richErrors: richErrors
         )
         let scanner = IncrementalWorksheetRowScanner(
             context: context,
@@ -349,7 +349,7 @@ private struct LoadedStreamingMetadata: Sendable {
     let sheetPartPaths: [String]
     let uses1904DateSystem: Bool
     let sharedStrings: [String]
-    let dateStyleFlags: [Bool]
+    let dateFormats: [ParsedFormat?]
     let richErrors: [Int: RichError]
 }
 
@@ -408,7 +408,7 @@ private enum StreamingPackageMetadataLoader {
             sharedStrings = []
         }
 
-        let dateStyleFlags = try loadDateStyleFlags(from: archive, path: stylesPath)
+        let dateFormats = try loadDateFormats(from: archive, path: stylesPath)
         func part(_ suffix: String) throws(OfficeError) -> XMLElement? {
             guard let path = findPartPath(relationships: wbRels, relativeTo: workbookPath, typeSuffix: suffix) else { return nil }
             return try archive.readSmallXMLDocument(path)?.root
@@ -421,7 +421,7 @@ private enum StreamingPackageMetadataLoader {
             sheetPartPaths: workbookInfo.paths,
             uses1904DateSystem: workbookInfo.uses1904,
             sharedStrings: sharedStrings,
-            dateStyleFlags: dateStyleFlags, richErrors: richErrors
+            dateFormats: dateFormats, richErrors: richErrors
         )
     }
 
@@ -537,10 +537,10 @@ private enum StreamingPackageMetadataLoader {
         return (names, paths, uses1904)
     }
 
-    private static func loadDateStyleFlags(
+    private static func loadDateFormats(
         from archive: LockedStreamingArchive,
         path: String
-    ) throws(OfficeError) -> [Bool] {
+    ) throws(OfficeError) -> [ParsedFormat?] {
         guard archive.hasEntry(path),
               let stylesDoc = try archive.readSmallXMLDocument(path) else {
             return []
@@ -576,21 +576,10 @@ private enum StreamingPackageMetadataLoader {
         return xfElements.map { xfElem in
             guard let idText = xfElem.attribute(localName: "numFmtId"),
                   let fmtId = Int(idText) else {
-                return false
+                return nil
             }
-            if isBuiltInDateFormatId(fmtId) {
-                return true
-            }
-            if let formatCode = customFormats[fmtId] {
-                return SpreadsheetFormat.isDate(formatCode)
-            }
-            return false
+            return (customFormats[fmtId] ?? SpreadsheetFormat.code(for: fmtId)).map(ParsedFormat.parse)
         }
-    }
-
-    private static func isBuiltInDateFormatId(_ fmtId: Int) -> Bool {
-        (14...22).contains(fmtId) || (27...36).contains(fmtId)
-            || (45...47).contains(fmtId) || (50...58).contains(fmtId)
     }
 
     private static func localTagName(_ qualifiedName: String) -> Substring {

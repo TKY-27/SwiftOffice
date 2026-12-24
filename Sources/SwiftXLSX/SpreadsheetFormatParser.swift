@@ -278,6 +278,29 @@ struct FormatSection: Sendable, Equatable {
 struct ParsedFormat: Sendable, Equatable {
     let sections: [FormatSection]
 
+    func numericSection(for value: Double) -> (index: Int, conditional: Bool)? {
+        let numeric = sections.prefix(3)
+        guard !numeric.isEmpty else { return nil }
+        if numeric.contains(where: { $0.condition != nil }) {
+            guard let index = numeric.firstIndex(where: { $0.condition?.matches(value) ?? true }) else { return nil }
+            return (index, true)
+        }
+        if value < 0 && numeric.count > 1 { return (1, false) }
+        return (value == 0 && numeric.count == 3 ? 2 : 0, false)
+    }
+
+    // A clock or elapsed time is measured in days from zero, independent of the workbook epoch.
+    func isCalendarDate(_ value: Double) -> Bool {
+        guard let chosen = numericSection(for: value),
+              case .dateTime(let tokens, _, _) = sections[chosen.index].kind else { return false }
+        return tokens.contains {
+            switch $0 {
+            case .year, .month, .day, .japaneseWeekday, .eraName, .eraYear: return true
+            default: return false
+            }
+        }
+    }
+
     static func parse(_ formatCode: String) -> ParsedFormat {
         ParsedFormatCache.shared.get(formatCode)
     }

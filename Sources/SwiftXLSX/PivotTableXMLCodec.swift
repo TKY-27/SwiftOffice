@@ -398,6 +398,7 @@ private extension PivotXMLPackageWriter {
             if let axisName = axis {
                 let items = snapshot.sharedItemsByField[fldIdx]
                 let selected = filterByIndex[fldIdx]?.selectedKeys
+                let hidden = pivot.hiddenAxisItems[snapshot.headers[fldIdx]]
                 let multiAttr = (selected != nil && (selected?.count ?? 0) != 1)
                     ? " multipleItemSelectionAllowed=\"1\""
                     : ""
@@ -407,7 +408,8 @@ private extension PivotXMLPackageWriter {
                     xml += "<pivotField axis=\"\(axisName)\"\(dataAttr) defaultSubtotal=\"0\" showAll=\"0\"\(multiAttr)>"
                     xml += "<items count=\"\(items.count)\">"
                     for (itemIdx, bucket) in items.enumerated() {
-                        if let allowed = selected, !allowed.contains(bucket.filterToken(uses1904: uses1904).lowercased()) {
+                        let token = bucket.filterToken(uses1904: uses1904).lowercased()
+                        if selected?.contains(token) == false || hidden?.contains(token) == true {
                             xml += "<item h=\"1\" x=\"\(itemIdx)\"/>"
                         } else {
                             xml += "<item x=\"\(itemIdx)\"/>"
@@ -591,6 +593,8 @@ struct ImportedPivot: Sendable {
     var model: PivotTable
     let path: String
     let cachePath: String
+    let resultRange: CellRange?
+    let recordCount: Int?
     /// Whether a refresh made the saved parts outdated.
     var isStale = false
 }
@@ -647,7 +651,12 @@ enum PivotXMLPackageReader {
                 ) {
                     var model = parsed
                     model.namedSource = cacheInfo.namedSource
-                    results.append(ImportedPivot(model: model, path: pivotPath, cachePath: cachePath))
+                    let ref = pivotDoc.root.firstChild(localName: "location")?[attribute: "ref"]
+                    let range = ref.flatMap { try? CellRange($0) }
+                    results.append(ImportedPivot(
+                        model: model, path: pivotPath, cachePath: cachePath, resultRange: range,
+                        recordCount: cacheDoc.root[attribute: "recordCount"].flatMap(Int.init)
+                    ))
                 }
             }
         }
@@ -790,6 +799,10 @@ enum PivotXMLPackageReader {
                 let itemTag = pivotLocalTag(itemElem.name)
                 if itemTag == "m" {
                     tokens.append("")
+                } else if itemTag == "d", let raw = itemElem[attribute: "v"], let date = ExcelDateEngine.parseISO8601Date(raw) {
+                    tokens.append(SpreadsheetFormat.format(Cell(.date(date)), epoch1904: false).text)
+                } else if itemTag == "n", let raw = itemElem[attribute: "v"], let number = Double(raw), number.isFinite {
+                    tokens.append(pivotFormatNumber(number))
                 } else if itemTag == "b" {
                     let raw = itemElem.attribute(localName: "v") ?? "0"
                     tokens.append((raw == "1" || raw.lowercased() == "true") ? "TRUE" : "FALSE")
@@ -850,7 +863,7 @@ enum PivotXMLPackageReader {
             hiddenByField: hiddenByField,
             cache: cache
         )
-        return PivotTable(
+        var pivot = PivotTable(
             name: name,
             sourceSheetName: cache.sourceSheetName,
             sourceRange: cache.sourceRange,
@@ -864,6 +877,14 @@ enum PivotXMLPackageReader {
             showsColumnGrandTotals: colGrand,
             styleName: styleName
         )
+        let axes = Set(rowFields + colFields)
+        for (index, hidden) in hiddenByField where cache.fieldNames.indices.contains(index) {
+            let field = cache.fieldNames[index]
+            guard axes.contains(field) else { continue }
+            let tokens = cache.sharedTokens[index]
+            pivot.hiddenAxisItems[field] = Set(hidden.filter { tokens.indices.contains($0) }.map { tokens[$0].lowercased() })
+        }
+        return pivot
     }
 
     private static func parseHiddenFieldItems(_ pivotFieldsElem: XMLElement) -> [Int: Set<Int>] {

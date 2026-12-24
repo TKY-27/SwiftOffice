@@ -394,10 +394,10 @@ extension SpreadsheetFormat {
 
     static func isDate(_ code: String?) -> Bool {
         guard let code, !code.isEmpty else { return false }
-        let parsed = ParsedFormat.parse(code)
-        guard let first = parsed.sections.first else { return false }
-        if case .dateTime = first.kind { return true }
-        return false
+        return ParsedFormat.parse(code).sections.prefix(3).contains {
+            if case .dateTime = $0.kind { return true }
+            return false
+        }
     }
 
     package static func isPureTextFormat(_ code: String) -> Bool {
