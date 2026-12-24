@@ -580,9 +580,11 @@ struct WordCombiningTests {
         document.hasDifferentEvenPages = false
         #expect(try !Self.reread(document).hasDifferentEvenPages)
     }
+}
 
-    // MARK: - Tables and content controls
+// MARK: - Tables and Content Controls
 
+extension WordCombiningTests {
     private static func savedPart(_ document: WordDocument) throws -> String {
         String(decoding: try #require(OPCPackage(data: document.data()).partData("/word/document.xml")), as: UTF8.self)
     }
