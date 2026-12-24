@@ -23,6 +23,7 @@ package struct PartDictionary<Value: Sendable>: Sendable, Sequence, ExpressibleB
         }
     }
 
+    package var count: Int { entries.count }
     package var keys: [String] { entries.values.map(\.key) }
     package var values: [Value] { entries.values.map(\.value) }
     var byCanonicalKey: [String: Value] { entries.mapValues(\.value) }
