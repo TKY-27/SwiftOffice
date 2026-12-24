@@ -260,18 +260,21 @@ enum PivotXMLPackageWriter {
         var hasDate = false
         var hasBlank = false
         var allInts = true
+        var numbers: [Double] = [], dates: [Double] = []
         var body = ""
 
         for item in items {
             switch item {
             case .number(let num):
                 hasNumber = true
+                numbers.append(num)
                 if num.rounded(.towardZero) != num {
                     allInts = false
                 }
                 body += "<n v=\"\(pivotFormatNumber(num))\"/>"
             case .date(let serial):
                 hasDate = true
+                dates.append(serial)
                 body += "<d v=\"\(pivotFormatCacheDateTime(serial, uses1904: uses1904))\"/>"
             case .text(let str):
                 hasString = true
@@ -281,7 +284,7 @@ enum PivotXMLPackageWriter {
                 body += "<b v=\"\(flag ? "1" : "0")\"/>"
             case .error(let code):
                 hasString = true
-                body += "<e v=\"\(pivotEscapeXMLAttr(code.rawValue))\"/>"
+                body += "<e v=\"\(pivotEscapeXMLAttr(code.savedValue))\"/>"
             case .blank:
                 hasBlank = true
                 body += "<m/>"
@@ -294,14 +297,16 @@ enum PivotXMLPackageWriter {
         if hasDate && !hasString && !hasNumber { attrs += " containsNonDate=\"0\"" }
         if hasDate { attrs += " containsDate=\"1\"" }
         if hasBlank { attrs += " containsBlank=\"1\"" }
-        if typeCategories > 1 {
-            attrs += " containsSemiMixedTypes=\"1\" containsMixedTypes=\"1\""
-        } else if !hasString && !hasBlank {
-            attrs += " containsSemiMixedTypes=\"0\""
-        }
-        if hasNumber {
+        if typeCategories > 1 { attrs += " containsMixedTypes=\"1\"" }
+        if !hasString && !hasBlank { attrs += " containsSemiMixedTypes=\"0\"" }
+        // Next to dates, Excel does not count numbers as numbers, and refuses a file that does.
+        if let first = dates.min(), let last = dates.max() {
+            attrs += " minDate=\"\(pivotFormatCacheDateTime(first, uses1904: uses1904))\""
+                + " maxDate=\"\(pivotFormatCacheDateTime(last, uses1904: uses1904))\""
+        } else if let least = numbers.min(), let most = numbers.max() {
             attrs += " containsNumber=\"1\""
             if allInts { attrs += " containsInteger=\"1\"" }
+            attrs += " minValue=\"\(pivotFormatNumber(least))\" maxValue=\"\(pivotFormatNumber(most))\""
         }
         attrs += " count=\"\(items.count)\""
         return body.isEmpty ? "<sharedItems\(attrs)/>" : "<sharedItems\(attrs)>\(body)</sharedItems>"

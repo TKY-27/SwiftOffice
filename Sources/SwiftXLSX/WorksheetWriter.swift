@@ -402,10 +402,9 @@ extension Cell {
     /// `[1]!Sales[Net]`, or to a DDE server, such as `server|'topic'!item`, so formulas with them are left alone.
     package static func formulaProblem(_ formula: String) -> String? {
         do {
-            _ = try FormulaParser().parse(formula)
-            return nil
+            return ExcelFormulaLimits.problem(in: try FormulaParser().parse(formula))
         } catch {
-            if formula.contains("|") || formula.range(of: #"\[[0-9]+\]"#, options: .regularExpression) != nil { return nil }
+            if formula.range(of: #"\[[0-9]+\]|[^\s(,|]\|[^|)]+!"#, options: .regularExpression) != nil { return nil }
             return error.localizedDescription
         }
     }
@@ -572,7 +571,7 @@ private extension Cell {
             children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(serialStr)])))
         case .error(let error):
             attrs.append(XMLAttribute("t", "e"))
-            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(error.rawValue)])))
+            children.append(.element(SwiftOfficeCore.XMLElement("v", children: [.text(error.savedValue)])))
         }
     }
 }
