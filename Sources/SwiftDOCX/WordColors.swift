@@ -30,22 +30,22 @@ extension WordDocument {
     }
 }
 
-private func matches(_ color: OfficeColor?, _ predicate: (OfficeColor) -> Bool) -> Bool {
+private func colorMatches(_ color: OfficeColor?, _ predicate: (OfficeColor) -> Bool) -> Bool {
     color.map(predicate) == true
 }
 
 extension WordBorders? {
     fileprivate func containsColor(where predicate: (OfficeColor) -> Bool) -> Bool {
         guard let self else { return false }
-        return matches(self.top?.color, predicate) || matches(self.bottom?.color, predicate)
-            || matches(self.left?.color, predicate) || matches(self.right?.color, predicate)
-            || matches(self.insideHorizontal?.color, predicate) || matches(self.insideVertical?.color, predicate)
+        return colorMatches(self.top?.color, predicate) || colorMatches(self.bottom?.color, predicate)
+            || colorMatches(self.left?.color, predicate) || colorMatches(self.right?.color, predicate)
+            || colorMatches(self.insideHorizontal?.color, predicate) || colorMatches(self.insideVertical?.color, predicate)
     }
 }
 
 extension WordRunFormat {
     fileprivate func containsColor(where predicate: (OfficeColor) -> Bool) -> Bool {
-        matches(color, predicate) || matches(highlightColor, predicate) || matches(underlineColor, predicate)
+        colorMatches(color, predicate) || colorMatches(highlightColor, predicate) || colorMatches(underlineColor, predicate)
     }
 }
 
@@ -54,13 +54,13 @@ extension [WordBlock] {
         contains { block in
             switch block {
             case .paragraph(let paragraph):
-                matches(paragraph.shadingColor, predicate)
+                colorMatches(paragraph.shadingColor, predicate)
                     || paragraph.borders.containsColor(where: predicate)
                     || paragraph.content.containsColor(includeCharts: includeCharts, where: predicate)
             case .table(let table):
                 table.borders.containsColor(where: predicate) || table.rows.contains { row in
                     row.cells.contains {
-                        matches($0.backgroundColor, predicate)
+                        colorMatches($0.backgroundColor, predicate)
                             || $0.borders.containsColor(where: predicate)
                             || $0.blocks.containsColor(includeCharts: includeCharts, where: predicate)
                     }
@@ -80,9 +80,9 @@ extension [WordInline] {
             case .ruby(let ruby): ruby.format.containsColor(where: predicate)
             case .revision(let revision): revision.content.containsColor(includeCharts: includeCharts, where: predicate)
             case .shape(let shape):
-                matches(shape.fillColor, predicate) || matches(shape.strokeColor, predicate)
+                colorMatches(shape.fillColor, predicate) || colorMatches(shape.strokeColor, predicate)
                     || shape.textBlocks.containsColor(includeCharts: includeCharts, where: predicate)
-            case .chart(let chart): includeCharts && chart.chart.series.contains { matches($0.color, predicate) }
+            case .chart(let chart): includeCharts && chart.chart.series.contains { colorMatches($0.color, predicate) }
             default: false
             }
         }
