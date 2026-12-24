@@ -39,9 +39,18 @@ extension Workbook {
         let targets = ReferenceTargets(self), externalLinks = externalLinkCount
         var formulaParseErrors: [String: String?] = [:]
 
+        issues += incompleteFormatIssues()
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
             if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
+            if let source, !sheet.hasSameConditionalFormats(as: sheet.sourcePath.flatMap { source.originals[$0] }),
+               sheet.losesConditionalFormatExtensions(in: source.home) {
+                issues.append(ValidationIssue(
+                    severity: .warning, code: "XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST", location: sheetLoc,
+                    message: "Saving drops an extension or an alternative version of conditional formats, because it belonged to rules "
+                        + "that stood together and were changed, moved or removed."
+                ))
+            }
             Self.validateSheetName(
                 sheet.name,
                 length: sheetNameLength(sheet),
@@ -603,6 +612,22 @@ extension Workbook {
         case .greaterThanOrEqual: return val >= b1 - 1e-12
         case .lessThan: return val < b1
         case .lessThanOrEqual: return val <= b1 + 1e-12
+        }
+    }
+}
+
+extension Workbook {
+    /// One warning for each sheet whose conditional formats need too much calculation to appear on pages and in HTML.
+    package func incompleteFormatIssues() -> [ValidationIssue] {
+        guard sheets.contains(where: { !$0.conditionalFormats.isEmpty }) else { return [] }
+        let book = withMissingResults()
+        let evaluator = ConditionalFormatEvaluator(book, palette: appearance.palette)
+        for index in sheets.indices { _ = evaluator.looks(ofSheetAt: index, printed: printAreas(of: book.sheets[index])) }
+        return evaluator.incompleteSheets.sorted().map { index in
+            ValidationIssue(
+                severity: .warning, code: "XLSX_CONDITIONAL_FORMATS_NOT_SHOWN", location: .sheet(index, name: sheets[index].name),
+                message: "Pages and HTML do not show all conditional formats, because they need too much calculation. The file keeps them."
+            )
         }
     }
 }

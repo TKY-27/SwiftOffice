@@ -242,7 +242,9 @@ extension WordFlow {
             return placeFloatingDrawing(element, floating, state: &state)
         }
         guard object.isRule else {
-            return try placeInline(width: object.root.width, height: object.root.height, state: &state) {
+            // Equations are lowered so that they are in line with the text (`w:position`).
+            let isLowered = node.xml.localName == "object"
+            return try placeInline(width: object.root.width, height: object.root.height, isLowered: isLowered, state: &state) {
                 try element(for: object.root, frame: $0)
             }
         }

@@ -21,6 +21,66 @@ extension SwiftOfficeCore.XMLElement {
             || elementChildren.contains(where: \.mixesNamespaces)
     }
 
+    /// `false` if an element without a prefix declares that it belongs elsewhere.
+    var isMain: Bool { self[attribute: "xmlns"].map(Self.mainNamespaces.contains) ?? true }
+
+    static let extensionNamespaces = ["x14": SparklineXMLCodec.x14Namespace, "xm": SparklineXMLCodec.xmNamespace]
+
+    /// What the writer declares around conditional formats: SpreadsheetML without a prefix, and in the extension `x14` and `xm`.
+    static func writerNamespaces(isExtended: Bool) -> [String: String] {
+        var result = isExtended ? extensionNamespaces : [:]
+        result[""] = SpreadsheetXML.namespace
+        return result
+    }
+
+    /// This element with the prefixes that the writer uses. It declares all but `writerNamespaces` where it needs them, so that
+    /// it means the same everywhere.
+    func selfContained(in outer: [String: String], isExtended: Bool) -> Self {
+        selfContained(in: outer, shown: Self.writerNamespaces(isExtended: isExtended))
+    }
+
+    /// `shown` has the namespaces around the result.
+    private func selfContained(in outer: [String: String], shown around: [String: String]) -> Self {
+        let scope = scope(in: outer)
+        var shown = self.scope(in: around)
+        var copy = self
+        let namespace = scope[prefix ?? ""]
+        let usual = Self.extensionNamespaces.first { $0.value == namespace }?.0
+        if Self.mainNamespaces.isSuperset(of: [shown[""] ?? "", namespace ?? ""]) {
+            copy.name = localName
+        } else if let usual, shown[usual] == namespace || shown[usual] == nil && [nil, namespace].contains(scope[usual]) {
+            copy.name = usual + ":" + localName
+            copy.declare(usual, as: namespace, in: &shown)
+        } else {
+            copy.declare(prefix, as: namespace, in: &shown)
+        }
+        for attribute in attributes where !attribute.isNamespaceDeclaration {
+            if let prefix = attribute.prefix, prefix != "xml" { copy.declare(prefix, as: scope[prefix], in: &shown) }
+        }
+        // The content of a branch is taken out of it when the branch is chosen.
+        let inside = ["AlternateContent", "Choice", "Fallback"].contains(localName) ? around : shown
+        copy.children = children.map { child in
+            guard case .element(let inner) = child else { return child }
+            return .element(inner.selfContained(in: scope, shown: inside))
+        }
+        return copy
+    }
+
+    /// With all these namespaces, also those that only the value of an attribute names, like `Requires`.
+    func declaring(_ namespaces: [String: String]) -> Self {
+        var copy = self
+        for (prefix, namespace) in namespaces.sorted(by: { $0.0 < $1.0 }) {
+            copy[attribute: prefix.isEmpty ? "xmlns" : "xmlns:" + prefix] = namespace
+        }
+        return copy
+    }
+
+    private mutating func declare(_ prefix: String?, as namespace: String?, in shown: inout [String: String]) {
+        guard let namespace, shown[prefix ?? ""] != namespace else { return }
+        self[attribute: prefix.map { "xmlns:" + $0 } ?? "xmlns"] = namespace
+        shown[prefix ?? ""] = namespace
+    }
+
     /// The root with SpreadsheetML elements in the default namespace, so elements the writer adds match the others.
     /// The Open XML SDK writes `<x:styleSheet xmlns:x="...">`.
     func withDefaultNamespace() -> Self {

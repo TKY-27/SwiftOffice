@@ -7,6 +7,7 @@ struct StreamingSheetContext: Sendable {
     let uses1904DateSystem: Bool
     let sharedStrings: [String]
     let dateStyleFlags: [Bool]
+    var richErrors: [Int: RichError] = [:]
 }
 
 final class ChunkedXMLStreamBuffer {
@@ -484,6 +485,7 @@ enum WorksheetByteScannerPrimitives {
         var styleIndex: Int?
         /// The attribute `cm`, which Excel only uses for dynamic arrays.
         var hasMetadata = false
+        var valueMetadata: Int?
         var isSelfClosing: Bool
     }
 
@@ -612,6 +614,8 @@ enum WorksheetByteScannerPrimitives {
                 header.cellType = parseCellTypeAttribute(bytes, range: valRange)
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "s") {
                 header.styleIndex = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange)
+            } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "vm") {
+                header.valueMetadata = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange)
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "cm") {
                 header.hasMetadata = (XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange) ?? 0) > 0
             }
@@ -626,7 +630,7 @@ enum WorksheetByteScannerPrimitives {
 
         var children = scanCellChildren(bytes, from: headerEnd.afterGt, limit: limit)
         if let rawFormula = children.formula {
-            let cleaned = XMLByteSliceDecoder.stripExcelFormulaPrefixes(rawFormula)
+            let cleaned = ExcelNameNormalizer.stripXMLQualification(rawFormula)
             children.formula = cleaned
             if children.isSharedFormula,
                let si = children.sharedFormulaIndex,
@@ -800,6 +804,7 @@ enum WorksheetByteScannerPrimitives {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return .boolean(trimmed == "1" || trimmed.lowercased() == "true")
         case .error:
+            if let vm = header.valueMetadata, let record = context.richErrors[vm] { return .error(record.error) }
             return children.rawValue.map({ .error(ExcelError(cellText: $0)) })
         case .isoDate:
             guard let raw = children.rawValue else { return nil }

@@ -42,7 +42,8 @@ struct LayoutTests {
         let pages = try WordDocument(blocks: [.paragraph(paragraph)], pageSetup: setup).allPages()
         #expect(pages.count > 1)
         let text = pages.flatMap(boxes)
-        #expect(text.allSatisfy { $0.frame.y >= .pt(72) && $0.frame.maxY <= .pt(173) })
+        // Of the last line on a page, only what the line spacing adds may stand in the margin.
+        #expect(text.allSatisfy { $0.frame.y >= .pt(72) && $0.frame.maxY <= .pt(176) })
         let runs = text.flatMap { $0.text.paragraphs.flatMap(\.runs) }
         #expect(runs.filter { $0.style.isBold == true }.map(\.plainText).joined() == first)
         #expect(runs.filter { $0.style.isItalic == true }.map(\.plainText).joined() == second)

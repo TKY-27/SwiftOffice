@@ -16,6 +16,7 @@
     "src/",
     "prebuilds/",
     "LICENSE",
+    "SWIFT_RUNTIME_LICENSES.txt",
     "THIRD_PARTY_NOTICES.md"
   ],
   "repository": {

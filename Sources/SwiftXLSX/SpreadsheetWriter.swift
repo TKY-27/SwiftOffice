@@ -222,7 +222,7 @@ extension Workbook {
         }
         let themePalette = source?.themePalette ?? SpreadsheetStyles.defaultThemePalette
         let styleRoot = try package.xmlPart(stylePath, limits: limits)?.root.withDefaultNamespace()
-        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette)
+        var styles = SpreadsheetStyles(styleRoot, themePalette: themePalette, home: source?.home)
 
         let hasPreservedNonWorksheetTabs = source?.tabs.contains {
             if case .preserved = $0 { return true }
@@ -241,13 +241,15 @@ extension Workbook {
             }
             return "/xl/metadata.xml"
         }()
-        let existingMetaRoot = try? package.xmlPart(metadataPath, limits: limits)?.root
-        let plannedMetadata = Self.resolveOrPlanXLDAPRMetadata(existingRoot: existingMetaRoot)
+        let existingMetaRoot = try package.xmlPart(metadataPath, limits: limits)?.root.withDefaultNamespace()
+        let richErrors = RichErrorWriter(metadata: existingMetaRoot)
+        var plannedMetadata = Self.resolveOrPlanXLDAPRMetadata(existingRoot: existingMetaRoot)
 
         let written = try writeAllWorksheets(
             workbookPath: path,
             sheetMap: sheetMap,
             cellMetaIndex: plannedMetadata.cellMetaIndex,
+            richErrors: richErrors,
             limits: limits,
             package: &package,
             styles: &styles,
@@ -272,13 +274,14 @@ extension Workbook {
         }
         root.replaceOrderedChild("calcPr", with: calc, order: wbOrder)
 
+        try richErrors.write(to: &package, workbook: path, metadata: &plannedMetadata.mergedDocument.root, limits: limits)
         try finalizeWorkbookParts(
             workbookPath: path,
             root: &root,
             usedPaths: written.usedPaths,
             metadataPath: metadataPath,
             metadataDocument: plannedMetadata.mergedDocument,
-            wroteDynamicArrayMetadata: written.wroteDynamicArrayMetadata,
+            wroteDynamicArrayMetadata: written.wroteDynamicArrayMetadata || !richErrors.isEmpty,
             sstPath: sstPath,
             sst: sst,
             stylePath: stylePath,
@@ -371,6 +374,7 @@ extension Workbook {
         workbookPath: String,
         sheetMap: RetainedWorksheetMap,
         cellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         limits: SecurityLimits,
         package: inout OPCPackage,
         styles: inout SpreadsheetStyles,
@@ -431,6 +435,7 @@ extension Workbook {
                 externalLinks: externalLinkCount,
                 limits: limits,
                 dynamicArrayCellMetaIndex: cellMetaIndex,
+                richErrors: richErrors,
                 nextTableFileID: &nextTableFileID,
                 usedTableNumericIDs: &usedTableNumericIDs,
                 usedTableNamesLower: &usedTableNamesLower,
@@ -869,7 +874,7 @@ extension Workbook {
         return candidate
     }
 
-    private static let metadataSchemaOrder: [String: Int] = [
+    static let metadataSchemaOrder: [String: Int] = [
         "metadataTypes": 10,
         "metadataStrings": 20,
         "mdxMetadata": 30,
@@ -879,7 +884,7 @@ extension Workbook {
         "extLst": 70
     ]
 
-    private static func makeXLDAPRTypeElement() -> SwiftOfficeCore.XMLElement {
+    static func makeXLDAPRTypeElement() -> SwiftOfficeCore.XMLElement {
         SwiftOfficeCore.XMLElement("metadataType", [
             ("name", "XLDAPR"),
             ("minSupportedVersion", "120000"),

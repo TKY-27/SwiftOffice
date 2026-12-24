@@ -219,12 +219,16 @@ struct LatinFontFamily {
     private static let lineHeights: [String: Double] = [
         "arial": 1.15, "arialmt": 1.15, "liberationsans": 1.15, "arimo": 1.15, "arialnarrow": 1.147,
         "timesnewroman": 1.15, "timesnewromanps": 1.15, "timesnewromanpsmt": 1.15, "liberationserif": 1.15, "tinos": 1.15,
+        // Apple systems give this font, whose own numbers have no room between lines, 15 % more.
+        "times": 1.15, "timesroman": 1.15,
         "couriernew": 1.133, "couriernewpsmt": 1.133, "liberationmono": 1.133, "cousine": 1.133,
         "calibri": 1.221, "calibrilight": 1.221, "candara": 1.221, "constantia": 1.221, "corbel": 1.221,
         "cambria": 1.172, "consolas": 1.171, "aptos": 1.285, "aptosdisplay": 1.285, "aptosnarrow": 1.285,
         "verdana": 1.215, "tahoma": 1.207, "georgia": 1.136, "trebuchetms": 1.161, "garamond": 1.125,
         "century": 1.202, "centuryschoolbook": 1.202, "centurygothic": 1.226, "bookantiqua": 1.243, "bookmanoldstyle": 1.174,
-        "franklingothicbook": 1.134, "gillsansmt": 1.16, "palatinolinotype": 1.349, "comicsansms": 1.394
+        "franklingothicbook": 1.134, "gillsansmt": 1.16, "palatinolinotype": 1.349, "comicsansms": 1.394,
+        "notosans": 1.362, "notoserif": 1.362, "opensans": 1.362, "segoeui": 1.33, "montserrat": 1.219, "roboto": 1.172, "lato": 1.2,
+        "franklingothicmedium": 1.133, "lucidasansunicode": 1.537
     ]
 
     /// Average width relative to the standard 14 font that replaces the family, weighted by English letter frequency.

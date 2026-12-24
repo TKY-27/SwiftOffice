@@ -14,6 +14,7 @@ extension Worksheet {
         externalLinks: Int,
         limits: SecurityLimits,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         nextTableFileID: inout Int,
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>,
@@ -36,7 +37,7 @@ extension Worksheet {
         (sourceRoot, rows, end) = try writeSheetRows(
             package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
             styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch, externalLinks: externalLinks,
-            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, hasDynamicArray: &hasDynamicArray
+            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, richErrors: richErrors, hasDynamicArray: &hasDynamicArray
         )
         var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
         if root[attribute: "xmlns"] == nil { root[attribute: "xmlns"] = SpreadsheetXML.namespace }
@@ -56,7 +57,9 @@ extension Worksheet {
 
         // 4. cols, 5. autoFilter, 6. mergeCells, 7. conditionalFormatting, 8. dataValidations
         try writeColsElement(root: &root, original: original)
-        try writeFilterMergesFormattingAndValidations(root: &root, original: original, styles: &styles)
+        try writeFilterMergesFormattingAndValidations(
+            root: &root, part: normPart, original: original, styles: &styles, package: &package
+        )
 
         // 9. hyperlinks & 10. pageMargins / pageSetup
         writeHyperlinksSection(
@@ -121,6 +124,7 @@ extension Worksheet {
         let epoch1904: Bool
         let sameEpoch: Bool
         let dynamicArrayCellMetaIndex: Int
+        let richErrors: RichErrorWriter
         let cmTargetString: String
         let hasRowHeights: Bool
         let hasHiddenRows: Bool
@@ -151,6 +155,7 @@ extension Worksheet {
         sameEpoch: Bool,
         externalLinks: Int,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         hasDynamicArray: inout Bool
     ) throws -> (SwiftOfficeCore.XMLElement?, Data, CellAddress) {
         var rowBuckets: [Int: [CellAddress]] = [:]
@@ -183,6 +188,7 @@ extension Worksheet {
             epoch1904: epoch1904,
             sameEpoch: sameEpoch,
             dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex,
+            richErrors: richErrors,
             cmTargetString: String(dynamicArrayCellMetaIndex),
             hasRowHeights: !rowHeights.isEmpty,
             hasHiddenRows: !hiddenRows.isEmpty,
@@ -274,7 +280,8 @@ extension Worksheet {
                 if let formula = cell.formula { try Cell.checkFormula(formula, at: address, externalLinks: state.externalLinks) }
                 let node = try cell.xml(
                     address, styles: &styles, sst: &sst, epoch1904: state.epoch1904, previousStyle: nil,
-                    dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, dataTable: dataTable(at: address),
+                    dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, richErrors: state.richErrors,
+                    dataTable: dataTable(at: address),
                     hasDynamicArray: &hasDynamicArray
                 )
                 xml += try XMLWriter.serializeElement(node)
@@ -351,7 +358,7 @@ extension Worksheet {
                         sst: &sst,
                         epoch1904: state.epoch1904,
                         previousStyle: oldStyle,
-                        dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex,
+                        dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, richErrors: state.richErrors,
                         dataTable: dataTable(at: address),
                         hasDynamicArray: &hasDynamicArray
                     )
@@ -498,6 +505,7 @@ private extension Cell {
         epoch1904: Bool,
         previousStyle: String?,
         dynamicArrayCellMetaIndex: Int,
+        richErrors: RichErrorWriter,
         dataTable: SwiftOfficeCore.XMLElement? = nil,
         hasDynamicArray: inout Bool
     ) throws -> SwiftOfficeCore.XMLElement {
@@ -510,6 +518,9 @@ private extension Cell {
             attrs.append(XMLAttribute("s", reference))
         }
 
+        if case .error(let error) = value, let index = richErrors.index(for: richError ?? RichError(error: error)) {
+            attrs.append(XMLAttribute("vm", index))
+        }
         var children: [XMLChild] = []
         try appendFormulaMetadataAndElement(
             address: address,

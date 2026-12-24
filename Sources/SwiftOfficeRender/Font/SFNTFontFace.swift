@@ -18,6 +18,8 @@ package final class SFNTFontFace: Sendable {
 
     package let familyName: String
     package let typographicFamilyName: String
+    /// The families in which the face is the regular, bold or italic one: name ID 1, and the name it was registered with.
+    package let styleFamilyNames: [String]
     package let subfamilyName: String
     package let fullName: String
     package let postScriptName: String
@@ -144,6 +146,7 @@ package final class SFNTFontFace: Sendable {
         (self.italicAngle, self.isFixedPitch) = (metrics.italicAngle, metrics.isFixedPitch)
 
         let names = Self.parseNames(in: data, nameSlice: dir[0x6E61_6D65], alias: familyAlias)
+        self.styleFamilyNames = names.styleFamilies
         (self.familyName, self.typographicFamilyName, self.subfamilyName) = (
             names.family, names.typoFamily, names.subfamily
         )
@@ -167,6 +170,7 @@ extension SFNTFontFace {
 
     private struct ExtractedNames {
         let family, typoFamily, subfamily, full, postScript: String
+        let styleFamilies: [String]
         let localized: [String]
     }
 
@@ -331,8 +335,8 @@ extension SFNTFontFace {
         let full = entries[4] ?? "\(fam) \(sub)"
         let cleanPS = sanitizePostScriptName(entries[6] ?? fam)
         return ExtractedNames(
-            family: fam, typoFamily: typo, subfamily: sub,
-            full: full, postScript: cleanPS, localized: localized
+            family: fam, typoFamily: typo, subfamily: sub, full: full, postScript: cleanPS,
+            styleFamilies: [alias, entries[1] ?? fam].compactMap { $0 }, localized: localized
         )
     }
 

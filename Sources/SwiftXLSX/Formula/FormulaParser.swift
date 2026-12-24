@@ -189,7 +189,19 @@ package struct FormulaLexer: Sendable {
                 while i < count && isASCIIDigit(chars[i]) { i += 1 }
             }
         }
-        let numStr = String(chars[startPos..<i])
+        // Excel keeps the first 15 significant digits of a typed literal, before binary conversion.
+        var literal = chars[startPos..<i]
+        if literal.count > 15 {
+            var digits = 0
+            for index in literal.indices {
+                let ch = literal[index]
+                if ch == "e" || ch == "E" { break }
+                if ch == "." || (ch == "0" && digits == 0) { continue }
+                digits += 1
+                if digits > 15 { literal[index] = "0" }
+            }
+        }
+        let numStr = String(literal)
         guard let value = Double(numStr), value.isFinite else {
             throw FormulaParseError.invalidNumberLiteral(numStr, position: startPos)
         }

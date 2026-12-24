@@ -1,5 +1,6 @@
 import Foundation
 import SwiftOfficeCore
+import SwiftOfficeRender
 
 /// Repairs ECMA-376 5th Ed. schema violations that producers such as Pages and python-docx leave
 /// in parts `WordDocument` patches in place for text-only edits (unedited imports stay
@@ -39,6 +40,8 @@ enum WordConformance {
             try package.setXMLPart(path, contentType: nil, document: document)
             changed = true
         }
+        // Word files keep all links of a chart.
+        try package.repairChartReferences(keepsFileLinks: true, limits: limits)
         return changed
     }
 
