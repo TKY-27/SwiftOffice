@@ -50,14 +50,13 @@ Text is ordered with the Unicode bidirectional algorithm (UAX #9), and letters a
 - Arabic lines are not stretched with kashidas, and digits do not change with the text around them.
 - Japanese lines do not begin with a closing bracket or end with an opening one. Furigana and vertical text are drawn.
 
-On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among them, inside its own apps. SwiftOffice does not look there. Register these fonts, or install them, if pages must match Word.
+On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among them, inside its own apps. SwiftOffice does not look there. If pages must look as in Word, install these fonts or call `registerFontData(_:)` for each font file.
 
 ## Word documents
 
 **Lines and pages** follow rules that were measured in Word 16.112 for Mac: line heights, distances between paragraphs, table rows and borders, sections and columns, and what moves to the next page. [Compatibility](COMPATIBILITY.md#how-this-was-checked) has the results. These differences are known:
 
-- Punctuation of Chinese and Japanese text is not compressed, and spaces of justified lines do not shrink, so a line can hold a character or a word less than in Word.
-- A table row whose paragraphs are kept with the next one can stay on its page where Word moves it.
+- Neighbouring punctuation marks of Chinese and Japanese text stand closer together if the file asks for it. Single marks and the spaces of justified lines do not shrink, so a line can hold a character or a word less than in Word.
 - The lines of a page that is aligned to both edges are not spread out.
 
 **Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text or style, the entries are made anew.

@@ -259,6 +259,7 @@ struct WordParagraphLayoutState {
     private var isNarrowed: Bool { space != nil && (!gaps.isEmpty || !parts.isEmpty || line.shift > 0 || line.right < usableWidth) }
 
     mutating func flushRuns() {
+        if cascade.sheet.layout.compressesPunctuation { runs = WordPunctuation.compressed(runs) }
         if let pending = pendingTab {
             pendingTab = nil
             flushPendingTab(pending)
@@ -572,6 +573,56 @@ struct WordTypesetter {
         offset = limit
         while index < runs.count, runEnds[index] <= offset { index += 1 }
         return (result, min(width, max(1, advance)), height)
+    }
+}
+
+/// Brackets, commas and full stops of East Asian text fill half of their square. Next to each other, one blank half is left out.
+enum WordPunctuation {
+    private static let closing: Set<Character> = [
+        "\u{3001}", "\u{3002}", "\u{FF0C}", "\u{FF0E}", "\u{FF09}", "\u{FF3D}", "\u{FF5D}", "\u{300D}", "\u{300F}", "\u{3011}", "\u{3015}",
+        "\u{3009}", "\u{300B}"
+    ]
+    private static let opening: Set<Character> = [
+        "\u{FF08}", "\u{FF3B}", "\u{FF5B}", "\u{300C}", "\u{300E}", "\u{3010}", "\u{3014}", "\u{3008}", "\u{300A}"
+    ]
+
+    static func compressed(_ runs: [TextRun]) -> [TextRun] {
+        // The first character behind each run, however many empty ones follow it.
+        var following: [Character?] = [nil]
+        for run in runs.dropFirst().reversed() { following.append(run.plainText.first ?? following.last ?? nil) }
+        var result: [TextRun] = []
+        for (run, following) in zip(runs, following.reversed()) {
+            let text = run.plainText
+            var part = ""
+            func close(narrowed: Bool) {
+                guard !part.isEmpty else { return }
+                var piece = run
+                piece.content = .text(part)
+                if narrowed { piece.style.characterSpacing = (run.style.characterSpacing ?? 0) - (run.style.fontSize ?? 11) / 2 }
+                result.append(piece)
+                part = ""
+            }
+            for (character, next) in zip(text, text.dropFirst().map(Optional.init) + [following]) {
+                guard let next, isPair(character, next), isFullWidth(character, in: run.style) else {
+                    part.append(character)
+                    continue
+                }
+                close(narrowed: false)
+                part = String(character)
+                close(narrowed: true)
+            }
+            close(narrowed: false)
+        }
+        return result
+    }
+
+    private static func isPair(_ first: Character, _ second: Character) -> Bool {
+        closing.contains(first) ? closing.contains(second) || opening.contains(second) : opening.contains(first) && opening.contains(second)
+    }
+
+    /// Proportional fonts have no blank halves.
+    private static func isFullWidth(_ character: Character, in style: TextStyle) -> Bool {
+        OfficeTextFont.resolve(style, theme: .office).advanceFactor(character) > 0.95
     }
 }
 
