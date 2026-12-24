@@ -13,6 +13,9 @@ import Musl
 
 /// Cross-platform atomic file writer preserving existing POSIX mode bits and syncing data + directory metadata.
 package enum SharedAtomicFileWriter {
+    /// Without the name of the file, which may be as long as the file system allows.
+    private static func temporaryName() -> String { ".swiftoffice-\(Foundation.UUID().uuidString).tmp" }
+
     package static func write(_ data: Data, to destinationURL: URL) throws(OfficeError) {
         guard destinationURL.isFileURL else {
             throw .invalidArgument("A local file URL is required")
@@ -85,7 +88,7 @@ package enum SharedAtomicFileWriter {
         }
 
         let dirURL = destinationURL.deletingLastPathComponent()
-        let tempName = ".\(destinationURL.lastPathComponent).swiftoffice-\(Foundation.UUID().uuidString).tmp"
+        let tempName = temporaryName()
         let tempURL = dirURL.appendingPathComponent(tempName)
         do {
             try data.write(to: tempURL)
@@ -148,7 +151,7 @@ package enum SharedAtomicFileWriter {
         let dirPath = dirURL.path
         let preservedMode = try inspectExistingPOSIXTarget(at: dstPath)
 
-        let tempName = ".\(destinationURL.lastPathComponent).swiftoffice-\(Foundation.UUID().uuidString).tmp"
+        let tempName = temporaryName()
         let tempPath = dirURL.appendingPathComponent(tempName).path
         let createMode = preservedMode == nil ? mode_t(0o666) : mode_t(0o600)
         let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, createMode)
