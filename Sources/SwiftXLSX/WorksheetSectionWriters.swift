@@ -227,7 +227,7 @@ extension Worksheet {
 
     /// Tells an address or a file from a place in the workbook: `Sheet1!A1`, `'My sheet'!A1`, `A1:B2`, a defined
     /// name, or anything after `#`.
-    static func isExternalLink(_ target: String) -> Bool {
+    package static func isExternalLink(_ target: String) -> Bool {
         if target.hasPrefix("#") || target.hasPrefix("'") { return false }
         let path = target.prefix { $0 != "#" }
         if path.contains("/") || path.contains("\\") { return true }
