@@ -139,10 +139,11 @@ struct DocumentSanitizerPackageScrubber {
             let sheets = try package.requiredSanitizerXMLPart(workbookPath, limits: limits).root.firstChild(localName: "sheets")
             sheetNames = Set((sheets?.children(localName: "sheet") ?? []).compactMap { $0.attribute(localName: "name")?.lowercased() })
         }
+        let customXML = package.customXMLParts()
         for path in package.partPaths where needsEveryPart || path.lowercased() == workbookPath {
             // Custom XML is the user's own data, not Office markup: it must parse, but its element names mean nothing here.
             guard var document = try package.sanitizerXMLPart(path, limits: limits),
-                  !path.lowercased().hasPrefix("/customxml/") else { continue }
+                  !customXML.contains(path.lowercased()) else { continue }
             var markup = SanitizerMarkup(
                 options: options,
                 removedIDs: removedIDs[path.lowercased()] ?? [],
@@ -263,10 +264,18 @@ struct DocumentSanitizerPackageScrubber {
             package = try OPCPackage(data: data, limits: limits)
         } catch {
             // A pattern in the `catch` itself crashes Swift compilers that are built with assertions, as on Windows.
-            if case .damaged(_, part: _?) = error { return nil }
+            // Any ZIP file can be embedded. One with content types is a document, and keeping it unchecked is not safe.
+            if error == .missingPart("[Content_Types].xml") { return nil }
             throw error
         }
-        guard (try? package.officeVariant()) != nil else { return nil }
+        guard package.relationships(for: "/").contains(where: { $0.type.hasSuffix("/officeDocument") }) else { return nil }
+        do {
+            _ = try package.officeVariant()
+        } catch {
+            // Such as `.xlsb` or a drawing of Visio.
+            if case .wrongFileType = error { return nil }
+            throw error
+        }
         return try OfficeDocument(data: data, limits: limits, allowMacros: true)
     }
 }
@@ -298,6 +307,20 @@ extension OPCPackage {
         return found
     }
 
+    /// Lowercased paths of the parts that are only used as custom XML. Any part can lie in the `customXml` folder.
+    func customXMLParts() -> Set<String> {
+        var markup = Set<String>()
+        for (source, relationships) in relationshipsByPart {
+            for relationship in relationships {
+                let kind = relationship.type.split(separator: "/").last?.lowercased() ?? ""
+                guard kind != "customxml", kind != "customxmlprops",
+                      let target = Self.resolveInternalTarget(of: relationship, relativeTo: source) else { continue }
+                markup.insert(target.lowercased())
+            }
+        }
+        return Set(partPaths.map { $0.lowercased() }.filter { $0.hasPrefix("/customxml/") && !markup.contains($0) })
+    }
+
     /// Whether the part's name or content type says it is XML, in which case it must parse.
     func isSanitizerXMLPart(_ path: String) -> Bool {
         let ext = (path as NSString).pathExtension.lowercased()
@@ -311,17 +334,17 @@ extension OPCPackage {
     func sanitizerXMLPart(_ path: String, limits: SecurityLimits) throws(OfficeError) -> SwiftOfficeCore.XMLDocument? {
         if isSanitizerXMLPart(path) { return try requiredSanitizerXMLPart(path, limits: limits) }
         guard let data = try partData(path, limits: limits) else { return nil }
-        let head = data.prefix(64).drop { [0xEF, 0xBB, 0xBF, 0xFE, 0xFF, 0x00, 0x20, 0x09, 0x0A, 0x0D].contains($0) }
-        guard head.first == 0x3C else { return nil }
+        let isVML = path.lowercased().hasSuffix(".vml") || contentType(forPart: path)?.lowercased().hasSuffix("vmldrawing") == true
+        let skipped: Set<UInt8> = [0xEF, 0xBB, 0xBF, 0xFE, 0xFF, 0x00, 0x20, 0x09, 0x0A, 0x0D]
+        let head = data.drop { skipped.contains($0) }.prefix(4_096)
+        guard isVML || head.first == 0x3C else { return nil }
         // Office refuses a DTD in its own markup, so this is an HTML page; an SVG image must still be checked.
-        let start = String(decoding: data.prefix(4_096).filter { $0 != 0 }, as: UTF8.self).lowercased()
-        if start.contains("<!doctype html") { return nil }
+        let start = String(decoding: head.filter { $0 != 0 }, as: UTF8.self).lowercased()
+        if !isVML, start.contains("<!doctype html") { return nil }
         do {
             return try xmlPart(path, limits: limits)
         } catch .damaged(let reason, let part) {
-            guard path.lowercased().hasSuffix(".vml") || contentType(forPart: path)?.lowercased().hasSuffix("vmldrawing") == true else {
-                return nil
-            }
+            guard isVML else { return nil }
             // Office writes `<![if gte mso 9]>` and unclosed `<br>` into VML and reads them back leniently.
             let text = String(decoding: data, as: UTF8.self)
                 .replacingOccurrences(of: "<!\\[(if [^\\]>]*|endif)\\]>", with: "", options: .regularExpression)

@@ -353,7 +353,8 @@ enum BIFF8StreamDecryptor {
         buf.append(UInt8(truncatingIfNeeded: block >> 16))
         buf.append(UInt8(truncatingIfNeeded: block >> 24))
         let digest = OfficeCryptoPrimitives.sha1(Data(buf))
-        return Array(digest.prefix(is40Bit ? 5 : keyByteLen))
+        // §2.3.5.2: a 40-bit key is filled with zeros to 128 bits, which RC4 does not treat like the short key.
+        return is40Bit ? digest.prefix(5) + [UInt8](repeating: 0, count: 11) : Array(digest.prefix(keyByteLen))
     }
 
     private static func applyRC4RecordDecryption(

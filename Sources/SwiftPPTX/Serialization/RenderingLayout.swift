@@ -9,7 +9,7 @@ extension Presentation {
             for (path, data) in store.rawParts {
                 package.setBinaryPart(path, data: data)
             }
-            package.relationshipsByPart = store.preservedRelationshipsByPart
+            package.relationshipsByPart = PartDictionary(store.preservedRelationshipsByPart)
         }
         return package
     }

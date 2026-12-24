@@ -18,6 +18,9 @@ extension WordPartReader {
         var output: [WordInline] = []
         var fieldStack: [ActiveComplexField] = []
         var activeComments: [Int]
+        /// Word nests two, a deletion in an insertion. Each level takes several kilobytes of stack.
+        static let maxRevisionDepth = 16
+        var revisionDepth = 0
 
         init(activeComments: [Int] = []) {
             self.activeComments = activeComments
@@ -112,6 +115,7 @@ extension WordPartReader {
                 try run(element, link: link, activeSDT: activeSDT, inDeletion: inDeletion, state: &state)
             case "commentRangeStart":
                 if let id = element.attribute(localName: "id").flatMap(Int.init) {
+                    try package.meter?.countCommentLinks(state.activeComments.count)
                     state.openComment(id)
                 }
             case "commentRangeEnd":
@@ -191,6 +195,7 @@ extension WordPartReader {
     ) throws(OfficeError) {
         let instr = element.attribute(localName: "instr") ?? ""
         var subState = InlineCollectorState(activeComments: state.activeComments)
+        subState.revisionDepth = state.revisionDepth
         try collectInlines(
             element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: inDeletion, state: &subState
         )
@@ -236,6 +241,10 @@ extension WordPartReader {
         let revID = element.attribute(localName: "id").flatMap(Int.init) ?? 0
         let author = element.attribute(localName: "author") ?? ""
         var subState = InlineCollectorState(activeComments: state.activeComments)
+        subState.revisionDepth = state.revisionDepth + 1
+        guard subState.revisionDepth <= InlineCollectorState.maxRevisionDepth else {
+            throw .limitExceeded("Tracked changes are nested more than \(InlineCollectorState.maxRevisionDepth) levels deep")
+        }
         try collectInlines(
             element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: isDeletion, state: &subState
         )
@@ -310,6 +319,7 @@ extension WordPartReader {
         inDeletion: Bool,
         state: inout InlineCollectorState
     ) throws(OfficeError) {
+        try package.meter?.countCommentLinks(state.activeComments.count)
         if Self.handleComplexFieldRunChild(child, fallbackFormat: format, state: &state) {
             return
         }

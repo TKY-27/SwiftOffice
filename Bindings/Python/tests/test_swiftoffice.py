@@ -153,6 +153,8 @@ class SwiftOfficeTests(unittest.TestCase):
             self.assertEqual(detect_format(saved), "xlsx")
         self.assertFalse(sanitize_bytes(raw)[1]["rebuiltFile"])
         self.assertIn("tea", extract_text_bytes(b"tea\t3", filename="items.tsv"))
+        # A NUL in a cell must not end the text for C and Python.
+        self.assertIn("a\ufffdb\tlast", extract_text_bytes(b"a\0b,last\n", filename="items.csv"))
 
     def test_encryption(self):
         encrypted = convert_bytes(make_xlsx(), "xlsx", output_password="abc")
