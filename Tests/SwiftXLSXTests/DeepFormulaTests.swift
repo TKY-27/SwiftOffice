@@ -17,7 +17,7 @@ struct DeepFormulaTests {
             done.signal()
         }
         #if DEBUG
-        thread.stackSize = 2 * 1024 * 1024 // Frames are several times larger without optimization.
+        thread.stackSize = 6 * 1024 * 1024 // Frames are several times larger without optimization, and again with sanitizers.
         #else
         thread.stackSize = 512 * 1024
         #endif

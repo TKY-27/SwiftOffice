@@ -37,7 +37,7 @@ for input in crash-* oom-* timeout-*; do
   log=$("$home/Fuzz" "${limits[@]}" "$input" 2>&1 || true)
   echo "$log" > "$input.log"
   # The message, or else the first frame of our own code.
-  what=$(echo "$log" | grep -m1 -oE "Fatal error: .*|ERROR: libFuzzer: (timeout|out-of-memory).*" || echo "trap or memory error")
+  what=$(echo "$log" | grep -m1 -oE "Fatal error: .*|ERROR: libFuzzer: (timeout|out-of-memory).*" | sed 's/ differs: .*/ differs/' || echo "trap or memory error")
   where=$(echo "$log" | grep -m1 -oE "in \\\$s[0-9A-Za-z_]*(SwiftOffice|SwiftDOCX|SwiftXLSX|SwiftPPTX|OfficeCore|OfficeRender)[^ ]*" || true)
   echo "$(echo "$what $where" | cut -c1-260)|$input"
 done | sort -t'|' -k1,1 | awk -F'|' '{ n[$1]++; if (!($1 in first)) first[$1] = $2 } END { for (k in n) print n[k] "x " first[k] " " k }' \

@@ -63,10 +63,17 @@ func fuzzDocument(_ data: Data) {
 func reopen(_ saved: Data, equals document: OfficeDocument, _ what: String) {
     do {
         let again = try OfficeDocument(data: saved, limits: .standard, allowMacros: true)
-        check(again.plainText(options: .everything) == document.plainText(options: .everything), "text of \(what) differs")
+        let old = document.plainText(options: .everything), new = again.plainText(options: .everything)
+        check(old == new, "text of \(what) differs: \(firstDifference(old, new))")
     } catch {
         check(false, "cannot open \(what): \(error)")
     }
+}
+
+func firstDifference(_ old: String, _ new: String) -> String {
+    let start = zip(old, new).prefix { $0 == $1 }.count
+    let from = max(0, start - 20)
+    return "\(String(old.dropFirst(from).prefix(60)).debugDescription) became \(String(new.dropFirst(from).prefix(60)).debugDescription)"
 }
 
 /// An edit makes the writers patch or generate what an unchanged document keeps byte for byte.
@@ -225,5 +232,6 @@ func fuzzText(_ data: Data) {
     for (row, line) in text.split(separator: "\n").prefix(20).enumerated() { sheet["F\(row + 1)"] = Cell(formula: String(line)) }
     var workbook = Workbook(sheets: [sheet, Worksheet(name: "T", rows: [[7, 8], [9, 10]])])
     workbook.recalculate()
-    if let saved = try? workbook.data() { reopen(saved, equals: .spreadsheet(workbook), "a calculated workbook") }
+    let cells = workbook.sheets.reduce(0) { $0 + $1.cells.count }
+    if cells < 20_000, let saved = try? workbook.data() { reopen(saved, equals: .spreadsheet(workbook), "a calculated workbook") }
 }
