@@ -50,3 +50,44 @@ It does not measure cryptographic protections, all save paths, or the whole suit
 The last line is the fairest one, because nobody had looked at those changes when the tests were written. It also shows
 how small the pool is: the two samples share 204 changes. Tests for the gaps that could give a wrong file or a wrong result
 were added afterwards, so that line cannot be repeated with the current tests.
+
+## Fuzzing
+
+The package in `Fuzz` feeds changed files to the library under libFuzzer and Address Sanitizer. It needs Linux, because
+Apple's toolchain has no libFuzzer. A mutator unpacks ZIP files, compound files and PNG pictures, changes one part and
+packs them again, so that most inputs pass the checksums and reach the parsers. Besides crashes, a run stops at an input
+that takes more than 60 seconds or 2.5 GB, and at a broken promise:
+
+- What the library saves, it opens again with the default limits, with the same text. An edit is still there.
+- The incremental inflater, the one-shot inflater and zlib agree. So do both ZIP readers, and both Excel readers.
+- Saved XML, ZIP and compound files read back equal, and canonical XML stays as it is.
+
+Pull requests that change the sources run a fixed set of inputs. The long run starts weekly or by hand
+(`gh workflow run fuzz.yml -f minutes=60`), continues from the inputs of the last one, uploads what it found, and prints
+the coverage of every parser. To repeat a finding on any platform:
+
+```bash
+FUZZ_TARGET=document swift run --package-path Fuzz -c release -Xswiftc -enable-testing Fuzz crash-1234
+```
+
+### Results in December 2026
+
+Two runs with 84 hours of processor time. Edges are those that the last run reached, of 785,570 in the library and the fuzzer.
+
+| Inputs | Target | Executions | Edges |
+|---|---|---:|---:|
+| Word | `document` | 202,083 | 49,312 |
+| Excel, `.xlsb` | `document` | 429,511 | 49,704 |
+| PowerPoint | `document` | 238,101 | 35,831 |
+| OpenDocument | `document` | 92,495 | 51,752 |
+| `.doc`, `.xls`, `.ppt` | `document` | 400,223 | 52,346 |
+| Encrypted and signed files | `document` | 914,172 | 43,750 |
+| ZIP, OPC and compound files | `archive` | 7,384,526 | 4,536 |
+| DEFLATE | `inflate` | 2,640,268 | 1,061 |
+| XML and canonical XML | `xml` | 2,237,780 | 3,137 |
+| PNG, JPEG, BMP, WMF, EMF | `image` | 985,315 | 12,179 |
+| TrueType, CFF and shaping | `font` | 14,253,136 | 5,441 |
+| Formulas, number formats, CSV, LaTeX | `text` | 2,008,637 | 47,407 |
+
+OpenDocument files run slowest, at about 15 inputs a second. Least reached are signature checks (59% of the lines of
+`XMLDSigCrypto.swift`), decryption (56%), BMP pictures (73%) and some functions: dynamic arrays (36%) and odd bond periods (39%).

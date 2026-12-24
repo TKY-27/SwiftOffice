@@ -98,6 +98,7 @@ extension SheetLayout {
         // Grid lines do not cross a merged cell.
         if fill == .none, address != end, sheet.printLayout.showsGridLines { fill = .solid(.white) }
         var box = TextBox(body, frame: frame, fill: fill, name: address.description)
+        if !body.plainText.isEmpty, let address = cell.webAddress { box.hyperlink = .url(address) }
         let selection = selectionWidth(from: address, cell: cell, grid: grid)
         if selection > 0 {
             box.text = cell.renderedBody(

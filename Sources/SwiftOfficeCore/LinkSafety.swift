@@ -57,4 +57,13 @@ package enum LinkSafety {
         return trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed.union(CharacterSet(charactersIn: "%#")))
             .flatMap { URL(string: $0) == nil ? nil : $0 }
     }
+
+    /// The address for a link in PDF, SVG and HTML, in ASCII: PDF has no other characters there, and viewers read them wrong.
+    package static func pageAddress(_ address: String) -> String? {
+        exportAddress(address).map { address in
+            address.utf8.reduce(into: "") { result, byte in
+                result += byte < 0x80 ? String(UnicodeScalar(byte)) : String(format: "%%%02X", byte)
+            }
+        }
+    }
 }

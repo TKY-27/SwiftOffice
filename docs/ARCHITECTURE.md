@@ -83,6 +83,7 @@ Every reader treats the file as untrusted.
 | Saved files against Microsoft's Open XML SDK, and rules that only Office knows | `Scripts/validate-openxml` |
 | Pictures of pages against LibreOffice | `Scripts/visual-diff.py` |
 | [Seeded mutation sample](Verification.md#mutation-testing) | `Scripts/mutation-test.py` |
+| [Changed and damaged files](Verification.md#fuzzing) | `Fuzz/fuzz.sh`, on Linux |
 | Speed and memory against other libraries | `Scripts/compare-libraries.py` |
 | [Z3 models, bounds and comparisons with Swift](Verification.md) | `Scripts/formal-verify.py` |
 
