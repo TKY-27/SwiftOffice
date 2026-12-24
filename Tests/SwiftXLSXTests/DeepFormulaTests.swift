@@ -82,6 +82,7 @@ struct DeepFormulaTests {
         #expect(refused)
     }
 
+    #if !os(WASI) // Four times the depth that Excel allows needs a thread with more stack.
     private static let deepestFormulas: [String] = [
         [run("(", 255), "1", run(")", 255)].joined(),
         [run("-(1+", 85), "1", run(")", 85)].joined(),
@@ -95,6 +96,7 @@ struct DeepFormulaTests {
         let direct = Self.onSmallStack { Workbook(sheets: [Worksheet(name: "Data")]).evaluate(formula) }
         #expect(direct == .number(formula.hasPrefix("-") ? -2 : 1))
     }
+    #endif
 
     @Test("A function that calls itself with a deep body does not overflow the stack")
     func recursiveLambda() {

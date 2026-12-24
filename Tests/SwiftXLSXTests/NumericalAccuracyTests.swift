@@ -262,7 +262,7 @@ struct NumericalAccuracyTests {
 
     @Test func cellAndStyleLayoutStaysCompactWithCopyOnWriteSemantics() throws {
         #expect(MemoryLayout<Cell>.stride <= 80, "Cell stride \(MemoryLayout<Cell>.stride)")
-        #expect(MemoryLayout<CellStyle>.stride == 8)
+        #expect(MemoryLayout<CellStyle>.stride == MemoryLayout<Int>.stride)
         #expect(CellStyle().sharesStorage(with: CellStyle()))
         // The formula evaluator has them in every frame of a stack that may have 512 KB.
         #expect(MemoryLayout<Worksheet>.stride <= 512, "Worksheet stride \(MemoryLayout<Worksheet>.stride)")

@@ -333,6 +333,7 @@ jobs:
             -Xswiftc -enable-testing -Xlinker -z -Xlinker stack-size=1048576
       # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
       - name: Test
+        timeout-minutes: 30
         run: python3 Scripts/test-wasm.py "$(swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
 
   apple-devices:

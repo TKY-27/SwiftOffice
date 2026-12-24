@@ -24,9 +24,9 @@ How each platform is checked with every change:
 
 Minimum versions are macOS 14, iOS 17, tvOS 17, watchOS 10 and visionOS 1.
 
-`Int` has 32 bits on WebAssembly and on Apple Watch Series 4 to 8 and the first two SE models. Sizes in a file that do not fit give an error, as damaged files do. Two results differ from other platforms: an argument of a function that must be a whole number gives `#NUM!` above 1,073,741,823, and a number above 2,146,483,646 with a date format shows `#####`.
+`Int` has 32 bits on WebAssembly and on Apple Watch Series 4 to 8 and the first two SE models. Sizes in a file that do not fit give an error, as damaged files do. Two results differ from other platforms there: an argument of a function that must be a whole number gives `#NUM!` above 1,073,741,823, and a number above 2,146,483,646 with a date format shows `#####`.
 
-A program for WebAssembly needs a stack of 1 MB. The default is much smaller, and an overflow there overwrites other memory instead of stopping the program. Link with:
+A program for WebAssembly needs a stack of 1 MB. The default is much smaller, and an overflow overwrites other memory instead of stopping the program. With 1 MB, 64 nested functions are calculated, which is the limit of Excel. Much deeper formulas can give `#NUM!`. Link with:
 
 ```bash
 swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm -Xlinker -z -Xlinker stack-size=1048576

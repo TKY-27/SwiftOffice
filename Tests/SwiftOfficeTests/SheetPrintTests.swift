@@ -480,7 +480,7 @@ struct SheetPrintTests {
         #expect(try reopened.checkedPages().map(\.marginTexts) == before)
     }
 
-    @Test("Extreme print settings neither crash nor run away", .timeLimit(.minutes(15)), arguments: [
+    @Test("Extreme print settings neither crash nor run away", stopsEndlessLoops, arguments: [
         ("<printOptions headings=\"1\" gridLines=\"1\"/>", "Data!$1:$1048576,Data!$A:$XFD", "Data!$A:$XFD"),
         ("<pageSetup scale=\"10\"/>", "Data!$1048576:$1", "Data!$XFD$1048576"),
         ("<pageMargins left='99' right='-1' top='NaN' bottom='1e300' header='inf' footer='-9'/>", "Data!$1:$4", "Data!$Z$9:$A$1"),

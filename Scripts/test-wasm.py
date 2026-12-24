@@ -19,10 +19,10 @@ programs = [path for path in sorted(folder.glob("*-test-runner*")) if path.is_fi
 
 def run(program):
     with tempfile.TemporaryDirectory() as scratch:
-        # The tests find their files by the path of the source. Tests that start together would share their time limits.
+        # The tests find their files by the path of the source.
         command = ["wasmtime", "run", "-W", "max-wasm-stack=16777216", "--dir", f"{scratch}::/tmp", "--dir", f"{tests}::{tests}"]
         done = subprocess.run(
-            [*command, str(program), "--testing-library", "swift-testing", "--no-parallel", *(f"--filter={name}" for name in sys.argv[2:])],
+            [*command, str(program), "--testing-library", "swift-testing", *(f"--filter={name}" for name in sys.argv[2:])],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
         )
     return program.name, done.returncode, re.sub(r"\x1b\[[0-9;]*m", "", done.stdout)
