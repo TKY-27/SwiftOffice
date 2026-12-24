@@ -118,7 +118,7 @@ export class Document {
     return call("replace", this.#handle, record(replacements, v => typeof v === "string"));
   }
   export(format = "pdf", opts) {
-    const { page = format === "pdf" || format === "html" ? -1 : 0, scale = 2, quality = 0.9 } =
+    const { page = ["pdf", "html"].includes(String(format).toLowerCase()) ? -1 : 0, scale = 2, quality = 0.9 } =
       options(opts, ["page", "scale", "quality"]);
     return call("export", this.#handle, format, page, scale, quality);
   }

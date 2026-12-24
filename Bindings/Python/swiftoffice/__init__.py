@@ -546,7 +546,7 @@ class Document:
     def export(self, format: ExportFormat = "pdf", *, page: int | None = None,
                scale: float = 2.0, quality: float = 0.9) -> bytes:
         if page is None:
-            page = -1 if format in ("pdf", "html") else 0
+            page = -1 if str(format).lower() in ("pdf", "html") else 0
         return _bytes(_get_lib().swiftoffice_doc_export, self._ptr, _opt_str(format), _index(page), _number(scale), _number(quality))
 
     def convert(self, target: str, *, password: str | None = None) -> bytes:

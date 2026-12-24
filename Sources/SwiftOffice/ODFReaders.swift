@@ -533,9 +533,12 @@ struct ODSContentReader {
     }
 
     private func parseNamedExpressions(_ container: XMLElement, into map: inout [String: String]) {
+        // Names that differ only in upper and lower case are one name, for formulas and for Excel.
+        var spellings = Dictionary(map.keys.map { ($0.lowercased(), $0) }) { $1 }
         for child in container.elementChildren {
             guard let name = ODFXML.attr(child, "table:name", local: "name"), !name.isEmpty else { continue }
-            let key = names.excelName(name)
+            let clean = names.excelName(name), key = spellings[clean.lowercased(), default: clean]
+            defer { if map[key] != nil { spellings[clean.lowercased()] = key } }
             let local = ODFXML.localName(of: child.name)
             // A database range may have the name of an expression. Formulas mean the expression.
             if local == "database-range", !name.hasPrefix("__Anonymous_"), map[key] == nil,
