@@ -7,8 +7,9 @@ import SwiftOfficeRender
 import Testing
 
 /// Small files that ask for far more work or memory than their size suggests. Each test took minutes, gigabytes or a
-/// crash before the limit that it covers.
-@Suite("Small files with a large appetite", .timeLimit(.minutes(1)))
+/// crash before the limit that it covers. All tests start at the same time and their time limits include the wait for a thread,
+/// which was four minutes on a Windows runner.
+@Suite("Small files with a large appetite", .timeLimit(.minutes(15)))
 struct HostileFileTests {
     private func expectLimit(_ body: () throws -> Void) {
         #expect { try body() } throws: { error in
