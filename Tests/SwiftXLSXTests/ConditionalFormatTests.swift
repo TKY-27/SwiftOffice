@@ -185,7 +185,7 @@ struct ConditionalFormatTests {
     func barLengths(rule: (String, String), values: [Double], expected: [String]) throws {
         let page = try Fixture(rows: values.map { [.number($0)] }, formats: rule.0, extended: rule.1).page()
         #expect(try Self.bars(page, rows: 4) == expected)
-        #expect(page.box("A4")?.text.plainText == Cell(.number(values[3])).displayText(), "the value stays")
+        #expect(page.box("A4")?.text.plainText == SpreadsheetFormat.general(values[3]), "the value stays")
     }
 
     @Test func looksOfBars() throws {
@@ -194,7 +194,8 @@ struct ConditionalFormatTests {
             return try Fixture(rows: [[-1], [1], ["text"], [2]], formats: rule.0, extended: rule.1).page()
         }
         func bar(_ page: OfficePage) throws -> AutoShape {
-            try #require(page.shapes(in: #require(page.box("A4")).frame).first)
+            let cell = try #require(page.box("A4")).frame
+            return try #require(page.shapes(in: cell).first)
         }
         let plain = try page(""), solid = try page("gradient=\"0\" border=\"1\" showValue=\"0\"")
         if case .linearGradient(let stops, _) = try bar(plain).fill {
