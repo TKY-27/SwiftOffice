@@ -776,7 +776,7 @@ extension WordWriter {
         return SwiftOfficeCore.XMLElement("w:hyperlink", attributes + [("w:history", "1")], elements: runs)
     }
 
-    /// One `w:r` per text segment; `\t` and `\n` in run text become `w:tab` and `w:br`.
+    /// One `w:r` per text segment; tabs and line ends in run text become `w:tab` and `w:br`.
     mutating func textRuns(
         _ run: WordRun,
         hyperlink: Bool,
@@ -796,7 +796,7 @@ extension WordWriter {
             case "\t":
                 flush()
                 content.append(SwiftOfficeCore.XMLElement("w:tab"))
-            case "\n", "\r\n", "\r":
+            case "\n", "\r\n", "\r", "\u{B}", "\u{C}":
                 flush()
                 content.append(SwiftOfficeCore.XMLElement("w:br"))
             default:
