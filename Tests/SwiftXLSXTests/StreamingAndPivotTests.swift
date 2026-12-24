@@ -393,6 +393,37 @@ struct StreamingAndPivotTests {
 
     // MARK: - 6. PivotTable `<location>` `firstDataRow > firstHeaderRow`, `<pivotCaches>` Order, `<sharedItems>` & 1904 Epoch
 
+    /// Excel refuses a pivot table with items that differ only in upper and lower case.
+    @Test func pivotItemsDoNotDifferInCase() throws {
+        let data = Worksheet(name: "Data", rows: [
+            ["Item", "Kind", "n"], ["Tea", "Hot", 1], ["TEA", "hot", 2], ["tea", "Cold", 4], ["Milk", "COLD", 8]
+        ])
+        func result(_ filter: Set<String>?) throws -> (cells: [String], items: [String]) {
+            let pivot = PivotTable(
+                name: "P", sourceSheetName: "Data", sourceRange: try CellRange("A1:C5"), targetSheetName: "Report",
+                targetOrigin: try CellAddress("A5"), rowFields: ["Item"],
+                valueFields: [PivotTable.ValueField(sourceColumn: "n", aggregation: .sum)],
+                filterFields: [PivotTable.FilterField(sourceColumn: "Kind", selectedValues: filter)]
+            )
+            var book = Workbook(sheets: [data, Worksheet(name: "Report")], pivotTables: [pivot])
+            try book.refreshPivotTables()
+            let report = book.sheets[1]
+            let package = try OPCPackage(data: book.data())
+            let cache = try #require(try package.xmlPart("/xl/pivotCache/pivotCacheDefinition1.xml")?.root)
+            let fields = cache.firstChild(localName: "cacheFields")?.elementChildren.prefix(2) ?? []
+            let items = fields.flatMap { $0.firstChild(localName: "sharedItems")?.elementChildren ?? [] }
+            return (
+                report.cells.keys.sorted().compactMap { report.cells[$0]?.displayText(uses1904DateSystem: false) },
+                items.compactMap { $0[attribute: "v"] }
+            )
+        }
+        let all = try result(nil)
+        #expect(all.items == ["Milk", "Tea", "Cold", "Hot"])
+        #expect(all.cells.contains("7") && all.cells.contains("8") && !all.cells.contains("TEA"))
+        let hot = try result(["HOT"])
+        #expect(hot.cells.contains("3") && !hot.cells.contains("Milk"))
+    }
+
     @Test func pivotTableSchemaLocationSharedItemsAnd1904EpochFidelity() throws {
         var dataSheet = Worksheet(name: "Sales")
         try dataSheet.set(Cell(.text("Region")), at: "A1")

@@ -107,6 +107,9 @@ public struct PivotTable: Sendable, Hashable, Codable {
         /// The texts to keep, matching exactly and with case. `nil` keeps all.
         public var selectedValues: Set<String>?
 
+        /// To compare, because upper and lower case do not matter.
+        var selectedKeys: Set<String>? { selectedValues.map { Set($0.map { $0.lowercased() }) } }
+
         public init(sourceColumn: String, selectedValues: Set<String>? = nil) {
             self.sourceColumn = sourceColumn
             self.selectedValues = selectedValues
@@ -574,6 +577,8 @@ extension PivotTableEngine {
         guard !dataRows.isEmpty else { return [] }
         var records: [[PivotBucketKey]] = []
         let width = columns.count
+        // Excel takes `Tea` and `TEA` for the same item, refuses a file that has both, and shows the first spelling.
+        var spellings = [[String: String]](repeating: [:], count: width)
         for row in dataRows {
             var rowBuckets: [PivotBucketKey] = []
             rowBuckets.reserveCapacity(width)
@@ -584,7 +589,12 @@ extension PivotTableEngine {
                 if cellVal != .blank {
                     hasNonBlank = true
                 }
-                rowBuckets.append(PivotBucketKey.from(cellVal, uses1904: uses1904))
+                var bucket = PivotBucketKey.from(cellVal, uses1904: uses1904)
+                if case .text(let text) = bucket {
+                    let column = rowBuckets.count, key = text.lowercased()
+                    if let first = spellings[column][key] { bucket = .text(first) } else { spellings[column][key] = text }
+                }
+                rowBuckets.append(bucket)
             }
             if hasNonBlank {
                 records.append(rowBuckets)
@@ -599,17 +609,10 @@ extension PivotTableEngine {
         filterIndices: [Int],
         uses1904: Bool
     ) -> [[PivotBucketKey]] {
+        let filters = zip(filterIndices, filters).compactMap { index, filter in filter.selectedKeys.map { (index, $0) } }
         guard !filters.isEmpty else { return records }
         return records.filter { record in
-            for (idx, filterField) in filters.enumerated() {
-                guard let allowed = filterField.selectedValues else { continue }
-                let colOffset = filterIndices[idx]
-                let token = record[colOffset].filterToken(uses1904: uses1904)
-                if !allowed.contains(token) {
-                    return false
-                }
-            }
-            return true
+            filters.allSatisfy { $1.contains(record[$0].filterToken(uses1904: uses1904).lowercased()) }
         }
     }
 
