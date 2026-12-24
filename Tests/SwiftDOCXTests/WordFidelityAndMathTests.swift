@@ -118,11 +118,11 @@ struct WordFidelityTests {
     @Test func paragraphWithOwnTextAndAlternateContentTextboxReplacesBoth() throws {
         var pkg = OPCPackage()
         let mainPath = "/word/document.xml"
-        pkg.addRelationship(from: "/", type: WordRelationshipTypes.officeDocument, target: "word/document.xml")
+        pkg.addRelationship(from: "/", type: OPCRelationshipTypes.officeDocument, target: "word/document.xml")
         let docXML = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <w:document xmlns:w="\(WordNamespaces.main)" xmlns:wp="\(WordNamespaces.wp)"
-          xmlns:a="\(WordNamespaces.drawingML)" xmlns:wps="\(WordNamespaces.wps)"
+        <w:document xmlns:w="\(WordNamespaces.w)" xmlns:wp="\(WordNamespaces.wp)"
+          xmlns:a="\(OPCNamespaces.drawingML)" xmlns:wps="\(WordNamespaces.wps)"
           xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
           xmlns:v="urn:schemas-microsoft-com:vml" mc:Ignorable="wps">
           <w:body>
