@@ -741,6 +741,9 @@ extension OfficeDocument {
     }
 
     private func convertUnencryptedInterchangeData(to normalizedTarget: String, report: ConversionIssues?) throws -> Data {
+        if let report, case .spreadsheet(let book) = self, ["pdf", "svg", "png", "jpg", "jpeg", "html"].contains(normalizedTarget) {
+            report.include(book.incompleteFormatIssues())
+        }
         switch normalizedTarget {
         case "odt":
             guard case .word(let doc) = self else {

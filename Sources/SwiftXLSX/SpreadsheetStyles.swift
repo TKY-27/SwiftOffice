@@ -140,7 +140,7 @@ struct SpreadsheetStyles {
     private var xfs: [SwiftOfficeCore.XMLElement]
     private var dxfs: [SwiftOfficeCore.XMLElement]
     private var styleIDs: [CellStyle: Int] = [:]
-    private var dxfIDs: [CellStyle: Int] = [:]
+    private var dxfIDs: [SwiftOfficeCore.XMLElement: Int] = [:]
     private var customIDs: [String: Int] = [:]
     private var nextID = 164
     private var fontIDs: [SwiftOfficeCore.XMLElement: Int] = [:]
@@ -330,7 +330,8 @@ struct SpreadsheetStyles {
         style.sourceProvenance = StyleProvenance(
             xfIndex: index, xfElement: dxf,
             fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
-            baseline: style.snapshot
+            baseline: style.snapshot,
+            differential: DifferentialFormat(dxf, style: style, theme: themePalette, indexed: indexed)
         )
         return style
     }
@@ -492,9 +493,7 @@ struct SpreadsheetStyles {
         }
         if styleIDs[CellStyle()] == nil { styleIDs[CellStyle()] = 0 }
 
-        for (i, dxfStyle) in Self.readDXFs(existing, themePalette: themePalette).enumerated() where dxfIDs[dxfStyle] == nil {
-            dxfIDs[dxfStyle] = i
-        }
+        for (i, dxf) in dxfs.enumerated() where dxfIDs[dxf] == nil { dxfIDs[dxf] = i }
         for dxf in dxfs {
             if let numFmt = dxf.firstChild(localName: "numFmt"),
                let id = numFmt[attribute: "numFmtId"].flatMap(Int.init), (0...65535).contains(id) {
@@ -581,27 +580,23 @@ struct SpreadsheetStyles {
         return id
     }
 
-    mutating func dxfID(for style: CellStyle) throws -> Int {
+    mutating func dxfID(for style: CellStyle, format: DifferentialFormat?) throws -> Int {
         if let prov = style.sourceProvenance,
            style.snapshot == prov.baseline,
            dxfs.indices.contains(prov.xfIndex),
            dxfs[prov.xfIndex] == prov.xfElement {
             return prov.xfIndex
         }
-        if let existing = dxfIDs[style] { return existing }
+        let element = try dxfElement(for: style, format: format)
+        if let existing = dxfIDs[element] { return existing }
         let id = dxfs.count
-        dxfs.append(try dxfElement(for: style))
-        dxfIDs[style] = id
+        dxfs.append(element)
+        dxfIDs[element] = id
         return id
     }
 
-    /// The element for a conditional format: the one from its file if that still says the same.
-    mutating func dxfElement(for style: CellStyle) throws -> SwiftOfficeCore.XMLElement {
-        if let source = style.sourceProvenance, style.snapshot == source.baseline, source.xfElement.localName == "dxf" {
-            var element = source.xfElement
-            element.name = "dxf"
-            return element
-        }
+    /// The element for the look of a conditional format.
+    mutating func dxfElement(for style: CellStyle, format: DifferentialFormat?) throws -> SwiftOfficeCore.XMLElement {
         var children: [SwiftOfficeCore.XMLElement] = []
 
         var fontChildren: [SwiftOfficeCore.XMLElement] = []
@@ -638,13 +633,15 @@ struct SpreadsheetStyles {
         }
 
         if let b = style.borders, !b.isEmpty {
-            children.append(try Self.makeBorderElement(b))
+            var border = try Self.makeBorderElement(b)
+            // Here, a side without a line would remove that of the cell.
+            border.children.removeAll { if case .element(let side) = $0 { side.attributes.isEmpty } else { false } }
+            children.append(border)
         }
         if let prot = Self.makeProtectionElement(style.protection) {
             children.append(prot)
         }
-
-        return SwiftOfficeCore.XMLElement("dxf", elements: children)
+        return format?.merged(with: children, for: style) ?? SwiftOfficeCore.XMLElement("dxf", elements: children)
     }
 
     static func makeBorderElement(_ cellBorders: CellBorders) throws -> SwiftOfficeCore.XMLElement {

@@ -84,7 +84,7 @@ Rules follow Excel. The one with the lowest number decides on each part of the l
 - `TODAY()` and rules about dates use the time of the export, like `&D`.
 - Icons are simple shapes in the colors of recent versions of Excel, not Microsoft's pictures.
 - Empty cells are painted as far as the content or the print area reaches. A rule alone does not add pages. Where a range covers more than 100,000 cells, only cells that the file stores are painted.
-- Functions that give the same for every cell, such as `MAX($A$1:$A$9)`, are calculated once. Rules are not shown once all rules of a workbook cover more than 50 million cells, or their formulas go through more than 200 million. `SUM($A$1:$A1)` does that in about 20,000 rows.
+- Functions that give the same for every cell, such as `MAX($A$1:$A$9)`, are calculated once. A rule is left out if the rules of the workbook would then cover more than 50 million cells, or their formulas go through more than 200 million. `SUM($A$1:$A1)` does that in about 20,000 rows. A sheet shows at most 200,000 painted cells that the file does not store. `validate()` reports `XLSX_CONDITIONAL_FORMATS_NOT_SHOWN` for a sheet where such a limit leaves something out.
 
 ## Slides
 

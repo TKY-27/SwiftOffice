@@ -742,7 +742,9 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     }
 
     public var ranges: [CellRange]
-    public var type: RuleType
+    public var type: RuleType {
+        didSet { if type != oldValue { details?.forgetType(from: oldValue, to: type) } }
+    }
     /// The rule with the lowest number wins where rules disagree. Give each rule of a sheet its own number.
     public var priority: Int
     public var `operator`: DataValidation.Operator?
@@ -757,7 +759,15 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     /// Turns `top10` and `aboveAverage` around.
     public var isBottom: Bool
     /// The look to add. Only what differs from a default style is used.
-    public var style: CellStyle?
+    public var style: CellStyle? {
+        didSet {
+            // JSON has the format, but not where a style comes from.
+            let source = style?.sourceProvenance
+            if source != nil || oldValue?.sourceProvenance != nil { format = source?.differential }
+        }
+    }
+    /// What the file says about the look beyond `style`.
+    var format: DifferentialFormat?
     /// Two or three colors of six hexadecimal digits: for the lowest value, the middle and the highest value.
     public var colorScaleColors: [OfficeColor]
     /// Where these colors stand in the file that the rule comes from. `nil` is the lowest value, the median and the highest.
@@ -787,6 +797,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
         self.isPercent = isPercent
         self.isBottom = isBottom
         self.style = style
+        format = style?.sourceProvenance?.differential
         self.colorScaleColors = colorScaleColors
     }
 }

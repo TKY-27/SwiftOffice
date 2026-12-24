@@ -79,13 +79,15 @@ extension Workbook {
         for (address, look) in looks { sheet.cells[address] = look.applied(to: sheet.cells[address] ?? Cell()) }
         var result = ""
         var row = 0
-        // Very large sheets are lists of addresses and values, where a look has no cell.
+        // Very large sheets are lists of addresses and values.
         let isGrid = sheet.hasTextGrid
         sheet.forEachTextRow(epoch1904: uses1904DateSystem) { texts in
             row += 1
             result += "<tr>"
             for (column, text) in texts.enumerated() {
-                let look = isGrid ? looks[CellAddress(uncheckedRow: row, column: column + 1)] : nil
+                let address = isGrid ? CellAddress(uncheckedRow: row, column: column + 1)
+                    : column == 1 ? try? CellAddress(texts[0]) : nil
+                let look = address.flatMap { looks[$0] }
                 let css = look?.css ?? ""
                 result += css.isEmpty ? "<td>" : "<td style=\"\(css)\">"
                 if let icon = look?.icon, icon.isKnown {

@@ -28,19 +28,20 @@ struct ConditionalLook {
 
     fileprivate init() {}
 
-    /// The look that a rule gives. A style from a file also says what a rule turns off, which `CellStyle` cannot.
-    fileprivate init(_ style: CellStyle, palette: [String]) {
-        let source = style.sourceProvenance.flatMap { $0.baseline == style.snapshot ? $0 : nil }
+    /// The look that a rule gives. Its format also says what it turns off, which `CellStyle` cannot.
+    fileprivate init(_ style: CellStyle, format: DifferentialFormat?, palette: [String]) {
         func isOn(_ name: String, _ value: Bool) -> Bool? {
-            value || source?.fontElement?.firstChild(localName: name) != nil ? value : nil
+            value || format?.part("font", for: style)?.firstChild(localName: name) != nil ? value : nil
         }
         (isBold, isItalic) = (isOn("b", style.isBold), isOn("i", style.isItalic))
         (isUnderlined, isStrikethrough) = (isOn("u", style.isUnderlined), isOn("strike", style.isStrikethrough))
         (fontColor, numberFormat) = (style.fontColor, style.numberFormat)
         fill = style.backgroundColor.map(OfficeFillStyle.solid)
-        if let element = source?.fillElement?.elementChildren.first { fill = CellStyle.conditionalFill(element, palette: palette) ?? fill }
+        if let element = format?.part("fill", for: style)?.elementChildren.first {
+            fill = CellStyle.conditionalFill(element, palette: palette) ?? fill
+        }
         func edge(_ name: String, _ own: CellBorderEdge?) -> CellBorderEdge? {
-            own ?? source?.borderElement?.firstChild(localName: name).map { _ in CellBorderEdge(style: .none) }
+            own ?? format?.part("border", for: style)?.firstChild(localName: name).map { _ in CellBorderEdge(style: .none) }
         }
         (top, bottom) = (edge("top", style.borders?.top), edge("bottom", style.borders?.bottom))
         (left, right) = (edge("left", style.borders?.left), edge("right", style.borders?.right))
@@ -86,32 +87,42 @@ struct ConditionalLook {
 
 /// Finds the looks that the conditional formats of a workbook give to its cells. The rules of all sheets share a budget.
 final class ConditionalFormatEvaluator {
-    /// How many cells all rules may be tested on, and how many cells their formulas may go through in ranges. A rule that
-    /// needs more has no effect.
-    private static let maxTests = 50_000_000
-    private static let maxScannedCells = 200_000_000
-    /// Cells that the file does not store, but a rule paints.
-    private static let maxEmptyCells = 200_000
+    struct Limits {
+        /// How many cells all rules may be tested on.
+        var tests = 50_000_000
+        /// How many cells the formulas of all rules may go through in ranges.
+        var scannedCells = 200_000_000
+        /// Cells of a sheet that the file does not store, but a rule paints.
+        var emptyCells = 200_000
+    }
 
     private let book: Workbook
     private let palette: [String]
+    private let limits: Limits
     private lazy var engine = book.engineForSavedResults(now: SheetPrintClock.now)
     private var tests = 0
+    /// Sheets with rules that had no effect, or not on all cells, because of a limit.
+    private(set) var incompleteSheets: Set<Int> = []
 
-    init(_ book: Workbook, palette: [String]) {
-        self.book = book
-        self.palette = palette
+    init(_ book: Workbook, palette: [String], limits: Limits = Limits()) {
+        (self.book, self.palette, self.limits) = (book, palette, limits)
     }
 
     /// `printed` can reach beyond the cells with content. Empty cells there are painted as well.
     func looks(ofSheetAt index: Int, printed: [CellRange] = []) -> [CellAddress: ConditionalLook] {
         guard !book.sheets[index].conditionalFormats.isEmpty else { return [:] }
+        let before = (tests: tests, scannedCells: engine.scannedCells, incompleteSheets: incompleteSheets)
         let result = calculated(index, printed: printed)
         #if !os(WASI)
         guard engine.ranOutOfStack else { return result }
-        engine = book.engineForSavedResults(now: SheetPrintClock.now)
-        engine.stackLimit = FormulaEvaluationEngine.largeStackLimit
-        defer { engine = book.engineForSavedResults(now: SheetPrintClock.now) }
+        func restartEngine(scannedCells: Int, stackLimit: UInt) {
+            engine = book.engineForSavedResults(now: SheetPrintClock.now)
+            (engine.scannedCells, engine.stackLimit) = (scannedCells, stackLimit)
+        }
+        // The second attempt counts instead of the first one.
+        (tests, incompleteSheets) = (before.tests, before.incompleteSheets)
+        restartEngine(scannedCells: before.scannedCells, stackLimit: FormulaEvaluationEngine.largeStackLimit)
+        defer { restartEngine(scannedCells: engine.scannedCells, stackLimit: FormulaEvaluationEngine.defaultStackLimit) }
         nonisolated(unsafe) let evaluator = self
         return FormulaEvaluationEngine.onLargeStack { evaluator.calculated(index, printed: printed) }
         #else
@@ -123,17 +134,22 @@ final class ConditionalFormatEvaluator {
         let sheet = book.sheets[index]
         let cells = ConditionalCells(sheet, printed: printed)
         var looks: [CellAddress: ConditionalLook] = [:]
-        var emptyCells = Self.maxEmptyCells
+        var emptyCells = limits.emptyCells
         let rules = sheet.conditionalFormats.enumerated().sorted { ($0.element.priority, $0.offset) < ($1.element.priority, $1.offset) }
         for (_, rule) in rules {
-            guard let origin = rule.origin, tests < Self.maxTests else { continue }
-            let (addresses, visited) = cells.addresses(in: rule.ranges)
-            tests += visited
-            guard !addresses.isEmpty, tests <= Self.maxTests else { continue }
+            guard let origin = rule.origin else { continue }
+            guard let addresses = cells.addresses(in: rule.ranges, visited: &tests, limit: limits.tests) else {
+                incompleteSheets.insert(index)
+                continue
+            }
+            guard !addresses.isEmpty else { continue }
 
             func apply(to address: CellAddress, _ change: (inout ConditionalLook) -> Void) {
                 if looks[address] == nil, sheet.cells[address] == nil {
-                    guard emptyCells > 0 else { return }
+                    guard emptyCells > 0 else {
+                        incompleteSheets.insert(index)
+                        return
+                    }
                     emptyCells -= 1
                 }
                 var look = looks[address] ?? ConditionalLook()
@@ -146,9 +162,16 @@ final class ConditionalFormatEvaluator {
                 let numbers = numbers(of: sheet, at: addresses)
                 let scale = Scale(numbers.map(\.1).sorted(), sheet: index, origin: origin)
                 guard !numbers.isEmpty, let format = graphicFormat(of: rule, on: scale) else { continue }
-                for (address, number) in numbers { apply(to: address) { format(number, &$0) } }
+                // The formula hides cells, but their numbers still count for the others.
+                var active: Set<CellAddress>?
+                if let formula = rule.details?.activeFormula {
+                    active = Set(holding(ConditionalFormatRule.clean(formula), origin: origin, among: numbers.map(\.0), sheet: index))
+                }
+                for (address, number) in numbers where active?.contains(address) ?? true {
+                    apply(to: address) { format(number, &$0) }
+                }
             default:
-                let style = rule.style.map { ConditionalLook($0, palette: palette) }
+                let style = rule.style.map { ConditionalLook($0, format: rule.format, palette: palette) }
                 let stops = rule.stopsIfTrue
                 guard style != nil || stops else { continue }
                 for address in matches(of: rule, origin: origin, among: addresses, sheet: index) {
@@ -186,7 +209,9 @@ final class ConditionalFormatEvaluator {
         case .top10:
             let numbers = numbers(of: sheet, at: addresses)
             guard !numbers.isEmpty else { return [] }
-            let rank = max(1, rule.rank ?? 10)
+            let rank = max(0, rule.rank ?? 10)
+            // Any other share of the cells means at least one.
+            guard rank > 0 || !rule.isPercent else { return [] }
             let count = rule.isPercent ? Int(Double(numbers.count) * Double(min(100, rank)) / 100) : rank
             let sorted = numbers.map(\.1).sorted()
             let place = min(numbers.count, max(1, count))
@@ -221,7 +246,7 @@ final class ConditionalFormatEvaluator {
         let variance = deviations > 0 ? numbers.reduce(0) { $0 + ($1.1 - average) * ($1.1 - average) / count } : 0
         let distance = deviations * variance.squareRoot()
         let limit = rule.isBottom ? average - distance : average + distance
-        let includesLimit = deviations > 0 || SpreadsheetXML.flag(rule.details?.attributes["equalAverage"])
+        let includesLimit = deviations == 0 && SpreadsheetXML.flag(rule.details?.attributes["equalAverage"])
         return numbers.filter { _, value in
             // The average of equal numbers can differ from them in the last bit.
             if abs(value - limit) <= 1e-14 * max(abs(value), abs(limit)) { return includesLimit }
@@ -248,7 +273,10 @@ final class ConditionalFormatEvaluator {
             case .date: result.append(address)
             default: break
             }
-            if engine.scannedCells > Self.maxScannedCells, engine.scannedCells > scannedBefore { return [] }
+            if engine.scannedCells > limits.scannedCells, engine.scannedCells > scannedBefore {
+                incompleteSheets.insert(index)
+                return []
+            }
         }
         return result
     }
@@ -379,20 +407,25 @@ private struct ConditionalCells {
         )
     }
 
-    /// Each cell once. `visited` is the work this took.
-    func addresses(in ranges: [CellRange]) -> (addresses: [CellAddress], visited: Int) {
+    /// Each cell once, also where ranges overlap. `nil` as soon as `visited` would exceed `limit`.
+    func addresses(in ranges: [CellRange], visited: inout Int, limit: Int) -> [CellAddress]? {
         var result: [CellAddress] = []
-        var visited = 0
+        var seen: Set<CellAddress> = []
+        func add(_ address: CellAddress) {
+            if ranges.count == 1 || seen.insert(address).inserted { result.append(address) }
+        }
         for range in ranges {
             visited += 1
+            guard visited <= limit else { return nil }
             guard let area = range.intersection(with: content) else { continue }
             let size = area.rowCount * area.columnCount
             if size <= max(Self.maxArea, sorted.count) {
+                guard size <= limit - visited else { return nil }
                 visited += size
                 for row in area.start.row...area.end.row {
                     for column in area.start.column...area.end.column {
                         let address = CellAddress(uncheckedRow: row, column: column)
-                        if size <= Self.maxArea || cells[address] != nil { result.append(address) }
+                        if size <= Self.maxArea || cells[address] != nil { add(address) }
                     }
                 }
             } else {
@@ -400,13 +433,12 @@ private struct ConditionalCells {
                 for address in sorted[first...] {
                     guard address.row <= area.end.row else { break }
                     visited += 1
-                    if area.contains(address) { result.append(address) }
+                    guard visited <= limit else { return nil }
+                    if area.contains(address) { add(address) }
                 }
             }
         }
-        guard ranges.count > 1 else { return (result, visited) }
-        var seen = Set<CellAddress>(minimumCapacity: result.count)
-        return (result.filter { seen.insert($0).inserted }, visited)
+        return result
     }
 
     private func firstIndex(atOrAfter address: CellAddress) -> Int {

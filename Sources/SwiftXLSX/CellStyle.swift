@@ -36,6 +36,8 @@ struct StyleProvenance: Sendable {
     let fillElement: SwiftOfficeCore.XMLElement?
     let borderElement: SwiftOfficeCore.XMLElement?
     let baseline: CellStyleSnapshot
+    /// What a `dxf` element says beyond the properties of the style.
+    var differential: DifferentialFormat?
 }
 
 /// Font, fill, borders, alignment and number format of a cell. `nil` means the default of the workbook. A cell read

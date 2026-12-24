@@ -328,6 +328,7 @@ extension FormulaEvaluationEngine {
     ) -> ScalarValue {
         var sum = 0.0, count = 0
         if let cands = indexedCandidateRows(matcher: matcher, index: condIdx) {
+            scannedCells += cands.count
             for r in cands where r < scanRows && matcher.matches(condIdx.scalar(at: r)) {
                 let nv = targetIdx.number(at: r)
                 if !nv.isNaN {
@@ -441,7 +442,11 @@ extension FormulaEvaluationEngine {
     ) -> Int {
         var matchCount = 0
         if let cIdx = colIdx {
-            if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
+            // Every row that an index gives for one exact value matches, so a saved column needs no look at them.
+            if usesSavedResults, let keys = matcher.exactLookupKeys, keys.count == 1 {
+                matchCount = cIdx.slice(of: cIdx.exactBuckets[keys[0]] ?? []).count
+            } else if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
+                scannedCells += cands.count
                 for r in cands where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }
             } else {
                 scannedCells += cIdx.length
@@ -630,7 +635,7 @@ extension FormulaEvaluationEngine {
         }
 
         let rowsToCheck: [Int] = bestCandidates ?? Array(0..<setup.scanRows)
-        scannedCells += rowsToCheck.count
+        scannedCells += rowsToCheck.count * pairCount
         for r in rowsToCheck where indexedRowMatchesAll(row: r, matchers: matchers, indices: setup.critColIndices) {
             acc.matchCount += 1
             if setup.hasTargetRange, let tIdx = setup.targetColIdx {

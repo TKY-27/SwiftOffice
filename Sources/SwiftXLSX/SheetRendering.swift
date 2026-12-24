@@ -78,7 +78,7 @@ extension Workbook: OfficeDocumentModel {
                 throw OfficeError.outputTooLarge
             }
             remaining -= sheet.cells.count + sheet.drawings.count
-            let areas = printReferences("_xlnm.print_area", of: sheet)
+            let areas = printAreas(of: sheet)
             let titles = printReferences("_xlnm.print_titles", of: sheet)
             let tables = tableAreas(of: sheet, styles: appearance.tableStyles)
             let looks = sheets.firstIndex { $0.name == sheet.name }.map { conditionalFormats.looks(ofSheetAt: $0, printed: areas) }
@@ -101,6 +101,8 @@ extension Workbook: OfficeDocumentModel {
             }
         }
     }
+
+    func printAreas(of sheet: Worksheet) -> [CellRange] { printReferences("_xlnm.print_area", of: sheet) }
 
     /// The ranges of a print name; empty if it is missing or not fully understood, which prints the whole sheet.
     private func printReferences(_ name: String, of sheet: Worksheet) -> [CellRange] {

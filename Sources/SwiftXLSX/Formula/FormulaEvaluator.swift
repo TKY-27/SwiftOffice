@@ -266,7 +266,7 @@ struct FormulaEvaluationEngine {
 
     /// Prepares the range for being read. `isScanned` is false if an index can make that unnecessary.
     mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange, isScanned: Bool = true) {
-        if isScanned { scannedCells += range.rowCount * range.columnCount }
+        if isScanned, range.start != range.end { scannedCells += range.rowCount * range.columnCount }
         guard !usesSavedResults else { return }
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in

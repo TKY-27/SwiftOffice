@@ -21,11 +21,13 @@ struct ConditionalFormatTests {
         [20, "fig", true, .number(45_330)]
     ]
 
-    private static func rule(_ type: String, _ formulas: String..., on range: String, attributes: String = "") -> String {
+    private static func rule(
+        _ type: String, _ formulas: String..., on range: String, attributes: String = "", dxf: Int = 0, priority: Int = 1
+    ) -> String {
         let children = formulas.map { "<formula>\($0)</formula>" }.joined()
         return """
-        <conditionalFormatting sqref="\(range)"><cfRule type="\(type)" dxfId="0" priority="1" \(attributes)>\(children)</cfRule>\
-        </conditionalFormatting>
+        <conditionalFormatting sqref="\(range)"><cfRule type="\(type)" dxfId="\(dxf)" priority="\(priority)" \(attributes)>\(children)\
+        </cfRule></conditionalFormatting>
         """
     }
 
@@ -50,6 +52,11 @@ struct ConditionalFormatTests {
         (rule("aboveAverage", on: "A1:A5", attributes: "aboveAverage=\"0\""), "A1 A2 A3"),
         (rule("aboveAverage", on: "A1:A5", attributes: "stdDev=\"1\""), "A5"),
         (rule("aboveAverage", on: "A2:A3", attributes: "equalAverage=\"1\""), "A2 A3"),
+        // The average of 2 and 10 is 6, with a deviation of 4. Both are on the limit, not beyond it.
+        (rule("aboveAverage", on: "A3:A4", attributes: "stdDev=\"1\""), ""),
+        (rule("aboveAverage", on: "A3:A4", attributes: "stdDev=\"1\" aboveAverage=\"0\""), ""),
+        (rule("top10", on: "A1:A5", attributes: "rank=\"0\" percent=\"1\""), ""),
+        (rule("top10", on: "A1:A5", attributes: "rank=\"1\" percent=\"1\""), "A5"),
         (rule("aboveAverage", on: "A2:A3"), ""),
         (rule("duplicateValues", on: "A1:C5"), "A2 A3 B1 B4"),
         (rule("uniqueValues", on: "B1:B5"), "B2 B3 B5"),
@@ -142,8 +149,7 @@ struct ConditionalFormatTests {
     }
 
     @Test func bordersChangeOnlyTheirSides() throws {
-        let rule = Self.rule("expression", "TRUE", on: "A1").replacingOccurrences(of: "dxfId=\"0\"", with: "dxfId=\"3\"")
-        var fixture = Fixture(rows: [[1]], formats: rule)
+        var fixture = Fixture(rows: [[1]], formats: Self.rule("expression", "TRUE", on: "A1", dxf: 3))
         fixture.style.borders = CellBorders(top: CellBorderEdge(style: .thick), left: CellBorderEdge(style: .thick))
         let colors = try fixture.page().lines.map { "\($0.frame.width.points > 0 ? "-" : "|")\($0.stroke.color.hexString ?? "")" }
         #expect(colors.sorted() == ["-0000FF", "|000000"], "the bottom is new, the top is gone, and the left stays")
@@ -342,6 +348,147 @@ struct ConditionalFormatTests {
         #expect(!String(decoding: try #require(xml), as: UTF8.self).contains("cfRule"))
     }
 
+    private static func sheetXML(_ book: Workbook) throws -> String {
+        String(decoding: try #require(try OPCPackage(data: book.data()).partData("/xl/worksheets/sheet1.xml")), as: UTF8.self)
+    }
+
+    private static func json(_ book: Workbook) throws -> Workbook {
+        try JSONDecoder().decode(Workbook.self, from: JSONEncoder().encode(book))
+    }
+
+    @Test func rulesOfPivotTablesStayMarked() throws {
+        let rule = Self.rule("cellIs", "2", on: "A1:A3", attributes: "operator=\"equal\"")
+        let marked = rule.replacingOccurrences(of: "<conditionalFormatting ", with: "<conditionalFormatting pivot=\"1\" ")
+        let extended = Self.extendedRule
+            .replacingOccurrences(of: "<x14:conditionalFormatting>", with: "<x14:conditionalFormatting pivot=\"1\">")
+            .replacingOccurrences(of: "priority=\"1\"", with: "priority=\"2\"")
+        var fixture = Fixture(rows: [[1], [2], [3]], formats: marked, extended: extended)
+        fixture.others = [Worksheet(name: "Limits", rows: [[3]])]
+        var book = try fixture.workbook()
+        let own = ConditionalFormatRule(ranges: [try CellRange("B1:B2")], type: .blanks, priority: 3)
+        book.sheets[0].conditionalFormats.append(own)
+        for copy in [book, try Self.json(book)] {
+            let xml = try Self.sheetXML(copy)
+            #expect(xml.contains("<conditionalFormatting pivot=\"1\" sqref=\"A1:A3\"><cfRule type=\"cellIs\" priority=\"1\""))
+            #expect(xml.contains("<x14:conditionalFormatting pivot=\"1\"><x14:cfRule type=\"cellIs\" priority=\"2\""))
+            #expect(xml.contains("<conditionalFormatting sqref=\"B1:B2\"><cfRule type=\"containsBlanks\" priority=\"3\""))
+        }
+    }
+
+    /// What `CellStyle` has no property for: bold text turned off, a gradient, no fill and a pattern.
+    @Test func looksBeyondCellStyleSurviveCopiesAndJSON() throws {
+        let rules = [("A1", 2, 1), ("A1", 6, 2), ("A2", 4, 3), ("A3", 5, 4), ("A4", 7, 5)]
+            .map { Self.rule("expression", "TRUE", on: $0.0, dxf: $0.1, priority: $0.2) }.joined()
+        let book = try Fixture(rows: [[1], [2], [3], [4]], formats: rules).workbook()
+        let json = try Self.json(book)
+        let copies = [book, json, Workbook(sheets: book.sheets), try Workbook(data: Workbook(sheets: book.sheets).data()),
+                      try Workbook(data: json.data())]
+        for copy in copies {
+            let page = try copy.page(at: 0)
+            let style = page.box("A1")?.text.paragraphs.first?.runs.first?.style
+            #expect(style?.isBold == false, "the first rule turns off what the second turns on")
+            #expect(page.box("A2")?.fill == .linearGradient(
+                stops: [GradientStop(position: 0, color: .white), GradientStop(position: 1, color: .hex("00FFFF"))], angleDegrees: 0
+            ))
+            #expect(page.box("A3")?.fill == OfficeFillStyle.none)
+            #expect(page.box("A4")?.fill == .hex("FF8080"), "half of the red pattern on white")
+            #expect(copy.sheets[0].conditionalFormats == book.sheets[0].conditionalFormats)
+        }
+        #expect(book.sheets[0].conditionalFormats[2].format != book.sheets[0].conditionalFormats[3].format)
+
+        // A new color keeps the rest of the look.
+        var edited = json
+        edited.sheets[0].conditionalFormats[0].style?.backgroundColor = "00FF00"
+        let page = try Workbook(data: edited.data()).page(at: 0)
+        #expect(page.cells(filled: "00FF00") == "A1")
+        #expect(page.box("A1")?.text.paragraphs.first?.runs.first?.style.isBold == false)
+        // A look from elsewhere replaces all of it.
+        edited = book
+        edited.sheets[0].conditionalFormats[2].style = CellStyle(isItalic: true)
+        #expect(try edited.page(at: 0).box("A2")?.fill == OfficeFillStyle.none)
+    }
+
+    @Test func bordersMadeInCodeKeepTheOtherSides() throws {
+        var sheet = Worksheet(name: "Data")
+        sheet["A1"] = Cell(1, style: CellStyle(borders: CellBorders(top: CellBorderEdge(style: .thick))))
+        let bottom = CellStyle(borders: CellBorders(bottom: CellBorderEdge(style: .thin, color: .hex("0000FF"))))
+        sheet.conditionalFormats = [
+            ConditionalFormatRule(ranges: [try CellRange("A1:A1")], type: .expression, formulas: ["TRUE"], style: bottom)
+        ]
+        let saved = try Workbook(data: Workbook(sheets: [sheet]).data())
+        #expect(saved.sheets[0].conditionalFormats == sheet.conditionalFormats)
+        #expect(try saved.page(at: 0).lines.count == 2)
+    }
+
+    // [MS-XLSX] 2.6.27: a priority makes a rule independent, whatever its id says.
+    @Test func ruleWithItsOwnPriorityIsIndependent() throws {
+        let bar = Self.extendedBar("gradient=\"0\"", ("num", "0"), ("num", "4"))
+        func types(_ extended: String, formats: String = bar.0) throws -> (rules: [Bool], xml: String) {
+            var book = try Fixture(rows: [[1], [2], [3], [4]], formats: formats, extended: extended).workbook()
+            let rules = book.sheets[0].conditionalFormats.map { $0.details?.isExtended == true }
+            book.sheets[0].conditionalFormats.append(ConditionalFormatRule(ranges: [try CellRange("C1:C2")], type: .blanks, priority: 9))
+            return (rules, try Self.sheetXML(book))
+        }
+        let linked = try types(bar.1)
+        #expect(linked.rules == [false])
+        #expect(linked.xml.contains("<x14:cfRule type=\"dataBar\" id=\"{A}\">") && linked.xml.contains("<x14:id>{A}</x14:id>"))
+
+        let independent = try types(bar.1.replacingOccurrences(of: "id=\"{A}\"", with: "priority=\"2\" id=\"{A}\""))
+        #expect(independent.rules == [false, true])
+        #expect(independent.xml.contains("<x14:cfRule type=\"dataBar\" priority=\"2\" id=\"{A}\">"))
+
+        let orphan = try types(bar.1, formats: "")
+        #expect(orphan.rules.isEmpty && !orphan.xml.contains("dataBar"), "it says something about a rule that does not exist")
+        #expect(try Self.bars(Fixture(rows: [[1]], formats: "", extended: bar.1).page(), rows: 1) == [""])
+    }
+
+    @Test func newTypeForgetsTheOldOne() throws {
+        let bar = Self.extendedBar("gradient=\"0\"", ("num", "0"), ("num", "4"))
+        var book = try Fixture(rows: [[1], [2], [3], [4]], formats: bar.0, extended: bar.1).workbook()
+        book.sheets[0].conditionalFormats[0].type = .iconSet
+        let xml = try Self.sheetXML(book)
+        #expect(xml.contains("""
+        <cfRule type="iconSet" priority="1"><iconSet><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/>\
+        <cfvo type="percent" val="67"/></iconSet></cfRule>
+        """))
+        #expect(!xml.contains("dataBar") && !xml.contains("x14:cfRule"))
+        let page = try Workbook(data: book.data()).page(at: 0)
+        #expect(try page.shapes(in: #require(page.box("A4")).frame).map(\.fill.hexString) == [Self.green])
+    }
+
+    @Test("A formula of the extension decides where a graphic appears", arguments: ["dataBar", "iconSet", "colorScale"])
+    func activeFormula(type: String) throws {
+        let content = switch type {
+        case "dataBar": "<x14:dataBar gradient=\"0\"><x14:cfvo type=\"min\"/><x14:cfvo type=\"max\"/></x14:dataBar>"
+        case "iconSet":
+            "<x14:iconSet>" + [0, 2, 4].map { "<x14:cfvo type=\"num\"><xm:f>\($0)</xm:f></x14:cfvo>" }.joined() + "</x14:iconSet>"
+        default:
+            """
+            <x14:colorScale><x14:cfvo type="min"/><x14:cfvo type="max"/><x14:color rgb="FF00FF00"/><x14:color rgb="FF00FF00"/>\
+            </x14:colorScale>
+            """
+        }
+        let extended = """
+        <x14:conditionalFormatting><x14:cfRule type="\(type)" priority="1" activePresent="1" id="{D}"><xm:f>A1&gt;Limits!$A$1</xm:f>\
+        \(content)</x14:cfRule><xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting>
+        """
+        var fixture = Fixture(rows: [[1], [2], [3]], formats: "", extended: extended)
+        fixture.others = [Worksheet(name: "Limits", rows: [[1]])]
+        var book = try fixture.workbook()
+        book.sheets[1].name = "Other"
+        book.sheets[0].conditionalFormats[0].priority = 5
+        let xml = try Self.sheetXML(book)
+        #expect(xml.contains("<x14:cfRule type=\"\(type)\" priority=\"5\" activePresent=\"1\" id=\"{D}\"><xm:f>A1&gt;Other!$A$1</xm:f>"))
+        for copy in [book, try Self.json(book), try Workbook(data: book.data())] {
+            let page = try copy.page(at: 0)
+            let marked = try (1...3).map { row in
+                let box = try #require(page.box("A\(row)"))
+                return !page.shapes(in: box.frame).isEmpty || box.fill == .hex("00FF00")
+            }
+            #expect(marked == [false, true, true])
+        }
+    }
+
     @Test func barsKeepTheirColorsInAnotherWorkbook() throws {
         var bar = Self.extendedBar("gradient=\"0\"", ("autoMin", nil), ("autoMax", nil))
         bar.0 = bar.0.replacingOccurrences(of: "rgb=\"FF638EC6\"", with: "theme=\"4\"")
@@ -381,6 +528,81 @@ struct ConditionalFormatTests {
         #expect(html.contains("<symbol id=\"icon-3Signs-1\"") && html.contains("<td>&lt;x&gt;</td>"))
     }
 
+    @Test func htmlOfSparseSheetsKeepsValuesAndBars() throws {
+        var book = try Fixture(rows: [[1], [2]], formats: Self.extendedBar("").0).workbook()
+        book.sheets[0]["B500001"] = 8
+        let html = try book.html()
+        #expect(html.contains("<tr><td>A2</td><td style=\"background-image:linear-gradient("))
+        #expect(html.contains(">2</td></tr>") && html.contains("<tr><td>B500001</td><td>8</td></tr>"))
+    }
+
+    // MARK: - Limits
+
+    @Test("Work beyond a limit is left out and reported", arguments: [
+        // Two rules for four cells: 1 for a range and 4 for its cells.
+        ("TRUE", ConditionalFormatEvaluator.Limits(tests: 10), true), ("TRUE", .init(tests: 9), false),
+        // The second, third and fourth cell go through two, three and four cells. A single cell is no range.
+        ("SUM($A$1:$A1)>0", .init(scannedCells: 9), true), ("SUM($A$1:$A1)>0", .init(scannedCells: 8), false),
+        // An index of four cells. All have the same number, so there are 1 + 2 + 3 + 4 candidates for each pair and for SUMIF.
+        ("COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)>0", .init(scannedCells: 24), true),
+        ("COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)>0", .init(scannedCells: 23), false),
+        ("SUMIF($A$1:$A1,$A1)>0", .init(scannedCells: 14), true), ("SUMIF($A$1:$A1,$A1)>0", .init(scannedCells: 13), false),
+        // Counting equal cells needs only the index.
+        ("COUNTIF($A$1:$A1,$A1)>0", .init(scannedCells: 4), true), ("COUNTIF($A$1:$A1,$A1)>0", .init(scannedCells: 3), false)
+    ] as [(String, ConditionalFormatEvaluator.Limits, Bool)])
+    func limits(formula: String, limits: ConditionalFormatEvaluator.Limits, isComplete: Bool) throws {
+        var sheet = Worksheet(name: "Data", rows: [[7], [7], [7], [7]])
+        let range = try CellRange("A1:A4")
+        sheet.conditionalFormats = [
+            ConditionalFormatRule(ranges: [range], type: .expression, formulas: [formula], style: CellStyle(backgroundColor: "00FF00")),
+            ConditionalFormatRule(ranges: [range], type: .notBlanks, priority: 2, style: CellStyle(isBold: true))
+        ]
+        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: limits)
+        let looks = evaluator.looks(ofSheetAt: 0)
+        #expect(evaluator.incompleteSheets.isEmpty == isComplete)
+        let isOnlyFirstRuleShown = limits.tests < 10
+        #expect(looks.values.filter { $0.fill != nil }.count == (isComplete || isOnlyFirstRuleShown ? 4 : 0))
+        #expect(looks.values.filter { $0.isBold == true }.count == (isOnlyFirstRuleShown ? 0 : 4), "a rule is shown everywhere or nowhere")
+    }
+
+    @Test func overlappingRangesStopBeforeTheyAreListed() throws {
+        var sheet = Worksheet(name: "Data")
+        for row in 1...1000 { sheet[row, 1] = 1 }
+        // Together 10 billion cells.
+        let ranges = Array(repeating: try CellRange("A1:A1000"), count: 10_000_000 / 1000)
+        sheet.conditionalFormats = (1...1000).map {
+            ConditionalFormatRule(ranges: ranges, type: .notBlanks, priority: $0, style: CellStyle(isBold: true))
+        }
+        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: .init(tests: 100_000))
+        #expect(evaluator.looks(ofSheetAt: 0).isEmpty && evaluator.incompleteSheets == [0])
+    }
+
+    /// A formula too deep for a small stack is calculated a second time, which must not count twice.
+    @Test func secondAttemptCountsOnce() throws {
+        var sheet = Worksheet(name: "Data", rows: [[1], [1]])
+        let deep = String(repeating: "IF(TRUE,", count: 60) + "SUM($A$1:$A1)>0" + String(repeating: ")", count: 60)
+        sheet.conditionalFormats = [ConditionalFormatRule(
+            ranges: [try CellRange("A1:A2")], type: .expression, formulas: [deep], style: CellStyle(backgroundColor: "00FF00")
+        )]
+        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: .init(tests: 3, scannedCells: 2))
+        #expect(evaluator.looks(ofSheetAt: 0).count == 2 && evaluator.incompleteSheets.isEmpty)
+    }
+
+    @Test func validateNamesSheetsWithMissingFormats() throws {
+        var sheet = Worksheet(name: "Slow")
+        // Together the rules paint more than 200,000 cells that are not stored.
+        sheet[900, 300] = 1
+        sheet.conditionalFormats = try ["A1:CV900", "CW1:GR900", "GS1:KN900"].enumerated().map { index, range in
+            ConditionalFormatRule(
+                ranges: [try CellRange(range)], type: .expression, priority: index + 1, formulas: ["TRUE"],
+                style: CellStyle(backgroundColor: "00FF00")
+            )
+        }
+        let issues = Workbook(sheets: [Worksheet(name: "Fine", rows: [[1]]), sheet]).validate().issues
+        #expect(issues.map(\.code) == ["XLSX_CONDITIONAL_FORMATS_NOT_SHOWN"])
+        #expect(issues.first?.location == .sheet(1, name: "Slow") && issues.first?.severity == .warning)
+    }
+
     // MARK: - Large sheets
 
     /// Each formula names all cells. Going through them for every cell would take minutes.
@@ -416,10 +638,13 @@ private struct Fixture {
     var style = CellStyle()
 
     private static let dxfs = """
-    <dxfs count="4"><dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>\
+    <dxfs count="8"><dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>\
     <dxf><font><b/><color rgb="FFFF0000"/></font><numFmt numFmtId="4" formatCode="#,##0.00"/>\
     <fill><patternFill><bgColor rgb="FF0000FF"/></patternFill></fill></dxf><dxf><font><b val="0"/></font></dxf>\
-    <dxf><border><top/><bottom style="thin"><color rgb="FF0000FF"/></bottom></border></dxf></dxfs>
+    <dxf><border><top/><bottom style="thin"><color rgb="FF0000FF"/></bottom></border></dxf>\
+    <dxf><fill><gradientFill><stop position="0"><color rgb="FFFFFFFF"/></stop><stop position="1"><color rgb="FF00FFFF"/></stop>\
+    </gradientFill></fill></dxf><dxf><fill><patternFill patternType="none"/></fill></dxf><dxf><font><b/></font></dxf>\
+    <dxf><fill><patternFill patternType="mediumGray"><fgColor rgb="FFFF0000"/></patternFill></fill></dxf></dxfs>
     """
 
     func workbook() throws -> Workbook {

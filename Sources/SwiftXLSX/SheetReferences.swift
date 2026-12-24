@@ -192,6 +192,9 @@ extension Worksheet {
             conditionalFormats[i].colorScaleStops = conditionalFormats[i].colorScaleStops?.map { stop in
                 ColorScaleStop(kind: stop.kind, value: stop.value.map { changes.formula($0, in: scope) })
             }
+            if let formula = conditionalFormats[i].details?.activeFormula {
+                conditionalFormats[i].details?.activeFormula = changes.formula(formula, in: scope)
+            }
             if var graphic = conditionalFormats[i].details?.graphic, changes.patch(&graphic) {
                 conditionalFormats[i].details?.graphic = graphic
             }
@@ -441,7 +444,7 @@ extension Workbook {
                 }
             }
             for rule in sheet.conditionalFormats {
-                for text in rule.formulas {
+                for text in rule.formulas + [rule.details?.activeFormula].compactMap(\.self) {
                     Self.checkReferences(text, targets: targets, scope: sheet.tableName(for: rule.ranges),
                                          at: loc, object: "conditionalFormatting", into: &issues)
                 }

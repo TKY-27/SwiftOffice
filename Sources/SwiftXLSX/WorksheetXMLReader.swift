@@ -634,9 +634,8 @@ extension Worksheet {
     ) -> [ConditionalFormatRule] {
         var rules: [ConditionalFormatRule] = []
         let extended = ConditionalFormatExtension.rules(in: root)
-        let named = extended.compactMap { rule in rule.id.map { ($0.lowercased(), rule) } }
-        let byID = Dictionary(named, uniquingKeysWith: { first, _ in first })
-        var linked: Set<String> = []
+        let additions = extended.filter { !$0.isIndependent }.compactMap { rule in rule.id.map { ($0.lowercased(), rule) } }
+        let additionsByID = Dictionary(additions, uniquingKeysWith: { first, _ in first })
         for cfNode in root.children(localName: "conditionalFormatting") {
             let ranges = SpreadsheetXML.parseSqref(cfNode[attribute: "sqref"])
             guard !ranges.isEmpty else { continue }
@@ -652,24 +651,32 @@ extension Worksheet {
                     var details = rule.details ?? ConditionalFormatDetails()
                     details.graphic = ruleNode.firstChild(localName: rule.type.rawValue)?.detached(from: root.scope(in: [:]))
                         .withResolvedColors(theme: theme)
-                    if let id = ConditionalFormatExtension.link(of: ruleNode), let partner = byID[id.lowercased()],
-                       let graphic = partner.node.firstChild(localName: rule.type.rawValue) {
-                        linked.insert(id.lowercased())
-                        (details.id, details.extendedGraphic) = (id, graphic.detached(from: partner.scope).withResolvedColors(theme: theme))
+                    if rule.type == .dataBar, let id = ConditionalFormatExtension.link(of: ruleNode),
+                       let addition = additionsByID[id.lowercased()], let graphic = addition.node.firstChild(localName: "dataBar") {
+                        (details.id, details.activeFormula) = (id, addition.formulas.first)
+                        details.extendedGraphic = graphic.detached(from: addition.scope).withResolvedColors(theme: theme)
                     }
                     rule.details = details
+                }
+                if SpreadsheetXML.flag(cfNode[attribute: "pivot"]) {
+                    rule.details = rule.details ?? ConditionalFormatDetails()
+                    rule.details?.isForPivotTable = true
                 }
                 rules.append(rule)
             }
         }
-        for item in extended where !linked.contains(item.id?.lowercased() ?? "") {
-            let style = item.node.firstChild(localName: "dxf").map { SpreadsheetStyles.style(ofDXF: $0, index: -1, theme: theme) }
+        for item in extended where item.isIndependent {
+            let style = item.node.firstChild(localName: "dxf").map {
+                SpreadsheetStyles.style(ofDXF: $0.detached(from: item.scope), index: -1, theme: theme)
+            }
             guard var rule = readConditionalFormat(
-                item.node, ranges: item.ranges, formulas: item.node.children(localName: "f").map(\.textContent),
-                style: style, standardPriority: rules.count + 1, theme: theme
+                item.node, ranges: item.ranges, formulas: item.formulas, style: style, standardPriority: rules.count + 1, theme: theme
             ) else { continue }
             var details = rule.details ?? ConditionalFormatDetails()
-            (details.id, details.isExtended) = (item.id, true)
+            (details.id, details.isExtended, details.isForPivotTable) = (item.id, true, item.isForPivotTable)
+            if [.colorScale, .dataBar, .iconSet].contains(rule.type) {
+                (details.activeFormula, rule.formulas) = (rule.formulas.first, [])
+            }
             if rule.type == .dataBar || rule.type == .iconSet {
                 details.extendedGraphic = item.node.firstChild(localName: rule.type.rawValue)?.detached(from: item.scope)
                     .withResolvedColors(theme: theme)

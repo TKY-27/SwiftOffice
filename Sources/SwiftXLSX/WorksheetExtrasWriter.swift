@@ -53,7 +53,7 @@ extension Worksheet {
             guard !sqref.isEmpty else { continue }
             var attrs = [("type", rule.xmlType)] + rule.xmlAttributes
             if let ruleStyle = rule.style {
-                let dxfId = try styles.dxfID(for: ruleStyle)
+                let dxfId = try styles.dxfID(for: ruleStyle, format: rule.format)
                 attrs.append(("dxfId", String(dxfId)))
             }
             var ruleChildren = rule.xmlFormulas.map { SwiftOfficeCore.XMLElement("formula", text: $0) }
@@ -67,7 +67,8 @@ extension Worksheet {
                 ruleChildren.append(ConditionalFormatExtension.linkElement(id: id))
             }
             let cfRule = SwiftOfficeCore.XMLElement("cfRule", attrs, elements: ruleChildren)
-            elements.append(SwiftOfficeCore.XMLElement("conditionalFormatting", [("sqref", sqref)], elements: [cfRule]))
+            let owner = (rule.details?.isForPivotTable == true ? [("pivot", "1")] : []) + [("sqref", sqref)]
+            elements.append(SwiftOfficeCore.XMLElement("conditionalFormatting", owner, elements: [cfRule]))
         }
         return elements
     }

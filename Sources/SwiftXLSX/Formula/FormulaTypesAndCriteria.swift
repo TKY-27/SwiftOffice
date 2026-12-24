@@ -512,7 +512,11 @@ struct ColumnCriteriaIndex: Sendable {
 
     /// Those of `rows`, which are in order, that belong to the slice.
     func rowsInSlice(_ rows: [Int]) -> [Int] {
-        guard length < scalars.count else { return rows }
+        length < scalars.count ? slice(of: rows).map { $0 - offset } : rows
+    }
+
+    /// The same, but counted from the start of `scalars`.
+    func slice(of rows: [Int]) -> ArraySlice<Int> {
         func firstIndex(from row: Int) -> Int {
             var (low, high) = (0, rows.count)
             while low < high {
@@ -521,7 +525,7 @@ struct ColumnCriteriaIndex: Sendable {
             }
             return low
         }
-        return rows[firstIndex(from: offset)..<firstIndex(from: offset + length)].map { $0 - offset }
+        return rows[firstIndex(from: offset)..<firstIndex(from: offset + length)]
     }
 }
 
