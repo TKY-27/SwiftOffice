@@ -988,8 +988,8 @@ extension FormulaEvaluationEngine {
             currentAddress: currentAddress,
             localBindings: bindings
         )
-        // Every call copies the names that the function knows.
-        missingInput.spend(40 + bindings.count)
+        // Every call copies the names that the function knows, and looks up the functions in it.
+        missingInput.spend(400 + bindings.count)
         lambdaCallDepth += 1
         defer { lambdaCallDepth -= 1 }
         return evaluateAST(closure.body, context: callCtx)
