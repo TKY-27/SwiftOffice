@@ -451,9 +451,9 @@ extension WordWriter {
             let rowAttributes = sourceAttributes(rowSource)
             var rowChildren = rowSource?.firstChild("tblPrEx").map { [$0] } ?? []
             let trPrChildren = WordPropertyPreservation.merged(
-                original: rowSource?.properties("trPr") ?? [],
+                original: row.source.value.map { imported($0.properties("trPr"), from: $0.token) } ?? [],
                 current: Self.modeledRowProperties(row),
-                baseline: rowSource.map { Self.modeledRowProperties($0.original) } ?? [],
+                baseline: row.source.value.map { Self.modeledRowProperties($0.original) } ?? [],
                 order: WordPropertyPreservation.rowOrder
             )
             if !trPrChildren.isEmpty {
@@ -474,7 +474,7 @@ extension WordWriter {
                         cell, column: column, widths: widths, keepsGrid: keepsGrid, part: part, comments: &comments
                     )
                     cells.append(ControlledElements(
-                        markers(around: element, source: cellSource), in: cellSource?.control, isCopy: isCopy
+                        markers(around: element, source: cellSource), in: cell.source.value?.control, isCopy: isCopy
                     ))
                 }
                 column += cell.columnSpan
@@ -482,7 +482,8 @@ extension WordWriter {
             var element = SwiftOfficeCore.XMLElement("w:tr", elements: rowChildren + wrapInContentControls(cells))
             element.attributes = rowAttributes
             rows.append(ControlledElements(
-                markers(around: element, source: rowSource), in: rowSource?.control, isCopy: rowSource?.origin.isCopy ?? false
+                markers(around: element, source: rowSource), in: row.source.value?.control,
+                isCopy: rowSource?.origin.isCopy ?? false
             ))
         }
         return SwiftOfficeCore.XMLElement("w:tbl", elements: [tblPr, gridElement] + wrapInContentControls(rows))
@@ -502,19 +503,41 @@ extension WordWriter {
 
     private mutating func tableProperties(for table: WordTable) -> SwiftOfficeCore.XMLElement {
         let current = modeledTableProperties(for: table)
-        guard let source = table.source.value, source.token === document.importToken else {
+        guard let source = table.source.value else {
             return SwiftOfficeCore.XMLElement("w:tblPr", elements: current)
         }
+        var original = imported(source.properties("tblPr"), from: source.token)
+        var baseline = modeledTableProperties(for: source.original)
+        if source.token !== document.importToken, original.contains(where: { $0.localName == "tblStyle" }) {
+            // The style can have another ID here.
+            original.removeAll { $0.localName == "tblStyle" }
+            baseline.removeAll { $0.localName == "tblStyle" }
+        }
         return SwiftOfficeCore.XMLElement("w:tblPr", elements: WordPropertyPreservation.merged(
-            original: source.properties("tblPr"),
+            original: original,
             current: current,
-            baseline: modeledTableProperties(for: source.original),
+            baseline: baseline,
             order: WordPropertyPreservation.tableOrder
         ))
     }
 
+    /// The properties of a table, row or cell that was read. Tracked changes stay in their document.
+    private func imported(
+        _ properties: [SwiftOfficeCore.XMLElement],
+        from token: WordImportToken
+    ) -> [SwiftOfficeCore.XMLElement] {
+        token === document.importToken ? properties : WordPropertyPreservation.withoutRevisions(properties)
+    }
+
     /// `nil` when the table names no style that exists.
     private mutating func tableStyleID(of table: WordTable) -> String? {
+        // The model shows "TableGrid" only as borders.
+        if let source = table.source.value, source.token !== document.importToken, source.original.styleID == table.styleID,
+           source.original.hasBorders == table.hasBorders,
+           let id = source.properties("tblPr").first(where: { $0.localName == "tblStyle" })?.attribute(localName: "val"),
+           let adopted = styles.adopt(id, from: source.token) {
+            return adopted
+        }
         guard let id = table.styleID, !id.isEmpty else { return nil }
         if let source = table.source.value, source.token !== document.importToken {
             if id == source.original.styleID || !styles.hasStyle(id: id) { return styles.adopt(id, from: source.token) }
@@ -605,9 +628,9 @@ extension WordWriter {
         let span = cell.columnSpan
         let cellWidth = (column..<max(column, min(column + span, widths.count))).reduce(0.0) { $0 + widths[$1] }
         var properties = modeledCellProperties(cell, width: cellWidth)
-        if let source = cell.source.value, source.token === document.importToken {
+        if let source = cell.source.value {
             properties = WordPropertyPreservation.merged(
-                original: source.properties("tcPr"),
+                original: imported(source.properties("tcPr"), from: source.token),
                 current: properties,
                 baseline: modeledCellProperties(source.original, width: keepsGrid ? cellWidth : nil),
                 order: WordPropertyPreservation.cellOrder

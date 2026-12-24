@@ -26,6 +26,8 @@ WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.r
 | Excel | The original parts are kept | A sheet rename updates the parts that refer to it. Other edits can rewrite sheets. Unchanged cells keep their original XML, and untouched pivot tables keep their original parts. |
 | PowerPoint | Slides, notes, masters and layouts keep their original XML | Only the shapes and text you edit change. The rest of the slide keeps its original XML. |
 
+Text that you copy from one Word document to another brings its styles, table settings and content controls along. The data that a control is linked to and its placeholder text belong to the other document and stay there.
+
 When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
 PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays. The link from a chart to its workbook is kept, wherever the workbook is, also in copies of the chart. Other links in a chart to such places, for example from its background to a picture, are dropped. The shapes that someone drew on top of a chart keep theirs. Word saves keep all links of a chart. `sanitize` with the `strict` or `maximum` profile removes links to workbooks too.

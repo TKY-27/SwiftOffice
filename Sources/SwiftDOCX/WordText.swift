@@ -46,11 +46,11 @@ extension WordDocument {
             }
         }
 
-        var count = 0
+        var count = 0, bodyMatches = 0
         var updatedSections = sections
         for idx in updatedSections.indices {
             updatedSections[idx].blocks = updatedSections[idx].blocks.map {
-                $0.replacingText(using: probe, count: &count)
+                $0.replacingText(using: probe, count: &bodyMatches)
             }
             updatedSections[idx].header = updatedSections[idx].header?.map {
                 $0.replacingText(using: probe, count: &count)
@@ -72,6 +72,7 @@ extension WordDocument {
             }
         }
         sections = updatedSections
+        count += bodyMatches
 
         for idx in footnotes.indices {
             footnotes[idx].blocks = footnotes[idx].blocks.map {
@@ -90,7 +91,9 @@ extension WordDocument {
         }
 
         if sourcePackage != nil, count > 0 {
-            substitutions.append(WordSubstitution(replacements: probe.replacements))
+            var substitution = WordSubstitution(replacements: probe.replacements)
+            substitution.bodyMatches = bodyMatches
+            substitutions.append(substitution)
             expectedPostSubstitutionSnapshot = WordSnapshotBox(WordContentSnapshot(from: self))
         }
         return count
