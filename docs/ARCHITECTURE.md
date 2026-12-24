@@ -81,8 +81,8 @@ Every reader treats the file as untrusted.
 | Style | `swiftlint lint --strict` |
 | Saved files against the ECMA-376 schemas | `Scripts/validate-ecma376-xsd.py` |
 | Pictures of pages against LibreOffice | `Scripts/visual-diff.py` |
-| Whether tests notice deliberate faults | `Scripts/mutation-test.py` |
+| [Seeded mutation sample](Verification.md#mutation-testing) | `Scripts/mutation-test.py` |
 | Speed and memory against other libraries | `Scripts/compare-libraries.py` |
-| Proofs of five small kernels with Z3 | `Scripts/formal-verify.py` |
+| [Z3 models, bounds and comparisons with Swift](Verification.md) | `Scripts/formal-verify.py` |
 
 Continuous integration builds with Swift 6.0.3, whose type checker is slower than newer ones. Split long expressions and give intermediate values a type.
