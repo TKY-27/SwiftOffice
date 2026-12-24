@@ -255,6 +255,11 @@ enum SpreadsheetXML {
         return result
     }
 
+    /// Excel writes line breaks in attributes this way, too.
+    static func escapeAttribute(_ text: String) -> String {
+        escape(text).replacingOccurrences(of: "\n", with: "_x000a_")
+    }
+
     private static func isASCIIHex(_ v: UInt32) -> Bool {
         (v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102)
     }

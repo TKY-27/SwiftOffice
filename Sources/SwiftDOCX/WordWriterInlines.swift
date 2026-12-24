@@ -311,9 +311,17 @@ extension WordWriter {
         let merged = WordPropertyPreservation.mergedParagraphProperties(
             current: current, baseline: baseline, paragraph: paragraph
         )
-        guard let importToken = document.importToken else { return WordPropertyPreservation.withoutRevisions(merged) }
+        if let token = document.importToken, paragraph.source.value?.token === token { return merged }
+        // The headers and footers of a section in a content control stay behind in the other document.
+        let taken = merged.map { property in
+            var copy = property
+            if property.localName == "sectPr" {
+                copy.children = property.elementChildren.filter { !$0.localName.hasSuffix("erReference") }.map { .element($0) }
+            }
+            return copy
+        }
         // Tracked changes that come along from another document must not repeat IDs of this one.
-        return paragraph.source.value?.token === importToken ? merged : merged.map { withNewIdentifiers($0) }
+        return document.importToken == nil ? WordPropertyPreservation.withoutRevisions(taken) : taken.map { withNewIdentifiers($0) }
     }
 
     private mutating func styleID(of paragraph: WordParagraph, sourceID: String?) -> String? {

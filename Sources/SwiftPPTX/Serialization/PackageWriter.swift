@@ -791,12 +791,13 @@ extension PackageSerializer {
 
     mutating func buildPresentationDocument(
         slideMasterRelIds: [String],
+        masterIDs: [String],
         notesMasterRelId: String?,
         handoutMasterRelId: String?,
         slideRelIds: [String]
     ) throws(OfficeError) -> SwiftOfficeCore.XMLDocument {
         var children: [SwiftOfficeCore.XMLElement] = []
-        let sldMasterEntries = try masterEntries(slideMasterRelIds)
+        let sldMasterEntries = try masterEntries(slideMasterRelIds, keeping: masterIDs)
         children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
         if let notesMasterRelId {

@@ -388,6 +388,11 @@ extension Worksheet {
         for oldCP in oldCommentParts {
             Workbook.purgePart(oldCP, from: &package)
         }
+        // Strict workbooks name the drawing of the notes inside alternate content.
+        root.children.removeAll {
+            guard case .element(let element) = $0, element.localName == "AlternateContent" else { return false }
+            return element.elementChildren.contains { $0.firstChild(localName: "legacyDrawing") != nil }
+        }
         guard !comments.isEmpty || !preservedNonNoteVMLFragments.isEmpty else {
             root.replaceOrderedChild("legacyDrawing", with: nil, order: wsOrder)
             return
@@ -551,7 +556,7 @@ extension Worksheet {
             column[attribute: "name"].map { ($0.lowercased(), column) }
         }, uniquingKeysWith: { first, _ in first })
         let colElements = colNames.map { name in
-            let encoded = SpreadsheetXML.escape(name).replacingOccurrences(of: "\n", with: "_x000a_")
+            let encoded = SpreadsheetXML.escapeAttribute(name)
             if var column = byName[encoded.lowercased()] {
                 column[attribute: "name"] = encoded
                 return column

@@ -24,8 +24,10 @@ extension Workbook {
     /// Whether Excel reads the text as a cell, in the notation `A1` or `R1C1`. Older versions and other programs have
     /// fewer columns, so a name such as `TAX2024` can come from there.
     package static func isReadAsCell(_ name: String) -> Bool {
-        if CellAddress.parseA1Cell(name) != nil { return true }
         var rest = Substring(name.lowercased())
+        // Excel also reads `A01`.
+        let letters = rest.prefix { $0.isASCII && $0.isLetter }, digits = rest.dropFirst(letters.count)
+        if let row = Int(digits), CellAddress.parseA1Cell(letters + String(row)) != nil { return true }
         for letter in ["r", "c"] where rest.hasPrefix(letter) { rest = rest.dropFirst().drop { $0.isASCII && $0.isNumber } }
         return rest.isEmpty && !name.isEmpty
     }

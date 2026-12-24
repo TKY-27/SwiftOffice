@@ -110,7 +110,8 @@ struct OfficeRepairTests {
         #expect(saved.sheets[0]["C5"]?.style.fontName == "Georgia" && saved.sheets[0]["A2"]?.style.fontName == "Verdana")
     }
 
-    @Test("Defined names that Excel deletes are reported and not saved", arguments: ["TAX2024", "R1C1", "c", "two words", "1st", "a-b", ""])
+    @Test("Defined names that Excel deletes are reported and not saved",
+        arguments: ["TAX2024", "Tax0001", "R1C1", "c", "two words", "1st", "a-b", ""])
     func invalidNames(name: String) throws {
         let book = Workbook(sheets: [Worksheet(name: "Data")], definedNames: [name: "1"])
         #expect(book.validate().errors.map(\.code) == ["XLSX_INVALID_NAME"])
@@ -167,6 +168,34 @@ struct OfficeRepairTests {
         sheet.tables = [SpreadsheetTable(name: "T", sheetName: "Data", range: try CellRange("A1:B1"), columnNames: ["a", "b"])]
         let xml = try Self.text(OPCPackage(data: Workbook(sheets: [sheet]).data()), "/xl/tables/table1.xml")
         #expect(xml.matches(of: /ref="A1:B2"/).count == 2)
+    }
+
+    @Test("The drawing of notes in alternate content goes with the notes")
+    func strictNotes() throws {
+        var sheet = Worksheet(name: "Data", rows: [[1]])
+        sheet.comments = [try CellAddress("A1"): CellComment(text: "note")]
+        var package = try OPCPackage(data: Workbook(sheets: [sheet]).data())
+        let path = "/xl/worksheets/sheet1.xml"
+        let xml = try Self.text(package, path).replacing(/<legacyDrawing [^>]*\/>/) { match in
+            "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:v\">"
+                + "<mc:Choice Requires=\"v\">\(match.output)</mc:Choice></mc:AlternateContent>"
+        }
+        package.parts[path] = Data(xml.utf8)
+        var book = try Workbook(data: package.serialize())
+        #expect(book.sheets[0].comments.count == 1)
+        book.sheets[0].comments = [:]
+        #expect(!(try Self.text(OPCPackage(data: book.data()), path)).contains("legacyDrawing"))
+    }
+
+    @Test("Line breaks in the messages of a rule are read, counted and written as in cells")
+    func validationLineBreaks() throws {
+        let message = "a\n" + String(repeating: "x", count: 253)
+        var sheet = Worksheet(name: "Data", rows: [[1]])
+        sheet.dataValidations = [DataValidation(ranges: [try CellRange("A1:A1")], prompt: message, error: "b\nc_x000a_")]
+        let data = try Workbook(sheets: [sheet]).data()
+        #expect(try Self.text(OPCPackage(data: data), "/xl/worksheets/sheet1.xml").contains("prompt=\"a_x000a_xxx"))
+        let rule = try Workbook(data: data).sheets[0].dataValidations.first
+        #expect(rule?.prompt == message && rule?.error == "b\nc_x000a_")
     }
 
     @Test("Sparklines from right to left stay so")
@@ -311,8 +340,13 @@ struct OfficeRepairTests {
     func sectionInContentControl() throws {
         var package = try OPCPackage(data: WordDocument(blocks: [.paragraph("Text")], header: [.paragraph("Header")]).data())
         let xml = try Self.text(package, "/word/document.xml")
-        let reference = try #require(xml.range(of: "<w:headerReference[^>]*/>", options: .regularExpression)).lowerBound
-        let header = String(xml[reference...].prefix { $0 != ">" }) + ">"
+        let first = try #require(package.relationships(for: "/word/document.xml").first { $0.type.hasSuffix("/header") })
+        package.setBinaryPart(
+            "/word/header9.xml", contentType: package.overrideContentTypes["/word/header1.xml"],
+            data: try #require(package.partData("/word/header1.xml"))
+        )
+        package.addRelationship(from: "/word/document.xml", type: first.type, target: "header9.xml", preferredId: "rId77")
+        let header = "<w:headerReference w:type=\"default\" r:id=\"rId77\"/>"
         let control = "<w:sdt><w:sdtContent><w:p><w:pPr><w:sectPr>\(header)<w:pgSz w:w=\"9000\" w:h=\"9000\"/></w:sectPr></w:pPr></w:p>"
             + "<w:p><w:r><w:t>In</w:t></w:r></w:p></w:sdtContent></w:sdt>"
         package.parts["/word/document.xml"] = Data(xml.replacingOccurrences(of: "<w:body>", with: "<w:body>" + control).utf8)
@@ -402,6 +436,22 @@ struct OfficeRepairTests {
         let saved = try OPCPackage(data: show.data())
         #expect(saved.relationships(for: path).isEmpty)
         #expect(!(try Self.text(saved, path)).contains("externalData"))
+    }
+
+    @Test("A new layout does not get the number of a slide master of the file")
+    func layoutNumbers() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(layout: .blank)]).data())
+        let path = "/ppt/presentation.xml"
+        let xml = try Self.text(package, path)
+        package.parts[path] = Data(xml.replacing(/(<p:sldMasterId [^>]*id=")\d+/) { $0.output.1 + "2147483660" }.utf8)
+        var show = try Presentation(data: package.serialize())
+        for layout in SlideLayoutKind.allCases { show.append(Slide(layout: layout, title: "New")) }
+        let saved = try OPCPackage(data: show.data())
+        var numbers: [String] = []
+        for part in saved.partPaths where part == path || part.hasPrefix("/ppt/slideMasters/slideMaster") {
+            numbers += try Self.text(saved, part).matches(of: /<p:sld(?:Master|Layout)Id [^>]*?\bid="(\d+)"/).map { String($0.1) }
+        }
+        #expect(numbers.contains("2147483660") && numbers.count > 2 && Set(numbers).count == numbers.count)
     }
 
     @Test("A link to the next slide has the empty relationship that the schema requires")
