@@ -60,7 +60,7 @@ package enum SharedAtomicFileWriter {
     private static func win32Succeeded(_ result: Int32) -> Bool { result != 0 }
 
     private static func windowsWidePath(for url: URL) -> [UInt16] {
-        var path = url.withUnsafeFileSystemRepresentation { ptr -> String in
+        var path = url.standardizedFileURL.withUnsafeFileSystemRepresentation { ptr -> String in
             guard let ptr else { return url.path }
             return String(cString: ptr)
         }
@@ -70,6 +70,12 @@ package enum SharedAtomicFileWriter {
             path.removeFirst()
         }
         path = path.replacingOccurrences(of: "/", with: "\\")
+        // With this prefix, a path can be longer than 260 characters.
+        if path.dropFirst().hasPrefix(":\\") {
+            path = "\\\\?\\" + path
+        } else if path.hasPrefix("\\\\"), !path.hasPrefix("\\\\?\\"), !path.hasPrefix("\\\\.\\") {
+            path = "\\\\?\\UNC" + path.dropFirst()
+        }
         return Array(path.utf16) + [0]
     }
 
