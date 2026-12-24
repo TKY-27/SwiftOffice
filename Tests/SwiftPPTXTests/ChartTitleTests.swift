@@ -44,9 +44,11 @@ struct ChartTitleTests {
     private static let field = "<a:fld id=\"{1}\" type=\"datetime1\"><a:rPr b=\"1\"/><a:t>2024</a:t></a:fld>"
 
     /// Paragraphs of a title before and after its text becomes another one.
-    @Test(arguments: [
+    private static let edits: [(before: String, text: String, after: String)] = [
         // New text next to a field is not part of it, and there is only one field with its number.
         (field, "2024\nPlan", field + "</a:p><a:p><a:r><a:rPr b=\"1\"/><a:t>Plan</a:t></a:r>"),
+        ("<a:r><a:t>A</a:t></a:r>" + field + "<a:r><a:t>A</a:t></a:r>", "B2024B",
+         "<a:r><a:t>B</a:t></a:r>" + field + "<a:r><a:t>B</a:t></a:r>"),
         (field, "2024 Plan", field + "<a:r><a:rPr b=\"1\"/><a:t> Plan</a:t></a:r>"),
         // A field with another text would get its old one back.
         (field, "2025", "<a:r><a:rPr b=\"1\"/><a:t>2025</a:t></a:r>"),
@@ -55,7 +57,9 @@ struct ChartTitleTests {
          "<a:fld id=\"{1}\" type=\"x\"/><a:r><a:rPr b=\"1\"/><a:t/></a:r><a:r><a:t>New</a:t></a:r><x:y xmlns:x=\"urn:x\"/>"),
         ("<a:br/><a:br/>", "\nOld\n", "<a:br/><a:r><a:t>Old</a:t></a:r><a:br/>"),
         ("", "New", "<a:r><a:t>New</a:t></a:r>")
-    ])
+    ]
+
+    @Test(arguments: edits)
     func onlyTheRunsWithChangedTextChange(before: String, text: String, after: String) throws {
         func body(_ paragraphs: String) -> String {
             "<c:rich xmlns:c=\"urn:c\" xmlns:a=\"urn:a\"><a:bodyPr/><a:p>\(paragraphs)</a:p></c:rich>"
@@ -63,6 +67,59 @@ struct ChartTitleTests {
         var root = try XMLTreeParser.parse(Data(body(before).utf8), partName: "title").root
         root.replaceParagraphs(with: text)
         #expect(try root == XMLTreeParser.parse(Data(body(after).utf8), partName: "title").root)
+    }
+
+    /// Every text of up to four letters becomes every other one, with a node for each letter.
+    @Test(arguments: 0...5)
+    func everyShortTextBecomesEveryOther(kind: Int) throws {
+        var texts: [[Character]] = [[]], longest = texts
+        for _ in 0..<4 {
+            longest = longest.flatMap { text in ["a", " ", "\n"].map { text + [$0] } }
+            texts += longest
+        }
+        // 0: line breaks are nodes. 1: they are paragraphs. 2 to 5: they are nodes, and one letter is in a field.
+        for old in texts where kind < 2 || (old.count > kind - 2 && old[kind - 2] != "\n") {
+            var paragraphs = [SwiftOfficeCore.XMLElement("a:p")]
+            var nodes: [SwiftOfficeCore.XMLElement?] = []
+            func words(_ node: SwiftOfficeCore.XMLElement) -> String {
+                node.localName == "br" ? "\n" : node.firstChild(localName: "t")?.textContent ?? ""
+            }
+            for (index, letter) in old.enumerated() {
+                let look = SwiftOfficeCore.XMLElement("a:rPr", [("n", String(index))])
+                if letter == "\n", kind == 1 {
+                    nodes.append(nil)
+                    paragraphs.append(SwiftOfficeCore.XMLElement("a:p"))
+                    continue
+                }
+                let name = letter == "\n" ? "a:br" : kind == index + 2 ? "a:fld" : "a:r"
+                let words = letter == "\n" ? [] : [SwiftOfficeCore.XMLElement("a:t", text: String(letter))]
+                let node = SwiftOfficeCore.XMLElement(name, elements: [look] + words)
+                nodes.append(node)
+                paragraphs[paragraphs.count - 1].append(node)
+            }
+            let body = SwiftOfficeCore.XMLElement("a:rich", elements: paragraphs)
+            for new in texts {
+                var result = body
+                result.replaceParagraphs(with: String(new))
+                let lines = result.elementChildren.map { $0.elementChildren.map(words).joined() }
+                #expect(lines.joined(separator: "\n") == String(new), "\(old) to \(new)")
+
+                // As many letters as possible stay in their nodes, and only a run can get new ones.
+                let difference = new.difference(from: old), kept = result.elementChildren.flatMap(\.elementChildren)
+                let steps = kind == 1 ? old.filter { $0 == "\n" }.count : 0
+                let survivors = nodes.compactMap { $0 }.filter { node in
+                    kept.contains { other in
+                        guard node.localName == "r" else { return other == node }
+                        let letter = node.firstChild(localName: "t")?.textContent ?? ""
+                        return other.firstChild(localName: "rPr") == node.firstChild(localName: "rPr")
+                            && other.firstChild(localName: "t")?.textContent.contains(letter) == true
+                    }
+                }
+                #expect(survivors.count >= old.count - difference.removals.count - steps, "\(old) to \(new)")
+                let intact = survivors.filter { kept.contains($0) }.count
+                #expect(intact >= survivors.count - difference.insertions.count, "\(old) to \(new)")
+            }
+        }
     }
 
     /// One random edit of one node in random paragraphs, whose nodes all have a letter of their own.

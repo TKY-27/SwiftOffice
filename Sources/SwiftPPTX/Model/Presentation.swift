@@ -52,10 +52,10 @@ struct PreservedPackageStore: Sendable, Equatable {
 
     var originalSlides: [String: OriginalSlide] = [:]
     var sourcePackage: OPCPackage?
-    var rawParts: [String: Data]
-    var contentTypesByPart: [String: String]
+    var rawParts: PartDictionary<Data>
+    var contentTypesByPart: PartDictionary<String>
     var defaultExtensions: [String: String]
-    var preservedRelationshipsByPart: [String: [OPCRelationship]]
+    var preservedRelationshipsByPart: PartDictionary<[OPCRelationship]>
     var presentationRelationships: [PreservedRelationship]
     var rootRelationships: [PreservedRelationship]
     var preservedNotesMasterIdLst: SwiftOfficeCore.XMLElement?
@@ -69,10 +69,10 @@ struct PreservedPackageStore: Sendable, Equatable {
 
     init(
         sourcePackage: OPCPackage? = nil,
-        rawParts: [String: Data] = [:],
-        contentTypesByPart: [String: String] = [:],
+        rawParts: PartDictionary<Data> = [:],
+        contentTypesByPart: PartDictionary<String> = [:],
         defaultExtensions: [String: String] = [:],
-        preservedRelationshipsByPart: [String: [OPCRelationship]] = [:],
+        preservedRelationshipsByPart: PartDictionary<[OPCRelationship]> = [:],
         presentationRelationships: [PreservedRelationship] = [],
         rootRelationships: [PreservedRelationship] = [],
         preservedNotesMasterIdLst: SwiftOfficeCore.XMLElement? = nil,
@@ -123,6 +123,12 @@ struct PreservedPackageStore: Sendable, Equatable {
 
     func relationships(for path: String) -> [OPCRelationship] {
         preservedRelationshipsByPart[OPCPackage.normalizePartPath(path)] ?? sourcePackage?.relationships(for: path) ?? []
+    }
+
+    /// The type that the part has now, by its name or by its extension.
+    func contentType(for path: String) -> String? {
+        contentTypesByPart[OPCPackage.normalizePartPath(path)]
+            ?? path.split(separator: ".").last.flatMap { defaultExtensions[$0.lowercased()] } ?? sourcePackage?.contentType(forPart: path)
     }
 
     func entryPayload(for path: String) -> ZIPEntryPayload? {

@@ -153,6 +153,90 @@ struct ChartLinkTests {
         #expect(try books(deck.data(), "").count == 2)
     }
 
+    /// A chart with random parts behind it. Names, the letters of their extensions and how a part gets its type vary, and
+    /// two files often differ in one place only.
+    private static func randomDeck(_ random: inout SeededGenerator) throws -> OPCPackage {
+        func pick<T>(_ items: [T]) -> T { items.randomElement(using: &random)! }
+        let element = PageElement.chart(ChartElement(chart(), frame: .inches(x: 1, y: 1, width: 6, height: 4)))
+        var package = try OPCPackage(data: Presentation(slides: [Slide(elements: [element])]).data())
+        for path in package.partPaths { package.overrideContentTypes[path] = package.contentType(forPart: path) }
+        let source = try #require(package.partData("/ppt/charts/chart1.xml"))
+        package.removePart("/ppt/charts/chart1.xml")
+        package.removePart("/ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+        let path = "/ppt/charts/" + pick(["chart1.xml", "chart1.XML", "chart1.cht"])
+
+        /// Adds a part and returns its path as a relationship might spell it.
+        func add(_ path: String, _ data: Data, type: String) -> String {
+            let name = String(path.split(separator: ".").last ?? "").lowercased()
+            if package.defaultContentTypes[name] == nil || name == "xml", Bool.random(using: &random),
+               !package.partPaths.contains(where: { $0.lowercased().hasSuffix("." + name) && package.overrideContentTypes[$0] == nil }) {
+                package.defaultContentTypes[name] = type
+                package.setBinaryPart(path, data: data)
+            } else {
+                package.setBinaryPart(path, contentType: type, data: data)
+            }
+            return pick([path, path, path.uppercased()])
+        }
+        package.defaultContentTypes["png"] = nil
+        let pictures = ["a.png", "b.PNG", "c.png"].map { name in
+            add("/ppt/media/" + name, Data(pick(["red", "blue"]).utf8), type: pick(["image/png", "image/png", "image/x-png"]))
+        }
+        let style = add("/ppt/charts/style1.xml", Data("<x/>".utf8), type: "application/vnd.ms-office.chartstyle+xml")
+        let book = add("/ppt/embeddings/book." + pick(["xlsx", "XLSX"]), Data(pick(["1", "2"]).utf8), type: OPCContentTypes.xlsx)
+        let blip = SwiftOfficeCore.XMLElement("a:blip", [("r:embed", "rId2")])
+        let fill = SwiftOfficeCore.XMLElement("c:spPr", elements: [SwiftOfficeCore.XMLElement("a:blipFill", elements: [blip])])
+        var document = try XMLTreeParser.parse(source, partName: path)
+        document.root.insert(fill, after: ["chart"])
+        let part = add(path, try XMLWriter.serialize(document), type: OPCContentTypes.chart)
+        for (id, type, target) in [
+            ("rId1", "package", book), ("rId2", "image", pick(pictures)), ("rId3", "image", pick(pictures)), ("rId4", "chartStyle", style)
+        ] {
+            package.addRelationship(from: path, type: types + type, target: target, preferredId: id)
+        }
+        package.addRelationship(from: "/ppt/charts/style1.xml", type: types + "image", target: pick(pictures), preferredId: "rId1")
+        let slide = "/ppt/slides/slide1.xml"
+        package.relationshipsByPart[slide] = package.relationships(for: slide).map { link in
+            var link = link
+            if link.type.hasSuffix("/chart") { link.target = part }
+            return link
+        }
+        return package
+    }
+
+    /// Whether the same relationships lead to the same bytes and types in both files.
+    private func same(_ path: String, in package: OPCPackage, as other: String, in source: OPCPackage) -> Bool {
+        guard package.partData(path) == source.partData(other), package.partData(path) != nil,
+              package.contentType(forPart: path) == source.contentType(forPart: other) else { return false }
+        let own = package.relationships(for: path), read = source.relationships(for: other)
+        return own.map(\.id).sorted() == read.map(\.id).sorted() && read.allSatisfy { link in
+            own.contains { mine in
+                mine.id == link.id && mine.type == link.type && same(
+                    OPCPackage.resolveTarget(mine.target, relativeTo: path), in: package,
+                    as: OPCPackage.resolveTarget(link.target, relativeTo: other), in: source
+                )
+            }
+        }
+    }
+
+    @Test(arguments: 0..<4)
+    func appendedChartsKeepEverythingBehindThem(seed: UInt64) throws {
+        var random = SeededGenerator(seed: seed)
+        for round in 0..<40 {
+            let sources = try (0..<3).map { _ in try Self.randomDeck(&random) }
+            var deck = try Presentation(data: sources[0].serialize())
+            for source in sources.dropFirst() { deck.appendSlides(of: try Presentation(data: source.serialize())) }
+            let saved = try OPCPackage(data: deck.data())
+            for (number, source) in sources.enumerated() {
+                func chart(_ package: OPCPackage, _ slide: String) throws -> String {
+                    let link = try #require(package.relationships(for: slide).first { $0.type.hasSuffix("/chart") })
+                    return OPCPackage.resolveTarget(link.target, relativeTo: slide)
+                }
+                let mine = try chart(saved, "/ppt/slides/slide\(number + 1).xml"), read = try chart(source, "/ppt/slides/slide1.xml")
+                #expect(same(mine, in: saved, as: read, in: source), "slide \(number + 1) in round \(round)")
+            }
+        }
+    }
+
     /// The compatibility notes say that saves drop links from pictures to files.
     @Test func aPictureOnTheDiskLosesItsLinkAndReference() throws {
         let path = "/ppt/charts/chart1.xml"
@@ -244,5 +328,16 @@ struct ChartLinkTests {
         var scrubber = DocumentSanitizerPackageScrubber(options: .strict, limits: .standard, depth: 0)
         let clean = try #require(try scrubber.scrub(broken))
         #expect(try books(clean, "scrubbed") == [nil])
+    }
+}
+
+private struct SeededGenerator: RandomNumberGenerator {
+    var seed: UInt64
+
+    mutating func next() -> UInt64 {
+        seed &+= 0x9E37_79B9_7F4A_7C15
+        var value = (seed ^ (seed >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+        return value ^ (value >> 31)
     }
 }

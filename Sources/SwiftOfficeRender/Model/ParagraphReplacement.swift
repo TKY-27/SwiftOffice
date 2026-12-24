@@ -47,18 +47,20 @@ extension XMLElement {
         let found = children(localName: "p")
         let paragraphs = found.isEmpty ? [Self("a:p")] : found
         var letters: [(scalar: Unicode.Scalar, run: Place?)] = []
-        /// Where new words go if no run is next to them: behind the line break or paragraph start before them.
-        var gaps: [Place] = [Place(paragraph: 0, child: paragraphs[0].textStart)]
+        /// Where a new run would stand behind each letter, and the last run before it.
+        var gaps: [(place: Place, look: Place?)] = [(Place(paragraph: 0, child: paragraphs[0].textStart), nil)]
+        var lastRun: Place?
         for (number, paragraph) in paragraphs.enumerated() {
             if number > 0 {
                 letters.append(("\n", nil))
-                gaps.append(Place(paragraph: number, child: paragraph.textStart))
+                gaps.append((Place(paragraph: number, child: paragraph.textStart), lastRun))
             }
             for (index, child) in paragraph.children.enumerated() {
                 guard case .element(let node) = child else { continue }
                 let place = Place(paragraph: number, child: index), isBreak = node.localName == "br"
                 letters += node.bodyText.unicodeScalars.map { ($0, isBreak ? nil : place) }
-                gaps += node.bodyText.unicodeScalars.map { _ in Place(paragraph: number, child: isBreak ? index + 1 : index) }
+                if !isBreak, !node.bodyText.isEmpty { lastRun = place }
+                gaps += node.bodyText.unicodeScalars.map { _ in (Place(paragraph: number, child: index + 1), lastRun) }
             }
         }
 
@@ -73,13 +75,10 @@ extension XMLElement {
             let (start, end) = (change.old.lowerBound, change.old.upperBound)
             if let index = change.old.first(where: { letters[$0].run != nil }), let run = letters[index].run {
                 added[run, default: [:]][index] = new[change.new]
-            } else if start > 0, let run = letters[start - 1].run {
+            } else if let index = start > 0 ? start - 1 : letters.indices.first, let run = letters[index].run {
                 added[run, default: [:]][start] = new[change.new]
-            } else if end < letters.count, let run = letters[end].run {
-                added[run, default: [:]][end] = new[change.new]
             } else {
-                let look = letters[..<start].last { $0.run != nil } ?? letters[end...].first { $0.run != nil }
-                loose[gaps[start]] = (new[change.new], look?.run)
+                loose[gaps[start].place] = (new[change.new], end < letters.count ? letters[end].run ?? gaps[start].look : gaps[start].look)
             }
         }
 
@@ -179,68 +178,44 @@ extension XMLElement {
         return run
     }
 
-    /// The places where two texts differ. Whole words are compared first, so that an equal word between two changes is found.
+    /// The places where two texts differ, with as many equal letters between them as possible.
+    ///
+    /// `difference(from:)` finds as many, but which ones depends on the version of Swift, and so would the look of a title.
     private static func differences(
         from old: [Unicode.Scalar], to new: [Unicode.Scalar]
     ) -> [(old: Range<Int>, new: Range<Int>)] {
-        /// Where each word begins, with the spaces behind it. A line break is a word.
-        func words(_ text: [Unicode.Scalar]) -> [ArraySlice<Unicode.Scalar>] {
-            var result: [ArraySlice<Unicode.Scalar>] = []
-            var start = 0
-            for index in text.indices.dropFirst() {
-                let ends = text[index - 1] == " " && text[index] != " "
-                guard ends || text[index] == "\n" || text[index - 1] == "\n" else { continue }
-                result.append(text[start..<index])
-                start = index
-            }
-            return text.isEmpty ? [] : result + [text[start...]]
-        }
-        let before = words(old), after = words(new)
-        var removed: Set<Int> = [], inserted: Set<Int> = []
-        // shortcut: longer texts are one difference, because the memory for more grows with the square of the words.
-        if before.count + after.count <= 1_000 {
-            for change in after.difference(from: before) {
-                switch change {
-                case .remove(let offset, _, _): removed.insert(offset)
-                case .insert(let offset, _, _): inserted.insert(offset)
-                }
-            }
-        } else {
-            removed = Set(before.indices)
-            inserted = Set(after.indices)
-        }
+        let start = zip(old, new).prefix { $0 == $1 }.count
+        let end = zip(old.dropFirst(start).reversed(), new.dropFirst(start).reversed()).prefix { $0 == $1 }.count
+        let (oldEnd, newEnd) = (old.count - end, new.count - end)
+        let width = newEnd - start + 1
+        // shortcut: larger differences count as one, because the table below would need too much memory.
+        if (oldEnd - start) * width > 4_000_000 { return [(start..<oldEnd, start..<newEnd)] }
 
-        var result: [(old: Range<Int>, new: Range<Int>)] = []
-        var (left, right, oldStart, newStart) = (0, 0, 0, 0)
-        while left < before.count || right < after.count {
-            var oldEnd = oldStart, newEnd = newStart
-            var lostWords = 0, newWords = 0
-            while removed.contains(left + lostWords) { lostWords += 1 }
-            while inserted.contains(right + newWords) { newWords += 1 }
-            // The same number of words takes their places one by one.
-            if lostWords == newWords { (lostWords, newWords) = (min(1, lostWords), min(1, newWords)) }
-            left += lostWords
-            right += newWords
-            if lostWords > 0 { oldEnd = before[left - 1].endIndex }
-            if newWords > 0 { newEnd = after[right - 1].endIndex }
-            if oldEnd > oldStart || newEnd > newStart {
-                let next = (oldEnd, newEnd)
-                while oldStart < oldEnd, newStart < newEnd, old[oldStart] == new[newStart] {
-                    oldStart += 1
-                    newStart += 1
-                }
-                while oldStart < oldEnd, newStart < newEnd, old[oldEnd - 1] == new[newEnd - 1] {
-                    oldEnd -= 1
-                    newEnd -= 1
-                }
-                result.append((oldStart..<oldEnd, newStart..<newEnd))
-                (oldStart, newStart) = next
+        /// How many letters can stay from a position in `old` (rows) and in `new` (columns) on.
+        var common = [Int32](repeating: 0, count: (oldEnd - start + 1) * width)
+        func cell(_ left: Int, _ right: Int) -> Int { (left - start) * width + right - start }
+        for left in (start..<oldEnd).reversed() {
+            for right in (start..<newEnd).reversed() {
+                common[cell(left, right)] = old[left] == new[right] ? common[cell(left + 1, right + 1)] + 1
+                    : max(common[cell(left + 1, right)], common[cell(left, right + 1)])
             }
-            guard left < before.count, right < after.count, !removed.contains(left), !inserted.contains(right) else { continue }
-            oldStart = before[left].endIndex
-            newStart = after[right].endIndex
-            left += 1
-            right += 1
+        }
+        var result: [(old: Range<Int>, new: Range<Int>)] = []
+        var left = start, right = start
+        while left < oldEnd || right < newEnd {
+            let (oldStart, newStart) = (left, right)
+            while left < oldEnd || right < newEnd, !(left < oldEnd && right < newEnd && old[left] == new[right]) {
+                if right == newEnd || (left < oldEnd && common[cell(left + 1, right)] >= common[cell(left, right + 1)]) {
+                    left += 1
+                } else {
+                    right += 1
+                }
+            }
+            if left > oldStart || right > newStart { result.append((oldStart..<left, newStart..<right)) }
+            if left < oldEnd, right < newEnd {
+                left += 1
+                right += 1
+            }
         }
         return result
     }

@@ -126,7 +126,9 @@ extension OPCPackage {
     private func hasRelationship(to target: String, exceptFrom part: String) -> Bool {
         relationshipsByPart.contains { source, relationships in
             Self.canonicalKey(Self.normalizePartPath(source)) != Self.canonicalKey(Self.normalizePartPath(part))
-                && relationships.contains { !$0.isExternal && Self.resolveTarget($0.target, relativeTo: source) == target }
+                && relationships.contains {
+                    !$0.isExternal && Self.canonicalKey(Self.resolveTarget($0.target, relativeTo: source)) == Self.canonicalKey(target)
+                }
         }
     }
 
