@@ -56,7 +56,6 @@ jobs:
           (fetch /tmp/files/lo https://github.com/LibreOffice/core 28c873868bbf2119391c6d8d43f29df23a89ae44 \
             sw/qa/extras sd/qa/unit/data sc/qa/unit/data)
           python3 -I Fuzz/seeds.py /tmp/fuzz/seeds /tmp/files
-          cp Fuzz/.build/release/Fuzz /tmp/fuzz/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

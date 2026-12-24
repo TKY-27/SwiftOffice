@@ -1,17 +1,21 @@
 #!/bin/bash
 # fuzz.sh build                    builds the fuzzer (Linux only: Apple's toolchain has no libFuzzer)
 # fuzz.sh run <corpus> <minutes>   fuzzes, reports each kind of failure once and fails if there is one
-# Expects the fuzzer and the folder `seeds` in $FUZZ_HOME, by default /tmp/fuzz. Leaves `corpus` and `found` there.
+# All files are in $FUZZ_HOME, by default /tmp/fuzz. `run` expects the folder `seeds` there and leaves `corpus` and `found`.
 set -euo pipefail
 cd "$(dirname "$0")"
+home=${FUZZ_HOME:-/tmp/fuzz}
 
 if [ "$1" = build ]; then
-  exec swift build -c release --sanitize=address -Xswiftc -sanitize=fuzzer -Xswiftc -enable-testing -Xswiftc -DLIBFUZZER
+  options=(-c release --sanitize=address -Xswiftc -sanitize=fuzzer -Xswiftc -enable-testing -Xswiftc -DLIBFUZZER)
+  swift build "${options[@]}"
+  mkdir -p "$home"
+  cp "$(swift build "${options[@]}" --show-bin-path)/Fuzz" "$home/"
+  exit
 fi
 
 corpus=$2
 minutes=$3
-home=${FUZZ_HOME:-/tmp/fuzz}
 export FUZZ_TARGET=${corpus%%-*}
 export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1
 export SWIFT_BACKTRACE=enable=no
