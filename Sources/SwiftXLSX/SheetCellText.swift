@@ -136,6 +136,11 @@ extension Cell {
 
     var isRotated: Bool { rotatedDirection != nil }
 
+    /// Where the link of the cell leads outside this workbook, if pages may contain it.
+    var webAddress: String? {
+        hyperlink.flatMap { Worksheet.isExternalLink($0) ? LinkSafety.pageAddress($0) : nil }
+    }
+
     private var isNumeric: Bool {
         switch value {
         case .number, .date: true
