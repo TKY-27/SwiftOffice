@@ -201,7 +201,9 @@ struct WordFrameTests {
         #expect(try abs(right("w:wrap=\"around\"", properties: "<w:jc w:val=\"center\"/>") - automatic) < 0.01)
         #expect(try right("w:wrap=\"around\"", properties: "<w:bidi/>") < 80)
         #expect(try abs(right("w:w=\"3000\"") - 151) < 0.01)
-        #expect(try abs(right("w:wrap=\"around\"", Self.long) - 469) < 1, "no wider than the column")
+        // The frame ends with its longest line, so its exact width depends on the fonts of the computer.
+        let full = try right("w:wrap=\"around\"", Self.long)
+        #expect(full > 400 && full < 470, "no wider than the column")
 
         func height(_ attributes: String, lines: Int = 1) throws -> Double {
             let frame = Self.frame("Line", "w:w=\"2000\" w:wrap=\"notBeside\" w:vAnchor=\"text\" w:y=\"1\" " + attributes)
