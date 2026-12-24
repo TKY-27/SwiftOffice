@@ -1,0 +1,110 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes for each corpus
+        default: "60"
+  pull_request:
+    branches: [main]
+    paths: [Fuzz/**, .github/workflows/fuzz.yml]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # A pull request that changes the fuzzer runs it only for a moment.
+  MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '2') || '60' }}
+
+jobs:
+  build:
+    name: Build and collect the first inputs
+    runs-on: ubuntu-24.04
+    container: swift:6.4-noble
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        run: Fuzz/fuzz.sh build
+
+      - name: Install fonts and Python
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends fontconfig fonts-dejavu-core fonts-freefont-otf fonts-lohit-deva \
+            fonts-lohit-gujr fonts-hosny-amiri fonts-thai-tlwg fonts-ipafont-gothic python3-fonttools python3-pil
+
+      # Test files of other projects are only fetched here. They are not part of this repository.
+      - name: Fetch test files of Apache POI and LibreOffice
+        run: |
+          fetch() {
+            git init -q "$1" && cd "$1" && git remote add origin "$2" && git config remote.origin.promisor true
+            git sparse-checkout set "${@:4}"
+            git fetch -q --depth 1 --filter=blob:none origin "$3" && git checkout -q FETCH_HEAD
+          }
+          (fetch /tmp/files/poi https://github.com/apache/poi 668a641caf900fb1ffc5d435a74beef78e9d216e test-data)
+          (fetch /tmp/files/lo https://github.com/LibreOffice/core 28c873868bbf2119391c6d8d43f29df23a89ae44 \
+            sw/qa/extras sd/qa/unit/data sc/qa/unit/data)
+          python3 -I Fuzz/seeds.py /tmp/fuzz/seeds /tmp/files
+          cp Fuzz/.build/release/Fuzz /tmp/fuzz/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzzer
+          path: /tmp/fuzz
+          retention-days: 3
+
+  fuzz:
+    name: ${{ matrix.corpus }}
+    needs: build
+    runs-on: ubuntu-24.04
+    container: swift:6.4-noble
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus:
+          - document-word
+          - document-sheet
+          - document-slides
+          - document-odf
+          - document-binary
+          - document-locked
+          - archive
+          - inflate
+          - xml
+          - image
+          - font
+          - text
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzzer
+          path: /tmp/fuzz
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/fuzz/corpus
+          key: fuzz-${{ matrix.corpus }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.corpus }}-
+
+      - name: Fuzz
+        run: Fuzz/fuzz.sh run ${{ matrix.corpus }} "$MINUTES"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: /tmp/fuzz/corpus
+          key: fuzz-${{ matrix.corpus }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: found-${{ matrix.corpus }}
+          path: /tmp/fuzz/found
+          if-no-files-found: ignore

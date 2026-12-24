@@ -1,0 +1,217 @@
+import Foundation
+@testable import SwiftDOCX
+@testable import SwiftOffice
+@testable import SwiftOfficeCore
+@testable import SwiftOfficeRender
+@testable import SwiftXLSX
+
+/// Small enough that an input at a limit still finishes quickly.
+let limits = SecurityLimits(
+    maxArchiveSize: 4 << 20, maxEntryUncompressedSize: 16 << 20, maxTotalUncompressedSize: 64 << 20, maxEntryCount: 2_000,
+    maxXMLNodeCount: 200_000, maxImageDimension: 4_096, maxImagePixels: 4_000_000, maxSlideCount: 50, maxElementsPerSlide: 500
+)
+
+func check(_ condition: Bool, _ message: @autoclosure () -> String) {
+    if !condition { fatalError("ORACLE: \(message())") }
+}
+
+// MARK: - Documents of every format
+
+func fuzzDocument(_ data: Data) {
+    _ = try? OfficeDocument.inspect(data: data, limits: limits)
+    guard let document = try? OfficeDocument(data: data, password: "fuzz", limits: limits, allowMacros: true) else { return }
+
+    _ = document.plainText(options: .everything)
+    _ = document.markdown(includesSpeakerNotes: true)
+    _ = document.summary()
+    _ = document.search("a")
+    _ = document.validate(limits: limits)
+
+    if let saved = try? document.data() {
+        reopen(saved, equals: document, "an unchanged document")
+    }
+    checkEdit(of: document)
+
+    if var clean = Optional(document), (try? clean.sanitize(limits: limits)) != nil { _ = try? clean.data() }
+    if let odf = try? document.convertData(to: ["odt", "ods", "odp"][document.format == .word ? 0 : document.format == .spreadsheet ? 1 : 2]) {
+        do { _ = try OfficeDocument(data: odf, limits: .standard) } catch { check(false, "own OpenDocument file: \(error)") }
+    }
+    if case .spreadsheet(var workbook) = document {
+        workbook.recalculate()
+        _ = try? workbook.sheets.first?.csv()
+    }
+    guard let pages = try? document.pages() else { return }
+    let shown = (0..<min(pages.count, 3)).compactMap { try? pages.page(at: $0) }
+    _ = try? OfficePages(shown).export(.pdf)
+    for page in shown { _ = try? page.export(.svg) }
+    _ = try? shown.first?.softwarePNGData(scale: 0.5)
+}
+
+/// A save that the writer accepts must open again and give the same model.
+func reopen(_ saved: Data, equals document: OfficeDocument, _ what: String) {
+    do {
+        let again = try OfficeDocument(data: saved, limits: .standard, allowMacros: true)
+        check(again.plainText(options: .everything) == document.plainText(options: .everything), "text of \(what) differs")
+    } catch {
+        check(false, "cannot open \(what): \(error)")
+    }
+}
+
+/// An edit makes the writers patch or generate what an unchanged document keeps byte for byte.
+func checkEdit(of document: OfficeDocument) {
+    var document = document
+    switch document {
+    case .word(var word):
+        word.blocks.append(.paragraph(WordParagraph("Fuzz")))
+        document = .word(word)
+    case .spreadsheet(var workbook):
+        guard !workbook.sheets.isEmpty else { return }
+        workbook.sheets[0]["C3"] = Cell("Fuzz")
+        document = .spreadsheet(workbook)
+    case .presentation(var deck):
+        guard let first = deck.slides.first else { return }
+        deck.slides.append(first)
+        document = .presentation(deck)
+    }
+    if let saved = try? document.data() { reopen(saved, equals: document, "an edited document") }
+}
+
+// MARK: - Containers and compression
+
+func fuzzArchive(_ data: Data) {
+    if let archive = try? ZIPArchive(data: data, limits: limits) {
+        let parts = archive.entries.map { try? $0.decodedData(limits: limits) }
+        if let streaming = try? StreamingZIPArchive(data: data, limits: limits), streaming.entryPaths.count == archive.entries.count {
+            for (entry, part) in zip(archive.entries, parts) {
+                let other = try? streaming.readAllData(path: entry.path)
+                if let part, let other { check(part == other, "the two ZIP readers differ in \(entry.path)") }
+            }
+        }
+        if !parts.contains(where: { $0 == nil }), let saved = try? archive.serialize(limits: limits) {
+            let again = try? ZIPArchive(data: saved, limits: .standard)
+            check(again?.entries.map(\.path) == archive.entries.map(\.path), "saved ZIP has other names")
+            check(again?.entries.map { try? $0.decodedData() } == parts, "saved ZIP has other content")
+        }
+    }
+    if let package = try? OPCPackage(data: data, limits: limits) {
+        for path in package.partPaths { _ = package.relationships(for: path) }
+        _ = try? package.serialize()
+    }
+    if let container = try? CFBContainer(data: data, limits: limits), let saved = try? container.serialize() {
+        check((try? CFBContainer(data: saved)) == container, "saved compound file differs")
+    }
+}
+
+func fuzzInflate(_ data: Data) {
+    let packed = PureDeflateCodec.deflate(data)
+    check((try? PureDeflateCodec.inflate(packed, maxCompressionRatio: 0)) == data, "DEFLATE round trip")
+    check((try? Compression.inflate(packed, maxCompressionRatio: 0)) == data, "zlib cannot read our DEFLATE")
+    check((try? incrementalInflate(packed, step: 7, limit: data.count + 1)) == data, "incremental DEFLATE round trip")
+
+    let limit = 1 << 20
+    let whole = Result { try PureDeflateCodec.inflate(data, maxUncompressedSize: limit, maxCompressionRatio: 0) }
+    let system = Result { try Compression.inflate(data, maxUncompressedSize: limit, maxCompressionRatio: 0) }
+    let step = 1 + Int(data.last ?? 0)
+    let pieces = Result { try incrementalInflate(data, step: step, limit: limit) }
+    check((try? whole.get()) == (try? pieces.get()), "one-shot \(whole) but incremental \(pieces) with step \(step)")
+    check((try? whole.get()) == (try? system.get()), "own inflater \(whole) but zlib \(system)")
+    _ = try? PureDeflateCodec.zlibDecompress(data, maxUncompressedSize: limit)
+}
+
+func incrementalInflate(_ data: Data, step: Int, limit: Int) throws -> Data {
+    let stream = PureDeflateStream()
+    var out = Data()
+    var rest = data[...]
+    while !stream.isFinished {
+        let piece = try stream.read(maxCount: step)
+        out.append(piece)
+        if out.count > limit { throw OfficeError.limitExceeded("fuzz") }
+        guard piece.isEmpty else { continue }
+        if rest.isEmpty { stream.endInput() } else { stream.feed(Data(rest.prefix(step))) }
+        rest = rest.dropFirst(step)
+    }
+    return out
+}
+
+// MARK: - XML
+
+func fuzzXML(_ data: Data) {
+    _ = try? XMLTreeParser.parseODF(data, limits: limits)
+    if let document = try? XMLTreeParser.parse(data, limits: limits), let saved = try? XMLWriter.serialize(document) {
+        let again = try? XMLTreeParser.parse(saved, limits: .standard)
+        check(again?.root == document.root, "saved XML differs")
+        _ = MarkupCompatibility.unwrap(document.root)
+        for node in OMMLSerializer.parse(document.root) { _ = OMMLSerializer.serializeNode(node) }
+    }
+    for exclusive in [false, true] {
+        guard let first = try? XMLCanonicalizer.canonicalizeDocument(data, exclusive: exclusive, limits: limits) else { continue }
+        let second = try? XMLCanonicalizer.canonicalizeDocument(first, exclusive: exclusive, limits: .standard)
+        check(second == first, "canonical XML changes when it is made canonical again")
+    }
+}
+
+// MARK: - Pictures and fonts
+
+func fuzzImage(_ data: Data) {
+    let asset = ImageAsset(data: data)
+    _ = try? asset.inspectMetadata(limits: limits)
+    _ = try? asset.normalizedForEmbedding(maxPixelDimension: 64, limits: limits)
+    _ = try? MetafileDecoder.decode(data, targetWidthPt: 200, targetHeightPt: 100, limits: limits)
+    if let image = try? JPEGCodec.decodeToRGBA(data, limits: limits) {
+        check(image.rgba.count == image.width * image.height * 4, "\(image.rgba.count) bytes for \(image.width)x\(image.height)")
+    }
+    let frame = OfficeFrame(x: .points(0), y: .points(0), width: .points(200), height: .points(100))
+    let page = OfficePage(size: OfficeSize(width: .points(200), height: .points(100)), elements: [.image(ImageElement(asset, frame: frame))])
+    _ = try? page.export(.pdf)
+    _ = try? page.export(.svg)
+    _ = try? page.softwarePNGData(scale: 1)
+}
+
+func fuzzFont(_ data: Data) {
+    let words = ["Affinity AV é", "سلام عليكم", "שָׁלוֹם", "क्षत्रिय र्कि", "ગુજરાતી ક્ર", "กำลังที่", "漢語\u{E0100}"]
+    for face in SFNTFontFace.parseFaces(from: data).prefix(3) {
+        for word in words {
+            let scalars = Array(word.unicodeScalars)
+            for script in Set(scalars.compactMap { ShapingScript($0.value) }) {
+                _ = TextShaper.shape(scalars, face: face, script: script, language: nil, before: nil, after: nil)
+            }
+        }
+        let used = words.joined().unicodeScalars.compactMap { face.glyphID(for: $0.value) } + (0..<40).map(UInt16.init)
+        for glyph in used {
+            _ = face.outlineSegments(for: glyph)
+            _ = face.scaledWidth1000(for: glyph)
+        }
+        _ = face.glyphID(for: 0x6F22, variationSelector: 0xE0100)
+        _ = face.cidKeyedCFFData()
+        _ = face.subsetCIDKeyedCFFData(orderedOriginalGIDs: used)
+        _ = face.standaloneTrueTypeData()
+        if let subset = face.subsetTrueTypeData(usedGlyphIDs: Set(used)) {
+            let copy = SFNTFontFace.parseFaces(from: subset).first
+            for glyph in used where Int(glyph) < face.numGlyphs {
+                check(copy == nil || copy?.outlineSegments(for: glyph) == face.outlineSegments(for: glyph), "subset changes glyph \(glyph)")
+            }
+        }
+    }
+}
+
+// MARK: - Text that is typed or imported
+
+func fuzzText(_ data: Data) {
+    if let workbook = try? Workbook(csv: data), let csv = try? workbook.csv() { _ = try? Workbook(csv: csv) }
+    let text = String(decoding: data, as: UTF8.self)
+    guard text.utf8.count <= 4_096 else { return }
+
+    let math = OMMLLaTeXParser.parse(text)
+    _ = OMMLSerializer.serialize(math, isDisplay: true)
+    _ = OMMLFormatter.latex(math)
+    for value in [0, -1.5, 45_000.75, 1e300, .nan] as [Double] {
+        _ = SpreadsheetFormat.formatValue(value, formatCode: text)
+    }
+    _ = OpenFormulaConverter.toOpenFormula(text)
+
+    var sheet = Worksheet(name: "S", rows: [[1, 2.5, "x", true], [3, -4, "y", false], [5, 1e10, "", 45_000]])
+    for (row, line) in text.split(separator: "\n").prefix(20).enumerated() { sheet["F\(row + 1)"] = Cell(formula: String(line)) }
+    var workbook = Workbook(sheets: [sheet, Worksheet(name: "T", rows: [[7, 8], [9, 10]])])
+    workbook.recalculate()
+    if let saved = try? workbook.data() { reopen(saved, equals: .spreadsheet(workbook), "a calculated workbook") }
+}
