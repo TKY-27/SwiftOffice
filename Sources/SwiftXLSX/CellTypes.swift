@@ -302,7 +302,7 @@ public struct CellRange: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 
     /// A whole sheet has 2^34 cells, more than a 32-bit `Int` holds.
-    var cellCount: Int64 { Int64(rowCount) * Int64(columnCount) }
+    package var cellCount: Int64 { Int64(rowCount) * Int64(columnCount) }
 
     public func contains(_ address: CellAddress) -> Bool {
         let minR = min(start.row, end.row)

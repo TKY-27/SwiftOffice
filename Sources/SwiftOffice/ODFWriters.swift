@@ -510,8 +510,14 @@ struct ODSContentWriter {
 
         var originsByRow: [Int: [Int: MergeSpan]] = [:]
         var coveredByRow: [Int: Set<Int>] = [:]
+        var mergedCells: Int64 = 0
         for range in sheet.mergedRanges {
             let norm = range.normalized
+            // OpenDocument lists every cell that a merge covers.
+            mergedCells += norm.cellCount
+            guard mergedCells <= SecurityLimits.standard.maxXMLNodeCount else {
+                throw .limitExceeded("The merged ranges of '\(sheet.name)' cover too many cells for OpenDocument")
+            }
             let rSpan = max(1, norm.end.row - norm.start.row + 1)
             let cSpan = max(1, norm.end.column - norm.start.column + 1)
             if norm.end.column > maxCol { maxCol = norm.end.column }

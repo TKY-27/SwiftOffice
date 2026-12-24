@@ -130,6 +130,12 @@ struct HugeNumberTests {
         #expect(try document.pages().count == 2)
     }
 
+    @Test func mergedSheet() throws {
+        var sheet = Worksheet(name: "S", rows: [[1]])
+        sheet.mergedRanges = [try CellRange("A1:XFD1048576")]
+        #expect(throws: OfficeError.self) { try OfficeDocument(Workbook(sheets: [sheet])).convertData(to: .ods) }
+    }
+
     @Test func formulas() throws {
         let sheet = Worksheet(name: "S", rows: [[1, 2]])
         let book = Workbook(sheets: [sheet])
