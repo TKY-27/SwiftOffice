@@ -143,6 +143,8 @@ enum DocumentSanitizer {
         _ book: inout Workbook, options: SanitizeOptions, limits: SecurityLimits, depth: Int = 0
     ) throws -> SanitizeReport {
         var report = SanitizeReport()
+        // A workbook with such a formula cannot be saved, and the steps below save it.
+        report.removedExternalLinks += dropReferences(toWorkbooksAfter: book.externalLinkCount, in: &book)
         let shouldStripHidden = options.removesHiddenContent
         let shouldStripUnmodeled = options.removesUnsupportedObjects || options.rebuildsFile
         report.removedUnsupportedItems += try countUnmodeledPackageParts(
@@ -218,7 +220,8 @@ enum DocumentSanitizer {
         // Before the rebuild, because the rebuild copies cached chart text and table definitions into the model.
         try scrub(&book, options: options, limits: limits, depth: depth, reducedSheets: reducedSheets, report: &report)
         if options.rebuildsFile {
-            report.removedExternalLinks += dropReferencesToOtherWorkbooks(in: &book)
+            // The rebuilt file has no links to other workbooks.
+            report.removedExternalLinks += dropReferences(toWorkbooksAfter: 0, in: &book)
             let cleanSheets: [Worksheet] = book.sheets.map(rebuildCleanWorksheet)
             var clean = Workbook(
                 sheets: cleanSheets.isEmpty ? [Worksheet(name: "Sheet1")] : cleanSheets,
@@ -237,11 +240,14 @@ enum DocumentSanitizer {
         return report
     }
 
-    /// The rebuilt file has no links to other workbooks, so only the values of such formulas can stay.
-    private static func dropReferencesToOtherWorkbooks(in book: inout Workbook) -> Int {
+    /// Keeps only the values of formulas that name a workbook by a higher number, or not by its number. `[0]` is the file itself.
+    private static func dropReferences(toWorkbooksAfter links: Int, in book: inout Workbook) -> Int {
         var dropped = 0
+        func leavesFile(_ formula: String) -> Bool {
+            Cell.externalWorkbooks(in: formula).contains { !(0...links).contains(Int($0) ?? -1) }
+        }
         func drop(from names: inout [String: String]) {
-            for (name, formula) in names where !Cell.externalWorkbooks(in: formula).isEmpty {
+            for (name, formula) in names where leavesFile(formula) {
                 names[name] = nil
                 dropped += 1
             }
@@ -249,7 +255,7 @@ enum DocumentSanitizer {
         drop(from: &book.definedNames)
         for index in book.sheets.indices {
             drop(from: &book.sheets[index].definedNames)
-            for (address, cell) in book.sheets[index].cells where cell.formula.map({ Cell.externalWorkbooks(in: $0).isEmpty }) == false {
+            for (address, cell) in book.sheets[index].cells where cell.formula.map(leavesFile) == true {
                 book.sheets[index].cells[address]?.formula = nil
                 dropped += 1
             }

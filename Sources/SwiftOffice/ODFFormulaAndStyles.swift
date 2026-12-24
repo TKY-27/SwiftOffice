@@ -8,13 +8,6 @@ import SwiftXLSX
 // MARK: - OpenFormula <-> Excel Formula Converter
 
 package enum OpenFormulaConverter {
-    /// An open parenthesis, with the function before it and the places in the output of its name and separators.
-    private struct Call {
-        var function: String?
-        var start = 0
-        var separators: [Int] = []
-    }
-
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var namespace = "of:"
@@ -31,7 +24,7 @@ package enum OpenFormulaConverter {
         var idx = 0
         var inQuotes = false
         var inArray = false
-        var calls: [Call] = []
+        var calls = FormulaCalls()
 
         while idx < chars.count {
             let chr = chars[idx]
@@ -52,23 +45,30 @@ package enum OpenFormulaConverter {
                 let token = String(chars[idx..<end])
                 idx = end
                 if end < chars.count, chars[end] == "(" {
-                    let differs = namespace == "of:" || namespace == "oooc:" && ODFFunctionNames.isOldDifference(token)
-                    calls.append(Call(function: differs ? token : nil, start: output.utf8.count))
-                    output += differs ? ODFFunctionNames.excelName(token) : token
-                    output.append("(")
+                    let differs = !calls.isName(token)
+                        && (namespace == "of:" || namespace == "oooc:" && ODFFunctionNames.isOldDifference(token))
+                    let (name, start) = (differs ? ODFFunctionNames.excelName(token) : token, output.utf8.count)
+                    output += name + "("
+                    calls.begin(token.uppercased(), isTranslated: differs, start: start, argument: output.utf8.count)
                     idx += 1
                 } else {
+                    if FormulaCalls.isNext([";", ","], in: chars, from: end) { calls.name(token) }
                     output += token
                 }
             } else if !inQuotes && chr == "(" {
-                calls.append(Call())
+                let isCall = output.last == ")"
                 output.append(chr)
+                calls.begin(isCall ? "" : nil, start: output.utf8.count, argument: output.utf8.count)
                 idx += 1
             } else if !inQuotes && chr == ")" {
-                if let call = calls.popLast(), let function = call.function {
-                    let missing = ODFFunctionNames.missingArguments(of: function, count: call.separators.count + 1)
-                    output += missing.map { "," + $0 }.joined()
-                    moveCumulative(of: call, in: &output)
+                if let call = calls.end(), let function = call.function {
+                    closeUnion(of: call, in: &output)
+                    let isEmpty = call.separators.isEmpty && output.utf8.count == call.argument
+                    if call.isTranslated, !isEmpty {
+                        let missing = ODFFunctionNames.missingArguments(of: function, count: call.separators.count + 1)
+                        output += missing.map { "," + $0 }.joined()
+                        moveCumulative(of: call, in: &output)
+                    }
                 }
                 output.append(chr)
                 idx += 1
@@ -80,7 +80,12 @@ package enum OpenFormulaConverter {
                 output.append(";")
                 idx += 1
             } else if !inQuotes && (chr == ";" || chr == "~") {
-                if !inArray, chr == ";", !calls.isEmpty { calls[calls.count - 1].separators.append(output.utf8.count) }
+                if chr == "~" {
+                    calls.markUnion()
+                } else if !inArray, let call = calls.open.last {
+                    if call.function != nil { closeUnion(of: call, in: &output) }
+                    calls.separate(at: output.utf8.count, next: output.utf8.count + 1)
+                }
                 output.append(",")
                 idx += 1
             } else if !inQuotes, chr == "[", let endIdx = findClosingBracket(chars, from: idx + 1) {
@@ -94,15 +99,24 @@ package enum OpenFormulaConverter {
         return output
     }
 
+    /// Excel holds 8,192 characters, so it is not worth the time to change a longer part of a formula.
+    private static let longestPart = 3 * 8192
+
     /// `BETADIST(x;α;β;a;b;cumulative)` is `BETA.DIST(x,α,β,cumulative,a,b)` in Excel, whose own `BETADIST` has five arguments.
-    private static func moveCumulative(of call: Call, in output: inout String) {
-        // Excel holds 8,192 characters, so a longer call is not worth the time.
-        guard call.function?.uppercased() == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= 8192 else { return }
+    private static func moveCumulative(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.function == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= longestPart else { return }
         func index(_ offset: Int) -> String.Index { output.utf8.index(output.startIndex, offsetBy: offset) }
         let start = index(call.start), shape = index(call.start + "BETADIST".utf8.count)
         let bounds = index(call.separators[2]), cumulative = index(call.separators[4])
         let moved = "BETA.DIST" + output[shape..<bounds] + output[cumulative...] + output[bounds..<cumulative]
         output.replaceSubrange(start..., with: moved)
+    }
+
+    /// `AREAS([.A1]~[.B2])` has one argument, which Excel writes as `AREAS((A1,B2))`.
+    private static func closeUnion(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.isUnion, output.utf8.count - call.argument <= longestPart else { return }
+        output.insert("(", at: output.utf8.index(output.startIndex, offsetBy: call.argument))
+        output.append(")")
     }
 
     private static func findClosingBracket(_ chars: [Character], from start: Int) -> Int? {
@@ -272,6 +286,7 @@ package enum OpenFormulaConverter {
         var idx = 0
         var inQuotes = false
         var inArray = false
+        var calls = FormulaCalls()
 
         while idx < chars.count {
             let chr = chars[idx]
@@ -303,12 +318,36 @@ package enum OpenFormulaConverter {
                 out.append("|")
                 idx += 1
             } else if chr == "," {
-                out.append(";")
+                // In parentheses that only group, a comma joins references.
+                let isUnion = !inArray && calls.open.last.map { $0.function == nil } == true
+                if !inArray, !isUnion { calls.separate() }
+                out.append(isUnion ? "~" : ";")
+                idx += 1
+            } else if chr == "(" {
+                calls.begin(out.last == ")" ? "" : nil)
+                out.append(chr)
+                idx += 1
+            } else if chr == ")" {
+                _ = calls.end()
+                out.append(chr)
                 idx += 1
             } else if isTokenBoundary(chars, before: idx), let end = scanUnquotedSheetIdent(chars, at: idx), end < chars.count,
-                      chars[end] == "(" {
-                out += ODFFunctionNames.openFormulaName(String(chars[idx..<end]))
-                idx = end
+                      FormulaCalls.isNext(["(", ","], in: chars, from: end), chars[end] == "(" || calls.isInCall {
+                let word = String(chars[idx..<end])
+                if chars[end] == "(" {
+                    out += (calls.isName(word) ? word : ODFFunctionNames.openFormulaName(word)) + "("
+                    calls.begin(word.uppercased())
+                    idx = end + 1
+                    continue
+                }
+                calls.name(word)
+                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined), !calls.isName(word) {
+                    out += reference.openFormula
+                    idx = reference.nextIndex
+                } else {
+                    out += word
+                    idx = end
+                }
             } else if let sheetMatch = matchUnquotedSheetRef(chars, at: idx) {
                 out += sheetMatch.openFormula
                 idx = sheetMatch.nextIndex

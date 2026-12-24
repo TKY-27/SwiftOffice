@@ -74,13 +74,19 @@ enum ExcelFormulaLimits {
         naming arguments: [FormulaAST], of function: String, insideFunctions depth: Int, names: Set<String>
     ) -> String? {
         var names = names
+        var name: String?
         for (position, argument) in arguments.enumerated() {
             guard position < arguments.count - 1, function == "LAMBDA" || position.isMultiple(of: 2) else {
                 if let problem = problem(in: argument, insideFunctions: depth, names: names) { return problem }
+                // The value of a name does not know the name yet.
+                if let known = name { names.insert(known) }
+                name = nil
                 continue
             }
             switch argument {
-            case .named(nil, let name): names.insert(ExcelNameNormalizer.normalizeIdentifier(name).uppercased())
+            case .named(nil, let word):
+                name = ExcelNameNormalizer.normalizeIdentifier(word).uppercased()
+                if function == "LAMBDA", let known = name { names.insert(known) }
             case .structuredReference where function == "LAMBDA": break // `[name]` is a parameter that can be left out.
             default: return "Argument \(position + 1) of \(function) must be a name."
             }

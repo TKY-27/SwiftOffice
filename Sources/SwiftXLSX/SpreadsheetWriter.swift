@@ -775,7 +775,7 @@ extension Workbook {
     }
 
     /// How many other workbooks this one has links to.
-    var externalLinkCount: Int {
+    package var externalLinkCount: Int {
         source.map { $0.package.relationships(for: $0.workbookPath).filter { $0.type.hasSuffix("/externalLink") }.count } ?? 0
     }
 

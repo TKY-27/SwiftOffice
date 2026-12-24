@@ -425,12 +425,48 @@ extension Cell {
     /// `1` for `[1]Sheet!A1`, `'[1]My sheet'!A1` and `[1]!Name`, but not for the column in `Table[1]`.
     package static func externalWorkbooks(in formula: String) -> [String] {
         guard formula.utf8.contains(UInt8(ascii: "[")) else { return [] }
-        let text = formula.replacingOccurrences(of: #""[^"]*""#, with: "\"\"", options: .regularExpression)
-        let pattern = #"(?<![\w.\[\]])\[[^\[\]']+\](?=[\w.]*(?::[\w.]+)?!)|(?<=')\[[^\[\]']+\](?=(?:[^']|'')*'!)"#
-        var names: [String] = [], rest = text.startIndex..<text.endIndex
-        while let range = text.range(of: pattern, options: .regularExpression, range: rest) {
-            names.append(String(text[range].dropFirst().dropLast()))
-            rest = range.upperBound..<text.endIndex
+        let chars = Array(formula)
+        var names: [String] = [], index = 0
+        /// The place behind the closing quote. A doubled quote belongs to the text.
+        func end(of quote: Character) -> Int {
+            var next = index + 1
+            while next < chars.count {
+                if chars[next] == quote {
+                    guard next + 1 < chars.count, chars[next + 1] == quote else { return next + 1 }
+                    next += 1
+                }
+                next += 1
+            }
+            return next
+        }
+        func isWord(_ char: Character) -> Bool { char.isLetter || char.isNumber || char == "_" || char == "." }
+        while index < chars.count {
+            switch chars[index] {
+            case "\"":
+                index = end(of: "\"")
+            case "'":
+                let next = end(of: "'")
+                if next < chars.count, chars[next] == "!", let first = chars[index..<next].firstIndex(of: "["),
+                   let last = chars[first..<next].firstIndex(of: "]") {
+                    names.append(String(chars[(first + 1)..<last]))
+                }
+                index = next
+            case "[":
+                let isColumn = index > 0 && (isWord(chars[index - 1]) || chars[index - 1] == "]")
+                let start = index + 1
+                var depth = 0
+                // In a structured reference, `'` stands before a bracket of a column name.
+                repeat {
+                    if chars[index] == "[" { depth += 1 }
+                    if chars[index] == "]" { depth -= 1 }
+                    index += chars[index] == "'" ? 2 : 1
+                } while depth > 0 && index < chars.count
+                guard depth == 0, !isColumn else { continue }
+                let next = chars[index...].firstIndex { !isWord($0) && $0 != ":" }
+                if let next, chars[next] == "!" { names.append(String(chars[start..<(index - 1)])) }
+            default:
+                index += 1
+            }
         }
         return names
     }

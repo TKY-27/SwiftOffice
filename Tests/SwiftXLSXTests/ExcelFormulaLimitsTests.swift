@@ -12,7 +12,7 @@ struct ExcelFormulaLimitsTests {
         "ROW(1)", "ROW(\"A1\")", "ROW(SUM(A1))", "ROW(IFERROR(A1,A2))", "COUNTIF({1,2},1)", "COUNTIF(A1:A2*1,1)", "COUNTIF(+A1,1)",
         "COUNTIF(FILTER(A1:A2,A1:A2),1)", "COUNTIF(,1)", "SUMIF(A1:A2,1,)", "SUMIFS(A1,1,1)", "OFFSET(1,1,1)", "SUBTOTAL(9,1)",
         "RANK(1,{1,2})",
-        "GETPIVOTDATA(A1,A2,A3,A4,A5)", "SORTBY(A1:A3,B1:B3,1,C1:C3)", "LET(A1,1,A1)", "LAMBDA(A1,1)",
+        "GETPIVOTDATA(A1,A2,A3,A4,A5)", "SORTBY(A1:A3,B1:B3,1,C1:C3)", "LET(A1,1,A1)", "LAMBDA(A1,1)", "LET(rate,RATE(1),rate)",
         "LET(rate,LAMBDA(x,x+1),ABS(rate,2))",
         "ISREF(c)", "ISREF(rc)", "ISREF(r1c1)", "[1]Sheet!A1", "'[1]My sheet'!A1", "SUM([2]!Sales)", "[Book1.xlsx]Sheet1!A1",
         "ISFORMULA(1)", "1E+308", "1E-310", "{1,1E+308}", "1+#SPILL!", "#CALC!", "IF(1,ABS(1,2))", "SHEETS(A1 |)"
@@ -52,6 +52,8 @@ struct ExcelFormulaLimitsTests {
             #expect(Cell.formulaProblem(formula, externalLinks: 1) == nil, "\(formula)")
         }
         #expect(Cell.formulaProblem("[2]Data!A1", externalLinks: 1) != nil && Cell.formulaProblem("[1]Data!A1", externalLinks: 0) != nil)
+        #expect(Cell.formulaProblem("'A\"'!A1+[1]S!B2+'B\"'!A1", externalLinks: 0) != nil)
+        #expect(Cell.externalWorkbooks(in: "T[a'[b]+'C:\\[My book.xls]S''s'!A1+[2]A:B!C3+[@x]") == ["My book.xls", "2"])
         #expect(Cell.formulaProblem("Table1[1]+Sales[[#All],[7]]", externalLinks: 0) == nil)
     }
 
