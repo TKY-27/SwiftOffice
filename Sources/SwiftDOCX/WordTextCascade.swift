@@ -201,6 +201,8 @@ struct WordParagraphMetrics {
     let contextualSpacing: Bool
     let widowControl: Bool
     let snapsToGrid: Bool
+    /// `w:overflowPunct`: punctuation may stand in the margin instead of on the next line.
+    let hangsPunctuation: Bool
     let indentLeft: Double
     let indentRight: Double
     let firstLineIndent: Double
@@ -240,6 +242,7 @@ struct WordParagraphMetrics {
         contextualSpacing = paragraph.hasContextualSpacing ?? cascade.inherited(\.contextualSpacing) ?? false
         widowControl = paragraph.hasWidowControl ?? cascade.inherited(\.widowControl) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true
+        hangsPunctuation = paragraph.directSwitch("overflowPunct") ?? cascade.inherited(\.hangsPunctuation) ?? true
 
         func indent(
             _ direct: Double?,

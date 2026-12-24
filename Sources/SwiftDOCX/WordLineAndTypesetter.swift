@@ -39,6 +39,7 @@ struct WordParagraphLayoutState {
     let linePitch: Double?
     let tabStops: [WordTabStop]
     let marker: WordListMarker?
+    let hangsPunctuation: Bool
 
     var lineColumns: [WordColumn] = []
     var line: WordLine
@@ -101,6 +102,7 @@ struct WordParagraphLayoutState {
         self.linePitch = metrics.snapsToGrid ? linePitch : nil
         self.tabStops = tabStops
         self.marker = marker
+        self.hangsPunctuation = metrics.hangsPunctuation
         self.line = WordLine(left: firstIndent, right: usableWidth)
     }
 
@@ -263,7 +265,7 @@ struct WordParagraphLayoutState {
             return
         }
         guard !runs.isEmpty else { return }
-        var text = WordTypesetter(runs)
+        var text = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         var pStyle = ParagraphStyle()
         pStyle.isRightToLeft = effectiveRTL
         while !text.finished {
@@ -272,7 +274,10 @@ struct WordParagraphLayoutState {
             // A word that is too long for the gap beside an object is not cut there.
             if isNarrowed, !text.nextWordFits(space) { finishLine(); continue }
             let piece = text.take(width: max(1, space))
-            let natural = min(maxColumnHeight, max(piece.height, 1))
+            // Spaces alone do not make a line higher than an empty one.
+            let height = piece.runs.allSatisfy { $0.plainText.allSatisfy(WordLineBreaker.isSpace) }
+                ? min(piece.height, emptyHeight) : piece.height
+            let natural = min(maxColumnHeight, max(height, 1))
             let frame = OfficeFrame.pt(x: line.advance, y: 0, width: piece.width, height: natural)
             var body = TextBody(
                 paragraphs: [TextParagraph(runs: piece.runs, style: pStyle)],
@@ -293,7 +298,7 @@ struct WordParagraphLayoutState {
             return
         }
         let fullAvailable = max(1, line.right - line.left)
-        var ts = WordTypesetter(runs)
+        var ts = WordTypesetter(runs, hangsPunctuation: hangsPunctuation)
         let piece = ts.take(width: fullAvailable)
         let desiredX: Double
         switch pending.stop.alignment {
@@ -522,7 +527,7 @@ struct WordTypesetter {
 
     var finished: Bool { offset >= text.length }
 
-    init(_ runs: [TextRun]) {
+    init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
         self.runs = runs
         var end = 0
         runEnds = runs.map { run in
@@ -530,7 +535,7 @@ struct WordTypesetter {
             return end
         }
         text = runs.map(\.plainText).joined() as NSString
-        breaker = WordLineBreaker(runs)
+        breaker = WordLineBreaker(runs, hangsPunctuation: hangsPunctuation)
     }
 
     /// The runs of `range`, cut to it; `first` is a run at or before its start.
@@ -581,9 +586,11 @@ struct WordLineBreaker {
     }
 
     private let glyphs: [Glyph]
+    private let hangsPunctuation: Bool
     private var cursor = 0
 
-    init(_ runs: [TextRun]) {
+    init(_ runs: [TextRun], hangsPunctuation: Bool = true) {
+        self.hangsPunctuation = hangsPunctuation
         var glyphs: [Glyph] = []
         var font = OfficeTextFont.resolve(runs.first?.style ?? TextStyle(), theme: .office)
         var (runIndex, fontRun) = (0, 0)
@@ -661,7 +668,7 @@ struct WordLineBreaker {
             advance += glyphs[end].advance
             end += 1
         }
-        if end > start, end < glyphs.count, Self.canHang(glyphs[end].character) { end += 1 }
+        if end > start, end < glyphs.count, hangsPunctuation, Self.canHang(glyphs[end].character) { end += 1 }
         while end < glyphs.count, Self.isSpace(glyphs[end].character) { end += 1 }
         if end < glyphs.count {
             var candidate = end
@@ -717,11 +724,11 @@ struct WordLineBreaker {
         #endif
     }
 
-    /// Punctuation that stands in the margin instead of on the next line (`w:overflowPunct`, which is on by default).
+    /// Punctuation that stands in the margin instead of on the next line.
     private static func canHang(_ character: Character) -> Bool { "\u{3001}\u{3002}\u{FF0C}\u{FF0E}".contains(character) }
 
     /// Whitespace that a line may end with; no-break spaces hold their neighbours together.
-    private static func isSpace(_ character: Character) -> Bool {
+    static func isSpace(_ character: Character) -> Bool {
         character.isWhitespace && character != "\u{00A0}" && character != "\u{202F}"
     }
 }

@@ -107,7 +107,8 @@ enum WordFixtures {
         document: String = document,
         styles: String = styles,
         numbering: String = numbering,
-        settings: String? = nil
+        settings: String? = nil,
+        footnotes: String? = nil
     ) throws -> Data {
         var package = OPCPackage()
         func part(_ path: String, _ type: String, _ xml: String) {
@@ -118,6 +119,7 @@ enum WordFixtures {
         part("/word/styles.xml", wml + "styles+xml", styles)
         part("/word/numbering.xml", wml + "numbering+xml", numbering)
         if let settings { part("/word/settings.xml", wml + "settings+xml", settings) }
+        if let footnotes { part("/word/footnotes.xml", wml + "footnotes+xml", footnotes) }
         part("/word/header1.xml", wml + "header+xml", headerXML("Default header"))
         part("/word/header2.xml", wml + "header+xml", headerXML("First header"))
         package.setBinaryPart("/word/media/image1.png", defaultExtensionType: ("png", "image/png"), data: png)
@@ -128,6 +130,7 @@ enum WordFixtures {
         package.addRelationship(from: main, type: rels + "styles", target: "styles.xml")
         package.addRelationship(from: main, type: rels + "numbering", target: "numbering.xml")
         if settings != nil { package.addRelationship(from: main, type: rels + "settings", target: "settings.xml") }
+        if footnotes != nil { package.addRelationship(from: main, type: rels + "footnotes", target: "footnotes.xml") }
         package.addRelationship(from: main, type: rels + "customXml", target: "../customXml/item1.xml")
         package.addRelationship(from: main, type: rels + "header", target: "header1.xml", preferredId: "rIdHdr")
         package.addRelationship(from: main, type: rels + "header", target: "header2.xml", preferredId: "rIdHdrFirst")

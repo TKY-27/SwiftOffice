@@ -283,13 +283,13 @@ struct WordFloatingObject: Sendable {
         (self.width, self.height, rotation) = (width, height, 0)
         let isInMargin = frame.dropCap == .margin
         (horizontal, vertical) = (isInMargin ? .column : frame.horizontalAnchor, frame.isAtText ? .paragraph : frame.verticalAnchor)
-        horizontalOffset = isInMargin ? -width - frame.horizontalSpace : frame.x
+        horizontalOffset = isInMargin ? -width - frame.rightSpace : frame.x
         verticalOffset = frame.verticalAlignment == nil ? frame.y : 0
         horizontalAlignment = isInMargin ? nil : frame.horizontalAlignment
         verticalAlignment = frame.isAtText ? nil : frame.verticalAlignment
         // The space above does not reach into the paragraph above, which would move the frame together with its own paragraph.
-        let above = frame.isAtText ? min(frame.verticalSpace, max(0, verticalOffset)) : frame.verticalSpace
-        distances = (above, frame.verticalSpace, frame.horizontalSpace, frame.horizontalSpace)
+        let above = frame.isAtText ? min(frame.topSpace, max(0, verticalOffset)) : frame.topSpace
+        distances = (above, frame.bottomSpace, frame.leftSpace, frame.rightSpace)
         wrap = switch frame.wrap {
         case .around, .largerSide: isInMargin ? .inFrontOfText : .square
         case .below: .topAndBottom
@@ -418,7 +418,7 @@ extension WordFlow {
     private var columnTop: Double { top(ofColumn: completed.count) }
 
     /// From one column of a page to the next.
-    private var columnDistance: Double {
+    var columnDistance: Double {
         let columns = Double(max(1, fieldContext.columnsPerPage))
         return columns > 1 ? width + max(0, fullPageTextWidth - width * columns) / (columns - 1) : 0
     }

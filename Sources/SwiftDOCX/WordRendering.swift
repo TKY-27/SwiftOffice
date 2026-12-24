@@ -14,7 +14,8 @@ struct WordHeadingRecord: Equatable {
     let displayPage: Int
     /// The page number in the format of the section.
     let pageLabel: String
-    /// The heading has the text of the file.
+    var bookmarks: [String] = []
+    /// The heading has the text and the style of the file.
     var isRead = false
 }
 
@@ -41,19 +42,13 @@ struct WordPageBody: Equatable {
     static func index(ofPage page: Int) -> Int { page == 0 ? 0 : 2 - page % 2 }
 }
 
-/// How high the footnotes are in lines of a width, and the line above them.
-struct WordFootnoteHeights {
-    var width = 0.0
-    var separator = 0.0
-    var byID: [Int: Double] = [:]
-}
-
 struct WordUnusedColumnSlot {
     let startCol: Int
     let colsCount: Int
     let colWidth: Double
     let colGap: Double
     let pageStart: Double
+    let bodyEnd: Double
 }
 
 struct WordBorderRect {
@@ -242,14 +237,12 @@ extension WordDocument: OfficeDocumentModel {
         sections allSections: [WordSection],
         known: WordPaginationOutput?
     ) throws -> WordPaginationOutput {
-        let footnotesByID = Dictionary(footnotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let noteNumbers = WordNoteNumbers(sections: allSections, settings: resolvedStyles.layout, pages: known?.footnotePages ?? [:])
         var state = WordPaginationLoopState(
-            footnotesByID: footnotesByID,
+            footnotes: WordFootnoteLayout(document: self, numbers: noteNumbers, totalPages: known?.pages.count),
             knownTotalPages: known?.pages.count,
             knownHeadings: known?.headings ?? [],
-            noteNumbers: WordNoteNumbers(
-                sections: allSections, settings: resolvedStyles.layout, pages: known?.footnotePages ?? [:]
-            )
+            noteNumbers: noteNumbers
         )
         for (secIdx, var section) in allSections.enumerated() {
             let gutter = max(0, section.pageSetup.margins.gutter)
@@ -274,14 +267,13 @@ extension WordDocument: OfficeDocumentModel {
 }
 
 struct WordPaginationLoopState {
-    let footnotesByID: [Int: WordNote]
+    let footnotes: WordFootnoteLayout?
     let knownTotalPages: Int?
     let knownHeadings: [WordHeadingRecord]
     let noteNumbers: WordNoteNumbers
     var builtPages: [OfficePage] = []
     var collectedHeadings: [WordHeadingRecord] = []
     var footnotePages: [Int: Int] = [:]
-    var footnoteHeights = WordFootnoteHeights()
     var remainingBudget = SecurityLimits.standard.maxXMLNodeCount
     var displayPage = 1
     var headingCounter = 1
@@ -289,6 +281,8 @@ struct WordPaginationLoopState {
     var previousPageEndY: Double?
     var previousPageBodyEnd: Double = 0
     var previousPageHasFootnotes = false
+    /// The number of the last page.
+    var previousPageNumber = 0
     /// What text goes around on the last page, from its corner.
     var previousAreas: [WordWrapArea] = []
     /// Space after the last paragraph of the section before.
@@ -304,6 +298,11 @@ extension WordSection {
     func pageLabel(_ number: Int) -> String {
         let format = preservedSectPr?.firstChild(localName: "pgNumType")?.attribute(localName: "fmt") ?? "decimal"
         return format == "decimal" ? String(number) : WordNumberingFormatter.formatNumber(number, format: format)
+    }
+
+    /// Where the text of a page starts. Mirrored margins are the other way round on even pages.
+    func textStart(onPage number: Int, isMirrored: Bool) -> Double {
+        isMirrored && number % 2 == 0 ? pageSetup.margins.right : pageSetup.margins.left
     }
 
     /// Line distance of the document grid. Without a `w:type` the grid only guides drawing.
@@ -323,6 +322,8 @@ extension WordDocument {
         let colWidth: Double
         let colGap: Double
         let bodies: [WordPageBody]
+        /// Footnotes by the page of the section.
+        let notes: [Int: WordColumn]
     }
 
     func composeMarginColumn(
@@ -430,6 +431,7 @@ extension WordDocument {
         state: inout WordPaginationLoopState
     ) throws {
         let setup = section.pageSetup
+        func textStart(_ page: Int) -> Double { section.textStart(onPage: page, isMirrored: resolvedStyles.layout.mirrorsMargins) }
         state.inherited.update(from: section)
         var (bodies, marginAreas) = try pageBodies(of: section, state: state)
 
@@ -446,7 +448,7 @@ extension WordDocument {
             && state.previousPageSetup?.height == setup.height
             && !state.builtPages.isEmpty
             && remainingOnPrevPage >= 8
-        let canFillCol = secIdx > 0
+        var canFillCol = secIdx > 0
             && section.breakType == .nextColumn
             && section.pageNumberStart == nil
             && state.previousPageSetup == setup
@@ -456,23 +458,22 @@ extension WordDocument {
         if canContinue, !state.previousAreas.isEmpty {
             // Text goes around the objects of the section above on the page that both share.
             if marginAreas.isEmpty { marginAreas = [[], [], []] }
-            marginAreas[0] += state.previousAreas.map { $0.moved(x: -setup.margins.left, y: 0) }
+            marginAreas[0] += state.previousAreas.map { $0.moved(x: -textStart(state.previousPageNumber), y: 0) }
         }
         Self.numberFirstPage(of: section, isFirst: secIdx == 0, startsPage: !canContinue && !canFillCol, state: &state)
 
         let activeStartPage = (canContinue || canFillCol) ? max(1, state.displayPage - 1) : state.displayPage
-        let (footnotesByID, noteNumbers) = (state.footnotesByID, state.noteNumbers)
+        let (footnotes, noteNumbers, counters) = (state.footnotes, state.noteNumbers, state.counters)
         let fieldCtx = WordFieldRenderContext(
             displayPage: activeStartPage,
             totalPages: state.knownTotalPages,
             headings: state.knownHeadings.map { ($0.level, $0.title, $0.displayPage) },
             columnsPerPage: colsCount
         )
-        let counters = state.counters
         let spacingAbove = state.previousSpacing
-        try measureFootnotes(in: section, state: &state)
-        let footnoteHeights = state.footnoteHeights
-        let makeFlow = { (leadingHeights: [Double], isBelowText: Bool) in
+        // Columns that the section above has filled on the page.
+        var slot = canFillCol ? state.previousUnusedColSlot : nil
+        let makeFlow = { (leadingHeights: [Double], isBelowText: Bool, balancedPage: (index: Int, height: Double)?) in
             var flow = WordFlow(
                 width: colWidth,
                 fullPageTextWidth: setup.textWidth,
@@ -480,8 +481,8 @@ extension WordDocument {
                 leadingPageHeights: leadingHeights,
                 resolvedStyles: resolvedStyles,
                 numberingMap: numberingMap,
-                footnotesByID: footnotesByID,
-                footnoteHeights: footnoteHeights,
+                notes: footnotes.map { WordPageNotes(layout: $0) },
+                takenColumns: slot?.startCol ?? 0,
                 noteNumbers: noteNumbers,
                 defaultCellTextDirection: section.textDirection,
                 fieldContext: fieldCtx,
@@ -492,30 +493,27 @@ extension WordDocument {
                 counters: counters
             )
             if isBelowText { flow.spacingAbove = spacingAbove }
+            flow.balancedPage = balancedPage
+            flow.completed = Array(repeating: WordColumn(), count: slot?.startCol ?? 0)
             return flow
         }
-        let isBalanced = colsCount > 1 && next?.breakType == .continuous
-            && section.preservedSectPr?.firstChild(localName: "noColumnBalance") == nil
+        let isBalanced = colsCount > 1 && next?.breakType == .continuous && !resolvedStyles.layout.keepsColumnsUnbalanced
         func layOut(from leadingHeights: [Double], isBelowText: Bool) throws -> WordFlow {
-            let flow = try Self.layOut(sectionBlocks) { makeFlow(leadingHeights, isBelowText) }
+            let flow = try Self.layOut(sectionBlocks) { makeFlow(leadingHeights, isBelowText, nil) }
             guard isBalanced else { return flow }
-            return try Self.balanced(flow, columns: colsCount) { heights in
-                try Self.layOut(sectionBlocks) { makeFlow(heights, isBelowText) }
+            return try Self.balanced(flow, columns: colsCount, taken: slot?.startCol ?? 0) { page in
+                try Self.layOut(sectionBlocks) { makeFlow(leadingHeights, isBelowText, page) }
             }
         }
-        var flow = try layOut(from: canContinue ? [remainingOnPrevPage] : [], isBelowText: canContinue)
-        if canContinue {
-            let leading = Array((flow.completed + [flow.current]).prefix(colsCount))
-            let maxLeadingH = leading.map(\.height).max() ?? 0
-            if maxLeadingH > remainingOnPrevPage || (state.previousPageHasFootnotes && leading.contains { !$0.footnoteIDs.isEmpty }) {
-                flow = try layOut(from: [], isBelowText: false)
-            }
+        let room = canContinue ? remainingOnPrevPage : slot.map { $0.bodyEnd - $0.pageStart }
+        var flow = try layOut(from: room.map { [$0] } ?? [], isBelowText: canContinue)
+        if let room, !(flow.completed + [flow.current]).prefix(colsCount).allSatisfy({ $0.fits(in: room) })
+            || (canContinue && state.previousPageHasFootnotes && flow.notes?.byPage[0] != nil) {
+            (slot, canFillCol) = (nil, false)
+            flow = try layOut(from: [], isBelowText: false)
         }
-        state.counters = flow.counters
-        state.previousSpacing = flow.spacing
+        (state.counters, state.previousSpacing) = (flow.counters, flow.spacing)
         let isOnSharedPage = canContinue && flow.completed.count < colsCount
-        state.previousAreas = (isOnSharedPage ? state.previousAreas : []) + flow.areasOnLastPage(leftMargin: setup.margins.left)
-
         try emitSectionPages(
             section: section,
             flow: flow,
@@ -523,12 +521,13 @@ extension WordDocument {
                 colsCount: colsCount,
                 colWidth: colWidth,
                 colGap: colGap,
-                bodies: bodies
+                bodies: bodies,
+                notes: flow.notes?.byPage ?? [:]
             ),
-            canContinue: canContinue,
-            canFillCol: canFillCol,
-            state: &state
+            canContinue: canContinue, canFillCol: canFillCol, state: &state
         )
+        state.previousAreas = (isOnSharedPage ? state.previousAreas : [])
+            + flow.areasOnLastPage(leftMargin: textStart(state.previousPageNumber))
     }
 
     private static func numberFirstPage(
@@ -547,17 +546,16 @@ extension WordDocument {
     }
 
     /// Before a section that goes on below, the columns of the last page are about equally high: as low as they can be
-    /// without needing another one.
+    /// without needing another one. The section above has `taken` some columns of the first page.
     private static func balanced(
-        _ flow: WordFlow, columns: Int, layOut: ([Double]) throws -> WordFlow
+        _ flow: WordFlow, columns: Int, taken: Int, layOut: ((index: Int, height: Double)) throws -> WordFlow
     ) throws -> WordFlow {
         let lastPage = flow.completed.count / columns
-        let heights = (0..<lastPage).map(flow.height(ofPage:))
         let content = (flow.completed.dropFirst(lastPage * columns) + [flow.current]).map(\.height)
         // Lines do not divide evenly, so a few more points than the average are needed.
-        let average = content.reduce(0, +) / Double(columns)
+        let average = content.reduce(0, +) / Double(max(1, columns - (lastPage == 0 ? taken : 0)))
         for height in stride(from: average, to: content.max() ?? 0, by: 6).prefix(12) {
-            let attempt = try layOut(heights + [height])
+            let attempt = try layOut((lastPage, height))
             if attempt.completed.count < (lastPage + 1) * columns { return attempt }
         }
         return flow
@@ -566,18 +564,21 @@ extension WordDocument {
     private static func layOut(_ blocks: [WordBlock], in makeFlow: () -> WordFlow) throws -> WordFlow {
         var flow = makeFlow()
         try flow.compose(blocks)
+        try flow.finishNotes()
         // Text above an object that reaches up to it is laid out again, which can move the object.
         for _ in 0..<4 where !flow.earlierAreas.isEmpty {
             let previous = flow
             flow = makeFlow()
             (flow.wrapAreas, flow.pushedAnchors) = (previous.earlierAreas, previous.pushedAnchors)
             try flow.compose(blocks)
+            try flow.finishNotes()
             // An object that pushes its own paragraph to the next column goes there with it.
             let pushed = previous.raisedAnchors.filter { flow.anchorColumns[$0, default: 0] > previous.anchorColumns[$0, default: 0] }
             if !pushed.isEmpty {
                 flow = makeFlow()
                 flow.pushedAnchors = previous.pushedAnchors.union(pushed)
                 try flow.compose(blocks)
+                try flow.finishNotes()
             } else if flow.earlierAreas == previous.earlierAreas {
                 break
             }
@@ -604,6 +605,7 @@ extension WordDocument {
             colsCount: geometry.colsCount,
             colWidth: geometry.colWidth,
             colGap: geometry.colGap,
+            notes: geometry.notes[0],
             section: section,
             displayPage: activeStartDisplayPage,
             canContinue: canContinue,
@@ -639,6 +641,7 @@ extension WordDocument {
             let curPageNum = state.displayPage
             let endIdx = min(colCursor + geometry.colsCount, allColumns.count)
             let pageCols = Array(allColumns[colCursor..<endIdx])
+            let notes = geometry.notes[colCursor / geometry.colsCount]
             colCursor += geometry.colsCount
             pageInSection += 1
             state.displayPage += 1
@@ -646,6 +649,7 @@ extension WordDocument {
             try emitSingleSectionPage(
                 section: section,
                 pageCols: pageCols,
+                notes: notes,
                 isFirst: isFirst,
                 body: geometry.bodies[WordPageBody.index(ofPage: pageInSection - 1)],
                 curPageNum: curPageNum,
@@ -662,6 +666,7 @@ extension WordDocument {
     private func emitSingleSectionPage(
         section: WordSection,
         pageCols: [WordColumn],
+        notes: WordColumn?,
         isFirst: Bool,
         body: WordPageBody,
         curPageNum: Int,
@@ -693,7 +698,7 @@ extension WordDocument {
 
         let pageStart = body.start
         // shortcut: objects that count from the page move along with the text; matters once such a page has some.
-        let left = resolvedStyles.layout.mirrorsMargins && curPageNum % 2 == 0 ? m.right : m.left
+        let left = section.textStart(onPage: curPageNum, isMirrored: resolvedStyles.layout.mirrorsMargins)
         let footerY = setup.height - m.footer - botCol.height
         let headerElements = topCol.placed(x: left, y: m.header)
         let footerElements = botCol.placed(x: left, y: footerY)
@@ -701,11 +706,14 @@ extension WordDocument {
         var bodyBackground = topCol.placedBackground(x: left, y: m.header)
             + botCol.placedBackground(x: left, y: footerY) + pageBorderElements
         var bodyForeground: [PageElement] = []
-        var referencedFootnotes: [Int] = []
         var maxColBottom = pageStart
-        // `w:vAlign`: the text stands in the middle or at the bottom of the page.
+        let bodyEnd = body.end - (notes?.height ?? 0)
+        let footnoteElements = notes?.resolvingDynamicPageNumbers(page: section.pageLabel(curPageNum), totalPages: state.knownTotalPages)
+            .translated(x: left, y: bodyEnd) ?? []
+        // `w:vAlign`: the text stands in the middle or at the bottom of the page. Word leaves it at the top above footnotes.
         let textHeight = pageCols.map(\.height).max() ?? 0
-        let textTop = switch section.preservedSectPr?.firstChild(localName: "vAlign")?.attribute(localName: "val") {
+        let alignment = notes == nil ? section.preservedSectPr?.firstChild(localName: "vAlign")?.attribute(localName: "val") : nil
+        let textTop = switch alignment {
         case "center": pageStart + max(0, body.height - textHeight) / 2
         case "bottom": pageStart + max(0, body.height - textHeight)
         default: pageStart
@@ -720,29 +728,7 @@ extension WordDocument {
             bodyBackground += reevaluated.placedBackground(x: colX, y: textTop)
             bodyForeground += reevaluated.placed(x: colX, y: textTop)
             maxColBottom = max(maxColBottom, textTop + reevaluated.height)
-            for fnID in reevaluated.footnoteIDs where !referencedFootnotes.contains(fnID) {
-                referencedFootnotes.append(fnID)
-                state.footnotePages[fnID] = state.footnotePages[fnID] ?? state.builtPages.count
-            }
-        }
-
-        var footnoteElements: [PageElement] = []
-        var bodyEnd = body.end
-        if !referencedFootnotes.isEmpty {
-            let fnCol = try composeFootnotes(
-                ids: referencedFootnotes,
-                footnotesByID: state.footnotesByID,
-                numbers: state.noteNumbers,
-                section: section,
-                maxHeight: max(36, (body.end - pageStart) * 0.45),
-                displayPage: curPageNum,
-                totalPages: state.knownTotalPages
-            )
-            if fnCol.height > 0 {
-                let fnY = max(pageStart, body.end - fnCol.height)
-                footnoteElements = fnCol.translated(x: left, y: fnY)
-                bodyEnd = fnY
-            }
+            for id in col.footnoteIDs { state.footnotePages[id] = state.footnotePages[id] ?? state.builtPages.count }
         }
 
         let combined = bodyBackground + headerElements + bodyForeground + footnoteElements + footerElements
@@ -752,7 +738,8 @@ extension WordDocument {
 
         state.previousPageEndY = maxColBottom
         state.previousPageBodyEnd = bodyEnd
-        state.previousPageHasFootnotes = !referencedFootnotes.isEmpty
+        state.previousPageHasFootnotes = notes != nil
+        state.previousPageNumber = curPageNum
         state.previousPageSetup = setup
         if pageCols.count < geometry.colsCount {
             state.previousUnusedColSlot = WordUnusedColumnSlot(
@@ -760,7 +747,8 @@ extension WordDocument {
                 colsCount: geometry.colsCount,
                 colWidth: geometry.colWidth,
                 colGap: geometry.colGap,
-                pageStart: pageStart
+                pageStart: pageStart,
+                bodyEnd: bodyEnd
             )
         } else {
             state.previousUnusedColSlot = nil
@@ -777,17 +765,26 @@ extension WordDocument {
         colsCount: Int,
         colWidth: Double,
         colGap: Double,
+        notes: WordColumn?,
         section: WordSection,
         displayPage: Int,
         canContinue: Bool,
         canFillCol: Bool,
         state: inout WordPaginationLoopState
     ) throws -> Bool {
-        let leftMargin = section.pageSetup.margins.left
+        let leftMargin = section.textStart(onPage: state.previousPageNumber, isMirrored: resolvedStyles.layout.mirrorsMargins)
         let pageLabel = section.pageLabel(displayPage)
+        let notes = notes?.resolvingDynamicPageNumbers(page: pageLabel, totalPages: state.knownTotalPages)
+        // The notes of the page end where the text of the section above has to.
+        func place(notes: WordColumn, on page: inout OfficePage) {
+            state.previousPageBodyEnd -= notes.height
+            state.previousPageHasFootnotes = true
+            page.elements += notes.translated(x: leftMargin, y: state.previousPageBodyEnd)
+        }
         if canFillCol, let slot = state.previousUnusedColSlot {
             var lastPage = state.builtPages.removeLast()
             var nextSlot = slot.startCol
+            colCursor = nextSlot
             while nextSlot < colsCount && colCursor < allColumns.count {
                 let col = allColumns[colCursor].resolvingDynamicPageNumbers(
                     page: pageLabel,
@@ -798,13 +795,16 @@ extension WordDocument {
                 state.remainingBudget -= appended.count
                 guard state.remainingBudget >= 0 else { throw OfficeError.sceneTooComplex }
                 lastPage.elements += appended
+                for id in col.footnoteIDs { state.footnotePages[id] = state.footnotePages[id] ?? state.builtPages.count }
+                state.previousPageEndY = max(state.previousPageEndY ?? 0, slot.pageStart + col.height)
                 colCursor += 1
                 nextSlot += 1
             }
+            if let notes { place(notes: notes, on: &lastPage) }
             state.builtPages.append(lastPage)
             state.previousUnusedColSlot = nextSlot < colsCount ? WordUnusedColumnSlot(
                 startCol: nextSlot, colsCount: colsCount,
-                colWidth: slot.colWidth, colGap: slot.colGap, pageStart: slot.pageStart
+                colWidth: slot.colWidth, colGap: slot.colGap, pageStart: slot.pageStart, bodyEnd: state.previousPageBodyEnd
             ) : nil
             return true
         }
@@ -812,9 +812,7 @@ extension WordDocument {
             let startY = prevY
             let remainingH = state.previousPageBodyEnd - startY
             let firstPageCols = Array(allColumns.prefix(colsCount))
-            let maxFirstH = firstPageCols.map(\.height).max() ?? 0
-            let notes = firstPageCols.flatMap(\.footnoteIDs).reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }
-            if maxFirstH <= remainingH && (notes.isEmpty || !state.previousPageHasFootnotes) {
+            if firstPageCols.allSatisfy({ $0.fits(in: remainingH) }) && (notes == nil || !state.previousPageHasFootnotes) {
                 var lastPage = state.builtPages.removeLast()
                 var maxPlacedBottom = startY
                 for (cIdx, col) in firstPageCols.enumerated() {
@@ -824,27 +822,19 @@ extension WordDocument {
                         totalPages: state.knownTotalPages
                     )
                     let appended = resolved.placedBackground(x: colX, y: startY) + resolved.placed(x: colX, y: startY)
+                    for id in col.footnoteIDs { state.footnotePages[id] = state.footnotePages[id] ?? state.builtPages.count }
                     state.remainingBudget -= appended.count
                     guard state.remainingBudget >= 0 else { throw OfficeError.sceneTooComplex }
                     lastPage.elements += appended
                     maxPlacedBottom = max(maxPlacedBottom, startY + resolved.height)
                 }
-                if !notes.isEmpty {
-                    let column = try composeFootnotes(
-                        ids: notes, footnotesByID: state.footnotesByID, numbers: state.noteNumbers, section: section,
-                        maxHeight: max(36, state.previousPageBodyEnd * 0.45), displayPage: displayPage, totalPages: state.knownTotalPages
-                    )
-                    state.previousPageBodyEnd = max(maxPlacedBottom, state.previousPageBodyEnd - column.height)
-                    state.previousPageHasFootnotes = true
-                    lastPage.elements += column.translated(x: leftMargin, y: state.previousPageBodyEnd)
-                    for id in notes { state.footnotePages[id] = state.footnotePages[id] ?? state.builtPages.count }
-                }
+                if let notes { place(notes: notes, on: &lastPage) }
                 state.builtPages.append(lastPage)
                 colCursor += firstPageCols.count
                 state.previousPageEndY = maxPlacedBottom
                 state.previousUnusedColSlot = firstPageCols.count < colsCount ? WordUnusedColumnSlot(
                     startCol: firstPageCols.count, colsCount: colsCount,
-                    colWidth: colWidth, colGap: colGap, pageStart: startY
+                    colWidth: colWidth, colGap: colGap, pageStart: startY, bodyEnd: state.previousPageBodyEnd
                 ) : nil
                 return true
             }
@@ -867,7 +857,7 @@ extension WordDocument {
             } else {
                 pageOffset = h.columnIndex / colsCount
             }
-            let anchor = (h.bookmark?.isEmpty == false) ? (h.bookmark ?? "") : "_Toc\(state.headingCounter)"
+            let anchor = h.bookmarks.first.flatMap { $0.isEmpty ? nil : $0 } ?? "_Toc\(state.headingCounter)"
             state.headingCounter += 1
             state.collectedHeadings.append(WordHeadingRecord(
                 level: h.level,
@@ -875,6 +865,7 @@ extension WordDocument {
                 anchor: anchor,
                 displayPage: activeStartDisplayPage + pageOffset,
                 pageLabel: pageLabel(activeStartDisplayPage + pageOffset),
+                bookmarks: h.bookmarks,
                 isRead: h.isRead
             ))
         }
@@ -914,97 +905,9 @@ extension WordDocument {
     }
 
     /// The number at the start of a note. Files usually have the space behind it.
-    private func noteMark(_ label: String, before paragraph: WordParagraph) -> WordInline {
+    func noteMark(_ label: String, before paragraph: WordParagraph) -> WordInline {
         let hasSpace = label.isEmpty || paragraph.plainText.first?.isWhitespace == true
         return .text(WordRun(hasSpace ? label : label + " ", format: WordRunFormat(verticalPosition: .superscript)))
-    }
-
-    /// The line above the notes stands in a paragraph of its own.
-    var footnoteSeparatorHeight: Double {
-        let normal = WordTextCascade(sheet: resolvedStyles, table: [], paragraph: WordParagraph())
-        return OfficeTextFont.lineHeight(of: normal.appearance().style)
-    }
-
-    private func measureFootnotes(in section: WordSection, state: inout WordPaginationLoopState) throws {
-        let width = section.pageSetup.textWidth
-        guard !state.footnotesByID.isEmpty, state.footnoteHeights.width != width else { return }
-        let separator = footnoteSeparatorHeight
-        let heights = try state.footnotesByID.mapValues { note in
-            try composeFootnotes(
-                ids: [note.id], footnotesByID: state.footnotesByID, numbers: state.noteNumbers, section: section,
-                maxHeight: .greatestFiniteMagnitude, displayPage: state.displayPage, totalPages: state.knownTotalPages
-            ).height - separator
-        }
-        state.footnoteHeights = WordFootnoteHeights(width: width, separator: separator, byID: heights)
-    }
-
-    func composeFootnotes(
-        ids: [Int],
-        footnotesByID: [Int: WordNote],
-        numbers: WordNoteNumbers,
-        section: WordSection,
-        maxHeight: Double,
-        displayPage: Int,
-        totalPages: Int?
-    ) throws -> WordColumn {
-        let width = section.pageSetup.textWidth
-        let matched = ids.compactMap { footnotesByID[$0] }
-        guard !matched.isEmpty else { return WordColumn() }
-
-        var blocks: [WordBlock] = []
-        for note in matched {
-            for (idx, blk) in note.blocks.enumerated() {
-                if idx == 0, case .paragraph(var p) = blk {
-                    let label = numbers.footnotes[note.id].map { $0.value == nil ? "" : $0.label } ?? String(note.id)
-                    if note.origin.value != nil {
-                        // The file says how its notes look.
-                        p.content.insert(noteMark(label, before: p), at: 0)
-                        blocks.append(.paragraph(p))
-                        continue
-                    }
-                    let prefix = WordRun(
-                        label.isEmpty ? "" : label + " ", format: WordRunFormat(fontSize: 8.5, verticalPosition: .superscript)
-                    )
-                    var adjusted: [WordInline] = [.text(prefix)]
-                    for item in p.content {
-                        if case .text(var r) = item {
-                            if r.format.fontSize == nil { r.format.fontSize = 9 }
-                            adjusted.append(.text(r))
-                        } else {
-                            adjusted.append(item)
-                        }
-                    }
-                    p.content = adjusted
-                    p.spacingBefore = 1
-                    p.spacingAfter = 2
-                    blocks.append(.paragraph(p))
-                } else {
-                    blocks.append(blk)
-                }
-            }
-        }
-
-        var flow = WordFlow(
-            width: width,
-            fullPageTextWidth: width,
-            height: max(maxHeight, 1_000),
-            resolvedStyles: resolvedStyles,
-            numberingMap: numberingMap,
-            fieldContext: WordFieldRenderContext(displayPage: displayPage, totalPages: totalPages, headings: []),
-            linePitch: section.linePitch
-        )
-        let separator = footnoteSeparatorHeight
-        let sepFrame = OfficeFrame.pt(x: 0, y: separator / 2, width: min(144, width * 0.35), height: 0.6)
-        flow.current.elements.append(.shape(AutoShape(
-            .rectangle, frame: sepFrame, fill: .solid(.rgb(100, 100, 100)), stroke: nil
-        )))
-        flow.current.height = separator
-        try flow.compose(blocks)
-        var combined = flow.current
-        if combined.height > maxHeight {
-            combined.height = maxHeight
-        }
-        return combined
     }
 }
 
@@ -1029,11 +932,16 @@ struct WordColumn {
     var pageElements: [PageElement] = []
     var pageBackgroundElements: [PageElement] = []
     var footnoteIDs: [Int] = []
+    /// Where the last line ends that refers to a footnote, if that is not the end of all.
+    var referenceEnd: Double?
     var height = 0.0
     /// The part of a line below its text that line spacing adds.
     var leading = 0.0
     /// What the objects of a header or footer keep free, from its top.
     var wrapAreas: [WordWrapArea] = []
+
+    /// What line spacing adds below the last line may stand in the margin.
+    func fits(in room: Double) -> Bool { height - leading <= room + 0.01 }
 
     /// Everything behind the text, for a column whose text starts at `x`, `y`.
     func placedBackground(x: Double, y: Double) -> [PageElement] {
@@ -1107,7 +1015,7 @@ struct WordColumn {
 struct WordRecordedHeading {
     let level: Int
     let title: String
-    let bookmark: String?
+    let bookmarks: [String]
     let columnIndex: Int
     var isRead = false
 }

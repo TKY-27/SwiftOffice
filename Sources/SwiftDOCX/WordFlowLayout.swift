@@ -13,8 +13,10 @@ struct WordFlow {
     var depth = 0
     var resolvedStyles = WordResolvedStyleSheet()
     var numberingMap = WordNumberingMap()
-    var footnotesByID: [Int: WordNote] = [:]
-    var footnoteHeights = WordFootnoteHeights()
+    /// `nil` without footnotes, and in cells, whose references count for the row of the table.
+    var notes: WordPageNotes?
+    /// Columns of the first page that the section above has filled.
+    var takenColumns = 0
     var noteNumbers = WordNoteNumbers()
     var defaultCellTextDirection: WordTextDirection?
     var fieldContext = WordFieldRenderContext()
@@ -52,7 +54,12 @@ struct WordFlow {
     var completedElementCount = 0
     var current = WordColumn()
     var currentFootnoteSet: Set<Int> = []
+    /// Where the rows of a footnote end, which pages may break between; `nil` in other text.
+    var rowEnds: [WordRowEnd]?
+    private var rowTop: Double?
     var spacing = 0.0
+    /// The page whose columns end early, so that they are about equally high.
+    var balancedPage: (index: Int, height: Double)?
     /// Space before the next paragraph also applies at the top of the column: the story starts here, or the paragraph
     /// asks for a new page itself. After other breaks Word drops it.
     var keepsSpacingAtTop = true
@@ -79,6 +86,11 @@ struct WordFlow {
         return bodies.isEmpty ? height : bodies[WordPageBody.index(ofPage: page)].height
     }
 
+    /// The most that anything can be high here, however little room is left.
+    var fullHeight: Double {
+        bodies.isEmpty ? height : bodies[WordPageBody.index(ofPage: completed.count / max(1, fieldContext.columnsPerPage))].height
+    }
+
     /// Each level needs some 40 KB of stack, and threads often have only 512 KB. The content of deeper tables follows
     /// without a grid.
     static let maxTableNesting = 8
@@ -91,10 +103,13 @@ struct WordFlow {
         var frames = WordPendingFrames()
         var idx = 0
         var chain: WordKeptChain?
+        // A line in a later column can need room for its note in the first one.
+        var starts = WordPageStarts()
         while true {
             // Cells, notes and text boxes keep framed paragraphs in the text, as LibreOffice does.
             if pageSetup != nil { idx = try takeFrames(from: blocks, at: idx, into: &frames) }
             guard idx < blocks.count else { break }
+            remember(&starts, index: idx, frames: frames, chain: chain)
             let keepsWithNext = self.keepsWithNext(blocks[idx])
             if keepsWithNext, chain == nil {
                 chain = WordKeptChain(start: isAtTop ? [] : [self], index: idx, frames: frames)
@@ -128,6 +143,7 @@ struct WordFlow {
                 paragraphAbove = nil
                 column = firstTableColumn
             }
+            if beginPageAgain(from: &starts, index: &idx, frames: &frames, chain: &chain) { continue }
             if let kept = chain, kept.index < idx, let column, column > columnAbove {
                 if let start = kept.start.first, start.completed.count == columnAbove, !startsPage(blocks[idx]) {
                     // The paragraphs above belong to what did not fit, so all of them go to the next column.
@@ -181,11 +197,17 @@ struct WordFlow {
         current.height = max(current.height, objectBottom)
     }
 
+    /// Goes on in the next column that has room above the footnotes.
     mutating func nextColumn() throws {
+        repeat { try endColumn() } while notesFillPage
+    }
+
+    private mutating func endColumn() throws {
         let maxCols = SecurityLimits.standard.maxSlideCount * max(1, fieldContext.columnsPerPage)
         guard completed.count + 1 < maxCols else {
             throw OfficeError.sceneTooComplex
         }
+        if (completed.count + 1) % max(1, fieldContext.columnsPerPage) == 0 { closeNotes() }
         completedElementCount += current.elements.count + current.backgroundElements.count
         completed.append(current)
         current = WordColumn()
@@ -202,41 +224,11 @@ struct WordFlow {
         } while colsPerPage > 1 && (completed.count % colsPerPage != 0)
     }
 
-    var currentPageFootnoteIDs: [Int] {
-        guard depth == 0, !footnotesByID.isEmpty else { return [] }
-        let colsPerPage = max(1, fieldContext.columnsPerPage)
-        let pageStart = (completed.count / colsPerPage) * colsPerPage
-        var ids: [Int] = []
-        var seen = Set<Int>()
-        if pageStart < completed.count {
-            for col in completed[pageStart..<completed.count] {
-                for id in col.footnoteIDs where seen.insert(id).inserted {
-                    ids.append(id)
-                }
-            }
-        }
-        for id in current.footnoteIDs where seen.insert(id).inserted {
-            ids.append(id)
-        }
-        return ids
-    }
-
-    var reservedFootnoteHeight: Double {
-        footnoteHeight(for: currentPageFootnoteIDs)
-    }
-
-    func footnoteHeight(for noteIDs: [Int]) -> Double {
-        guard depth == 0, !footnotesByID.isEmpty, !noteIDs.isEmpty else { return 0 }
-        let needed = noteIDs.reduce(footnoteHeights.separator) { $0 + (footnoteHeights.byID[$1] ?? 0) }
-        return min(activeColumnMaxHeight * 0.45, needed)
-    }
-
-    func effectiveColumnLimit(adding extraFootnoteIDs: [Int]) -> Double {
-        var combined = currentPageFootnoteIDs
-        for id in extraFootnoteIDs where !combined.contains(id) {
-            combined.append(id)
-        }
-        return max(16, activeColumnMaxHeight - footnoteHeight(for: combined))
+    /// Where text has to end in this column if it also refers to the notes `ids`; see `noteLimit(adding:floor:)`.
+    func effectiveColumnLimit(adding ids: [Int], floor: Double? = nil) -> Double {
+        let page = completed.count / max(1, fieldContext.columnsPerPage)
+        let end = balancedPage.flatMap { $0.index == page ? $0.height : nil } ?? .infinity
+        return max(16, min(end, activeColumnMaxHeight, noteLimit(adding: ids, floor: floor)))
     }
 
     mutating func placeDirectly(_ column: WordColumn) throws {
@@ -244,16 +236,26 @@ struct WordFlow {
             current.footnoteIDs.append(fnID)
         }
         let yOffset = current.height + spacing
+        try addNotes(column.footnoteIDs, bottom: yOffset + (column.referenceEnd ?? column.height))
+        if rowEnds != nil { rowTop = rowTop ?? yOffset }
         current.backgroundElements += column.backgroundTranslated(x: 0, y: yOffset)
         current.elements += column.translated(x: 0, y: yOffset)
         current.pageElements += column.pageElements
         current.pageBackgroundElements += column.pageBackgroundElements
         current.height += column.height + spacing
+        current.leading = column.leading
         spacing = 0
         let totalNodes = current.elements.count + current.backgroundElements.count + completedElementCount
         guard totalNodes <= SecurityLimits.standard.maxXMLNodeCount else {
             throw OfficeError.sceneTooComplex
         }
+    }
+
+    /// A page may break below what has been placed.
+    mutating func endRow() {
+        guard rowEnds != nil, let top = rowTop else { return }
+        rowEnds?.append(WordRowEnd(current, index: completed.count, top: top))
+        rowTop = nil
     }
 
     /// The list level's definition and marker text; counts the paragraph.
@@ -379,7 +381,7 @@ extension WordBorder {
 }
 
 /// Paragraphs that have to stand in one column with the block below them.
-private struct WordKeptChain {
+struct WordKeptChain {
     /// The layout above the first of them; empty if that stands at the top of a column and cannot go anywhere.
     let start: [WordFlow]
     let index: Int
@@ -389,7 +391,7 @@ private struct WordKeptChain {
 /// A paragraph that is ready for its lines.
 private struct WordParagraphStart {
     var state: WordParagraphLayoutState
-    let rules: WordParagraphBreakRules
+    var rules: WordParagraphBreakRules
     let headingLevel: Int?
     let spacingAfter: Double
 }
@@ -404,9 +406,15 @@ extension WordFlow {
         let isAnchor = objects.contains(where: \.movesText)
         try startColumn(for: paragraph, isAnchor: isAnchor)
         let before = !objects.isEmpty || currentWrapAreas.contains { $0.bottom > current.height } ? [self] : []
+        // At its top too, a column can have no room left below the objects of other paragraphs. The paragraph takes its own ones
+        // along, which helps where notes take room from them.
+        let isCovered = wrapAreas[completed.count]?.isEmpty == false || (isAnchor && notes?.rows.isEmpty == false)
+        let coveredColumn = isCovered ? completed.count : nil
         var start = start(paragraph, inlines: inlines)
+        start.rules.coveredColumn = coveredColumn
         let firstColumn = try layoutParagraphInlines(inlines, paragraph: paragraph, rules: start.rules, state: &start.state)
-        if let before = before.first, firstColumn > before.completed.count, !before.isAtTop, !start.state.startsWithBreak {
+        if let before = before.first, firstColumn > before.completed.count,
+           !before.isAtTop || coveredColumn != nil, !start.state.startsWithBreak {
             // The paragraph moved to the next column, where it has no space before and other objects stand beside its lines.
             self = before
             try nextColumn()
@@ -419,8 +427,9 @@ extension WordFlow {
         let title = paragraph.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let headingLevel = start.headingLevel, depth == 0, !title.isEmpty, paragraph.isTOCEntry.value != true {
             recordedHeadings.append(WordRecordedHeading(
-                level: headingLevel, title: title, bookmark: paragraph.bookmarks.first, columnIndex: firstColumn,
-                isRead: paragraph.source.value?.original.content == paragraph.content
+                level: headingLevel, title: title, bookmarks: paragraph.bookmarks, columnIndex: firstColumn,
+                isRead: paragraph.source.value.map { $0.original.content == paragraph.content && $0.original.style == paragraph.style }
+                    ?? false
             ))
         }
         spacing = start.spacingAfter
@@ -458,7 +467,7 @@ extension WordFlow {
             metrics, style: cascade.paragraph.last?.styleID ?? String(describing: paragraph.style), list: paragraph.list?.numberingID
         )
         var state = WordParagraphLayoutState(
-            usableWidth: usableWidth, fullColumnWidth: width, maxColumnHeight: activeColumnMaxHeight,
+            usableWidth: usableWidth, fullColumnWidth: width, maxColumnHeight: fullHeight,
             firstIndent: firstIndent, indent: indent, pointSize: defaultStyle.fontSize ?? 11,
             effectiveAlignment: paragraph.alignment ?? cascade.inherited(\.alignment),
             effectiveRTL: isRTL, cascade: cascade, defaultStyle: defaultStyle,
@@ -989,14 +998,19 @@ extension WordFlow {
                 if index == 0, count == 1 { count = 0 }
             }
             if count <= 0 {
-                if !isAtTop {
+                if !isAtTop || rules.coveredColumn == completed.count {
                     try nextColumn()
                     continue
                 }
                 count = max(1, fitting)
             }
             firstColumn = firstColumn ?? completed.count
-            try placeDirectly(rules.decorate(lines[index..<(index + count)], gapAbove: index == 0 ? rules.gapAbove : 0))
+            // The lines of a footnote are rows of their own, unless there is a box around them.
+            let step = rowEnds != nil && rules.borders == nil ? 1 : count
+            for start in stride(from: index, to: index + count, by: step) {
+                try placeDirectly(rules.decorate(lines[start..<(start + step)], gapAbove: start == 0 ? rules.gapAbove : 0))
+                endRow()
+            }
             index += count
             if index < lines.count { try nextColumn() }
         }
@@ -1006,16 +1020,18 @@ extension WordFlow {
     private func lineCountThatFits(_ lines: ArraySlice<WordColumn>) -> Int {
         var bottom = current.height + spacing
         var footnotes: [Int] = []
-        var limit = effectiveColumnLimit(adding: footnotes)
+        var limit = effectiveColumnLimit(adding: [])
         var count = 0
         for line in lines {
-            if !line.footnoteIDs.isEmpty {
-                footnotes += line.footnoteIDs
-                limit = effectiveColumnLimit(adding: footnotes)
-            }
             bottom += line.height
             // What a line spacing above 1 adds below the last line may stand in the margin.
-            guard bottom - line.leading <= limit + 0.01 else { break }
+            let end = bottom - line.leading
+            guard end <= limit + 0.01 else { break }
+            if !line.footnoteIDs.isEmpty {
+                footnotes += line.footnoteIDs
+                guard end <= effectiveColumnLimit(adding: footnotes) + 0.01 else { break }
+                limit = effectiveColumnLimit(adding: footnotes, floor: end)
+            }
             count += 1
         }
         return count
@@ -1030,6 +1046,8 @@ struct WordParagraphBreakRules {
     let borders: WordBorders?
     /// Distance from the paragraph above if one box is around both.
     var gapAbove = 0.0
+    /// The column that the paragraph starts in, if objects stand there and it may leave them.
+    var coveredColumn: Int?
     let left: Double
     let right: Double
 
@@ -1058,7 +1076,9 @@ struct WordParagraphBreakRules {
             column.pageBackgroundElements += line.pageBackgroundElements
             for id in line.footnoteIDs where !column.footnoteIDs.contains(id) { column.footnoteIDs.append(id) }
             y += line.height
+            if !line.footnoteIDs.isEmpty { column.referenceEnd = y - line.leading }
         }
+        column.leading = lines.last?.leading ?? 0
         if let borders {
             WordFlow.appendBorderShapesStatic(
                 borders, rect: WordBorderRect(x: boxLeft, y: -gapAbove, w: boxWidth, h: boxHeight + gapAbove), into: &column.elements

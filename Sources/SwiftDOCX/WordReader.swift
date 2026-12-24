@@ -356,6 +356,7 @@ struct WordStyleSheet {
         res.contextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
         res.widowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
         res.snapToGrid = pPr.firstChild(localName: "snapToGrid").map { WordXML.isOn($0) }
+        res.hangsPunctuation = pPr.firstChild(localName: "overflowPunct").map { WordXML.isOn($0) }
         if let numPr = pPr.firstChild(localName: "numPr"), let numID = numPr.firstChild(localName: "numId")?.intValue {
             res.numbering = WordStyleNumbering(numID: numID, level: numPr.firstChild(localName: "ilvl")?.intValue ?? 0)
         }

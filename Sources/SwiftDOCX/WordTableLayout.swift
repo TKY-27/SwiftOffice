@@ -356,7 +356,7 @@ extension WordFlow {
             let row = table.rows[index]
             let startCounters = counters
             let footnotes = Self.collectRowFootnotes(row) + (pendingHeader ? header.footnoteIDs : [])
-            let freshPage = max(16, height - header.height - footnoteHeight(for: footnotes))
+            let freshPage = max(16, height - header.height - noteHeightOnNextPage(footnotes))
             func slices(pageHeights: [Double]) throws -> [CellSlice] {
                 try makeSlices(
                     row, at: index, of: table, geometry: geometry, openMerges: Set(merges.keys),
@@ -370,7 +370,8 @@ extension WordFlow {
             }
             let needed = try rowHeight(row, cells: cells, merges: merges, index: index, room: .infinity)
             let isSingle = cells.allSatisfy { $0.chunks.count <= 1 }
-            if !isAtTop, !isSingle || needed.height > room + 0.01 {
+            // At the top of a column, `spacing` is what an object above the table takes.
+            if !isAtTop || spacing > 0, !isSingle || needed.height > room + 0.01 {
                 // Word breaks a row across pages by default, as long as every cell gets a line in.
                 counters = startCounters
                 let split = row.keepsTogether || row.isExactHeight || room < 8 ? nil : try slices(pageHeights: [room])
@@ -445,6 +446,7 @@ extension WordFlow {
             merges[column] = nil
             try close(merge, others: &merges)
         }
+        if merges.isEmpty { endRow() }
     }
 
     /// Ends the page in the middle of the table: merged cells get the part that fits, then go on below.
@@ -551,7 +553,6 @@ extension WordFlow {
             depth: depth + 1,
             resolvedStyles: resolvedStyles,
             numberingMap: numberingMap,
-            footnotesByID: footnotesByID,
             noteNumbers: noteNumbers,
             defaultCellTextDirection: content.direction,
             fieldContext: fieldContext,

@@ -11,8 +11,11 @@ struct WordFrame: Sendable, Hashable {
     let width: Double?
     let height: Double?
     let heightRule: HeightRule
-    let horizontalSpace: Double
-    let verticalSpace: Double
+    /// Distances of the text on each side.
+    let topSpace: Double
+    let bottomSpace: Double
+    let leftSpace: Double
+    let rightSpace: Double
     let horizontalAnchor: WordHorizontalAnchor
     let verticalAnchor: WordVerticalAnchor
     let x: Double
@@ -44,7 +47,9 @@ struct WordFrame: Sendable, Hashable {
         }
         (width, height) = (points("w"), points("h"))
         (x, y) = (points("x", from: -1_584) ?? 0, points("y", from: -1_584) ?? 0)
-        (horizontalSpace, verticalSpace) = (points("hSpace") ?? 0, points("vSpace") ?? 0)
+        let (horizontal, vertical) = (points("hSpace") ?? 0, points("vSpace") ?? 0)
+        (topSpace, bottomSpace) = (points("topFromText") ?? vertical, points("bottomFromText") ?? vertical)
+        (leftSpace, rightSpace) = (points("leftFromText") ?? horizontal, points("rightFromText") ?? horizontal)
         heightRule = switch attributes["hRule"] {
         case "exact": .exact
         case "auto": .auto
@@ -83,12 +88,11 @@ struct WordFrame: Sendable, Hashable {
     /// The place of a table, which says the same in other words.
     init(table position: SwiftOfficeCore.XMLElement) {
         let names = [
-            "tblpX": "x", "tblpXSpec": "xAlign", "tblpY": "y", "tblpYSpec": "yAlign", "horzAnchor": "hAnchor", "vertAnchor": "vAnchor",
-            "leftFromText": "hSpace", "bottomFromText": "vSpace"
+            "tblpX": "x", "tblpXSpec": "xAlign", "tblpY": "y", "tblpYSpec": "yAlign", "horzAnchor": "hAnchor", "vertAnchor": "vAnchor"
         ]
         var attributes = ["wrap": "around"]
         for attribute in position.attributes {
-            if let name = names[attribute.localName] { attributes[name] = attribute.value }
+            attributes[names[attribute.localName] ?? attribute.localName] = attribute.value
         }
         self.init(attributes)
     }
@@ -145,7 +149,7 @@ extension WordFlow {
     }
 
     /// The frame as a floating object, or `nil` if its paragraphs have to stay in the text: with a page break or a
-    /// footnote in them, or higher than the page.
+    /// footnote in them, or higher than the text of a page.
     private mutating func object(
         for frame: WordFrame, _ paragraphs: [WordParagraph], with frames: inout WordPendingFrames
     ) throws -> WordInline? {
@@ -201,16 +205,16 @@ extension WordFlow {
     }
 
     /// Puts a table that has a place of its own (`w:tblpPr`) with the frames. `false` if it has to stay in the text: with a
-    /// footnote in it, or higher than the page.
+    /// footnote in it, or higher than the text of a page.
     mutating func takeTable(_ table: WordTable, into frames: inout WordPendingFrames) throws -> Bool {
         let properties = table.source.value?.firstChild("tblPr")
-        guard let page = pageSetup, let position = properties?.firstChild(localName: "tblpPr") else { return false }
+        guard pageSetup != nil, let position = properties?.firstChild(localName: "tblpPr") else { return false }
         var hasFootnote = false
         WordNoteNumbers.visitReferences(in: [.table(table)]) { if case .footnoteReference = $0 { hasFootnote = true } }
         guard !hasFootnote else { return false }
         var flow = frameFlow(width: width)
         guard let tableWidth = try flow.composeAtEdge(table), flow.completed.isEmpty,
-              flow.current.height <= page.height else { return false }
+              flow.current.height <= fullHeight else { return false }
         counters = flow.counters
         var content = WordColumn(height: max(1, flow.current.height))
         content.elements = flow.current.placedBackground(x: 0, y: 0) + flow.current.placed(x: 0, y: 0)
@@ -318,7 +322,7 @@ extension WordFlow {
 
     private mutating func record(_ headings: [WordRecordedHeading], at index: Int, column: Int) {
         recordedHeadings.insert(contentsOf: headings.map {
-            WordRecordedHeading(level: $0.level, title: $0.title, bookmark: $0.bookmark, columnIndex: column, isRead: $0.isRead)
+            WordRecordedHeading(level: $0.level, title: $0.title, bookmarks: $0.bookmarks, columnIndex: column, isRead: $0.isRead)
         }, at: index)
     }
 }

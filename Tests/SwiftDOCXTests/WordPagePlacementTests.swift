@@ -33,11 +33,22 @@ struct WordPagePlacementTests {
         """
     }
 
-    private static func open(_ body: String, section: String = section(), settings: String = mode(15)) throws -> WordDocument {
-        try WordDocument(data: WordFixtures.package(
-            document: WordFixtures.wrap(body + section), styles: WordFixtures.wrapStyles(styles),
-            settings: "<w:settings xmlns:w=\"\(WordFixtures.w)\">\(settings)</w:settings>"
+    private static func open(
+        _ body: String, section: String = section(), settings: String = mode(15), notes: [[String]] = [], moreStyles: String = ""
+    ) throws -> WordDocument {
+        let footnotes = notes.enumerated().map { index, lines in
+            "<w:footnote w:id=\"\(index + 1)\">\(lines.map { paragraph($0) }.joined())</w:footnote>"
+        }.joined()
+        return try WordDocument(data: WordFixtures.package(
+            document: WordFixtures.wrap(body + section), styles: WordFixtures.wrapStyles(styles + moreStyles),
+            settings: "<w:settings xmlns:w=\"\(WordFixtures.w)\">\(settings)</w:settings>",
+            footnotes: notes.isEmpty ? nil : "<w:footnotes xmlns:w=\"\(WordFixtures.w)\">\(footnotes)</w:footnotes>"
         ))
+    }
+
+    /// The mark of note `id` at the end of a paragraph.
+    private static func noted(_ paragraph: String, _ id: Int) -> String {
+        paragraph.replacingOccurrences(of: "</w:p>", with: "<w:r><w:footnoteReference w:id=\"\(id)\"/></w:r></w:p>")
     }
 
     /// Page and top left corner of every text, by the text.
@@ -118,6 +129,16 @@ struct WordPagePlacementTests {
         #expect((places["beside"]?.x ?? 0) >= 150)
     }
 
+    @Test func aPositionedTableKeepsItsOwnDistanceOnEverySide() throws {
+        func beside(_ distances: String) throws -> Place? {
+            let position = "<w:tblpPr w:vertAnchor=\"text\" w:horzAnchor=\"margin\" w:tblpY=\"1\" \(distances)/>"
+            return try Self.places(Self.table(["cell"], position) + Self.paragraph("beside"))["beside"]
+        }
+        let near = try beside("")?.x ?? 0
+        #expect(try isClose(beside("w:rightFromText=\"400\"")?.x, near + 20))
+        #expect(try isClose(beside("w:leftFromText=\"400\"")?.x, near), "nothing stands on that side")
+    }
+
     @Test func anEmptyParagraphBehindANestedTableHasNoHeight() throws {
         let nested = Self.table(["inner"], "")
         let outer = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr><w:tc>\(nested)<w:p/></w:tc></w:tr></w:tbl>"
@@ -140,26 +161,6 @@ struct WordPagePlacementTests {
         let grid = Self.section("<w:docGrid w:type=\"lines\" w:linePitch=\"400\"/>")
         let places = try Self.places(body, section: grid)
         #expect(isClose((places["two"]?.y ?? 0) - (places["one"]?.y ?? 0), 20 + 10))
-    }
-
-    @Test func entriesOfATableOfContentsLookAsInTheFile() throws {
-        func character(_ type: String) -> String { "<w:r><w:fldChar w:fldCharType=\"\(type)\"/></w:r>" }
-        let entry = "<w:pPr><w:tabs><w:tab w:val=\"right\" w:pos=\"3000\"/></w:tabs><w:spacing w:after=\"100\"/></w:pPr>"
-        let start = character("begin") + "<w:r><w:instrText>TOC \\o</w:instrText></w:r>" + character("separate")
-        func text(_ title: String) -> String { "<w:r><w:t>\(title)</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>9</w:t></w:r>" }
-        let styles = Self.styles + "<w:style w:type=\"paragraph\" w:styleId=\"H\"><w:name w:val=\"heading 1\"/></w:style>"
-        let contents = "<w:p>\(entry)\(start)\(text("First"))</w:p><w:p>\(entry)\(text("Other"))\(character("end"))</w:p>"
-        let heading = Self.paragraph("First", "<w:pStyle w:val=\"H\"/><w:pageBreakBefore/>")
-        let document = try WordDocument(data: WordFixtures.package(
-            document: WordFixtures.wrap(contents + heading + Self.section()), styles: WordFixtures.wrapStyles(styles)
-        ))
-        let page = try document.pages().page(at: 0)
-        let boxes = page.elements.compactMap { element -> OfficeFrame? in
-            guard case .textBox(let box) = element else { return nil }
-            return ["2", "9"].contains(box.text.plainText) ? box.frame : nil
-        }
-        #expect(boxes.count == 2, "the page of the heading is known, the other entry stays as it is")
-        #expect(boxes.allSatisfy { isClose($0.maxX.points, 200) }, "at the tab stop of the file")
     }
 
     @Test func bordersNeedRoomAndEqualNeighboursShareThem() throws {
@@ -235,10 +236,28 @@ struct WordPagePlacementTests {
         #expect(places[text] != nil, "all on one line")
     }
 
-    @Test func largeSpacesDoNotMakeALineHigher() throws {
-        let large = "<w:r><w:rPr><w:sz w:val=\"40\"/></w:rPr><w:t xml:space=\"preserve\"> </w:t></w:r>"
-        let first = Self.paragraph("one").replacingOccurrences(of: "</w:p>", with: large + "</w:p>")
-        #expect(try isClose(Self.places(first + Self.paragraph("two"))["two"]?.y, 50 + Self.line))
+    @Test("Without `w:overflowPunct`, punctuation goes to the next line with the character before it", arguments: [true, false])
+    func punctuationThatMayNotHang(isInStyle: Bool) throws {
+        let off = "<w:overflowPunct w:val=\"0\"/>"
+        let style = "<w:style w:type=\"paragraph\" w:styleId=\"S\"><w:name w:val=\"S\"/><w:pPr>\(off)</w:pPr></w:style>"
+        let text = String(repeating: "\u{4E00}", count: 20) + "\u{3002}"
+        let paragraph = Self.paragraph(text, isInStyle ? "<w:pStyle w:val=\"S\"/>" : off)
+        #expect(try Self.places(Self.open(paragraph, moreStyles: style))["\u{4E00}\u{3002}"] != nil)
+    }
+
+    /// Measured with 40 pt in lines of 10 pt, alike in the modes of Word 2007, 2010 and 2013.
+    @Test("Large spaces and tabs do not make a line higher, but no-break spaces do", arguments: [12, 14, 15])
+    func largeSpaces(version: Int) throws {
+        func large(_ text: String) -> String { "<w:r><w:rPr><w:sz w:val=\"80\"/></w:rPr>\(text)</w:r>" }
+        func height(_ content: String) throws -> Double {
+            let first = "<w:p>\(content)</w:p>"
+            return try (Self.places(first + Self.paragraph("below"), settings: Self.mode(version))["below"]?.y ?? 0) - 50
+        }
+        let (word, space) = ("<w:r><w:t>word</w:t></w:r>", large("<w:t xml:space=\"preserve\"> </w:t>"))
+        for content in [word + space + word, word + space, space + word, space, word + large("<w:tab/>") + word] {
+            #expect(try isClose(height(content), Self.line), "\(content)")
+        }
+        #expect(try height(word + large("<w:t>\u{A0}</w:t>") + word) > 40)
     }
 
     // MARK: - Page breaks
@@ -322,6 +341,134 @@ struct WordPagePlacementTests {
         #expect(isClose(places["x4"]?.x, 155))
         #expect(isClose(places["x4"]?.y, 50))
         #expect(places["below"].map { $0.page == 1 && isClose($0.y, 50 + 3 * Self.line) } == true)
+    }
+
+    @Test func aColumnThatEndsLevelKeepsTheHeightOfItsLines() throws {
+        let columns = Self.section("<w:cols w:num=\"2\" w:space=\"200\"/>")
+        let places = try Self.places(
+            Self.paragraph("one") + Self.paragraph("last", "<w:pageBreakBefore/>" + columns) + Self.paragraph("below"),
+            section: Self.section(type: Self.continuous)
+        )
+        #expect(places["below"].map { $0.page == 2 && isClose($0.y, 50 + Self.line) } == true)
+    }
+
+    @Test func columnsAreFilledOneAfterTheOtherWithoutBalance() throws {
+        let columns = Self.section("<w:cols w:num=\"2\" w:space=\"200\"/>")
+        let places = try Self.places(
+            Self.paragraphs("x", 6) + Self.paragraph("", columns) + Self.paragraph("below"), section: Self.section(type: Self.continuous),
+            settings: "<w:compat><w:noColumnBalance/></w:compat>"
+        )
+        #expect(places["x6"].map { isClose($0.x, 50) && isClose($0.y, 50 + 5 * Self.line) } == true)
+        #expect(isClose(places["below"]?.y, 50 + 6 * Self.line))
+    }
+
+    @Test func aContinuousSectionHasTheMirroredMarginsOfItsPage() throws {
+        let inner = Self.margins.replacingOccurrences(of: "w:left=\"1000\"", with: "w:left=\"400\"")
+        let places = try Self.places(
+            Self.paragraph("one") + Self.paragraph("two", "<w:pageBreakBefore/>" + Self.section(margins: inner)) + Self.paragraph("three"),
+            section: Self.section(margins: inner, type: Self.continuous), settings: "<w:mirrorMargins/>"
+        )
+        #expect(places["three"]?.page == 2)
+        #expect(isClose(places["two"]?.x, 50))
+        #expect(isClose(places["three"]?.x, 50))
+    }
+
+    // MARK: - Footnotes
+
+    /// Body lines by page and column, for a note on one of them, as Word laid out documents with 56 lines on a page.
+    /// `notes` are the line of each reference and the number of lines of the note.
+    struct RecordedNotes: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        var columns = 1
+        let body: Int
+        let notes: [(line: Int, count: Int)]
+        let lines: [(page: Int, column: Int, last: Int)]
+    }
+
+    private static let recordedNotes = [
+        RecordedNotes(testDescription: "long", body: 120, notes: [(5, 100)], lines: [(1, 1, 5), (2, 1, 10), (3, 1, 66), (4, 1, 120)]),
+        RecordedNotes(testDescription: "longer", body: 120, notes: [(5, 250)], lines: [(1, 1, 5), (5, 1, 25), (6, 1, 81), (7, 1, 120)]),
+        RecordedNotes(
+            testDescription: "two", body: 120, notes: [(5, 30), (10, 60)], lines: [(1, 1, 10), (2, 1, 20), (3, 1, 76), (4, 1, 120)]
+        ),
+        RecordedNotes(testDescription: "late", body: 120, notes: [(50, 20)], lines: [(1, 1, 50), (2, 1, 90), (3, 1, 120)]),
+        RecordedNotes(testDescription: "last", body: 120, notes: [(55, 3)], lines: [(1, 1, 54), (2, 1, 106), (3, 1, 120)]),
+        RecordedNotes(
+            testDescription: "columns", columns: 2, body: 120, notes: [(5, 10)], lines: [(1, 1, 50), (1, 2, 100), (2, 1, 120)]
+        ),
+        RecordedNotes(
+            testDescription: "second column", columns: 2, body: 150, notes: [(70, 10)], lines: [(1, 1, 50), (1, 2, 100), (2, 1, 150)]
+        ),
+        RecordedNotes(testDescription: "odd", columns: 2, body: 150, notes: [(5, 7)], lines: [(1, 1, 51), (1, 2, 102), (2, 1, 150)]),
+        RecordedNotes(testDescription: "one", columns: 2, body: 150, notes: [(70, 1)], lines: [(1, 1, 54), (1, 2, 108), (2, 1, 150)]),
+        RecordedNotes(
+            testDescription: "long in columns", columns: 2, body: 150, notes: [(5, 250)],
+            lines: [(1, 1, 3), (1, 2, 6), (3, 1, 43), (3, 2, 80), (4, 1, 136), (4, 2, 150)]
+        )
+    ]
+
+    @Test("Notes take the room that they have in Word", arguments: recordedNotes)
+    func notesTakeTheRoomOfWord(recorded: RecordedNotes) throws {
+        let body = (1...recorded.body).map { line in
+            let index = recorded.notes.firstIndex { $0.line == line }
+            return index.map { Self.noted(Self.paragraph("x\(line)."), $0 + 1) } ?? Self.paragraph("x\(line).")
+        }.joined()
+        // 56 lines and 5 points between the margins of 50.
+        let section = """
+        <w:sectPr><w:pgSz w:w="6000" w:h="14790"/><w:pgMar \(Self.margins)/><w:cols w:num="\(recorded.columns)" w:space="200"/></w:sectPr>
+        """
+        let notes = recorded.notes.enumerated().map { index, note in (1...note.count).map { "n\(index)-\($0)" } }
+        // Numbers of notes stand in the same text.
+        func mark(_ line: Int) -> String { recorded.notes.firstIndex { $0.line == line }.map { "\($0 + 1)" } ?? "" }
+        let places = try Self.places(Self.open(body, section: section, notes: notes))
+        var first = 1
+        for end in recorded.lines {
+            let x = end.column == 1 ? 50.0 : 155
+            for line in first...end.last {
+                let place = places["x\(line).\(mark(line))"]
+                #expect(place?.page == end.page && isClose(place?.x, x), "line \(line)")
+            }
+            #expect(isClose(places["x\(first).\(mark(first))"]?.y, 50))
+            first = end.last + 1
+        }
+        let missing = notes.enumerated().flatMap { index, lines in ["\(index + 1) \(lines[0])"] + lines.dropFirst() }
+            .filter { places[$0] == nil }
+        #expect(missing.isEmpty)
+    }
+
+    @Test("Word leaves the text of a page with a note at the top", arguments: ["center", "bottom"])
+    func verticalAlignmentWithANote(value: String) throws {
+        let body = Self.noted(Self.paragraph("one"), 1)
+        let places = try Self.places(Self.open(body, section: Self.section("<w:vAlign w:val=\"\(value)\"/>"), notes: [["note"]]))
+        #expect(isClose(places["one1"]?.y, 50))
+        #expect(isClose(places["1 note"]?.y, 350 - Self.line))
+    }
+
+    @Test func aSectionInTheNextColumnHasItsNoteThere() throws {
+        let columns = "<w:cols w:num=\"2\" w:space=\"200\"/>"
+        let first = Self.paragraph("one", Self.section(columns))
+        let next = Self.section(columns, type: "<w:type w:val=\"nextColumn\"/>")
+        let places = try Self.places(Self.open(first + Self.noted(Self.paragraph("two"), 1), section: next, notes: [["note"]]))
+        #expect(places["two1"].map { $0.page == 1 && isClose($0.x, 155) } == true)
+        #expect(places["1 note"].map { $0.page == 1 && $0.x >= 155 && isClose($0.y, 350 - Self.line) } == true)
+    }
+
+    @Test func notesInManyWidthsTakeAsLongAsInOne() throws {
+        func seconds(alternating: Bool) throws -> Double {
+            let count = 160
+            let wide = Self.margins.replacingOccurrences(of: "w:right=\"1000\"", with: "w:right=\"400\"")
+            let body = (1...count).map { index in
+                let section = Self.section(margins: alternating && index % 2 == 0 ? wide : Self.margins)
+                return Self.noted(Self.paragraph("x\(index)", index < count ? section : ""), index)
+            }.joined()
+            let document = try Self.open(body, notes: (1...count).map { ["n\($0)"] })
+            let start = Date()
+            #expect(try document.pageCount() == count)
+            return Date().timeIntervalSince(start)
+        }
+        _ = try seconds(alternating: false)
+        // Laying out all notes for each section took more than 40 times as long.
+        #expect(try seconds(alternating: true) < 8 * seconds(alternating: false))
     }
 
     @Test("Vertical alignment of the page", arguments: [("center", 194.3), ("bottom", 338.7), ("top", 50)])

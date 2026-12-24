@@ -60,13 +60,15 @@ On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among th
 - A table row whose paragraphs are kept with the next one can stay on its page where Word moves it.
 - The lines of a page that is aligned to both edges are not spread out.
 
-**Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text, the entries are made anew.
+**Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text or style, the entries are made anew.
+
+**Footnotes** stand at the bottom of the page in as many columns as its text. A long one goes on on the next pages, and text follows where it ends. As in Word, a page with a footnote ignores the vertical alignment of its section.
 
 **Text around objects.** Text goes around pictures, shapes and charts as the document says: on both sides, on one side, along the outline, or above and below. This also works in table cells and for objects in headers and footers.
 
 - Text does not enter holes in an object. Gaps narrower than 15 points stay empty.
 - An object that does not fit below its paragraph moves up. If it would then push its paragraph to the next page, both go there.
-- Positioned tables and paragraph frames stand in the text instead if they are in table cells, notes or text boxes, or if they hold a footnote. So do frames with a page break and tables higher than the page.
+- Positioned tables and paragraph frames stand in the text instead if they are in table cells, notes or text boxes, or if they hold a footnote. So do frames with a page break and tables higher than the text area of a page.
 
 **Drawings.** Shapes, groups and text boxes are drawn, also in the older VML form that Word 2007 and earlier wrote. This includes watermarks, horizontal rules and the preview pictures of embedded objects. [Compatibility](COMPATIBILITY.md#rendering) lists what is left out.
 
