@@ -150,44 +150,35 @@ extension OPCPackage {
 
     /// Returns `true` when any OPC part path, content type, or relationship carries VBA or XLM macro payloads.
     package func containsMacroPayloadPartsOrRelationships() -> Bool {
-        for rawPath in partPaths {
-            let lower = ZIPArchive.asciiLowercased(rawPath)
-            if lower.hasSuffix("/vbaproject.bin")
-                || lower == "vbaproject.bin"
-                || lower.contains("vbaproject")
-                || lower.hasSuffix("/vbadata.xml")
-                || lower == "vbadata.xml"
-                || lower.contains("/macrosheets/")
-                || lower.hasPrefix("macrosheets/") {
+        for record in partRecords.values {
+            let path = record.originalPath
+            if ZIPArchive.asciiContainsLower(path, needle: "vbaproject")
+                || ZIPArchive.asciiHasSuffixLower(path, suffix: "/vbadata.xml")
+                || ZIPArchive.asciiEqualsIgnoreCase(path, "vbadata.xml")
+                || ZIPArchive.asciiContainsLower(path, needle: "/macrosheets/")
+                || ZIPArchive.asciiHasPrefixLower(path, prefix: "macrosheets/") {
                 return true
             }
-            if let mime = contentType(forPart: rawPath) {
-                let lowerMime = ZIPArchive.asciiLowercased(mime)
-                if lowerMime.contains("application/vnd.ms-office.vbaproject")
-                    || lowerMime.contains("vbaproject")
-                    || lowerMime.contains("macrosheet") {
-                    return true
-                }
+        }
+        for mime in overrideContentTypes.values {
+            if ZIPArchive.asciiContainsLower(mime, needle: "vbaproject")
+                || ZIPArchive.asciiContainsLower(mime, needle: "macrosheet") {
+                return true
             }
         }
-        for mime in overrideContentTypes.values.map(ZIPArchive.asciiLowercased)
-            + defaultContentTypes.values.map(ZIPArchive.asciiLowercased) {
-            if mime.contains("application/vnd.ms-office.vbaproject")
-                || mime.contains("vbaproject")
-                || mime.contains("macrosheet") {
+        for mime in defaultContentTypes.values {
+            if ZIPArchive.asciiContainsLower(mime, needle: "vbaproject")
+                || ZIPArchive.asciiContainsLower(mime, needle: "macrosheet") {
                 return true
             }
         }
         for relList in relationshipsByPart.values {
             for rel in relList {
-                let lowerType = ZIPArchive.asciiLowercased(rel.type)
-                let lowerTarget = ZIPArchive.asciiLowercased(rel.target)
-                if lowerType.contains("vbaproject")
-                    || lowerType.contains("xlmacrosheet")
-                    || lowerType.contains("macrosheet")
-                    || lowerTarget.contains("vbaproject.bin")
-                    || lowerTarget.contains("vbadata.xml")
-                    || lowerTarget.contains("macrosheets/") {
+                if ZIPArchive.asciiContainsLower(rel.type, needle: "vbaproject")
+                    || ZIPArchive.asciiContainsLower(rel.type, needle: "macrosheet")
+                    || ZIPArchive.asciiContainsLower(rel.target, needle: "vbaproject.bin")
+                    || ZIPArchive.asciiContainsLower(rel.target, needle: "vbadata.xml")
+                    || ZIPArchive.asciiContainsLower(rel.target, needle: "macrosheets/") {
                     return true
                 }
             }

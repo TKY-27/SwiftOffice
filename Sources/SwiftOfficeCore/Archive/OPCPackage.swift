@@ -144,7 +144,10 @@ package struct OPCPackage: Sendable, Equatable {
                     compress: slice.method == ZIPArchive.methodDeflate
                 )
                 let decoded = try entry.decodedData(limits: effectiveLimits)
-                cache?.set(decoded)
+                // Avoid pinning multi-megabyte streamed XML parts in RAM for the package's lifetime.
+                if decoded.count <= 262_144 {
+                    cache?.set(decoded)
+                }
                 return decoded
             }
         }
@@ -167,11 +170,24 @@ package struct OPCPackage: Sendable, Equatable {
         }
     }
 
+    struct RelIDState: Sendable {
+        var used: Set<String>
+        var nextNum: Int
+    }
+
     var partRecords: [String: PartRecord]
 
     package var defaultContentTypes: [String: String]
     package var overrideContentTypes: PartDictionary<String>
-    package var relationshipsByPart: PartDictionary<[OPCRelationship]>
+    package var relationshipsByPart: PartDictionary<[OPCRelationship]> {
+        didSet {
+            if !suppressIndexInvalidation {
+                relIDStateByKey.removeAll(keepingCapacity: false)
+            }
+        }
+    }
+    var relIDStateByKey: [String: RelIDState] = [:]
+    var suppressIndexInvalidation = false
     /// Set while a reader opens the file.
     package private(set) weak var meter: ReadMeter?
 
@@ -289,6 +305,9 @@ extension OPCPackage {
         if path.isEmpty || path == "/" || path == "\\" {
             return "/"
         }
+        if isAlreadyNormalized(path) {
+            return path
+        }
         let rawSegments = path.split { $0 == "/" || $0 == "\\" }
         var resolved: [Substring] = []
         resolved.reserveCapacity(rawSegments.count)
@@ -309,6 +328,32 @@ extension OPCPackage {
             return "/"
         }
         return "/" + resolved.joined(separator: "/")
+    }
+
+    private static func isAlreadyNormalized(_ path: String) -> Bool {
+        var copy = path
+        return copy.withUTF8 { buf in
+            let count = buf.count
+            guard count >= 2, buf[0] == 0x2F, buf[count - 1] != 0x2F else { return false }
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b == 0x5C { return false } // '\'
+                if b == 0x2F {
+                    let next = i + 1
+                    if next >= count || buf[next] == 0x2F { return false }
+                    if buf[next] == 0x2E {
+                        let afterDot = next + 1
+                        if afterDot == count || buf[afterDot] == 0x2F { return false }
+                        if buf[afterDot] == 0x2E && (afterDot + 1 == count || buf[afterDot + 1] == 0x2F) {
+                            return false
+                        }
+                    }
+                }
+                i += 1
+            }
+            return true
+        }
     }
 
     package static func hasURIScheme(_ target: String) -> Bool {
@@ -425,9 +470,15 @@ extension OPCPackage {
 
     package mutating func removePart(_ path: String) {
         let norm = Self.normalizePartPath(path)
-        partRecords.removeValue(forKey: Self.canonicalKey(norm))
+        let canon = Self.canonicalKey(norm)
+        partRecords.removeValue(forKey: canon)
         overrideContentTypes.removeValue(forKey: norm)
-        if norm != "/" { relationshipsByPart.removeValue(forKey: norm) }
+        if norm != "/" {
+            suppressIndexInvalidation = true
+            relationshipsByPart.removeValue(forKey: norm)
+            relIDStateByKey.removeValue(forKey: canon)
+            suppressIndexInvalidation = false
+        }
     }
 
     package func entryPayload(for path: String) -> ZIPEntryPayload? {
@@ -509,6 +560,17 @@ extension OPCPackage {
         _ body: (XMLElement) throws(OfficeError) -> Void
     ) throws(OfficeError) -> XMLDocument? {
         guard let data = try partData(path, limits: limits) else { return nil }
+        return try xmlPart(data: data, path: path, limits: limits, streaming: element, in: parent, body)
+    }
+
+    package func xmlPart(
+        data: Data,
+        path: String,
+        limits: SecurityLimits,
+        streaming element: String,
+        in parent: [String],
+        _ body: (XMLElement) throws(OfficeError) -> Void
+    ) throws(OfficeError) -> XMLDocument {
         let norm = Self.normalizePartPath(path)
         try meter?.countRead(of: Self.canonicalKey(norm), size: data.count)
         return try XMLTreeParser.parse(
@@ -547,24 +609,57 @@ extension OPCPackage {
         preferredId: String? = nil
     ) -> String {
         let normSource = Self.normalizePartPath(sourcePart)
-        let key = partRecords[Self.canonicalKey(normSource)]?.originalPath ?? normSource
+        let canon = Self.canonicalKey(normSource)
+        let key = partRecords[canon]?.originalPath ?? normSource
 
-        let chosenId = Self.freeRelationshipID(in: relationshipsByPart[key] ?? [], preferred: preferredId)
+        let existing = relationshipsByPart[key] ?? []
+        let chosenId = allocateRelationshipID(forCanon: canon, existing: existing, preferredId: preferredId)
         let relationship = OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal)
         // In place, because copying the list for each of thousands of links takes minutes.
+        suppressIndexInvalidation = true
         if relationshipsByPart[key]?.append(relationship) == nil { relationshipsByPart[key] = [relationship] }
+        suppressIndexInvalidation = false
         return chosenId
     }
 
-    private static func freeRelationshipID(in list: [OPCRelationship], preferred: String?) -> String {
-        if let preferred, !preferred.isEmpty, !list.contains(where: { $0.id == preferred }) { return preferred }
-        // Usual while a document is written: they count up without a gap.
-        let next = "rId\(list.count + 1)"
-        if list.last.map({ $0.id == "rId\(list.count)" }) ?? true, !list.contains(where: { $0.id == next }) { return next }
-        let used = Set(list.map(\.id))
-        var number = 1
-        while used.contains("rId\(number)") { number += 1 }
-        return "rId\(number)"
+    private mutating func allocateRelationshipID(
+        forCanon canon: String,
+        existing list: [OPCRelationship],
+        preferredId: String?
+    ) -> String {
+        if list.count < 8 && relIDStateByKey[canon] == nil {
+            if let preferredId, !preferredId.isEmpty, !list.contains(where: { $0.id == preferredId }) {
+                return preferredId
+            }
+            var num = 1
+            while true {
+                let candidate = "rId\(num)"
+                if !list.contains(where: { $0.id == candidate }) { return candidate }
+                num += 1
+            }
+        }
+        var state: RelIDState
+        if let cached = relIDStateByKey[canon] {
+            state = cached
+        } else {
+            var used = Set<String>(minimumCapacity: list.count + 4)
+            for rel in list { used.insert(rel.id) }
+            state = RelIDState(used: used, nextNum: 1)
+        }
+        let chosenId: String
+        if let preferredId, !preferredId.isEmpty, !state.used.contains(preferredId) {
+            chosenId = preferredId
+        } else {
+            var num = state.nextNum
+            while state.used.contains("rId\(num)") {
+                num += 1
+            }
+            chosenId = "rId\(num)"
+            state.nextNum = num + 1
+        }
+        state.used.insert(chosenId)
+        relIDStateByKey[canon] = state
+        return chosenId
     }
 
     package func relationships(for sourcePart: String) -> [OPCRelationship] {
