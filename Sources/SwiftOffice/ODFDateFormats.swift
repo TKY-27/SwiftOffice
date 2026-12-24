@@ -1,3 +1,4 @@
+import Foundation
 import SwiftOfficeCore
 import SwiftXLSX
 
@@ -171,6 +172,18 @@ extension ODFNumberFormats {
         if id == 0xF800 { section.attributes = ["number:automatic-order": "true", "number:format-source": "language"] }
         if id == 0xF400 { section.attributes = ["number:format-source": "language"] }
         return section
+    }
+
+    /// A time such as `PT33H45M22S` for a cell that shows one and no day. Excel has a February 29 in 1900, so the days before
+    /// it have other numbers in OpenDocument, and as a date the time would be 24 hours longer.
+    static func duration(of cell: Cell) -> String? {
+        guard case .date(let date) = cell.value, let format = cell.style.numberFormat,
+              dateSection(SpreadsheetFormat.sections(of: format)[0])?.kind == "time" else { return nil }
+        let serial = ExcelDateEngine.dateToSerial(date, uses1904: false)
+        guard (0..<60).contains(serial) else { return nil }
+        let milliseconds = Int((serial * 86_400_000).rounded()), rest = milliseconds % 60_000
+        let seconds = rest % 1_000 == 0 ? String(rest / 1_000) : String(Double(rest) / 1_000)
+        return "PT\(milliseconds / 3_600_000)H\(milliseconds / 60_000 % 60)M\(seconds)S"
     }
 
     private static let calendars = ["jaJP": "gengou", "zhTW": "ROC"]

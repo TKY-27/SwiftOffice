@@ -156,6 +156,17 @@ struct OpenDocumentSheetTests {
         #expect(back == format.replacingOccurrences(of: ";@", with: ""))
     }
 
+    /// Days before March 1900 have other numbers in OpenDocument, which would add 24 hours.
+    @Test(arguments: [(1.4065, "[h]:mm:ss", "PT33H45M21.6S"), (0.75, "h:mm", "PT18H0M0S")])
+    func durationsKeepTheirLength(serial: Double, format: String, expected: String) throws {
+        let sheet = Worksheet(name: "S", rows: [[Cell(.number(serial), style: CellStyle(numberFormat: format))]])
+        // Opened files hold them as dates.
+        let book = try Workbook(data: Workbook(sheets: [sheet]).data())
+        #expect(try content(book).contains("office:time-value=\"\(expected)\""))
+        let back = try workbook(OfficeDocument(book).convertData(to: .ods)).sheets[0]
+        #expect(try back.displayText(at: "A1", uses1904DateSystem: false) == sheet.displayText(at: "A1", uses1904DateSystem: false))
+    }
+
     /// What Excel cannot show is a plain date or time, as before. So is a minute that Excel would take for a month.
     @Test(arguments: [
         ("date", "", "<number:quarter/><number:text> </number:text><number:year/>", "yyyy-mm-dd"),
