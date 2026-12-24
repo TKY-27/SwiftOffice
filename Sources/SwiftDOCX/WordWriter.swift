@@ -211,7 +211,7 @@ struct WordWriter {
         package.overrideContentTypes[mainPath] = mainContentType
 
         var regenerated = ["/image", "/hyperlink", "/header", "/footer", "/chart"]
-        // `document` is the caller's here; the claims above turn an unedited part into itself.
+        // `document` is the caller's here; the claims above turn an unedited part into itself, or add copies of notes.
         let imported = document.importedSnapshot?.snapshot
         func isAsRead(_ stories: [[WordBlock]], _ read: [[WordBlock]]?) -> Bool {
             read.map { zip(stories, $0).allSatisfy { $0.hasSameSources(as: $1) } } ?? false
@@ -221,9 +221,9 @@ struct WordWriter {
             regenerated.append("/comments")
             if document.comments.isEmpty { regenerated += WordCommentThreads.relationshipSuffixes }
         }
-        if imported?.footnotes != document.footnotes
+        if imported?.footnotes != document.footnotes || self.document.footnotes.count != document.footnotes.count
             || !isAsRead(document.footnotes.map(\.blocks), imported?.footnotes.map(\.blocks)) { regenerated.append("/footnotes") }
-        if imported?.endnotes != document.endnotes
+        if imported?.endnotes != document.endnotes || self.document.endnotes.count != document.endnotes.count
             || !isAsRead(document.endnotes.map(\.blocks), imported?.endnotes.map(\.blocks)) { regenerated.append("/endnotes") }
         var kept: [OPCRelationship] = []
         for rel in package.relationships(for: mainPath) {
@@ -418,6 +418,7 @@ struct WordWriter {
         }
         WordRangeMarkup.repairPairs(in: &elements)
         bookmarkNames.replace(in: &elements)
+        WordControlBookmarks.release(in: &elements)
     }
 
     private static func attachSectPr(

@@ -56,6 +56,69 @@ struct OfficeNameTests {
         #expect(saved.contains("w:name=\"\(names[0])\"") && saved.contains("w:anchor=\"\(names[0])\"") && !saved.contains("-new"))
     }
 
+    @Test("A bookmark in a control that holds one value goes around it, and is read again")
+    func bookmarksInControls() throws {
+        let kinds: [WordContentControlKind] = [
+            .plainText, .date(format: nil), .dropDownList(options: ["a"]), .checkbox(isChecked: true), .richText
+        ]
+        for kind in kinds {
+            let info = WordContentControlInfo(id: 5, kind: kind)
+            var single = WordParagraph(content: [.text(WordRun("One"))], alignment: .center)
+            (single.contentControl, single.bookmarks) = (info, ["single"])
+            let cell = WordTableCell(blocks: [.paragraph(single)])
+            let link = WordParagraph(content: [.text(WordRun("Link", hyperlink: "#single"))])
+            let document = WordDocument(blocks: [.table(WordTable(rows: [WordTableRow(cells: [cell])])), .paragraph(link)])
+            let xml = try text(OPCPackage(data: document.data()), "/word/document.xml")
+            let order = try ["<w:jc ", "<w:bookmarkStart ", "<w:sdt>", "One", "</w:sdt>", "<w:bookmarkEnd "].map {
+                try #require(xml.range(of: $0)).lowerBound
+            }
+            if kind != .richText { #expect(order == order.sorted(), "\(kind)") }
+            let read = try WordDocument(data: document.data())
+            #expect(read.contentControls.map(\.kind) == [kind])
+            #expect(!read.validate().issues.contains { $0.code == "DOCX_UNRESOLVED_BOOKMARK" })
+        }
+
+        // Several paragraphs in one control, as other programs write them.
+        var package = try OPCPackage(data: WordDocument(blocks: [.paragraph("End")]).data())
+        let control = "<w:sdt><w:sdtPr><w:id w:val=\"9\"/><w:text/></w:sdtPr><w:sdtContent>"
+            + "<w:p><w:bookmarkStart w:id=\"3\" w:name=\"both\"/>"
+            + "<w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r><w:bookmarkEnd w:id=\"3\"/><w:bookmarkStart w:id=\"4\" "
+            + "w:name=\"empty\"/><w:bookmarkEnd w:id=\"4\"/></w:p></w:sdtContent></w:sdt>"
+        let body = try text(package, "/word/document.xml").replacingOccurrences(of: "<w:body>", with: "<w:body>" + control)
+        package.parts["/word/document.xml"] = Data(body.utf8)
+        var document = try WordDocument(data: package.serialize())
+        document.append(.paragraph("New"))
+        let saved = try text(OPCPackage(data: document.data()), "/word/document.xml")
+        #expect(saved.contains("w:name=\"both\"/><w:sdt>") && saved.contains("</w:sdt><w:bookmarkEnd w:id=\"3\"/>"))
+        #expect(saved.contains("w:name=\"empty\"/><w:bookmarkEnd w:id=\"4\"/></w:p></w:sdtContent>"))
+    }
+
+    @Test("Each further reference to a note gets a copy of the note")
+    func notesWithSeveralReferences() throws {
+        var body = WordParagraph("In note")
+        body.bookmarks = ["inside"]
+        let notes = [WordNote(id: 1, blocks: [.paragraph(body)]), WordNote(id: 2, text: "Other")]
+        let deleted = WordInlineRevision(type: .deletion, author: "A", content: [.footnoteReference(1), .endnoteReference(2)])
+        var document = WordDocument(
+            blocks: [.paragraph(WordParagraph(content: [.footnoteReference(1), .footnoteReference(2), .endnoteReference(2)]))],
+            footnotes: notes, endnotes: [WordNote(id: 2, text: "End")]
+        )
+        document.append(.paragraph(WordParagraph(content: [.revision(deleted), .footnoteReference(1)])))
+        #expect(document.validate().errors.isEmpty)
+        var read = try WordDocument(data: document.data())
+        for paragraph in 0..<2 {
+            let package = try OPCPackage(data: read.data()), xml = try text(package, "/word/document.xml")
+            for (kind, expected) in [("footnote", 4 + paragraph * 2), ("endnote", 2 + paragraph)] {
+                let marks = xml.matches(of: /<w:(foot|end)noteReference w:id="(\d+)"/).filter { $0.1 + "note" == kind }.map { $0.2 }
+                #expect(marks.count == expected && Set(marks).count == expected, "\(kind) \(marks)")
+            }
+            let written = try text(package, "/word/footnotes.xml")
+            #expect(written.matches(of: /In note/).count == 3 + paragraph && written.matches(of: /"inside"/).count == 1)
+            // A copied paragraph brings its notes along.
+            if paragraph == 0 { read.append(read.sections[0].blocks[0]) }
+        }
+    }
+
     @Test("Style names of OpenDocument that differ in a comma stay different")
     func openDocumentStyleNames() throws {
         let styles = ["Big, red", "big; Red", "Big; red 2"].enumerated().map {

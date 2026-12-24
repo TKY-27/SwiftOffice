@@ -362,9 +362,9 @@ struct OfficeRepairTests {
 
     @Test("An item without text in a list control is saved without the text that Word refuses, and read again")
     func emptyListItem() throws {
-        let info = WordContentControlInfo(id: 1, kind: .dropDownList(options: ["One", ""]))
+        let info = WordContentControlInfo(id: 1, kind: .dropDownList(options: ["One", "", " "]))
         let data = try WordDocument(blocks: [.paragraph(WordParagraph(content: [.text(WordRun("One", contentControl: info))]))]).data()
-        #expect(!(try Self.text(OPCPackage(data: data), "/word/document.xml")).contains(#"displayText="""#))
+        #expect(try Self.text(OPCPackage(data: data), "/word/document.xml").contains(#"<w:listItem w:displayText=" " w:value=""/>"#))
         #expect(try WordDocument(data: data).contentControls.first?.kind == info.kind)
     }
 

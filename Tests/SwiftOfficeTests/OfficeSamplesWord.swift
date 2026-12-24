@@ -134,7 +134,7 @@ extension OfficeSamples {
         ]
         blocks.append(.paragraph(WordParagraph(content: runs().map { .text($0) })))
         blocks.append(.paragraph(WordParagraph(content: inlines(isInsideText: isInsideText))))
-        // A note or comment has one reference, so the table repeats blocks without any.
+        // A comment has one reference, so the table repeats blocks without any.
         let start = isInsideText ? Array(Self.blocks(isInsideText: false).prefix(6)) : blocks
         blocks += paragraphs(isInsideText: isInsideText)
         blocks += drawings(allowsText: allowsTextBoxes).map { .paragraph(WordParagraph(content: [$0])) }
@@ -217,9 +217,10 @@ extension OfficeSamples {
             result.append(WordParagraph("again", list: restarted))
             result.append(WordParagraph("deep", list: WordListItem(kind: kind, level: 40, startAt: 0)))
         }
-        result += controls().map { control in
+        result += controls().enumerated().map { index, control in
             var paragraph = WordParagraph("In a control")
             paragraph.contentControl = control
+            if isInsideText { paragraph.bookmarks = ["control\(index)"] }
             return paragraph
         }
         let tabs = zip(WordTabStopAlignment.allCases, WordTabLeader.allCases).enumerated().map { index, pair in

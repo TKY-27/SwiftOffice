@@ -198,6 +198,22 @@ def shown(element):
             yield from shown(child)
 
 
+LIMITED = ("text", "date", "dropDownList", "comboBox", "picture")
+
+
+def holds_bookmark(element):
+    """Whether a bookmark has content in `element`. Its start and end may stand side by side, and a text box is its own story."""
+    children = [] if element is None else list(element)
+    for index, child in enumerate(children):
+        if child.tag == W + "bookmarkStart":
+            after = children[index + 1] if index + 1 < len(children) else None
+            if after is None or after.tag != W + "bookmarkEnd" or after.get(W + "id") != child.get(W + "id"):
+                return True
+        elif child.tag != W + "txbxContent" and holds_bookmark(child):
+            return True
+    return False
+
+
 class Word:
     def __init__(self, package, main):
         self.package = package
@@ -224,6 +240,7 @@ class Word:
                 package.add("style-twice", value)
         parts = [main] + [p for kind in ("header", "footer", "footnotes", "endnotes", "comments") for p in package.targets(main, kind)]
         drawings, bookmarks, controls, paragraphs = [], [], [], []
+        self.references = []
         for part in dict.fromkeys(parts):
             elements = list(shown(package.tree(part)))
             drawings += [e.get("id") for e in elements if e.tag == WP + "docPr"]
@@ -235,6 +252,8 @@ class Word:
                              ("bookmark-twice", [name.lower() for name in bookmarks])):
             for value in repeated(values):
                 package.add(rule, value)
+        for value in repeated(self.references):
+            package.add("note-referenced-twice", value)
         for name in bookmarks:
             if len(name) > 40:
                 package.add("bookmark-too-long", name)
@@ -250,8 +269,13 @@ class Word:
                     add("text-does-not-end-with-paragraph", f"{part} {tag}")
                 if tag not in ("tc", "hdr", "ftr") and any(box.tag == W + "txbxContent" for child in e for box in shown(child)):
                     add("text-box-in-story", f"{part} {tag}")
-            elif tag == "listItem" and e.get(W + "displayText") == "":
+            # Measured in Word 16.112, which refuses the document: an item without text, a bookmark around content in a
+            # control of these kinds (the last three are treated like the first two), and two references to one note.
+            elif tag == "listItem" and not e.get(W + "displayText", e.get(W + "value")):
                 add("list-item-without-text", part)
+            elif tag == "sdt" and e.find(W + "sdtPr") is not None and any(e.find(f"{W}sdtPr/{W}{kind}") is not None for kind in LIMITED):
+                if holds_bookmark(e.find(W + "sdtContent")):
+                    add("bookmark-in-control", part)
             elif tag == "tr" and not any(child.tag in (W + "tc", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):
                 add("row-without-cell", part)
             elif tag == "tbl" and not any(child.tag in (W + "tr", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):
@@ -262,6 +286,8 @@ class Word:
                 kind = tag[:-9]
                 if e.get(W + "id") not in self.notes[kind]:
                     add(kind + "-missing", f"{part} {e.get(W + 'id')}")
+                if kind != "comment":
+                    self.references.append(f"{kind} {e.get(W + 'id')}")
                 if part != main and kind != "comment":
                     add("note-reference-outside-text", part)
             elif tag == "fldChar":

@@ -29,6 +29,13 @@ public struct WordReference: Sendable, Hashable, Codable, ExpressibleByIntegerLi
         self.token.value = token
     }
 
+    /// The same mark for another note.
+    func renumbered(_ id: Int) -> WordReference {
+        var copy = self
+        copy.id = id
+        return copy
+    }
+
     public init(from decoder: any Decoder) throws {
         self.init(try decoder.singleValueContainer().decode(Int.self))
     }
@@ -93,6 +100,14 @@ private struct WordReferenceResolver {
     private var seen: [Key: Int] = [:]
     /// Numbers of notes that were copied, until a reference to them is found.
     private var unreached: [Kind: Set<Int>] = [:]
+    /// Numbers of notes that have their reference.
+    private var referenced: [Kind: Set<Int>] = [:]
+    /// Further notes: the number of the note that each one repeats, and its own.
+    private(set) var copies: [Kind: [(of: Int, number: Int)]] = [:]
+    private var used: [Kind: Set<Int>] = [:]
+    private var sizes: [Kind: [Int: Int]] = [:]
+    /// How much text copies of notes may add. A file could refer to one long note thousands of times.
+    private var budget = 10_000_000
     private(set) var isChanged = false
     /// Whether text refers to a note that did not come along.
     private(set) var hasStray = false
@@ -186,8 +201,45 @@ private struct WordReferenceResolver {
             seen[key, default: 0] += 1
             unreached[kind]?.remove(number)
         }
+        if isReference, kind != .comment, !referenced[kind, default: []].insert(number).inserted, let copy = copy(kind, number) {
+            isChanged = true
+            return copy
+        }
         if number != id { isChanged = true }
         return number
+    }
+
+    /// Word 16.112 refuses a document in which two references mean one note, and makes a copy when text is copied.
+    private mutating func copy(_ kind: Kind, _ number: Int) -> Int? {
+        let notes = kind == .footnote ? footnotes : endnotes
+        if sizes[kind]?[number] == nil {
+            var size = 0
+            notes.first { $0.id == number }?.blocks.forEachParagraph { paragraph, _ in
+                size += 100 + paragraph.content.count + paragraph.plainText.utf8.count
+            }
+            sizes[kind, default: [:]][number] = size
+        }
+        budget -= sizes[kind]?[number] ?? 0
+        guard budget >= 0 else { return nil }
+        if used[kind] == nil { used[kind] = mentioned().union(notes.map(\.id)) }
+        let last = copies[kind]?.last?.number
+        var next = last.map { $0 + 1 } ?? WordXML.nextNumber(after: used[kind] ?? [])
+        while used[kind]?.insert(next).inserted == false { next += 1 }
+        copies[kind, default: []].append((of: number, number: next))
+        return next
+    }
+
+    /// `notes` with the copies that references need. Their text has no bookmarks, because each name may stand once.
+    func adding(_ kind: Kind, to notes: [WordNote]) -> [WordNote] {
+        guard let copies = copies[kind] else { return notes }
+        let known = Dictionary(notes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return notes + copies.compactMap { copy in
+            guard var note = known[copy.of] else { return nil }
+            note.id = copy.number
+            note.origin.value = nil
+            note.blocks.updateEachParagraph { if !$0.bookmarks.isEmpty { $0.bookmarks = [] } }
+            return note
+        }
     }
 
     private mutating func resolved(_ ids: [Int], _ read: WordReadComments?) -> [Int] {
@@ -211,10 +263,10 @@ private struct WordReferenceResolver {
             switch inline {
             case .footnoteReference(let reference):
                 let number = number(.footnote, reference.id, readBy: reference.token.value)
-                return number == reference.id ? inline : number.map(WordInline.footnoteReference)
+                return number == reference.id ? inline : number.map { .footnoteReference(reference.renumbered($0)) }
             case .endnoteReference(let reference):
                 let number = number(.endnote, reference.id, readBy: reference.token.value)
-                return number == reference.id ? inline : number.map(WordInline.endnoteReference)
+                return number == reference.id ? inline : number.map { .endnoteReference(reference.renumbered($0)) }
             case .commentReference(let reference):
                 let number = number(.comment, reference.id, readBy: reference.token.value)
                 return number == reference.id ? inline : number.map(WordInline.commentReference)
@@ -283,6 +335,8 @@ extension WordDocument {
         for index in result.footnotes.indices { result.footnotes[index].id = resolver.footnotes[index].id }
         for index in result.endnotes.indices { result.endnotes[index].id = resolver.endnotes[index].id }
         for index in result.comments.indices { result.comments[index].id = resolver.comments[index].id }
+        result.footnotes = resolver.adding(.footnote, to: result.footnotes)
+        result.endnotes = resolver.adding(.endnote, to: result.endnotes)
         return (result, hasStray, hasUnreached)
     }
 

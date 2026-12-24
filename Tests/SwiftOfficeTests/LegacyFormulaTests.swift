@@ -105,14 +105,20 @@ struct LegacyFormulaTests {
         var globals = XLSBFixture.bundleSheet(name: "Data", relID: "", hiddenState: 0)
         for (number, name) in ["TAX2024", "_tax2024", "tax2024"].enumerated() {
             let scope = number == 2 ? Bytes.u32(0) : Bytes.u32(.max)
-            globals += XLSBFixture.record(
-                39, Bytes.u32(0) + [0] + scope + XLSBFixture.wide(name) + parsed([30, UInt8(number), 0]) + Bytes.u32(.max)
-            )
+            var record: [UInt8] = Bytes.u32(0) + [0]
+            record += scope
+            record += XLSBFixture.wide(name)
+            record += parsed([30, UInt8(number), 0])
+            record += Bytes.u32(.max)
+            globals += XLSBFixture.record(39, record)
         }
         var sheet = XLSBFixture.record(0, Array(repeating: 0, count: 12))
         for number in 0..<2 {
-            let tokens = [0x23] + Bytes.u32(UInt32(number + 1))
-            sheet += XLSBFixture.record(9, Bytes.u32(UInt32(number)) + Bytes.u32(0) + [0, 0, 0, 0, 0, 0, 8, 64, 0, 0] + parsed(tokens))
+            let tokens: [UInt8] = [0x23] + Bytes.u32(UInt32(number + 1))
+            var record: [UInt8] = Bytes.u32(UInt32(number)) + Bytes.u32(0)
+            record += [0, 0, 0, 0, 0, 0, 8, 64, 0, 0]
+            record += parsed(tokens)
+            sheet += XLSBFixture.record(9, record)
         }
         var package = OPCPackage()
         package.parts = ["/xl/workbook.bin": Data(globals), "/xl/worksheets/sheet1.bin": Data(sheet)]
