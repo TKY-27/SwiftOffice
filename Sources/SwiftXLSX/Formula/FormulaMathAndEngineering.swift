@@ -102,7 +102,7 @@ extension FormulaEvaluationEngine {
                 guard x != 0.0 else { return 0.0 }
                 let ax = abs(x)
                 if ax >= 9_007_199_254_740_992.0 { return x }
-                let u = ceil(ax >= 1.0 ? ax * (1.0 - 1e-15) : ax)
+                let u = ceil(ax)
                 let evenU = u.truncatingRemainder(dividingBy: 2.0) == 0.0 ? u : u + 1.0
                 return x < 0 ? -evenU : evenU
             }
@@ -111,7 +111,7 @@ extension FormulaEvaluationEngine {
                 guard x != 0.0 else { return 1.0 }
                 let ax = abs(x)
                 if ax >= 9_007_199_254_740_992.0 { return x }
-                let u = ceil(ax >= 1.0 ? ax * (1.0 - 1e-15) : ax)
+                let u = ceil(ax)
                 let oddU = u.truncatingRemainder(dividingBy: 2.0) == 1.0 ? u : u + 1.0
                 return x < 0 ? -oddU : oddU
             }
@@ -358,10 +358,7 @@ extension FormulaEvaluationEngine {
         return try liftArgs(arguments, arity: 1...(isPrecise ? 2 : 3), defaults: defs, context: context) { a throws(ExcelError) in
             let x = try a.num(0), sig = abs(try a.num(1))
             if x == 0.0 || sig == 0.0 { return .number(0.0) }
-            if isPrecise {
-                return .number((isFloor ? floor(x / sig + 1e-14) : ceil(x / sig - 1e-14)) * sig)
-            }
-            let mode = try a.num(2)
+            let mode = isPrecise ? 0 : try a.num(2)
             let away: Bool = !isFloor ? (x > 0 || mode != 0.0) : (x < 0 && mode == 0.0)
             let rm: SpreadsheetFormat.RoundingMode = away ? .awayFromZero : .towardZero
             return .number(SpreadsheetFormat.roundDecimal(x / sig, digits: 0, mode: rm) * sig)
@@ -532,7 +529,7 @@ extension FormulaEvaluationEngine {
         for col in 0..<n {
             var pivotRow = col
             for r in (col + 1)..<n where abs(a[r][col]) > abs(a[pivotRow][col]) { pivotRow = r }
-            if abs(a[pivotRow][col]) < 1e-15 { return 0.0 }
+            if a[pivotRow][col] == 0 { return 0.0 }
             if pivotRow != col { a.swapAt(col, pivotRow); sign = -sign }
             let pivot = a[col][col]
             for r in (col + 1)..<n {
@@ -555,7 +552,7 @@ extension FormulaEvaluationEngine {
         for col in 0..<n {
             var pivotRow = col
             for r in (col + 1)..<n where abs(aug[r][col]) > abs(aug[pivotRow][col]) { pivotRow = r }
-            guard abs(aug[pivotRow][col]) >= 1e-13 else { throw .num }
+            guard aug[pivotRow][col] != 0 else { throw .num }
             if pivotRow != col { aug.swapAt(col, pivotRow) }
             let pivot = aug[col][col]
             for c in col..<(2 * n) { aug[col][c] /= pivot }
@@ -564,6 +561,7 @@ extension FormulaEvaluationEngine {
                 for c in col..<(2 * n) { aug[r][c] -= factor * aug[col][c] }
             }
         }
+        guard aug.allSatisfy({ $0.suffix(n).allSatisfy(\.isFinite) }) else { throw .num }
         return aug.map { Array($0[n..<(2 * n)]) }
     }
 }

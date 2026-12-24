@@ -122,7 +122,7 @@ extension FormulaEvaluationEngine {
                 distance = (first.mean - second.mean) / (share1 + share2).squareRoot()
             }
         }
-        let bothTails = try SpecialMath.incompleteBeta(x: freedom / (freedom + distance * distance), a: freedom / 2, b: 0.5)
+        let bothTails = try SpecialMath.studentTProbability(distance, degrees: freedom)
         return tails == 2 ? bothTails : bothTails / 2
     }
 
