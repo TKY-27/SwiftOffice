@@ -95,7 +95,15 @@ swiftoffice diff old.xlsx new.xlsx
 
 ## C、Python、Node.jsから使う
 
-リリースのPython wheelとnpmパッケージには、macOS 14以降とglibc 2.35以降のLinux（arm64、x86-64）用の共有ライブラリが入っています。それ以外の環境やソースから使う場合は、`swift build -c release --product SwiftOfficeC`でビルドし、`SWIFTOFFICE_LIB_PATH`にそのパスを指定してください。
+リリースでは、次の環境向けに、コマンドラインツールとCライブラリのアーカイブ、Python wheel、npmパッケージを配布します。Swiftのインストールは必要ありません。
+
+| 環境 | プロセッサ | 別途必要なもの |
+|---|---|---|
+| macOS 14以降 | arm64、x86-64 | |
+| glibc 2.35以降のLinux（Ubuntu 22.04など） | arm64、x86-64 | zlib、libgcc、libstdc++ |
+| Windows（Windows Server 2022で確認） | x86-64 | [Microsoft Visual C++ランタイム](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+それ以外の環境やソースから使う場合は、`swift build -c release --product SwiftOfficeC`でビルドし、`SWIFTOFFICE_LIB_PATH`にそのパスを指定してください。
 
 | 言語 | パッケージ | 特徴 |
 |---|---|---|
