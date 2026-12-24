@@ -236,13 +236,19 @@ extension ODFStyleCatalog {
         var styles: [WordParagraphDefinition] = []
         // Word finds a style by its name, so "Normal", which "Standard" becomes, must not be there twice.
         var taken: Set<String> = ["normal"]
+        var copies: [String: Int] = [:]
         for item in stylesByKey.values.sorted(by: { $0.name < $1.name }) where item.family == "paragraph" && item.isCommon {
             let resolved = resolve(styleName: item.name, family: "paragraph")
             var display = item.displayName ?? item.name.replacingOccurrences(of: "_20_", with: " ")
             let parent = item.parentName.flatMap { stylesByKey["paragraph|" + $0]?.isCommon == true ? wordID($0) : nil }
             let id = wordID(item.name)
             if id != "Normal" {
-                while !taken.insert(display.lowercased()).inserted { display += " (ODF)" }
+                let wanted = display
+                while !taken.insert(display.lowercased()).inserted {
+                    copies[wanted, default: 0] += 1
+                    let number = copies[wanted, default: 1]
+                    display = wanted + (number == 1 ? " (ODF)" : " (ODF \(number))")
+                }
             }
             let outline = item.defaultOutlineLevel ?? (id.hasPrefix("Heading") ? Int(id.dropFirst(7)) : nil)
             styles.append(WordParagraphDefinition(
