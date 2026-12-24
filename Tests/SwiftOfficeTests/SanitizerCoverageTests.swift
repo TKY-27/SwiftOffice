@@ -134,7 +134,8 @@ enum Fixture {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
 
     static func word() throws -> OPCPackage {
-        var section = WordSection(blocks: [.paragraph("VISIBLE")])
+        let text = WordParagraph(content: [.text(WordRun("VISIBLE")), .footnoteReference(1), .endnoteReference(1)])
+        var section = WordSection(blocks: [.paragraph(text)])
         section.header = [.paragraph("HEADER")]
         section.footer = [.paragraph("FOOTER")]
         return try OPCPackage(data: WordDocument(

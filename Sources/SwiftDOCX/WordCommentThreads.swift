@@ -16,6 +16,9 @@ struct WordCommentThreads {
     private var sourceIDs: [Int: Int] = [:]
     /// Paragraph IDs of the comments written.
     private var identifiers: Set<String> = []
+    /// Copies that further references needed: which source comment each repeats, and the paragraph ID it got.
+    private var copies: [(source: Int, round: Int, sourceParagraph: String, paragraph: String)] = []
+    private var lastIdentifier = 0x5A00_0000
 
     init(source: SwiftOfficeCore.XMLElement?, comments: [WordComment], token: WordImportToken?) {
         sourceComments = Dictionary(
@@ -60,18 +63,82 @@ struct WordCommentThreads {
         if let last, let ownID, identifiers.insert(ownID).inserted {
             blocks[last].attributes.append(SwiftOfficeCore.XMLAttribute("w14:paraId", ownID))
         }
+        guard let last, let copied = comment.copied.value, let source = sourceIDs[copied.id],
+              let sourceParagraph = sourceComments[source]?.children(localName: "p").last.flatMap(Self.paragraphID) else { return }
+        var id = ""
+        repeat {
+            lastIdentifier += 1
+            id = Self.identifier(lastIdentifier)
+        } while owners[id] != nil || !identifiers.insert(id).inserted
+        copies.append((source, copied.round, sourceParagraph, id))
+        blocks[last].attributes.removeAll { $0.localName == "paraId" }
+        blocks[last].attributes.append(SwiftOfficeCore.XMLAttribute("w14:paraId", id))
     }
 
-    /// Drops the entries of comments that are gone; a reply to one becomes a comment of its own.
+    /// Paragraph IDs and durable IDs are eight hexadecimal digits below 80000000.
+    private static func identifier(_ number: Int) -> String { String(number, radix: 16, uppercase: true) }
+
+    /// The entries that the copies of a comment need, like those of the comment. A reply that was copied with the
+    /// comment it answers answers the copy.
+    private func copiedEntries(
+        _ entries: [SwiftOfficeCore.XMLElement], durable: inout [(old: String, new: String)]
+    ) -> [SwiftOfficeCore.XMLElement] {
+        let byParagraph = Dictionary(
+            entries.compactMap { entry in entry.attribute(localName: "paraId").map { ($0, entry) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard !byParagraph.isEmpty else {
+            let byDurable = Dictionary(
+                entries.compactMap { entry in entry.attribute(localName: "durableId").map { ($0, entry) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return durable.compactMap { ids in byDurable[ids.old].map { Self.setting(["durableId": ids.new], on: $0) } }
+        }
+        var taken = Set(entries.compactMap { $0.attribute(localName: "durableId")?.uppercased() })
+        var last = 0x5A00_0000
+        let paragraphs = Dictionary(
+            copies.map { ([$0.source, $0.round], $0.paragraph) }, uniquingKeysWith: { first, _ in first }
+        )
+        return copies.compactMap { copy in
+            guard let entry = byParagraph[copy.sourceParagraph] else { return nil }
+            var values: [String: String?] = ["paraId": copy.paragraph]
+            if let parent = entry.attribute(localName: "paraIdParent") {
+                values["paraIdParent"] = .some(owners[parent].flatMap { paragraphs[[$0, copy.round]] })
+            }
+            if let old = entry.attribute(localName: "durableId") {
+                var new = ""
+                repeat {
+                    last += 1
+                    new = Self.identifier(last)
+                } while !taken.insert(new).inserted
+                durable.append((old, new))
+                values["durableId"] = new
+            }
+            return Self.setting(values, on: entry)
+        }
+    }
+
+    /// `element` with these attributes changed, or taken away when the new value is `nil`.
+    private static func setting(_ values: [String: String?], on element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+        var copy = element
+        copy.attributes = element.attributes.compactMap { attribute in
+            guard let value = values[attribute.localName] else { return attribute }
+            return value.map { SwiftOfficeCore.XMLAttribute(attribute.name, $0) }
+        }
+        return copy
+    }
+
+    /// Drops the entries of comments that are gone, and adds those of copies; a reply to a comment that is gone becomes one of its own.
     func prune(_ package: inout OPCPackage, mainPath: String, limits: SecurityLimits) throws(OfficeError) {
         var removedDurableIDs: Set<String> = []
+        var durable: [(old: String, new: String)] = []
         for suffix in Self.relationshipSuffixes {
             let relationship = package.relationships(for: mainPath).first { !$0.isExternal && $0.type.hasSuffix(suffix) }
             guard let relationship else { continue }
             let path = OPCPackage.resolveTarget(relationship.target, relativeTo: mainPath)
             guard var document = try package.xmlPart(path, limits: limits) else { continue }
             let entries = document.root.elementChildren
-            let kept = entries.compactMap { entry -> SwiftOfficeCore.XMLElement? in
+            var kept = entries.compactMap { entry -> SwiftOfficeCore.XMLElement? in
                 let durableID = entry.attribute(localName: "durableId")
                 if let id = entry.attribute(localName: "paraId") {
                     if !identifiers.contains(id) {
@@ -85,6 +152,7 @@ struct WordCommentThreads {
                 copy.attributes.removeAll { $0.localName == "paraIdParent" && !identifiers.contains($0.value) }
                 return copy
             }
+            kept += copiedEntries(entries, durable: &durable)
             guard kept != entries else { continue }
             document.root.children = kept.map { .element($0) }
             try package.setXMLPart(path, contentType: nil, document: document)
