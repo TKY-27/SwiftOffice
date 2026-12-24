@@ -325,8 +325,9 @@ jobs:
             https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
           echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
           tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
+      # The product of the tests only: WebAssembly has no dynamic libraries, which the C library is.
       - name: Build
-        run: swift build --build-tests --swift-sdk swift-6.4.4-RELEASE_wasm
+        run: swift build --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm
       # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
       - name: Test
         run: python3 Scripts/test-wasm.py "$(swift build --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
@@ -363,7 +364,10 @@ jobs:
           runtimes = json.load(sys.stdin)["devices"]
           print(next(d["udid"] for name in sorted(runtimes) if ".iOS-" in name for d in runtimes[name] if "iPhone" in d["name"]))
           ')"
-          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath .build/xcode
+          # The tool "swiftoffice" and the module "SwiftOffice" need two folders.
+          hdiutil create -quiet -size 20g -type SPARSE -fs "Case-sensitive APFS" -volname xcode /tmp/xcode
+          hdiutil attach -quiet /tmp/xcode.sparseimage
+          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath /Volumes/xcode/build
 
   supply-chain-audit:
     name: Dependencies and SBOM
