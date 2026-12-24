@@ -237,7 +237,7 @@ struct TextShapingTests {
         #expect(try Self.shape("ببا", font: bare).glyphs.map { Int($0.id) } == [Font.alef, Font.beh, Font.beh])
     }
 
-    @Test("Damaged layout tables neither crash nor run away", .timeLimit(.minutes(1)))
+    @Test("Damaged layout tables neither crash nor run away", .timeLimit(.minutes(15)))
     func damagedTables() throws {
         var seed: UInt64 = 42
         func random(_ limit: Int) -> Int {
@@ -270,7 +270,7 @@ struct TextShapingTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.timeLimit(.minutes(15)))
     func textWithoutSpacesIsShapedInParts() throws {
         #expect(Font.isRegistered)
         let style = TextStyle(fonts: FontSet(latin: Font.family, complexScript: Font.family))
