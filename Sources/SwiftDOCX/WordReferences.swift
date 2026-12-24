@@ -260,7 +260,7 @@ private struct WordReferenceResolver {
             used[kind] = mentioned().union(importedComments).union((footnotes + endnotes).map(\.id)).union(comments.map(\.id))
         }
         let last = copies[kind]?.last?.number
-        var next = last.map { $0 + 1 } ?? WordXML.nextNumber(after: used[kind] ?? [])
+        var next = last.map { $0 + 1 } ?? nextNumber(after: used[kind] ?? [])
         while used[kind]?.insert(next).inserted == false { next += 1 }
         copies[kind, default: []].append((of: number, number: next))
         return next
