@@ -604,7 +604,7 @@ extension OfficeDocument {
                 limits: limits,
                 allowMacros: allowMacros
             )
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         if names.contains("worddocument") {
@@ -639,7 +639,7 @@ extension OfficeDocument {
             }
             let document = try OpenDocumentCodec.read(from: archive, format: odfFormat, limits: limits)
             guard case .spreadsheet(var workbook) = document else { return document }
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         if let pkg = try? OPCPackage(data: data, limits: limits), pkg.hasPart("/xl/workbook.bin") {
@@ -653,7 +653,7 @@ extension OfficeDocument {
                 limits: limits,
                 allowMacros: allowMacros
             )
-            workbook.recordArrayResults()
+            workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
         return nil
@@ -912,4 +912,16 @@ extension OfficeDocument {
         try page(at: index).thumbnail(maxPixelSize: maxPixelSize)
     }
     #endif
+}
+
+private extension Workbook {
+    mutating func finishSpreadsheetImport() {
+        recordArrayResults()
+        if dropUnsupportedRuleFormulas() > 0 {
+            importIssues.append(ValidationIssue(
+                severity: .warning, code: "XLSX_LEGACY_FORMULA_LOST",
+                message: "Defined names or rules with formulas that Excel cannot read were omitted."
+            ))
+        }
+    }
 }

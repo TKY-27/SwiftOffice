@@ -26,6 +26,21 @@ struct LegacyFormulaTests {
         #expect(saved["A1"]?.value == .text("Err:508") && saved["A1"]?.formula == nil && saved["B1"]?.formula == "1+1")
     }
 
+    @Test func dropsOnlyTheInvalidNameWhenImportingODS() throws {
+        let rows = """
+        <table:named-expressions>
+          <table:named-expression table:name="BadName" table:expression="of:=ABS(1;2)"/>
+          <table:named-expression table:name="GoodName" table:expression="of:=ABS(2)"/>
+        </table:named-expressions>
+        <table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row>
+        """
+        let document = try OfficeDocument(data: XLSBAndODSTests.odsReplacingTable(rowsXML: rows))
+        #expect(document.conversionIssues(to: .xlsx).contains { $0.code == "XLSX_LEGACY_FORMULA_LOST" })
+        let saved = try Workbook(data: document.convertData(to: .xlsx)).sheets[0]
+        #expect(saved.definedNames == ["GoodName": "ABS(2)"])
+        #expect(saved["A1"]?.value == .number(2))
+    }
+
     @Test func binaryCellNotesFollowObjectIDsAndRelationships() throws {
         let address = try CellAddress("B3")
         let expected = CellComment(author: "Pat", text: "A猫")

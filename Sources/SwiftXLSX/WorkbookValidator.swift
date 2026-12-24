@@ -645,6 +645,24 @@ extension Worksheet {
 }
 
 extension Workbook {
+    /// Source formats without an XLSX package cannot preserve a formula that Excel cannot read.
+    package mutating func dropUnsupportedRuleFormulas() -> Int {
+        let links = externalLinkCount
+        func invalid(_ formula: String) -> Bool {
+            !formula.isEmpty && (formula.utf16.count > 8192 || Cell.formulaProblem(formula, externalLinks: links) != nil)
+        }
+        let before = definedNames.count
+        definedNames = definedNames.filter { !invalid($0.value) }
+        var removed = before - definedNames.count
+        for index in sheets.indices {
+            let count = sheets[index].definedNames.count
+            sheets[index].definedNames = sheets[index].definedNames.filter { !invalid($0.value) }
+            removed += count - sheets[index].definedNames.count
+            removed += sheets[index].dropRules(where: invalid)
+        }
+        return removed
+    }
+
     /// Match by scope, target and formula slot so inserting or reordering rules leaves imported formulas alone.
     func nonCellFormulaIssues() -> [ValidationIssue] {
         var issues: [ValidationIssue] = []
@@ -686,6 +704,22 @@ extension Workbook {
 }
 
 extension Worksheet {
+    package mutating func dropRules(where reject: (String) -> Bool) -> Int {
+        let count = dataValidations.count + conditionalFormats.count
+        dataValidations.removeAll { rule in
+            rule.formula1.map(reject) == true || rule.formula2.map(reject) == true
+        }
+        conditionalFormats.removeAll { $0.allFormulas.contains(where: reject) }
+        var removed = count - dataValidations.count - conditionalFormats.count
+        for index in sparklineGroups.indices {
+            let before = sparklineGroups[index].items.count
+            sparklineGroups[index].items.removeAll { reject($0.formula) }
+            removed += before - sparklineGroups[index].items.count
+        }
+        sparklineGroups.removeAll { $0.items.isEmpty }
+        return removed
+    }
+
     fileprivate func forEachRuleFormula(_ visit: (String, String) -> Void) {
         for rule in dataValidations {
             let ranges = rule.ranges.map(\.description).joined(separator: " ")
