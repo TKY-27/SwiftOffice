@@ -80,6 +80,7 @@ Every reader treats the file as untrusted.
 | Unit and round-trip tests | `swift test` |
 | Style | `swiftlint lint --strict` |
 | Saved files against the ECMA-376 schemas | `Scripts/validate-ecma376-xsd.py` |
+| Saved files against Microsoft's Open XML SDK, and rules that only Office knows | `Scripts/validate-openxml` |
 | Pictures of pages against LibreOffice | `Scripts/visual-diff.py` |
 | Whether tests notice deliberate faults | `Scripts/mutation-test.py` |
 | Speed and memory against other libraries | `Scripts/compare-libraries.py` |
