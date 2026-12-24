@@ -141,6 +141,8 @@ struct SpreadsheetStyles {
     private var dxfs: [SwiftOfficeCore.XMLElement]
     private var styleIDs: [CellStyle: Int] = [:]
     private var dxfIDs: [SwiftOfficeCore.XMLElement: Int] = [:]
+    private let isImported: Bool
+    private let colors: ImportedColors
     private var customIDs: [String: Int] = [:]
     private var nextID = 164
     private var fontIDs: [SwiftOfficeCore.XMLElement: Int] = [:]
@@ -293,14 +295,17 @@ struct SpreadsheetStyles {
 
     static func readDXFs(_ root: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette) -> [CellStyle] {
         guard let root else { return [] }
-        let indexed = resolvedIndexedPalette(root)
+        let colors = importedColors(root, theme: themePalette)
         let dxfNodes = root.firstChild(localName: "dxfs")?.children(localName: "dxf") ?? []
-        return dxfNodes.enumerated().map { style(ofDXF: $1, index: $0, theme: themePalette, indexed: indexed) }
+        return dxfNodes.enumerated().map { style(ofDXF: $1, index: $0, colors: colors) }
     }
 
-    static func style(
-        ofDXF dxf: SwiftOfficeCore.XMLElement, index: Int, theme themePalette: [String], indexed: [String] = defaultIndexedPalette
-    ) -> CellStyle {
+    static func importedColors(_ root: SwiftOfficeCore.XMLElement?, theme: [String]) -> ImportedColors {
+        ImportedColors(theme: theme, indexed: resolvedIndexedPalette(root))
+    }
+
+    static func style(ofDXF dxf: SwiftOfficeCore.XMLElement, index: Int, colors: ImportedColors) -> CellStyle {
+        let (themePalette, indexed) = (colors.theme, colors.indexed)
         var style = CellStyle()
         let fontNode = dxf.firstChild(localName: "font")
         if let fontNode {
@@ -331,7 +336,7 @@ struct SpreadsheetStyles {
             xfIndex: index, xfElement: dxf,
             fontElement: fontNode, fillElement: fillNode, borderElement: borderNode,
             baseline: style.snapshot,
-            differential: DifferentialFormat(dxf, style: style, theme: themePalette, indexed: indexed)
+            differential: DifferentialFormat(dxf, style: style, colors: colors), colors: colors
         )
         return style
     }
@@ -461,7 +466,12 @@ struct SpreadsheetStyles {
         return "FF" + rgb
     }
 
+    /// Whether references to the theme and the palette mean the same here.
+    func owns(_ colors: ImportedColors?) -> Bool { isImported && colors == self.colors }
+
     init(_ existing: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette) {
+        isImported = existing != nil
+        colors = Self.importedColors(existing, theme: themePalette)
         root = existing ?? SwiftOfficeCore.XMLElement("styleSheet", [("xmlns", SpreadsheetXML.namespace)])
         fonts = root.firstChild(localName: "fonts")?.children(localName: "font") ?? []
         fills = root.firstChild(localName: "fills")?.children(localName: "fill") ?? []
@@ -582,6 +592,7 @@ struct SpreadsheetStyles {
 
     mutating func dxfID(for style: CellStyle, format: DifferentialFormat?) throws -> Int {
         if let prov = style.sourceProvenance,
+           owns(prov.colors),
            style.snapshot == prov.baseline,
            dxfs.indices.contains(prov.xfIndex),
            dxfs[prov.xfIndex] == prov.xfElement {
@@ -597,6 +608,22 @@ struct SpreadsheetStyles {
 
     /// The element for the look of a conditional format.
     mutating func dxfElement(for style: CellStyle, format: DifferentialFormat?) throws -> SwiftOfficeCore.XMLElement {
+        var element: SwiftOfficeCore.XMLElement
+        if let source = style.sourceProvenance, let differential = source.differential, owns(source.colors) {
+            element = try differential.element(for: style, original: source.xfElement)
+        } else {
+            element = try format?.element(for: style) ?? Self.plainDXF(for: style)
+        }
+        if var number = element.firstChild(localName: "numFmt"), let code = number[attribute: "formatCode"],
+           number[attribute: "numFmtId"] == nil {
+            number.attributes.insert(XMLAttribute("numFmtId", String(internNumberFormat(code))), at: 0)
+            element.replaceOrderedChild("numFmt", with: number, order: [:])
+        }
+        return element
+    }
+
+    /// What the properties alone say. A number format has no number yet.
+    static func plainDXF(for style: CellStyle) throws -> SwiftOfficeCore.XMLElement {
         var children: [SwiftOfficeCore.XMLElement] = []
 
         var fontChildren: [SwiftOfficeCore.XMLElement] = []
@@ -618,8 +645,7 @@ struct SpreadsheetStyles {
         }
 
         if let code = style.numberFormat, !code.isEmpty {
-            let fmtId = internNumberFormat(code)
-            children.append(SwiftOfficeCore.XMLElement("numFmt", [("numFmtId", String(fmtId)), ("formatCode", code)]))
+            children.append(SwiftOfficeCore.XMLElement("numFmt", [("formatCode", code)]))
         }
 
         if let bg = style.backgroundColor {
@@ -641,7 +667,7 @@ struct SpreadsheetStyles {
         if let prot = Self.makeProtectionElement(style.protection) {
             children.append(prot)
         }
-        return format?.merged(with: children, for: style) ?? SwiftOfficeCore.XMLElement("dxf", elements: children)
+        return SwiftOfficeCore.XMLElement("dxf", elements: children)
     }
 
     static func makeBorderElement(_ cellBorders: CellBorders) throws -> SwiftOfficeCore.XMLElement {

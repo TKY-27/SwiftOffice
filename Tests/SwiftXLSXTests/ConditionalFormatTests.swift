@@ -315,7 +315,11 @@ struct ConditionalFormatTests {
         #expect(icon.frame.width == icon.frame.height)
     }
 
-    // MARK: - Rules in the extension, saving and HTML
+}
+
+// MARK: - Rules in the extension, saving and HTML
+
+extension ConditionalFormatTests {
 
     /// Excel 2010 and later store rules that refer to other sheets here.
     private static let extendedRule = """
@@ -356,6 +360,149 @@ struct ConditionalFormatTests {
         try JSONDecoder().decode(Workbook.self, from: JSONEncoder().encode(book))
     }
 
+    /// Every edit that the public properties allow.
+    private static let edits: [(String, @Sendable (inout ConditionalFormatRule) throws -> Void)] = [
+        ("ranges", { $0.ranges = [try CellRange("C1:C2")] }), ("type", { $0.type = .uniqueValues }), ("priority", { $0.priority = 77 }),
+        ("operator", { $0.operator = .notEqual }), ("formulas", { $0.formulas = ["9"] }), ("text", { $0.text = "z" }),
+        ("rank", { $0.rank = 3 }), ("isPercent", { $0.isPercent.toggle() }), ("isBottom", { $0.isBottom.toggle() }),
+        ("style", { $0.style = CellStyle(isItalic: true) }), ("a color", { $0.style?.backgroundColor = "ABCDEF" }),
+        ("colorScaleColors", { $0.colorScaleColors = ["111111", "222222"] })
+    ]
+    private static let editedProperties = edits.map { $0.0 }
+
+    /// Rules with everything that has no property: colors of the theme and the palette, unknown extensions, attributes without
+    /// an effect and additions in x14. The writer would generate none of them like this.
+    private static let peculiarFormats = """
+    <conditionalFormatting sqref="A1:A3"><cfRule type="expression" dxfId="8" priority="1" rank="0" text=""><formula>A1=2</formula>\
+    <formula/>\
+    <extLst><ext uri="{DBDA5102-25F7-4EB0-B050-B040F90D465A}"><r:metadata xmlns:r="urn:example:cf" value="kept"/></ext></extLst></cfRule>\
+    <cfRule type="colorScale" priority="2"><colorScale><cfvo type="min" val="0"/><cfvo type="max" val="0"/><color theme="4" tint="0.5"/>\
+    <color indexed="2"/></colorScale></cfRule></conditionalFormatting>\
+    <conditionalFormatting sqref="B1:B3"><cfRule type="dataBar" priority="3"><dataBar><cfvo type="min"/><cfvo type="max"/>\
+    <color theme="5"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{A}</x14:id></ext></extLst>\
+    </cfRule></conditionalFormatting>
+    """
+    private static let peculiarExtended = extendedBar("", ("autoMin", nil), ("autoMax", nil)).1
+        .replacingOccurrences(of: "A1:A4", with: "B1:B3").replacingOccurrences(of: "rgb=\"FFFF0000\"", with: "theme=\"6\"") + """
+    <x14:conditionalFormatting><x14:cfRule type="containsText" priority="4" text="a" id="{T}"><xm:f>TRUE</xm:f><xm:f>$B$1</xm:f>\
+    <x14:dxf><font><color theme="7"/></font></x14:dxf></x14:cfRule><xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting>
+    """
+
+    private static func rules(_ xml: String) -> [String] {
+        xml.matches(of: /<(x14:)?cfRule\b[^>]*?(\/>|>.*?<\/(x14:)?cfRule>)/).map { String($0.output.0) }
+    }
+
+    @Test("An edit changes its own rule and leaves the XML of all others", arguments: editedProperties)
+    func untouchedRulesStayAsTheyAre(property: String) throws {
+        let edit = try #require(Self.edits.first { $0.0 == property }).1
+        let fixture = Fixture(rows: [[1, 1], [2, 2], [3, 3]], formats: Self.peculiarFormats, extended: Self.peculiarExtended)
+        var book = try fixture.workbook()
+        book.sheets[0]["D9"] = 1 // An unchanged file is not written anew.
+        let before = Self.rules(try Self.sheetXML(book))
+        #expect(before.count == 5)
+        for (index, own) in [[0], [1], [2, 3], [4]].enumerated() {
+            var copy = book
+            try edit(&copy.sheets[0].conditionalFormats[index])
+            let after = Self.rules(try Self.sheetXML(copy))
+            for (place, rule) in before.enumerated() where !own.contains(place) {
+                #expect(after.contains(rule), "\(property) of rule \(index)")
+            }
+            #expect(after.count <= before.count)
+        }
+        var copy = book
+        copy.sheets[0].conditionalFormats.append(ConditionalFormatRule(ranges: [try CellRange("C1:C1")], type: .blanks, priority: 9))
+        let added = Self.rules(try Self.sheetXML(copy))
+        #expect(before.allSatisfy(added.contains) && added.count == 6)
+    }
+
+    @Test func editKeepsWhatItDoesNotConcern() throws {
+        let fixture = Fixture(rows: [[1, 1], [2, 2], [3, 3]], formats: Self.peculiarFormats, extended: Self.peculiarExtended)
+        var book = try fixture.workbook()
+        #expect(book.sheets[0].conditionalFormats.map(\.priority) == [1, 2, 3, 4])
+        for index in 0..<4 { book.sheets[0].conditionalFormats[index].priority += 10 }
+        book.sheets[0].conditionalFormats[1].colorScaleColors[0] = "00FF00"
+        book.sheets[0].conditionalFormats[3].style?.isBold = true
+        let rules = Self.rules(try Self.sheetXML(book))
+        #expect(rules[0].contains("priority=\"11\" rank=\"0\" text=\"\"") && rules[0].contains("urn:example:cf"))
+        #expect(rules[1].contains("<color rgb=\"FF00FF00\"/><color indexed=\"2\"/>"))
+        #expect(rules[2].contains("priority=\"13\"") && rules[2].contains("<color theme=\"5\"/>"))
+        #expect(rules[3].contains("<x14:negativeFillColor theme=\"6\"/>"))
+        #expect(rules[4].contains("<x14:dxf><font><b/><color theme=\"7\"/></font></x14:dxf>"))
+        #expect(rules[4].contains("priority=\"14\"") && !rules[4].contains("operator"), "x14 has operators only for cellIs")
+
+        // The look of a rule in the main part keeps its theme colors as well.
+        book.sheets[0].conditionalFormats[0].style?.isBold = true
+        let styles = String(decoding: try #require(try OPCPackage(data: book.data()).partData("/xl/styles.xml")), as: UTF8.self)
+        #expect(styles.contains(
+            "<dxf><font><b/><color theme=\"4\"/></font><fill><patternFill><bgColor theme=\"5\"/></patternFill></fill></dxf>"
+        ))
+    }
+
+    @Test func colorsOfThePaletteOfTheWorkbook() throws {
+        var fixture = Fixture(rows: [[1, 1], [2, 2], [3, 3]], formats: Self.peculiarFormats)
+        fixture.palette = "<colors><indexedColors>"
+            + (0..<64).map { "<rgbColor rgb=\"FF\($0 == 2 ? "123456" : "000000")\"/>" }.joined() + "</indexedColors></colors>"
+        let book = try fixture.workbook()
+        let looks = ConditionalFormatEvaluator(book, palette: []).looks(ofSheetAt: 0)
+        #expect(looks[try CellAddress("A3")]?.fill?.hexString == "123456")
+        #expect(try Self.sheetXML(Workbook(sheets: book.sheets)).contains("<color rgb=\"FF123456\"/>"))
+    }
+
+    @Test func barsWithTheSameIdStayTwoBars() throws {
+        func book(_ condition: String) throws -> Workbook {
+            let bar = Self.extendedBar("", ("autoMin", nil), ("autoMax", nil))
+            let extended = bar.1.replacingOccurrences(of: "id=\"{A}\">", with: "activePresent=\"1\" id=\"{A}\"><xm:f>\(condition)</xm:f>")
+            var fixture = Fixture(rows: [[1, 1], [2, 2], [3, 3]], formats: bar.0, extended: extended)
+            fixture.others = [Worksheet(name: "Limits", rows: [[1]])]
+            return try fixture.workbook()
+        }
+        var target = try book("A1&gt;Limits!$A$1")
+        var rule = try book("A1&lt;=Limits!$A$1").sheets[0].conditionalFormats[0]
+        (rule.priority, rule.ranges) = (2, [try CellRange("B1:B3")])
+        target.sheets[0].conditionalFormats.append(rule)
+        for copy in [target, try Workbook(data: target.data())] {
+            let looks = ConditionalFormatEvaluator(copy, palette: []).looks(ofSheetAt: 0)
+            #expect(looks.filter { $0.value.bar != nil }.keys.map(\.description).sorted() == ["A2", "A3", "B1"])
+        }
+        let xml = try Self.sheetXML(target)
+        #expect(xml.components(separatedBy: "{A}").count == 3, "the first pair keeps its id")
+        #expect(try xml == Self.sheetXML(target), "the new id is the same every time")
+    }
+
+    @Test func barStopsLaterRules() throws {
+        let bar = Self.extendedBar("", ("autoMin", nil), ("autoMax", nil)).1.replacingOccurrences(
+            of: "id=\"{A}\">", with: "priority=\"1\" stopIfTrue=\"1\" activePresent=\"1\"><xm:f>A1&gt;1</xm:f>"
+        )
+        let later = Self.rule("expression", "TRUE", on: "A1:A3", priority: 2)
+        #expect(try Fixture(rows: [[1], [2], [3]], formats: later, extended: bar).page().cells(filled: "00FF00") == "A1")
+    }
+
+    @Test func newTypeAndNewStyleLeaveNothingBehind() throws {
+        let gradient = Self.rule("expression", "TRUE", on: "A1:A3", dxf: 4)
+        var fixture = Fixture(rows: [[1], [2], [3]], formats: gradient, extended: Self.extendedRule)
+        fixture.others = [Worksheet(name: "Limits", rows: [[2]])]
+        var book = try fixture.workbook()
+        book.sheets[0].conditionalFormats[1].type = .expression
+        book.sheets[0].conditionalFormats[1].formulas = ["TRUE"]
+        #expect(try !Self.sheetXML(book).contains("operator"))
+        for var copy in [book, try Self.json(book)] {
+            #expect(try copy.page(at: 0).box("A1")?.fill != OfficeFillStyle.none)
+            copy.sheets[0].conditionalFormats[0].style = CellStyle(isItalic: true)
+            copy.sheets[0].conditionalFormats.removeLast()
+            #expect(try Workbook(data: copy.data()).page(at: 0).box("A1")?.fill == OfficeFillStyle.none)
+        }
+    }
+
+    @Test func validateLooksOnlyAtRulesThatAreLeft() throws {
+        var fixture = Fixture(rows: [[1]], formats: "", extended: Self.extendedRule)
+        fixture.others = [Worksheet(name: "Limits", rows: [[2]])]
+        var book = try fixture.workbook()
+        book.sheets.removeLast()
+        #expect(book.validate().issues.map(\.code) == ["XLSX_MISSING_SHEET_REFERENCE"])
+        book.sheets[0].conditionalFormats = []
+        #expect(book.validate().issues.isEmpty)
+    }
+
     @Test func rulesOfPivotTablesStayMarked() throws {
         let rule = Self.rule("cellIs", "2", on: "A1:A3", attributes: "operator=\"equal\"")
         let marked = rule.replacingOccurrences(of: "<conditionalFormatting ", with: "<conditionalFormatting pivot=\"1\" ")
@@ -369,7 +516,7 @@ struct ConditionalFormatTests {
         book.sheets[0].conditionalFormats.append(own)
         for copy in [book, try Self.json(book)] {
             let xml = try Self.sheetXML(copy)
-            #expect(xml.contains("<conditionalFormatting pivot=\"1\" sqref=\"A1:A3\"><cfRule type=\"cellIs\" priority=\"1\""))
+            #expect(xml.contains("<conditionalFormatting pivot=\"1\" sqref=\"A1:A3\"><cfRule type=\"cellIs\""))
             #expect(xml.contains("<x14:conditionalFormatting pivot=\"1\"><x14:cfRule type=\"cellIs\" priority=\"2\""))
             #expect(xml.contains("<conditionalFormatting sqref=\"B1:B2\"><cfRule type=\"containsBlanks\" priority=\"3\""))
         }
@@ -536,7 +683,11 @@ struct ConditionalFormatTests {
         #expect(html.contains(">2</td></tr>") && html.contains("<tr><td>B500001</td><td>8</td></tr>"))
     }
 
-    // MARK: - Limits
+}
+
+// MARK: - Limits
+
+extension ConditionalFormatTests {
 
     private static func evaluator(
         _ formula: String, rows: Int, limits: ConditionalFormatEvaluator.Limits
@@ -651,15 +802,18 @@ private struct Fixture {
     var names: [String: String] = [:]
     /// Of all cells.
     var style = CellStyle()
+    /// The `colors` element of the styles.
+    var palette = ""
 
     private static let dxfs = """
-    <dxfs count="8"><dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>\
+    <dxfs count="9"><dxf><fill><patternFill><bgColor rgb="FF00FF00"/></patternFill></fill></dxf>\
     <dxf><font><b/><color rgb="FFFF0000"/></font><numFmt numFmtId="4" formatCode="#,##0.00"/>\
     <fill><patternFill><bgColor rgb="FF0000FF"/></patternFill></fill></dxf><dxf><font><b val="0"/></font></dxf>\
     <dxf><border><top/><bottom style="thin"><color rgb="FF0000FF"/></bottom></border></dxf>\
     <dxf><fill><gradientFill><stop position="0"><color rgb="FFFFFFFF"/></stop><stop position="1"><color rgb="FF00FFFF"/></stop>\
     </gradientFill></fill></dxf><dxf><fill><patternFill patternType="none"/></fill></dxf><dxf><font><b/></font></dxf>\
-    <dxf><fill><patternFill patternType="mediumGray"><fgColor rgb="FFFF0000"/></patternFill></fill></dxf></dxfs>
+    <dxf><fill><patternFill patternType="mediumGray"><fgColor rgb="FFFF0000"/></patternFill></fill></dxf>\
+    <dxf><font><color theme="4"/></font><fill><patternFill><bgColor theme="5"/></patternFill></fill></dxf></dxfs>
     """
 
     func workbook() throws -> Workbook {
@@ -691,7 +845,7 @@ private struct Fixture {
         try edit("/xl/styles.xml") { xml in
             let start = xml.range(of: "<dxfs")?.lowerBound ?? xml.range(of: "<tableStyles")?.lowerBound
                 ?? xml.range(of: "</styleSheet>")?.lowerBound ?? xml.endIndex
-            return xml[..<start] + Self.dxfs + xml[start...]
+            return (xml[..<start] + Self.dxfs + xml[start...]).replacingOccurrences(of: "</styleSheet>", with: palette + "</styleSheet>")
         }
         return try Workbook(data: package.serialize())
     }

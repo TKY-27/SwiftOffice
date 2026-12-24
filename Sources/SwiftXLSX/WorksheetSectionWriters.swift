@@ -150,10 +150,7 @@ extension Worksheet {
             root.replaceOrderedChild("mergeCells", with: mergeNodes.isEmpty ? nil : merges, order: wsOrder)
         }
         if original?.conditionalFormats != conditionalFormats {
-            let cfElements = try buildConditionalFormattingElements(styles: &styles)
-            root.replaceAllOrderedChildren("conditionalFormatting", with: cfElements, order: wsOrder)
-            let extended = try ConditionalFormatExtension.element(for: conditionalFormats, styles: &styles)
-            Self.replaceExtension(ConditionalFormatExtension.uri, with: extended, in: &root)
+            try writeConditionalFormats(into: &root, styles: &styles)
         }
         if original?.dataValidations != dataValidations {
             let dvNode = buildDataValidationsElement()
@@ -618,7 +615,7 @@ extension Worksheet {
         Self.replaceExtension(SparklineXMLCodec.extensionURI, with: element, in: &root)
     }
 
-    private static func replaceExtension(
+    static func replaceExtension(
         _ uri: String, with element: SwiftOfficeCore.XMLElement?, in root: inout SwiftOfficeCore.XMLElement
     ) {
         var extensions = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {

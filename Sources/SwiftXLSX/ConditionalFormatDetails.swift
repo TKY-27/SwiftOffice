@@ -125,6 +125,15 @@ extension ConditionalFormatRule {
     }
 }
 
+extension ConditionalFormatRule {
+    /// All formulas, also those of thresholds.
+    var allFormulas: [String] {
+        let graphics = [details?.graphic, details?.extendedGraphic].compactMap(\.self)
+        let stops = graphics.flatMap { $0.children(localName: "cfvo") }.compactMap(ColorScaleStop.init) + (colorScaleStops ?? [])
+        return formulas + ([details?.activeFormula] + stops.map(\.value)).compactMap(\.self)
+    }
+}
+
 extension ColorScaleStop {
     /// `cfvo`. The extension has the value in an element instead of an attribute.
     init?(_ node: SwiftOfficeCore.XMLElement) {
@@ -138,7 +147,7 @@ extension ColorScaleStop {
 enum ConditionalFormatExtension {
     static let uri = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}"
     private static let linkURI = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"
-    private static let namespaces = [("xmlns:x14", SparklineXMLCodec.x14Namespace), ("xmlns:xm", SparklineXMLCodec.xmNamespace)]
+    static let namespaces = [("xmlns:x14", SparklineXMLCodec.x14Namespace), ("xmlns:xm", SparklineXMLCodec.xmNamespace)]
 
     struct Rule {
         let node: SwiftOfficeCore.XMLElement
@@ -146,6 +155,7 @@ enum ConditionalFormatExtension {
         /// The namespaces in effect inside `node`.
         let scope: [String: String]
         let isForPivotTable: Bool
+        let place: ConditionalFormatSource.Place
 
         var id: String? { node[attribute: "id"] }
         /// With a priority it is a rule like any other, and its `id` means nothing. Without, it only says more about the data
@@ -156,16 +166,21 @@ enum ConditionalFormatExtension {
 
     static func rules(in root: SwiftOfficeCore.XMLElement) -> [Rule] {
         var result: [Rule] = []
+        var number = 0
         for list in root.children(localName: "extLst") {
             for ext in list.children(localName: "ext") {
                 for formats in ext.children(localName: "conditionalFormattings") {
                     for format in formats.children(localName: "conditionalFormatting") {
                         let ranges = SpreadsheetXML.parseSqref(format.firstChild(localName: "sqref")?.textContent)
-                        let ancestors = [root, list, ext, formats, format]
+                        let around = [root, list, ext, formats].reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
+                        let container = format.withoutChildren("cfRule")
+                        number += 1
                         for node in format.children(localName: "cfRule") where !ranges.isEmpty {
-                            let scope = (ancestors + [node]).reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
-                            let isForPivotTable = SpreadsheetXML.flag(format[attribute: "pivot"])
-                            result.append(Rule(node: node, ranges: ranges, scope: scope, isForPivotTable: isForPivotTable))
+                            result.append(Rule(
+                                node: node, ranges: ranges, scope: node.scope(in: format.scope(in: around)),
+                                isForPivotTable: SpreadsheetXML.flag(format[attribute: "pivot"]),
+                                place: .init(rule: node, container: container, number: number, scope: around)
+                            ))
                         }
                     }
                 }
@@ -180,46 +195,18 @@ enum ConditionalFormatExtension {
             .compactMap { $0.firstChild(localName: "id")?.textContent.trimmingCharacters(in: .whitespacesAndNewlines) }.first
     }
 
-    static func linkElement(id: String) -> SwiftOfficeCore.XMLElement {
-        let link = SwiftOfficeCore.XMLElement("x14:id", text: id)
-        return SwiftOfficeCore.XMLElement("extLst", elements: [
-            SwiftOfficeCore.XMLElement("ext", [namespaces[0], ("uri", linkURI)], elements: [link])
-        ])
+    /// The rule with a link to its addition. Other extensions of the rule stay.
+    static func linking(_ rule: SwiftOfficeCore.XMLElement, to id: String) -> SwiftOfficeCore.XMLElement {
+        let link = SwiftOfficeCore.XMLElement(
+            "ext", [namespaces[0], ("uri", linkURI)], elements: [SwiftOfficeCore.XMLElement("x14:id", text: id)]
+        )
+        var list = rule.firstChild(localName: "extLst") ?? SwiftOfficeCore.XMLElement("extLst")
+        let others = list.elementChildren.filter { $0[attribute: "uri"]?.uppercased() != linkURI }
+        list.children = ([link] + others).map { .element($0) }
+        var result = rule
+        result.replaceOrderedChild("extLst", with: list, order: ConditionalFormatRule.elementOrder)
+        return result
     }
 
-    /// The `ext` element with those rules that need it.
-    static func element(for rules: [ConditionalFormatRule], styles: inout SpreadsheetStyles) throws -> SwiftOfficeCore.XMLElement? {
-        var formats: [SwiftOfficeCore.XMLElement] = []
-        for rule in rules where !rule.ranges.isEmpty {
-            guard let details = rule.details, details.isExtended || details.extendedGraphic != nil else { continue }
-            var attributes = [("type", rule.xmlType)]
-            var children: [SwiftOfficeCore.XMLElement] = []
-            if details.isExtended { attributes += rule.xmlAttributes }
-            if let formula = details.activeFormula {
-                attributes.append(("activePresent", "1"))
-                children = [SwiftOfficeCore.XMLElement("xm:f", text: ExcelNameNormalizer.qualifyFormulaForXML(formula))]
-            } else if details.isExtended {
-                children = rule.xmlFormulas.map { SwiftOfficeCore.XMLElement("xm:f", text: $0) }
-            }
-            if details.isExtended, rule.type == .colorScale {
-                children.append(try rule.colorScaleElement(isExtended: true))
-            }
-            if let id = details.id { attributes.append(("id", id)) }
-            if let graphic = details.extendedGraphic { children.append(graphic) }
-            if details.isExtended, let style = rule.style {
-                var format = try styles.dxfElement(for: style, format: rule.format)
-                format.name = "x14:dxf"
-                children.append(format)
-            }
-            let owner = details.isForPivotTable ? [("pivot", "1")] : []
-            formats.append(SwiftOfficeCore.XMLElement("x14:conditionalFormatting", owner, elements: [
-                SwiftOfficeCore.XMLElement("x14:cfRule", attributes, elements: children),
-                SwiftOfficeCore.XMLElement("xm:sqref", text: SpreadsheetXML.formatSqref(rule.ranges))
-            ]))
-        }
-        guard !formats.isEmpty else { return nil }
-        return SwiftOfficeCore.XMLElement("ext", namespaces + [("uri", uri)], elements: [
-            SwiftOfficeCore.XMLElement("x14:conditionalFormattings", elements: formats)
-        ])
-    }
+    static func isOwn(_ ext: SwiftOfficeCore.XMLElement) -> Bool { ext[attribute: "uri"]?.uppercased() == uri.uppercased() }
 }

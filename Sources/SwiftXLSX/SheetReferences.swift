@@ -186,28 +186,40 @@ extension Worksheet {
             dataValidations[i].formula1 = dataValidations[i].formula1.map { changes.formula($0, in: scope) }
             dataValidations[i].formula2 = dataValidations[i].formula2.map { changes.formula($0, in: scope) }
         }
-        for i in conditionalFormats.indices {
-            let scope = changes.scope(on: sheet, ranges: conditionalFormats[i].ranges)
-            conditionalFormats[i].formulas = conditionalFormats[i].formulas.map { changes.formula($0, in: scope) }
-            conditionalFormats[i].colorScaleStops = conditionalFormats[i].colorScaleStops?.map { stop in
-                ColorScaleStop(kind: stop.kind, value: stop.value.map { changes.formula($0, in: scope) })
-            }
-            if let formula = conditionalFormats[i].details?.activeFormula {
-                conditionalFormats[i].details?.activeFormula = changes.formula(formula, in: scope)
-            }
-            if var graphic = conditionalFormats[i].details?.graphic, changes.patch(&graphic) {
-                conditionalFormats[i].details?.graphic = graphic
-            }
-            if var graphic = conditionalFormats[i].details?.extendedGraphic, changes.patch(&graphic) {
-                conditionalFormats[i].details?.extendedGraphic = graphic
-            }
-        }
+        for i in conditionalFormats.indices { conditionalFormats[i].rename(changes, sheet: sheet) }
         for i in sparklineGroups.indices {
             for j in sparklineGroups[i].items.indices {
                 let old = sparklineGroups[i].items[j].formula
                 sparklineGroups[i].items[j].formula = changes.formula(old)
             }
         }
+    }
+}
+
+extension ConditionalFormatRule {
+    fileprivate mutating func rename(_ changes: SheetRenames, sheet: String) {
+        let scope = changes.scope(on: sheet, ranges: ranges)
+        func patch(_ element: inout XMLElement) {
+            _ = changes.mapReferences(&element, sheet: sheet, scope: scope, name: changes.name, formula: changes.formula)
+        }
+        formulas = formulas.map { changes.formula($0, in: scope) }
+        colorScaleStops = colorScaleStops?.map { ColorScaleStop(kind: $0.kind, value: $0.value.map { changes.formula($0, in: scope) }) }
+        if let formula = details?.activeFormula { details?.activeFormula = changes.formula(formula, in: scope) }
+        if var graphic = details?.graphic { patch(&graphic); details?.graphic = graphic }
+        if var graphic = details?.extendedGraphic { patch(&graphic); details?.extendedGraphic = graphic }
+
+        guard let old = source.value else { return }
+        func renamed(_ place: ConditionalFormatSource.Place?) -> ConditionalFormatSource.Place? {
+            guard let place else { return nil }
+            var rule = place.rule
+            patch(&rule)
+            return .init(rule: rule, container: place.container, number: place.number, scope: place.scope)
+        }
+        var read = old.read
+        read.rename(changes, sheet: sheet)
+        source.value = ConditionalFormatSource(
+            main: renamed(old.main), extended: renamed(old.extended), colors: old.colors, read: read
+        )
     }
 }
 
@@ -444,7 +456,7 @@ extension Workbook {
                 }
             }
             for rule in sheet.conditionalFormats {
-                for text in rule.formulas + [rule.details?.activeFormula].compactMap(\.self) {
+                for text in rule.allFormulas {
                     Self.checkReferences(text, targets: targets, scope: sheet.tableName(for: rule.ranges),
                                          at: loc, object: "conditionalFormatting", into: &issues)
                 }
@@ -479,6 +491,8 @@ extension SpreadsheetSource {
                   raw.range(of: Data("extLst".utf8)) != nil else { continue }
             let root = try? SpreadsheetXML.streamPart(package, path, limits, element: "row", in: ["worksheet", "sheetData"]) { _ in }
             if var ext = root?.firstChild(localName: "extLst") {
+                // These rules are in the model, where they can be gone by now.
+                ext.children.removeAll { if case .element(let item) = $0 { ConditionalFormatExtension.isOwn(item) } else { false } }
                 renames.check(&ext, path: path, targets: targets, into: &issues)
             }
         }

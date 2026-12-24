@@ -45,34 +45,6 @@ extension Worksheet {
         )
     }
 
-    func buildConditionalFormattingElements(styles: inout SpreadsheetStyles) throws -> [SwiftOfficeCore.XMLElement] {
-        guard !conditionalFormats.isEmpty else { return [] }
-        var elements: [SwiftOfficeCore.XMLElement] = []
-        for rule in conditionalFormats where !rule.ranges.isEmpty && rule.details?.isExtended != true {
-            let sqref = SpreadsheetXML.formatSqref(rule.ranges)
-            guard !sqref.isEmpty else { continue }
-            var attrs = [("type", rule.xmlType)] + rule.xmlAttributes
-            if let ruleStyle = rule.style {
-                let dxfId = try styles.dxfID(for: ruleStyle, format: rule.format)
-                attrs.append(("dxfId", String(dxfId)))
-            }
-            var ruleChildren = rule.xmlFormulas.map { SwiftOfficeCore.XMLElement("formula", text: $0) }
-            switch rule.type {
-            case .colorScale where rule.colorScaleColors.count >= 2: ruleChildren.append(try rule.colorScaleElement(isExtended: false))
-            case .dataBar: ruleChildren.append(try rule.details?.graphic ?? DataBarStyle.standardElement())
-            case .iconSet: ruleChildren.append(rule.details?.graphic ?? IconSetFormat.standardElement)
-            default: break
-            }
-            if let details = rule.details, let id = details.id, details.extendedGraphic != nil {
-                ruleChildren.append(ConditionalFormatExtension.linkElement(id: id))
-            }
-            let cfRule = SwiftOfficeCore.XMLElement("cfRule", attrs, elements: ruleChildren)
-            let owner = (rule.details?.isForPivotTable == true ? [("pivot", "1")] : []) + [("sqref", sqref)]
-            elements.append(SwiftOfficeCore.XMLElement("conditionalFormatting", owner, elements: [cfRule]))
-        }
-        return elements
-    }
-
     func buildCommentsXML() -> SwiftOfficeCore.XMLDocument {
         var authorList: [String] = []
         var authorMap: [String: Int] = [:]
@@ -443,22 +415,27 @@ extension ConditionalFormatRule {
         }
     }
 
-    /// Without the type and the number of the style.
-    var xmlAttributes: [(String, String)] {
+    /// Without the type and the number of the style. Each attribute stands only where the type has a use for it.
+    func xmlAttributes(isExtended: Bool) -> [(String, String)] {
         var attrs: [(String, String)] = [("priority", String(max(1, priority)))]
-        if let op = textOperator ?? self.operator?.rawValue { attrs.append(("operator", op)) }
-        if let txt = text, !txt.isEmpty { attrs.append(("text", txt)) }
-        if let rank { attrs.append(("rank", String(rank))) }
-        if isPercent { attrs.append(("percent", "1")) }
-        if type == .aboveAverage {
+        if stopsIfTrue { attrs.append(("stopIfTrue", "1")) }
+        let details = details?.attributes ?? [:]
+        switch type {
+        case .cellIs: if let name = self.operator?.rawValue { attrs.append(("operator", name)) }
+        case .containsText, .notContainsText, .beginsWith, .endsWith:
+            // Only the main part has operators for text.
+            if !isExtended { attrs.append(("operator", type == .notContainsText ? "notContains" : type.rawValue)) }
+            if let text, !text.isEmpty { attrs.append(("text", text)) }
+        case .top10:
+            if let rank { attrs.append(("rank", String(rank))) }
+            if isPercent { attrs.append(("percent", "1")) }
+            if isBottom { attrs.append(("bottom", "1")) }
+        case .aboveAverage:
             if isBottom { attrs.append(("aboveAverage", "0")) }
-        } else if isBottom {
-            attrs.append(("bottom", "1"))
+            for name in ["stdDev", "equalAverage"] { if let value = details[name] { attrs.append((name, value)) } }
+        case .timePeriod: attrs.append(("timePeriod", details["timePeriod"] ?? "today"))
+        default: break
         }
-        for name in ConditionalFormatDetails.attributeNames {
-            if let value = details?.attributes[name] { attrs.append((name, value)) }
-        }
-        if type == .timePeriod, details?.attributes["timePeriod"] == nil { attrs.append(("timePeriod", "today")) }
         return attrs
     }
 

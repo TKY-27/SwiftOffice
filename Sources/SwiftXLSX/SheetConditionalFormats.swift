@@ -30,18 +30,20 @@ struct ConditionalLook {
 
     /// The look that a rule gives. Its format also says what it turns off, which `CellStyle` cannot.
     fileprivate init(_ style: CellStyle, format: DifferentialFormat?, palette: [String]) {
+        // A color that saving refuses leaves the look as it was read.
+        let element = format.flatMap { (try? $0.element(for: style)) ?? (try? $0.element(for: $0.baseline)) }
         func isOn(_ name: String, _ value: Bool) -> Bool? {
-            value || format?.part("font", for: style)?.firstChild(localName: name) != nil ? value : nil
+            value || element?.firstChild(localName: "font")?.firstChild(localName: name) != nil ? value : nil
         }
         (isBold, isItalic) = (isOn("b", style.isBold), isOn("i", style.isItalic))
         (isUnderlined, isStrikethrough) = (isOn("u", style.isUnderlined), isOn("strike", style.isStrikethrough))
         (fontColor, numberFormat) = (style.fontColor, style.numberFormat)
         fill = style.backgroundColor.map(OfficeFillStyle.solid)
-        if let element = format?.part("fill", for: style)?.elementChildren.first {
-            fill = CellStyle.conditionalFill(element, palette: palette) ?? fill
+        if let special = element?.firstChild(localName: "fill")?.elementChildren.first {
+            fill = CellStyle.conditionalFill(special, palette: palette) ?? fill
         }
         func edge(_ name: String, _ own: CellBorderEdge?) -> CellBorderEdge? {
-            own ?? format?.part("border", for: style)?.firstChild(localName: name).map { _ in CellBorderEdge(style: .none) }
+            own ?? element?.firstChild(localName: "border")?.firstChild(localName: name).map { _ in CellBorderEdge(style: .none) }
         }
         (top, bottom) = (edge("top", style.borders?.top), edge("bottom", style.borders?.bottom))
         (left, right) = (edge("left", style.borders?.left), edge("right", style.borders?.right))
@@ -173,7 +175,10 @@ final class ConditionalFormatEvaluator {
                 }
                 guard !lacksWork else { continue }
                 for (address, number) in numbers where active?.contains(address) ?? true {
-                    apply(to: address) { format(number, &$0) }
+                    apply(to: address) {
+                        format(number, &$0)
+                        if rule.stopsIfTrue { $0.isStopped = true }
+                    }
                 }
             default:
                 let style = rule.style.map { ConditionalLook($0, format: rule.format, palette: palette) }

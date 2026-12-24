@@ -525,6 +525,7 @@ extension Workbook {
         let stylePath: String?
         let sharedStringsPath: String?
         let themePalette: [String]
+        let colors: ImportedColors
         let styles: [CellStyle]
         let isDateStyles: [Bool]
         let dxfStyles: [CellStyle]
@@ -694,7 +695,7 @@ extension Workbook {
                 styles: resources.styles,
                 isDateStyles: resources.isDateStyles,
                 dxfStyles: resources.dxfStyles,
-                themePalette: resources.themePalette,
+                colors: resources.colors,
                 strings: resources.strings,
                 phonetics: resources.phonetics,
                 richSIs: resources.richSIs,
@@ -764,6 +765,7 @@ extension Workbook {
             stylePath: stylePath,
             sharedStringsPath: sharedStringsPath,
             themePalette: themePalette,
+            colors: SpreadsheetStyles.importedColors(styleRoot, theme: themePalette),
             styles: styles,
             isDateStyles: isDateStyles,
             dxfStyles: dxfStyles,

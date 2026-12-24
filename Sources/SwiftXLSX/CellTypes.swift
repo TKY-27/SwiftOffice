@@ -743,7 +743,11 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
 
     public var ranges: [CellRange]
     public var type: RuleType {
-        didSet { if type != oldValue { details?.forgetType(from: oldValue, to: type) } }
+        didSet {
+            guard type != oldValue else { return }
+            details?.forgetType(from: oldValue, to: type)
+            source.value = nil
+        }
     }
     /// The rule with the lowest number wins where rules disagree. Give each rule of a sheet its own number.
     public var priority: Int
@@ -760,11 +764,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     public var isBottom: Bool
     /// The look to add. Only what differs from a default style is used.
     public var style: CellStyle? {
-        didSet {
-            // JSON has the format, but not where a style comes from.
-            let source = style?.sourceProvenance
-            if source != nil || oldValue?.sourceProvenance != nil { format = source?.differential }
-        }
+        didSet { format = style?.sourceProvenance?.format }
     }
     /// What the file says about the look beyond `style`.
     var format: DifferentialFormat?
@@ -773,6 +773,33 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     /// Where these colors stand in the file that the rule comes from. `nil` is the lowest value, the median and the highest.
     var colorScaleStops: [ColorScaleStop]?
     var details: ConditionalFormatDetails?
+    /// Only in the workbook that the rule was read with.
+    var source = Untracked<ConditionalFormatSource>()
+
+    private enum CodingKeys: String, CodingKey {
+        case ranges, type, priority, `operator`, formulas, text, rank, isPercent, isBottom, style, format, colorScaleColors
+        case colorScaleStops, details
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ranges = try container.decode([CellRange].self, forKey: .ranges)
+        type = try container.decode(RuleType.self, forKey: .type)
+        priority = try container.decode(Int.self, forKey: .priority)
+        self.operator = try container.decodeIfPresent(DataValidation.Operator.self, forKey: .operator)
+        formulas = try container.decode([String].self, forKey: .formulas)
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        rank = try container.decodeIfPresent(Int.self, forKey: .rank)
+        isPercent = try container.decode(Bool.self, forKey: .isPercent)
+        isBottom = try container.decode(Bool.self, forKey: .isBottom)
+        style = try container.decodeIfPresent(CellStyle.self, forKey: .style)
+        format = try container.decodeIfPresent(DifferentialFormat.self, forKey: .format)
+        colorScaleColors = try container.decode([OfficeColor].self, forKey: .colorScaleColors)
+        colorScaleStops = try container.decodeIfPresent([ColorScaleStop].self, forKey: .colorScaleStops)
+        details = try container.decodeIfPresent(ConditionalFormatDetails.self, forKey: .details)
+        // The style brings its format along when it is edited, and another style replaces both.
+        if let format, let style { self.style?.sourceProvenance = StyleProvenance(format, of: style) }
+    }
 
     public init(
         ranges: [CellRange],
@@ -797,7 +824,7 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
         self.isPercent = isPercent
         self.isBottom = isBottom
         self.style = style
-        format = style?.sourceProvenance?.differential
+        format = style?.sourceProvenance?.format
         self.colorScaleColors = colorScaleColors
     }
 }
@@ -824,15 +851,5 @@ extension ConditionalFormatRule {
     var usedColorScaleStops: [ColorScaleStop] {
         let count = min(3, colorScaleColors.count)
         return colorScaleStops.flatMap { $0.count == count ? $0 : nil } ?? ColorScaleStop.standard(count: count)
-    }
-
-    var textOperator: String? {
-        switch type {
-        case .containsText: "containsText"
-        case .notContainsText: "notContains"
-        case .beginsWith: "beginsWith"
-        case .endsWith: "endsWith"
-        default: nil
-        }
     }
 }
