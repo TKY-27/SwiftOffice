@@ -278,6 +278,8 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
     fileprivate var hasDynamicArrays = false
     fileprivate var activeSheet: ActiveSheetState?
     private var isFinished = false
+    /// Some bytes are missing from the output, so it can no longer become a workbook.
+    fileprivate var hasFailed = false
 
     #if !os(WASI)
     /// Writes to a local file. It appears, or replaces an existing one, only when `finish()` returns. Throws
@@ -468,11 +470,13 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
         try writeRow(row.cells, rowIndex: row.rowIndex)
     }
 
-    /// Completes the file. A workbook without rows gets one empty sheet. Calling it again does nothing.
+    /// Completes the file. A workbook without rows gets one empty sheet. Calling it again does nothing, or throws if the
+    /// output has failed before.
     public func finish() throws {
         lock.lock()
         defer { lock.unlock() }
         guard !isFinished else { return }
+        defer { hasFailed = !isFinished }
         if activeSheet == nil, sheetNames.isEmpty {
             try startSheetUnlocked(named: defaultSheetName)
         }
@@ -520,7 +524,7 @@ private extension StreamingXLSXWriter {
         let formulaXML = formulaElement(normalizeFormula(formula), array: array, isDynamic: isDynamic, at: address)
         if case .blank = value, formulaXML == nil { return }
         let name = "\(CellAddress.columnName(for: column))\(row)"
-        if let formula { try Cell.checkFormula(formula, at: name) }
+        if let formula { try Cell.checkFormula(formula, at: name, externalLinks: 0) }
         // Every cell element below starts with the address, which the mark of a dynamic array follows.
         let cellRef = isDynamic && formulaXML != nil ? name + "\" cm=\"1" : name
         if isDynamic, formulaXML != nil { hasDynamicArrays = true }
@@ -643,6 +647,8 @@ private extension StreamingXLSXWriter {
     func closeActiveSheetIfNeeded() throws {
         guard var sheet = activeSheet else { return }
         activeSheet = nil
+        var isClosed = false
+        defer { if !isClosed { hasFailed = true } }
         sheet.xmlBuffer.append(contentsOf: "</sheetData></worksheet>".utf8)
         try compressSheetChunk(sheet.xmlBuffer, into: &sheet)
         sheet.xmlBuffer.removeAll(keepingCapacity: false)
@@ -675,6 +681,7 @@ private extension StreamingXLSXWriter {
                 localHeaderOffset: sheet.localHeaderOffset
             )
         )
+        isClosed = true
     }
 
     func emitOPCPackageMetadataParts() throws {
@@ -999,16 +1006,15 @@ private extension StreamingXLSXWriter {
 
     func writeRawBytes(_ data: Data) throws {
         guard !data.isEmpty else { return }
+        guard !hasFailed else { throw OfficeError.fileAccess("The workbook is not complete, because writing it failed before") }
+        hasFailed = true
         #if !os(WASI)
         if let handle = fileHandle {
             try OfficeError.accessingFile("Cannot write the workbook") { try handle.write(contentsOf: data) }
-            currentOffset += UInt64(data.count)
-            return
         }
         #endif
-        if let outputSink = sink {
-            try outputSink(data)
-        }
+        try sink?(data)
+        hasFailed = false
         currentOffset += UInt64(data.count)
     }
 

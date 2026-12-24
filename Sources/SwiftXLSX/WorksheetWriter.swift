@@ -11,6 +11,7 @@ extension Worksheet {
         sst: inout SharedStringTable,
         epoch1904: Bool,
         sameEpoch: Bool,
+        externalLinks: Int,
         limits: SecurityLimits,
         dynamicArrayCellMetaIndex: Int,
         nextTableFileID: inout Int,
@@ -34,7 +35,7 @@ extension Worksheet {
         let end: CellAddress
         (sourceRoot, rows, end) = try writeSheetRows(
             package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
-            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch,
+            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch, externalLinks: externalLinks,
             dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, hasDynamicArray: &hasDynamicArray
         )
         var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
@@ -125,6 +126,7 @@ extension Worksheet {
         let hasHiddenRows: Bool
         /// `si` of shared-formula groups whose master `<c>` is written verbatim, so members may be too.
         let retainedSharedFormulaGroups: Set<String>
+        let externalLinks: Int
     }
 
     private static func isUnchanged(_ cell: Cell, from old: Cell?, sameEpoch: Bool) -> Bool {
@@ -147,6 +149,7 @@ extension Worksheet {
         sst: inout SharedStringTable,
         epoch1904: Bool,
         sameEpoch: Bool,
+        externalLinks: Int,
         dynamicArrayCellMetaIndex: Int,
         hasDynamicArray: inout Bool
     ) throws -> (SwiftOfficeCore.XMLElement?, Data, CellAddress) {
@@ -183,7 +186,8 @@ extension Worksheet {
             cmTargetString: String(dynamicArrayCellMetaIndex),
             hasRowHeights: !rowHeights.isEmpty,
             hasHiddenRows: !hiddenRows.isEmpty,
-            retainedSharedFormulaGroups: retainedGroups
+            retainedSharedFormulaGroups: retainedGroups,
+            externalLinks: externalLinks
         )
         var rows = Data()
         rows.reserveCapacity(min(effectiveCells.count, 2_000_000) * 32)
@@ -267,7 +271,7 @@ extension Worksheet {
             if dataTable(at: address) == nil, let simple = cell.simpleXML(address, sst: &sst) {
                 xml += simple
             } else {
-                if let formula = cell.formula { try Cell.checkFormula(formula, at: address) }
+                if let formula = cell.formula { try Cell.checkFormula(formula, at: address, externalLinks: state.externalLinks) }
                 let node = try cell.xml(
                     address, styles: &styles, sst: &sst, epoch1904: state.epoch1904, previousStyle: nil,
                     dynamicArrayCellMetaIndex: state.dynamicArrayCellMetaIndex, dataTable: dataTable(at: address),
@@ -338,7 +342,9 @@ extension Worksheet {
                     let oldStyle = old?.style == cell.style && old?.style.sourceProvenance?.xfIndex == cell.style.sourceProvenance?.xfIndex
                         ? oldCells[address]?[attribute: "s"]
                         : nil
-                    if let formula = cell.formula, formula != old?.formula { try Cell.checkFormula(formula, at: address) }
+                    if let formula = cell.formula, formula != old?.formula {
+                        try Cell.checkFormula(formula, at: address, externalLinks: state.externalLinks)
+                    }
                     var cellNode = try cell.xml(
                         address,
                         styles: &styles,
@@ -393,20 +399,40 @@ extension Cell {
     }
 
     /// Excel has to repair a file with a formula that it cannot read. Formulas from a file are written as they were.
-    static func checkFormula(_ formula: String, at address: some CustomStringConvertible) throws {
-        guard let problem = formulaProblem(formula) else { return }
+    static func checkFormula(_ formula: String, at address: some CustomStringConvertible, externalLinks: Int) throws {
+        guard formula.utf16.count <= 8192 else { throw OfficeError.invalidCell("The formula in \(address) is too long") }
+        guard let problem = formulaProblem(formula, externalLinks: externalLinks) else { return }
         throw OfficeError.invalidContent("The formula '=\(formula)' in \(address) is not valid: \(problem)", code: "XLSX_INVALID_FORMULA")
     }
 
     /// What is wrong with a formula. The parser does not know every way to write a reference to another workbook, such as
     /// `[1]!Sales[Net]`, or to a DDE server, such as `server|'topic'!item`, so formulas with them are left alone.
-    package static func formulaProblem(_ formula: String) -> String? {
+    ///
+    /// `externalLinks` is how many other workbooks the file knows. It numbers them, and a formula has only the number.
+    package static func formulaProblem(_ formula: String, externalLinks: Int? = nil) -> String? {
+        // `[0]` is the file itself.
+        if let externalLinks, let name = externalWorkbooks(in: formula).first(where: { !(0...externalLinks).contains(Int($0) ?? -1) }) {
+            return "The file has no link to the workbook [\(name)]. Keep the value of the cell, or edit the workbook that has the link."
+        }
         do {
             return ExcelFormulaLimits.problem(in: try FormulaParser().parse(formula))
         } catch {
             if formula.range(of: #"\[[0-9]+\]|[^\s(,|]\|[^|)]+!"#, options: .regularExpression) != nil { return nil }
             return error.localizedDescription
         }
+    }
+
+    /// `1` for `[1]Sheet!A1`, `'[1]My sheet'!A1` and `[1]!Name`, but not for the column in `Table[1]`.
+    package static func externalWorkbooks(in formula: String) -> [String] {
+        guard formula.utf8.contains(UInt8(ascii: "[")) else { return [] }
+        let text = formula.replacingOccurrences(of: #""[^"]*""#, with: "\"\"", options: .regularExpression)
+        let pattern = #"(?<![\w.\[\]])\[[^\[\]']+\](?=[\w.]*(?::[\w.]+)?!)|(?<=')\[[^\[\]']+\](?=(?:[^']|'')*'!)"#
+        var names: [String] = [], rest = text.startIndex..<text.endIndex
+        while let range = text.range(of: pattern, options: .regularExpression, range: rest) {
+            names.append(String(text[range].dropFirst().dropLast()))
+            rest = range.upperBound..<text.endIndex
+        }
+        return names
     }
 }
 

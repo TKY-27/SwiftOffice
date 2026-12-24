@@ -218,6 +218,7 @@ enum DocumentSanitizer {
         // Before the rebuild, because the rebuild copies cached chart text and table definitions into the model.
         try scrub(&book, options: options, limits: limits, depth: depth, reducedSheets: reducedSheets, report: &report)
         if options.rebuildsFile {
+            report.removedExternalLinks += dropReferencesToOtherWorkbooks(in: &book)
             let cleanSheets: [Worksheet] = book.sheets.map(rebuildCleanWorksheet)
             var clean = Workbook(
                 sheets: cleanSheets.isEmpty ? [Worksheet(name: "Sheet1")] : cleanSheets,
@@ -234,6 +235,26 @@ enum DocumentSanitizer {
             try scrub(&book, options: options, limits: limits, depth: depth, reducedSheets: [], report: &report)
         }
         return report
+    }
+
+    /// The rebuilt file has no links to other workbooks, so only the values of such formulas can stay.
+    private static func dropReferencesToOtherWorkbooks(in book: inout Workbook) -> Int {
+        var dropped = 0
+        func drop(from names: inout [String: String]) {
+            for (name, formula) in names where !Cell.externalWorkbooks(in: formula).isEmpty {
+                names[name] = nil
+                dropped += 1
+            }
+        }
+        drop(from: &book.definedNames)
+        for index in book.sheets.indices {
+            drop(from: &book.sheets[index].definedNames)
+            for (address, cell) in book.sheets[index].cells where cell.formula.map({ Cell.externalWorkbooks(in: $0).isEmpty }) == false {
+                book.sheets[index].cells[address]?.formula = nil
+                dropped += 1
+            }
+        }
+        return dropped
     }
 
     private static func scrub(

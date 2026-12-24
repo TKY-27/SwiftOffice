@@ -428,6 +428,7 @@ extension Workbook {
                 sst: &sst,
                 epoch1904: uses1904DateSystem,
                 sameEpoch: source?.epoch1904 == uses1904DateSystem,
+                externalLinks: externalLinkCount,
                 limits: limits,
                 dynamicArrayCellMetaIndex: cellMetaIndex,
                 nextTableFileID: &nextTableFileID,
@@ -771,6 +772,11 @@ extension Workbook {
                 "Excel 4 macro sheets cannot be saved as .\(variant.rawValue). Use a macro-enabled type."
             )
         }
+    }
+
+    /// How many other workbooks this one has links to.
+    var externalLinkCount: Int {
+        source.map { $0.package.relationships(for: $0.workbookPath).filter { $0.type.hasSuffix("/externalLink") }.count } ?? 0
     }
 
     private func shouldGarbageCollectOrphanParts(source src: SpreadsheetSource, usedPaths: Set<String>) -> Bool {

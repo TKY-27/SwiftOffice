@@ -8,10 +8,19 @@ import SwiftXLSX
 // MARK: - OpenFormula <-> Excel Formula Converter
 
 package enum OpenFormulaConverter {
+    /// An open parenthesis, with the function before it and the places in the output of its name and separators.
+    private struct Call {
+        var function: String?
+        var start = 0
+        var separators: [Int] = []
+    }
+
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var namespace = "of:"
         for prefix in ["of:", "oooc:", "msoxl:"] where text.lowercased().hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count))
+            namespace = prefix
             break
         }
         while text.hasPrefix("=") { text.removeFirst() }
@@ -22,7 +31,7 @@ package enum OpenFormulaConverter {
         var idx = 0
         var inQuotes = false
         var inArray = false
-        var defaults: [String] = []
+        var calls: [Call] = []
 
         while idx < chars.count {
             let chr = chars[idx]
@@ -41,26 +50,26 @@ package enum OpenFormulaConverter {
                 output += chars[start..<idx]
             } else if !inQuotes, let end = scanUnquotedSheetIdent(chars, at: idx) {
                 let token = String(chars[idx..<end])
-                output += token
                 idx = end
                 if end < chars.count, chars[end] == "(" {
-                    let name = token.uppercased()
-                    if name == "CEILING" || name == "FLOOR" { output += ".MATH" }
-                    // Excel requires explicit result branches and rounding precision.
-                    switch name {
-                    case "IF": defaults.append(",TRUE(),FALSE()")
-                    case "ROUND", "ROUNDUP", "ROUNDDOWN": defaults.append(",0")
-                    default: defaults.append("")
-                    }
+                    let differs = namespace == "of:" || namespace == "oooc:" && ODFFunctionNames.isOldDifference(token)
+                    calls.append(Call(function: differs ? token : nil, start: output.utf8.count))
+                    output += differs ? ODFFunctionNames.excelName(token) : token
                     output.append("(")
                     idx += 1
+                } else {
+                    output += token
                 }
             } else if !inQuotes && chr == "(" {
-                defaults.append("")
+                calls.append(Call())
                 output.append(chr)
                 idx += 1
             } else if !inQuotes && chr == ")" {
-                output += defaults.popLast() ?? ""
+                if let call = calls.popLast(), let function = call.function {
+                    let missing = ODFFunctionNames.missingArguments(of: function, count: call.separators.count + 1)
+                    output += missing.map { "," + $0 }.joined()
+                    moveCumulative(of: call, in: &output)
+                }
                 output.append(chr)
                 idx += 1
             } else if !inQuotes && (chr == "{" || chr == "}") {
@@ -71,7 +80,7 @@ package enum OpenFormulaConverter {
                 output.append(";")
                 idx += 1
             } else if !inQuotes && (chr == ";" || chr == "~") {
-                if !inArray, chr == ";", !defaults.isEmpty { defaults[defaults.count - 1] = "" }
+                if !inArray, chr == ";", !calls.isEmpty { calls[calls.count - 1].separators.append(output.utf8.count) }
                 output.append(",")
                 idx += 1
             } else if !inQuotes, chr == "[", let endIdx = findClosingBracket(chars, from: idx + 1) {
@@ -83,6 +92,17 @@ package enum OpenFormulaConverter {
             }
         }
         return output
+    }
+
+    /// `BETADIST(x;α;β;a;b;cumulative)` is `BETA.DIST(x,α,β,cumulative,a,b)` in Excel, whose own `BETADIST` has five arguments.
+    private static func moveCumulative(of call: Call, in output: inout String) {
+        // Excel holds 8,192 characters, so a longer call is not worth the time.
+        guard call.function?.uppercased() == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= 8192 else { return }
+        func index(_ offset: Int) -> String.Index { output.utf8.index(output.startIndex, offsetBy: offset) }
+        let start = index(call.start), shape = index(call.start + "BETADIST".utf8.count)
+        let bounds = index(call.separators[2]), cumulative = index(call.separators[4])
+        let moved = "BETA.DIST" + output[shape..<bounds] + output[cumulative...] + output[bounds..<cumulative]
+        output.replaceSubrange(start..., with: moved)
     }
 
     private static func findClosingBracket(_ chars: [Character], from start: Int) -> Int? {
@@ -285,6 +305,10 @@ package enum OpenFormulaConverter {
             } else if chr == "," {
                 out.append(";")
                 idx += 1
+            } else if isTokenBoundary(chars, before: idx), let end = scanUnquotedSheetIdent(chars, at: idx), end < chars.count,
+                      chars[end] == "(" {
+                out += ODFFunctionNames.openFormulaName(String(chars[idx..<end]))
+                idx = end
             } else if let sheetMatch = matchUnquotedSheetRef(chars, at: idx) {
                 out += sheetMatch.openFormula
                 idx = sheetMatch.nextIndex

@@ -294,7 +294,7 @@ enum PivotXMLPackageWriter {
         let typeCategories = (hasString ? 1 : 0) + (hasNumber ? 1 : 0) + (hasDate ? 1 : 0)
         var attrs = ""
         if !hasString { attrs += " containsString=\"0\"" }
-        if hasDate && !hasString && !hasNumber { attrs += " containsNonDate=\"0\"" }
+        if !hasString && !hasNumber { attrs += " containsNonDate=\"0\"" }
         if hasDate { attrs += " containsDate=\"1\"" }
         if hasBlank { attrs += " containsBlank=\"1\"" }
         if typeCategories > 1 { attrs += " containsMixedTypes=\"1\"" }

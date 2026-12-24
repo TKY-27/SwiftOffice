@@ -17,15 +17,25 @@ import Testing
         let table = SpreadsheetTable(name: "Sales", sheetName: "Data", range: range, columnNames: ["Net", "Gross"])
         var sheet = Worksheet(name: "Data", rows: [["Net", "Gross"], [3, Cell(formula: "[@Net]*2")]], tables: [table])
         sheet["D1"] = Cell(formula: "SUM(Sales[Net])")
-        sheet["D2"] = Cell(formula: #""Sales[Net]"&[1]Data!Sales[Net]&'[2]Data'!Sales[Net]"#)
         sheet.dataValidations = [.init(ranges: [range], formula1: "Sales[Net]")]
         sheet.conditionalFormats = [.init(ranges: [range], type: .expression, formulas: ["[@Net]>1"])]
         return Workbook(sheets: [sheet], definedNames: ["Span": "Sales[[#Headers],[Net]:[Gross]]"])
     }
 
     @Test func headerAndModelRenamePropagateThroughRepeatedSaves() throws {
-        var book = try Workbook(data: sample().data())
-        let literal = book.sheets[0]["D2"]?.formula
+        var package = try OPCPackage(data: sample().data())
+        for number in 1...2 {
+            let link = #"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#
+            package.setBinaryPart("/xl/externalLinks/externalLink\(number).xml", data: Data(link.utf8))
+            package.addRelationship(
+                from: "/xl/workbook.xml", type: OPCNamespaces.relationships + "/externalLink",
+                target: "externalLinks/externalLink\(number).xml"
+            )
+        }
+        var book = try Workbook(data: package.serialize())
+        // Text and tables of other workbooks are not the table of this one.
+        let literal = #""Sales[Net]"&[1]Data!Sales[Net]&'[2]Data'!Sales[Net]"#
+        book.sheets[0]["D2"] = Cell(formula: literal)
         book.sheets[0]["A1"] = "Net sales"
         #expect(book.sheets[0].tables[0].columnNames == ["Net sales", "Gross"])
         #expect(book.sheets[0]["B2"]?.formula == "[@[Net sales]]*2")
