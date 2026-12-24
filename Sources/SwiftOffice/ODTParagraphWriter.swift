@@ -114,10 +114,10 @@ extension ODFWriterRegistry {
         props["fo:text-indent"] = p.firstLineIndent.map(ODFXML.formatOffset)
         props["fo:keep-with-next"] = p.keepsWithNext.map { $0 ? "always" : "auto" }
         props["fo:keep-together"] = p.keepsLinesTogether.map { $0 ? "always" : "auto" }
-        props["fo:widows"] = p.widowControl.map { $0 ? "2" : "0" }
+        props["fo:widows"] = p.hasWidowControl.map { $0 ? "2" : "0" }
         props["fo:orphans"] = props["fo:widows"]
         // Both use the common style as identity. ODF requires both neighbours to opt in, Word each side separately.
-        props["style:contextual-spacing"] = p.contextualSpacing.map { String($0) }
+        props["style:contextual-spacing"] = p.hasContextualSpacing.map { String($0) }
         if let value = p.lineSpacing, value.isFinite, value > 0 {
             switch p.lineSpacingRule ?? .multiple {
             case .exact: props["fo:line-height"] = ODFXML.formatPoints(value)

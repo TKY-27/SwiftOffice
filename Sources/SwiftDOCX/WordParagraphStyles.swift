@@ -32,7 +32,8 @@ package struct WordParagraphDefinition {
             lineSpacingRule: p.lineSpacingRule, indentLeft: p.indentLeft, indentRight: p.indentRight,
             firstLineIndent: p.firstLineIndent, keepsWithNext: p.keepsWithNext, keepsLinesTogether: p.keepsLinesTogether,
             startsNewPage: p.startsNewPage, shadingColor: p.shadingColor, clearsShading: p.clearsShading, borders: p.borders,
-            contextualSpacing: p.contextualSpacing, widowControl: p.widowControl, tabStops: p.tabStops, clearedTabStops: p.clearedTabStops
+            contextualSpacing: p.hasContextualSpacing, widowControl: p.hasWidowControl,
+            tabStops: p.tabStops, clearedTabStops: p.clearedTabStops
         )
     }
 }
@@ -43,7 +44,7 @@ extension WordResolvedStyle {
             alignment: alignment, spacingBefore: spacingBefore, spacingAfter: spacingAfter,
             lineSpacing: lineSpacing, lineSpacingRule: lineSpacingRule, indentLeft: indentLeft, indentRight: indentRight,
             firstLineIndent: firstLineIndent, keepsWithNext: keepsWithNext, keepsLinesTogether: keepsLinesTogether,
-            widowControl: widowControl, contextualSpacing: contextualSpacing, startsNewPage: startsNewPage,
+            hasWidowControl: widowControl, hasContextualSpacing: contextualSpacing, startsNewPage: startsNewPage,
             shadingColor: shadingColor, borders: borders, tabStops: tabStops
         )
         p.clearedTabStops = clearedTabStops

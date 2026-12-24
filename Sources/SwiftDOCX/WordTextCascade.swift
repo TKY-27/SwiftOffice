@@ -214,8 +214,8 @@ struct WordParagraphMetrics {
 
         spacingBefore = max(0, paragraph.spacingBefore ?? cascade.inherited(\.spacingBefore) ?? 0)
         spacingAfter = max(0, paragraph.spacingAfter ?? cascade.inherited(\.spacingAfter) ?? 0)
-        contextualSpacing = paragraph.contextualSpacing ?? cascade.inherited(\.contextualSpacing) ?? false
-        widowControl = paragraph.widowControl ?? cascade.inherited(\.widowControl) ?? true
+        contextualSpacing = paragraph.hasContextualSpacing ?? cascade.inherited(\.contextualSpacing) ?? false
+        widowControl = paragraph.hasWidowControl ?? cascade.inherited(\.widowControl) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true
 
         func indent(

@@ -546,8 +546,8 @@ struct WordPartReader {
             if let keepsLinesTogether = pPr.firstChild(localName: "keepLines") {
                 paragraph.keepsLinesTogether = WordXML.isOn(keepsLinesTogether)
             }
-            paragraph.widowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
-            paragraph.contextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
+            paragraph.hasWidowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
+            paragraph.hasContextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
             if let pbBefore = pPr.firstChild(localName: "pageBreakBefore") {
                 paragraph.startsNewPage = WordXML.isOn(pbBefore)
             }

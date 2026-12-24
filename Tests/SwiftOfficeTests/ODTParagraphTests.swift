@@ -39,6 +39,15 @@ struct ODTParagraphTests {
         doc.blocks.compactMap { if case .paragraph(let p) = $0 { p } else { nil } }
     }
 
+    @Test func everyStyleNameIsThereOnce() throws {
+        let common = ["Standard", "Normal", "Body", "body"].map { name in
+            "<style:style style:family=\"paragraph\" style:name=\"\(name)\"/>"
+        }.joined()
+        let styles = try root(read("", "<text:p text:style-name=\"Normal\">Hello</text:p>", common: common).data(), "word/styles.xml")
+        let names = styles.elementChildren.compactMap { $0.firstChild(localName: "name")?.attribute(localName: "val") }
+        #expect(names.sorted() == ["Body", "Normal", "Normal (ODF)", "body (ODF)"])
+    }
+
     @Test func automaticStylesAndOverrides() throws {
         let styles = """
         <style:style style:family="paragraph" style:name="P1" style:parent-style-name="Body">
@@ -64,7 +73,7 @@ struct ODTParagraphTests {
         #expect(p.indentLeft == 36 && p.indentRight == -12 && p.firstLineIndent == -6)
         #expect(p.lineSpacingRule == .multiple && p.lineSpacing == 1.25)
         #expect(p.keepsWithNext == false && p.keepsLinesTogether == true)
-        #expect(p.widowControl == true && p.contextualSpacing == true)
+        #expect(p.hasWidowControl == true && p.hasContextualSpacing == true)
         #expect(p.shadingColor == "CCEEFF")
         #expect(p.borders?.left?.style == WordBorderStyle.none)
         #expect(p.borders?.bottom == WordBorder(style: .double, width: 1, color: "224466", space: 2))
@@ -73,7 +82,7 @@ struct ODTParagraphTests {
             WordTabStop(position: 180, alignment: .right, leader: .hyphen)
         ])
         let copy = try #require(paragraphs(WordDocument(data: doc.data())).first)
-        #expect(copy.contextualSpacing == true && copy.widowControl == true && copy.keepsWithNext == false)
+        #expect(copy.hasContextualSpacing == true && copy.hasWidowControl == true && copy.keepsWithNext == false)
         #expect(copy.tabStops == p.tabStops && copy.firstLineIndent == -6)
     }
 
@@ -120,7 +129,7 @@ struct ODTParagraphTests {
         let p = WordParagraph(
             content: [.text(WordRun("A"))], spacingBefore: 3, spacingAfter: 7, lineSpacing: 1.5, indentLeft: 18,
             indentRight: -3, firstLineIndent: -9, keepsWithNext: true, keepsLinesTogether: false,
-            widowControl: false, contextualSpacing: true, shadingColor: "AABBCC",
+            hasWidowControl: false, hasContextualSpacing: true, shadingColor: "AABBCC",
             borders: WordBorders(top: WordBorder(style: .dashed, width: 1.5, color: "112233", space: 3)),
             tabStops: [WordTabStop(position: 42, alignment: .center, leader: .underscore), WordTabStop(position: 72, alignment: .decimal)]
         )
@@ -173,7 +182,7 @@ struct ODTParagraphTests {
         #expect(head.spacingBefore == 12)
         let p = try #require(paragraphs(doc).first)
         #expect(p.spacingBefore == 0 && p.lineSpacing == 1 && p.lineSpacingRule == .multiple)
-        #expect(p.widowControl == false && p.contextualSpacing == false)
+        #expect(p.hasWidowControl == false && p.hasContextualSpacing == false)
         let data = try doc.data()
         let settings = try root(data, "word/settings.xml")
         #expect(settings.firstChild(localName: "defaultTabStop")?[attribute: "w:val"] == "600")

@@ -140,13 +140,13 @@ struct ODTParagraphFormat: Sendable {
         effective.firstLineIndent = own.firstLineIndent ?? effective.firstLineIndent
         own.keepsWithNext = props.attribute(localName: "keep-with-next").map { $0 == "always" }
         own.keepsLinesTogether = props.attribute(localName: "keep-together").map { $0 == "always" }
-        own.contextualSpacing = props.attribute(localName: "contextual-spacing").map { $0 == "true" || $0 == "1" }
+        own.hasContextualSpacing = props.attribute(localName: "contextual-spacing").map { $0 == "true" || $0 == "1" }
         let w = props.attribute(localName: "widows").flatMap(Int.init)
         let o = props.attribute(localName: "orphans").flatMap(Int.init)
         if w != nil || o != nil {
             widows = w ?? widows
             orphans = o ?? orphans
-            own.widowControl = max(widows ?? 0, orphans ?? 0) > 1
+            own.hasWidowControl = max(widows ?? 0, orphans ?? 0) > 1
         }
         if let color = props.attribute(localName: "background-color") {
             own.shadingColor = ODFXML.normalizeHexColor(color).map(OfficeColor.hex)
@@ -234,11 +234,16 @@ extension ODFStyleCatalog {
         let defaults = WordParagraphDefinition(id: "", name: "", paragraph: base.own, text: base.text)
         let interval = stylesByKey["paragraph|__default_paragraph"]?.paragraph?.length("tab-stop-distance")
         var styles: [WordParagraphDefinition] = []
-        for item in stylesByKey.values where item.family == "paragraph" && item.isCommon {
+        // Word finds a style by its name, so "Normal", which "Standard" becomes, must not be there twice.
+        var taken: Set<String> = ["normal"]
+        for item in stylesByKey.values.sorted(by: { $0.name < $1.name }) where item.family == "paragraph" && item.isCommon {
             let resolved = resolve(styleName: item.name, family: "paragraph")
-            let display = item.displayName ?? item.name.replacingOccurrences(of: "_20_", with: " ")
+            var display = item.displayName ?? item.name.replacingOccurrences(of: "_20_", with: " ")
             let parent = item.parentName.flatMap { stylesByKey["paragraph|" + $0]?.isCommon == true ? wordID($0) : nil }
             let id = wordID(item.name)
+            if id != "Normal" {
+                while !taken.insert(display.lowercased()).inserted { display += " (ODF)" }
+            }
             let outline = item.defaultOutlineLevel ?? (id.hasPrefix("Heading") ? Int(id.dropFirst(7)) : nil)
             styles.append(WordParagraphDefinition(
                 id: id, name: id == "Normal" ? "Normal" : display, parent: parent,

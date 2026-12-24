@@ -355,8 +355,8 @@ extension WordWriter {
         var properties: [SwiftOfficeCore.XMLElement] = []
         Self.appendToggle("w:keepNext", paragraph.keepsWithNext, to: &properties)
         Self.appendToggle("w:keepLines", paragraph.keepsLinesTogether, to: &properties)
-        Self.appendToggle("w:widowControl", paragraph.widowControl, to: &properties)
-        Self.appendToggle("w:contextualSpacing", paragraph.contextualSpacing, to: &properties)
+        Self.appendToggle("w:widowControl", paragraph.hasWidowControl, to: &properties)
+        Self.appendToggle("w:contextualSpacing", paragraph.hasContextualSpacing, to: &properties)
         Self.appendToggle("w:pageBreakBefore", paragraph.startsNewPage, to: &properties)
         if let borders = paragraph.borders,
            let bdrEl = serializeBorders(name: "w:pBdr", borders: borders, includeInside: false) {
