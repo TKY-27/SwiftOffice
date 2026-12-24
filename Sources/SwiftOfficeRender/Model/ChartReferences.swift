@@ -6,7 +6,8 @@ extension OPCPackage {
     ///
     /// Without `keepsFileLinks`, the links of a chart to local files and network shares go too, except the one to its workbook.
     package mutating func repairChartReferences(keepsFileLinks: Bool, limits: SecurityLimits) throws(OfficeError) {
-        for (path, type) in overrideContentTypes.mapValues({ $0.lowercased() }) {
+        for (path, name) in overrideContentTypes {
+            let type = name.lowercased()
             let isChart = type.contains("drawingml.chart+xml") || type.contains("ms-office.chartex+xml")
             // Nobody can open a part that is not XML, and it stays as it is.
             guard isChart || type.contains("drawingml.chartshapes+xml"),
@@ -18,7 +19,7 @@ extension OPCPackage {
                 guard link.isExternal else { return hasPart(Self.resolveTarget(link.target, relativeTo: path)) }
                 return !dropsFileLinks || workbooks.contains(link.id) || LinkSafety.exportAddress(link.target) != nil
             }
-            if kept.count < relationships.count { relationshipsByPart[Self.normalizePartPath(path)] = kept }
+            if kept.count < relationships.count { relationshipsByPart[path] = kept }
             guard document.root.removeReferences(exceptTo: Set(kept.map(\.id))) else { continue }
             try setXMLPart(path, contentType: nil, document: document)
         }
