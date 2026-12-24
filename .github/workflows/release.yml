@@ -235,7 +235,7 @@ jobs:
           fi
       - name: Run the command line tool
         run: |
-          test "$(bin/swiftoffice --version | tr -d '\r')" = "$VERSION"
+          test "$(bin/swiftoffice --version | tr -d '\r')" = "swiftoffice $VERSION"
           printf 'Item,Price\nDesk,340\n' > prices.csv
           bin/swiftoffice convert prices.csv -o prices.xlsx
           bin/swiftoffice convert prices.xlsx -o prices.pdf
