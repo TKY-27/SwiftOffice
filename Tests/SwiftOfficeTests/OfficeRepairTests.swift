@@ -252,6 +252,38 @@ struct OfficeRepairTests {
         #expect(again.sheets[0]["A1"]?.value == .text("abc"))
     }
 
+    @Test("Text boxes of an OpenDocument note, comment or text box become paragraphs, and this is reported")
+    func openDocumentTextBoxes() throws {
+        let draw = "xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\""
+        func box(_ content: String) -> String {
+            "<draw:frame \(draw) text:anchor-type=\"as-char\"><draw:text-box>\(content)</draw:text-box></draw:frame>"
+        }
+        let note = "<text:note text:note-class=\"footnote\"><text:note-body><text:p>Note\(box("<text:p>In note</text:p>"))</text:p>"
+            + "</text:note-body></text:note>"
+        let nested = box("<text:p>Outer\(box("<text:p>Inner</text:p>"))</text:p>")
+        let data = try openDocument(
+            "<office:body><office:text><text:p>Text\(note)</text:p><text:p>\(nested)</text:p></office:text></office:body>", "text"
+        )
+        guard case .word(let word) = try OfficeDocument(data: data) else { throw OfficeError.invalidArgument("no text") }
+        #expect(word.footnotes.first?.blocks.compactMap { if case .paragraph(let text) = $0 { text.plainText } else { nil } } == ["Note",
+            "In note"])
+        guard case .shape(let shape)? = word.paragraphs.last?.content.first else { throw OfficeError.invalidArgument("no text box") }
+        #expect(shape.textBlocks.compactMap { if case .paragraph(let text) = $0 { text.plainText } else { nil } } == ["Outer", "Inner"])
+        let report = word.validate()
+        #expect(report.issues.contains { $0.code == "ODT_TEXT_BOX_UNPACKED" } && !report.hasErrors)
+        #expect(throws: Never.self) { try word.data() }
+    }
+
+    @Test("A style name of OpenDocument does not turn into several names in Word")
+    func openDocumentStyleName() throws {
+        let data = try openDocument(
+            "<office:styles><style:style style:name=\"S\" style:display-name=\"Bulleted, indented\" style:family=\"paragraph\"/>"
+                + "</office:styles><office:body><office:text><text:p text:style-name=\"S\">a</text:p></office:text></office:body>", "text"
+        )
+        let package = try OPCPackage(data: OfficeDocument(data: data).convertData(to: .docx))
+        #expect(try Self.text(package, "/word/styles.xml").contains(#"<w:name w:val="Bulleted; indented"/>"#))
+    }
+
     @Test("Of a list of fonts in OpenDocument, the first one is taken")
     func openDocumentFonts() throws {
         let data = try openDocument(
@@ -326,6 +358,39 @@ struct OfficeRepairTests {
         let link = WordParagraph(content: [.text(WordRun("There", hyperlink: "#" + name))])
         let xml = try Self.text(OPCPackage(data: WordDocument(blocks: [.paragraph(target), .paragraph(link)]).data()), "/word/document.xml")
         #expect(xml.contains("w:name=\"\(name.prefix(40))\"") && xml.contains("w:anchor=\"\(name.prefix(40))\""))
+    }
+
+    @Test("An item without text in a list control is saved without the text that Word refuses, and read again")
+    func emptyListItem() throws {
+        let info = WordContentControlInfo(id: 1, kind: .dropDownList(options: ["One", ""]))
+        let data = try WordDocument(blocks: [.paragraph(WordParagraph(content: [.text(WordRun("One", contentControl: info))]))]).data()
+        #expect(!(try Self.text(OPCPackage(data: data), "/word/document.xml")).contains(#"displayText="""#))
+        #expect(try WordDocument(data: data).contentControls.first?.kind == info.kind)
+    }
+
+    @Test("A text box in a note, a comment or a text box is reported and not saved, a shape without text is fine")
+    func nestedTextBoxes() throws {
+        func paragraph(_ text: String?) -> WordBlock {
+            let shape = WordShape(width: 50, height: 50, textBlocks: text.map { [.paragraph($0)] } ?? [])
+            return .paragraph(WordParagraph(content: [.shape(shape)]))
+        }
+        let footnote: [WordBlock] = [.paragraph(WordParagraph(content: [.footnoteReference(1)]))]
+        for text in ["", "Text", nil] {
+            let box = paragraph(text)
+            let documents = [
+                WordDocument(blocks: footnote, footnotes: [WordNote(id: 1, blocks: [box])]),
+                WordDocument(blocks: [.paragraph("a")], endnotes: [WordNote(id: 1, blocks: [.table(WordTable(rows: [
+                    WordTableRow(cells: [WordTableCell(blocks: [box])])
+                ]))])]),
+                WordDocument(blocks: [.paragraph("a")], comments: [WordComment(id: 1, author: "A", blocks: [box])]),
+                WordDocument(blocks: [.paragraph(WordParagraph(content: [.shape(WordShape(width: 90, height: 90, textBlocks: [box]))]))])
+            ]
+            for document in documents {
+                #expect(document.validate().errors.map(\.code) == (text == nil ? [] : ["DOCX_NESTED_TEXT_BOX"]))
+                #expect(((try? document.data()) != nil) == (text == nil))
+            }
+            #expect(throws: Never.self) { try WordDocument(blocks: [box], header: [box], footer: [box]).data() }
+        }
     }
 
     @Test("Normal text in a formula is bold like other text, because m:nor excludes m:sty")

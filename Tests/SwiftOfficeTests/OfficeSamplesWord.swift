@@ -83,16 +83,18 @@ enum OfficeSamples {
 extension OfficeSamples {
     static func word() -> [(String, WordDocument)] {
         let simple = blocks(isInsideText: false)
-        let notes = [WordNote(id: 1, blocks: simple), WordNote(id: 2, text: awkwardText), WordNote(id: 7, blocks: [])]
+        let withoutBoxes = blocks(isInsideText: false, allowsTextBoxes: false)
+        let notes = [WordNote(id: 1, blocks: withoutBoxes), WordNote(id: 2, text: awkwardText), WordNote(id: 7, blocks: [])]
         let comments = [
-            WordComment(id: 0, author: "A & B", initials: "AB", date: date, blocks: simple),
+            WordComment(id: 0, author: "A & B", initials: "AB", date: date, blocks: withoutBoxes),
             WordComment(id: 1, author: "", text: ""), WordComment(id: 5, author: "C", blocks: [])
         ]
         let commented = WordParagraph(content: [.text(WordRun("x", commentIDs: [0]))])
         return [
             ("empty", WordDocument()),
             ("everything", WordDocument(
-                sections: sections(simple: simple), hasDifferentEvenPages: true, footnotes: notes, endnotes: notes, comments: comments,
+                sections: sections(simple: simple), hasDifferentEvenPages: true, footnotes: notes, endnotes: Array(notes.dropFirst()),
+                comments: comments,
                 properties: properties
             )),
             ("template", WordDocument(blocks: simple, footnotes: notes, variant: .dotx)),
@@ -112,8 +114,8 @@ extension OfficeSamples {
             WordSection(
                 blocks: index == 0 ? everything : [.paragraph("Section \(index)")],
                 pageSetup: index.isMultiple(of: 2) ? .a4Landscape : .letter, header: index == 0 ? simple : [.paragraph("Header")],
-                footer: [.paragraph(pageOfPages)], firstPageHeader: [], firstPageFooter: simple,
-                evenPageHeader: [.paragraph("Even")], evenPageFooter: simple,
+                footer: [.paragraph(pageOfPages)], firstPageHeader: [], firstPageFooter: index == 0 ? simple : nil,
+                evenPageHeader: [.paragraph("Even")], evenPageFooter: index == 0 ? simple : [],
                 breakType: breakType, hasDifferentFirstPage: index.isMultiple(of: 2), columnCount: index + 1, columnSpacing: 20,
                 pageNumberStart: index, pageBorders: .box(border(.double)), textDirection: WordTextDirection.allCases[index],
                 isRightToLeft: index == 1
@@ -125,8 +127,8 @@ extension OfficeSamples {
         WordBorder(style: style, width: 1.5, color: "#FF8800", space: 2)
     }
 
-    /// Only the text of the document can refer to notes and comments.
-    static func blocks(isInsideText: Bool) -> [WordBlock] {
+    /// Only the text of the document can refer to notes and comments. These cannot hold text boxes.
+    static func blocks(isInsideText: Bool, allowsTextBoxes: Bool = true) -> [WordBlock] {
         var blocks: [WordBlock] = [
             .heading("Heading & <one>", level: 1), .heading("Nine", level: 9), .paragraph("Title", style: .title), .paragraph("")
         ]
@@ -135,8 +137,8 @@ extension OfficeSamples {
         // A note or comment has one reference, so the table repeats blocks without any.
         let start = isInsideText ? Array(Self.blocks(isInsideText: false).prefix(6)) : blocks
         blocks += paragraphs(isInsideText: isInsideText)
-        blocks += drawings().map { .paragraph(WordParagraph(content: [$0])) }
-        blocks += charts.map { chart in
+        blocks += drawings(allowsText: allowsTextBoxes).map { .paragraph(WordParagraph(content: [$0])) }
+        blocks += charts.prefix(isInsideText ? charts.count : 1).map { chart in
             let drawing = WordChart(chart, width: 200, height: 120, altText: "Chart & <text>")
             return .paragraph(WordParagraph(content: [.chart(drawing)]))
         }
@@ -198,7 +200,7 @@ extension OfficeSamples {
             inlines.append(.revision(WordInlineRevision(id: 4, type: type, content: [])))
         }
         if isInsideText {
-            inlines += [.footnoteReference(1), .footnoteReference(2), .footnoteReference(7), .endnoteReference(1), .endnoteReference(2)]
+            inlines += [.footnoteReference(1), .footnoteReference(2), .footnoteReference(7), .endnoteReference(2)]
             inlines += [.endnoteReference(7), .commentReference(0), .commentReference(5)]
             inlines.append(.text(WordRun("commented", commentIDs: [0, 1])))
         }
@@ -235,7 +237,7 @@ extension OfficeSamples {
         return result.map { .paragraph($0) }
     }
 
-    static func drawings() -> [WordInline] {
+    static func drawings(allowsText: Bool) -> [WordInline] {
         var drawings: [WordInline] = [
             .image(WordImage(image: png, width: 30, height: 20, altText: "Alt & <text>")),
             .image(WordImage(image: svg, width: 30, height: 20)),
@@ -254,7 +256,7 @@ extension OfficeSamples {
             drawings.append(.shape(WordShape(
                 geometry: index.isMultiple(of: 2) ? .cloud : .line, width: 60, height: 40, fillColor: index == 0 ? nil : "#00FF00",
                 fillImage: index == 1 ? png : nil, strokeColor: index == 2 ? nil : "#0000FF", strokeWidth: 2, isDashed: true,
-                rotation: -30, verticalAlignment: .bottom, textBlocks: text, altText: "Shape",
+                rotation: -30, verticalAlignment: .bottom, textBlocks: allowsText ? text : [], altText: "Shape",
                 placement: place, horizontalAnchor: horizontal, verticalAnchor: vertical
             )))
             drawings.append(.chart(WordChart(

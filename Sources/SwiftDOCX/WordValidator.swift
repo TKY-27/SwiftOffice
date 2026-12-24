@@ -30,7 +30,7 @@ extension WordDocument {
     }
 
     private func issues(limits: SecurityLimits) -> [ValidationIssue] {
-        var issues = importIssues + colorIssues()
+        var issues = importIssues + colorIssues() + nestedTextBoxIssues()
         let allSections = sections
         let footnoteIDs = Set(footnotes.map(\.id))
         let endnoteIDs = Set(endnotes.map(\.id))

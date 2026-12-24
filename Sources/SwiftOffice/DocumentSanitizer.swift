@@ -128,7 +128,7 @@ enum DocumentSanitizer {
                 isRightToLeft: sec.isRightToLeft
             )
         }
-        return WordDocument(
+        var clean = WordDocument(
             sections: cleanSections,
             hasDifferentEvenPages: doc.hasDifferentEvenPages,
             footnotes: doc.footnotes,
@@ -137,6 +137,9 @@ enum DocumentSanitizer {
             properties: doc.properties,
             variant: .docx
         )
+        // Other programs write text boxes where Word does not open them.
+        _ = clean.unpackNestedTextBoxes()
+        return clean
     }
 
     static func sanitizeWorkbook(

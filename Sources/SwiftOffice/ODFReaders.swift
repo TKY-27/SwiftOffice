@@ -93,6 +93,10 @@ struct ODTContentReader {
             footnotes: state.footnotes, endnotes: state.endnotes, comments: state.comments, properties: pkg.properties
         )
         catalog.installStyles(in: &doc)
+        if doc.unpackNestedTextBoxes() {
+            state.report.warn("ODT_TEXT_BOX_UNPACKED",
+                "The text of text boxes in notes, comments and other text boxes stands behind their paragraph.")
+        }
         doc.importIssues = state.report.issues
         return doc
     }

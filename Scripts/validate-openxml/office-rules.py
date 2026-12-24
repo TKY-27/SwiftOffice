@@ -239,6 +239,10 @@ class Word:
                 content = [child for child in e if child.tag not in (W + "tcPr", W + "bookmarkEnd", W + "bookmarkStart", W + "commentRangeEnd")]
                 if not content or content[-1].tag not in (W + "p", W + "sdt", W + "ins", W + "del", W + "customXml", W + "altChunk"):
                     add("text-does-not-end-with-paragraph", f"{part} {tag}")
+                if tag not in ("tc", "hdr", "ftr") and any(box.tag == W + "txbxContent" for child in e for box in shown(child)):
+                    add("text-box-in-story", f"{part} {tag}")
+            elif tag == "listItem" and e.get(W + "displayText") == "":
+                add("list-item-without-text", part)
             elif tag == "tr" and not any(child.tag in (W + "tc", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):
                 add("row-without-cell", part)
             elif tag == "tbl" and not any(child.tag in (W + "tr", W + "sdt", W + "customXml", W + "ins", W + "del") for child in e):

@@ -222,7 +222,8 @@ extension WordWriter {
             ]))
         case .dropDownList(let options):
             prChildren.append(SwiftOfficeCore.XMLElement("w:dropDownList", elements: options.map {
-                SwiftOfficeCore.XMLElement("w:listItem", [("w:displayText", $0), ("w:value", $0)])
+                // Word refuses the whole document when `w:displayText` is empty.
+                SwiftOfficeCore.XMLElement("w:listItem", ($0.isEmpty ? [] : [("w:displayText", $0)]) + [("w:value", $0)])
             }))
         case .date(let fmt):
             let dateChildren = fmt.map { [SwiftOfficeCore.XMLElement("w:dateFormat", [("w:val", $0)])] } ?? []

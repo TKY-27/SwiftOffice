@@ -14,7 +14,7 @@ extension WordDocument {
 
     private func plainData(limits: SecurityLimits) throws(OfficeError) -> Data {
         if let sourcePackage, isUnmodifiedSinceImport() { return sourcePackage }
-        let issues = colorIssues()
+        let issues = colorIssues() + nestedTextBoxIssues()
         guard issues.isEmpty else { throw .invalidContent(ValidationReport(issues: issues)) }
         let document = withResolvedColors()
         if sourcePackage != nil, let patched = try document.patchedSource(limits: limits) { return patched }

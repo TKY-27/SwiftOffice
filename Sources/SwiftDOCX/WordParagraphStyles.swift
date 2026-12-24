@@ -128,7 +128,8 @@ extension WordWriter {
             let def = style.definition
             var attrs = [("w:type", "paragraph"), ("w:styleId", def.id)]
             if def.id == "Normal" { attrs.append(("w:default", "1")) }
-            var children = [XMLElement("w:name", [("w:val", def.name)])]
+            // In Word, a comma separates the name of a style from its other names.
+            var children = [XMLElement("w:name", [("w:val", String(def.name.map { $0 == "," ? ";" : $0 }))])]
             if let parent = def.parent { children.append(XMLElement("w:basedOn", [("w:val", parent)])) }
             children.append(properties(def))
             if let run = runProperties(def.text, hyperlink: false) { children.append(run) }
