@@ -379,7 +379,8 @@ extension OfficeFontRegistry {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    /// Faces such as Arial Black share the typographic family "Arial" with others, but are a family of their own by name.
+    /// Faces such as Arial Black share the typographic family "Arial" with others, but are the regular face of a family of
+    /// their own.
     fileprivate static func selectBestStyle(
         from faces: [SFNTFontFace], family: String, bold: Bool, italic: Bool
     ) -> SFNTFontFace? {
@@ -389,7 +390,7 @@ extension OfficeFontRegistry {
             var score = 0
             score += (face.isBoldFace == bold) ? 10 : -5
             score += (face.isItalicFace == italic) ? 8 : -4
-            if faces.count > 1, normalizeKey(face.familyName) == family { score += 30 }
+            if faces.count > 1, face.styleFamilyNames.contains(where: { normalizeKey($0) == family }) { score += 30 }
             if !bold && !italic && face.subfamilyName.lowercased() == "regular" { score += 3 }
             if score > bestScore {
                 bestScore = score

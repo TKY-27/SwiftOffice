@@ -7,6 +7,27 @@ import SwiftOfficeCore
 @Suite("SFNT/CFF Font Engine, PDF CIDFontType0C Embedder & Pure-Swift Software Renderer")
 struct FontEngineAndSoftwareRendererTests {
 
+    /// Name IDs 1 and 2 put a face among four styles, 16 and 17 among all weights.
+    @Test func boldIsTheBoldFaceOfTheFamilyAndNotABlackOne() {
+        let family = "SwiftOfficeWeights-\(UUID().uuidString.prefix(8))"
+        func register(_ style: String, family own: String? = nil, alias: String? = nil) {
+            let data = SyntheticSFNTBuilder.makeTrueTypeFont(
+                familyName: own ?? family, postScriptName: "\(family)-\(style)", moreNames: [(2, style), (16, family), (17, style)]
+            )
+            #expect(OfficeFontRegistry.registerFontData(data, familyAlias: alias))
+        }
+        func resolved(_ name: String, bold: Bool) -> String? {
+            OfficeFontRegistry.shared.resolveCustomFont(family: name, bold: bold, italic: false)?.subfamilyName
+        }
+        register("Regular")
+        register("Bold", alias: "\(family) Mine")
+        #expect(resolved(family, bold: true) == "Bold", "a name of its own does not take a face out of its family")
+        #expect(resolved(family, bold: false) == "Regular")
+        register("Black", family: "\(family) Black")
+        #expect(resolved(family, bold: true) == "Bold")
+        #expect(resolved("\(family) Black", bold: false) == "Black")
+    }
+
     @Test("OfficeFontRegistry registers custom TrueType & OpenType CFF fonts and decodes quadratic & Type 2 outlines")
     func customFontRegistrationAndTrueTypeAndCFFOutlineDecoding() throws {
         let ttfAlias = "SyntheticTTFTestSans"
@@ -379,7 +400,10 @@ struct FontEngineAndSoftwareRendererTests {
 
 enum SyntheticSFNTBuilder {
     /// `fsType` adds an OS/2 table with these embedding permissions.
-    static func makeTrueTypeFont(familyName: String, postScriptName: String, fsType: UInt16? = nil) -> Data {
+    /// `moreNames` go into the name table by their ID.
+    static func makeTrueTypeFont(
+        familyName: String, postScriptName: String, fsType: UInt16? = nil, moreNames: [(UInt16, String)] = []
+    ) -> Data {
         let head = makeHeadTable(indexToLocFormat: 1)
         let hhea = makeHheaTable(numHMetrics: 4)
         let maxp = makeMaxpTable(isCFF: false, numGlyphs: 4)
@@ -389,7 +413,7 @@ enum SyntheticSFNTBuilder {
             (0x00E9, 2), // 'é' (NFC target of "e" + U+0301)
             (0x6F22, 3)  // '漢'
         ])
-        let name = makeNameTable(familyName: familyName, postScriptName: postScriptName)
+        let name = makeNameTable(familyName: familyName, postScriptName: postScriptName, more: moreNames)
 
         let g0: [UInt8] = []
         let g1 = makeQuadraticGlyphA()
@@ -711,24 +735,19 @@ enum SyntheticSFNTBuilder {
         return b
     }
 
-    private static func makeNameTable(familyName: String, postScriptName: String) -> [UInt8] {
-        let famBytes = Array(familyName.utf8)
-        let psBytes = Array(postScriptName.utf8)
+    private static func makeNameTable(familyName: String, postScriptName: String, more: [(UInt16, String)] = []) -> [UInt8] {
+        // Platform 1 is Mac Roman.
+        let names = ([(1, familyName), (6, postScriptName)] + more).sorted { $0.0 < $1.0 }
         var b = [UInt8]()
         putU16(&b, 0) // format 0
-        putU16(&b, 2) // count = 2
-        putU16(&b, 6 + 2 * 12) // stringOffset = 30
-
-        // nameID 1 (Family), platform 1 (Mac Roman / ASCII)
-        putU16(&b, 1); putU16(&b, 0); putU16(&b, 0); putU16(&b, 1)
-        putU16(&b, UInt16(famBytes.count)); putU16(&b, 0)
-
-        // nameID 6 (PostScript), platform 1
-        putU16(&b, 1); putU16(&b, 0); putU16(&b, 0); putU16(&b, 6)
-        putU16(&b, UInt16(psBytes.count)); putU16(&b, UInt16(famBytes.count))
-
-        b.append(contentsOf: famBytes)
-        b.append(contentsOf: psBytes)
+        putU16(&b, UInt16(names.count))
+        putU16(&b, UInt16(6 + names.count * 12)) // where the text starts
+        var text = [UInt8]()
+        for (id, name) in names {
+            for value in [1, 0, 0, id, UInt16(name.utf8.count), UInt16(text.count)] { putU16(&b, value) }
+            text += Array(name.utf8)
+        }
+        b += text
         return b
     }
 
