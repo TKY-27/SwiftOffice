@@ -16,10 +16,10 @@ extension Worksheet {
             if dv.allowsBlank { attrs.append(("allowBlank", "1")) }
             if dv.showsInputMessage { attrs.append(("showInputMessage", "1")) }
             if dv.showsErrorMessage { attrs.append(("showErrorMessage", "1")) }
-            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", et)) }
-            if let err = dv.error, !err.isEmpty { attrs.append(("error", err)) }
-            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", pt)) }
-            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", pr)) }
+            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", SpreadsheetXML.escapeAttribute(et))) }
+            if let err = dv.error, !err.isEmpty { attrs.append(("error", SpreadsheetXML.escapeAttribute(err))) }
+            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", SpreadsheetXML.escapeAttribute(pt))) }
+            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", SpreadsheetXML.escapeAttribute(pr))) }
             attrs.append(("sqref", sqref))
 
             var children: [SwiftOfficeCore.XMLElement] = []

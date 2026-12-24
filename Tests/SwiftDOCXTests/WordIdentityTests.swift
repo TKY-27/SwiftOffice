@@ -301,7 +301,7 @@ struct WordIdentityTests {
         }
     }
 
-    @Test func aRewrittenCopyInFrontOfTheOriginalDoesNotTakeItsComment() throws {
+    @Test func aRewrittenCopyInFrontOfTheOriginalLeavesItACommentOfItsOwn() throws {
         var document = try Fixture.commented()
         document.sections[0].blocks.insert(document.blocks[0], at: 0)
         try Fixture.edit(&document.sections[0].blocks, at: 0) { paragraph in
@@ -310,7 +310,9 @@ struct WordIdentityTests {
             paragraph.content[0] = .text(run)
         }
         let saved = try Fixture.body(document)
-        #expect(!Fixture.names([saved[0]]).contains("commentReference") && Fixture.names([saved[1]]).contains("commentReference"))
+        let ids = saved.prefix(2).map { $0.firstDescendant(localName: "commentReference")?.attribute(localName: "id") }
+        #expect(ids == ["1", "4"] && saved.map(\.textContent).prefix(2) == ["Rewritten", "Text 1"])
+        #expect(try WordDocument(data: document.data()).comments.map(\.plainText) == ["Parent", "Reply", "Done", "Parent"])
     }
 
     @Test func aRunCopiedFarAwayDoesNotStretchItsComment() throws {

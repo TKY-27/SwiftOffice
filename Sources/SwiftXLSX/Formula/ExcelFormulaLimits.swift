@@ -95,7 +95,7 @@ enum ExcelFormulaLimits {
     }
 
     /// `r`, `c`, `rc` and `r1c1`.
-    private static func isRowOrColumn(_ name: String) -> Bool {
+    static func isRowOrColumn(_ name: String) -> Bool {
         var rest = Substring(name.lowercased())
         for letter in ["r", "c"] where rest.hasPrefix(letter) { rest = rest.dropFirst().drop { $0.isASCII && $0.isNumber } }
         return rest.isEmpty

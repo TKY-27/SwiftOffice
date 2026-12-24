@@ -164,9 +164,15 @@ def build_umbrella_xsd_bytes(xsd_dir: Path, use_file_uris: bool = False) -> byte
     return "\n".join(lines).encode("utf-8")
 
 
+def is_unknown_to_schema(tag: str, attribute: str) -> bool:
+    """Attributes that Office writes and the schemas do not have. Excel marks spaces in <t> with xml:space."""
+    return attribute == "{urn:schemas-microsoft-com:office:office}gfxdata" or (
+        attribute == f"{{{XML_NS}}}space" and tag == "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
+    )
+
+
 def strip_mce(raw: bytes) -> tuple[bytes, str, str]:
     """Preprocess ECMA-376 Part 3 §10.2 MCE Ignorable / AlternateContent & [MS-ODRAWXML] o:gfxdata."""
-    ms_vml_gfxdata = "{urn:schemas-microsoft-com:office:office}gfxdata"
     if LET is not None:
         root = LET.fromstring(raw)
 
@@ -175,7 +181,7 @@ def strip_mce(raw: bytes) -> tuple[bytes, str, str]:
             for pfx in el.attrib.get(f"{{{MCE_NS}}}Ignorable", "").split():
                 if pfx in el.nsmap and el.nsmap[pfx]:
                     ign.add(el.nsmap[pfx])
-            for key in [a for a in el.attrib if ns_of(a) in ign or a == ms_vml_gfxdata]:
+            for key in [a for a in el.attrib if ns_of(a) in ign or is_unknown_to_schema(el.tag, a)]:
                 del el.attrib[key]
             for ch in list(el):
                 idx = el.index(ch)
@@ -236,7 +242,7 @@ def strip_mce(raw: bytes) -> tuple[bytes, str, str]:
 
     def clean_e(el, fallback_ign: set[str]):
         ign = ign_map.get(id(el), fallback_ign)
-        for key in [a for a in el.attrib if ns_of(a) in ign or a == ms_vml_gfxdata]:
+        for key in [a for a in el.attrib if ns_of(a) in ign or is_unknown_to_schema(el.tag, a)]:
             del el.attrib[key]
         i = 0
         while i < len(el):

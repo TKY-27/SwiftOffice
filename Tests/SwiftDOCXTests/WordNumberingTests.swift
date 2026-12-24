@@ -55,7 +55,9 @@ struct WordNumberingTests {
     /// Two sections; notes 7, 5 and 6 are referred to in this order.
     private func notes(_ footnotePr: String, sectionFormat: String = "") throws -> [String] {
         let footnotes = [5, 6, 7].map { WordNote(id: $0, text: "NOTE\($0)") }
-        var package = try OPCPackage(data: WordDocument(blocks: [], footnotes: footnotes, endnotes: footnotes).data())
+        var package = try OPCPackage(data: WordDocument(blocks: [.paragraph(WordParagraph(
+            content: [5, 6, 7].flatMap { [WordInline.footnoteReference($0), .endnoteReference($0)] }
+        ))], footnotes: footnotes, endnotes: footnotes).data())
         func reference(_ id: Int) -> String {
             "<w:p><w:r><w:t>TEXT</w:t></w:r><w:r><w:footnoteReference w:id=\"\(id)\"/><w:endnoteReference w:id=\"\(id)\"/></w:r></w:p>"
         }
@@ -86,8 +88,10 @@ struct WordNumberingTests {
 
     /// The text on every page of a document with this body, whose footnotes have the texts NOTE1, NOTE2 and so on.
     private func pages(_ body: String, settings: String = "", footer: String? = nil) throws -> [[String]] {
+        let references: [WordInline] = (1...4).map { WordInline.footnoteReference($0) }
         let source = WordDocument(
-            blocks: [.paragraph("Text")], footer: footer == nil ? nil : [.paragraph(WordParagraph(content: [.field(.page())]))],
+            blocks: [.paragraph(WordParagraph(content: references))],
+            footer: footer == nil ? nil : [.paragraph(WordParagraph(content: [.field(.page())]))],
             footnotes: (1...4).map { WordNote(id: $0, text: "NOTE\($0)") }
         )
         var package = try OPCPackage(data: source.data())

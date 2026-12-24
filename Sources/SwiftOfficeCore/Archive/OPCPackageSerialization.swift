@@ -7,6 +7,10 @@ extension OPCPackage {
         isReproducible: Bool = true,
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Data {
+        try withASCIIPartNames().serializeParts(isReproducible: isReproducible, limits: limits)
+    }
+
+    private func serializeParts(isReproducible: Bool, limits: SecurityLimits) throws(OfficeError) -> Data {
         var entries: [ZIPEntry] = []
 
         // 1. [Content_Types].xml first
@@ -29,7 +33,7 @@ extension OPCPackage {
         for record in partRecords.values {
             let norm = Self.normalizePartPath(record.originalPath)
             guard norm != "/" else { continue }
-            let zipPath = Self.encodePercentEscapesForZIP(ZIPArchive.stripLeadingSlashes(norm))
+            let zipPath = ZIPArchive.stripLeadingSlashes(Self.percentEncodePartURI(norm))
             let compress: Bool
             switch record.payload {
             case .compressed(let slice):
@@ -51,9 +55,7 @@ extension OPCPackage {
         }
 
         for item in mergedRelsByCanon.values {
-            let relsZipPath = Self.encodePercentEscapesForZIP(
-                Self.relsZipEntryPath(forSourcePart: item.sourcePath)
-            )
+            let relsZipPath = Self.relsZipEntryPath(forSourcePart: Self.percentEncodePartURI(item.sourcePath))
             let relsData = try Self.serializeRelationships(item.rels)
             bodyEntries.append(ZIPEntry(path: relsZipPath, data: relsData, compress: true))
         }
@@ -173,6 +175,8 @@ extension OPCPackage {
         for (rawPath, mime) in overrides {
             let norm = normalizePartPath(rawPath)
             let canon = canonicalKey(norm)
+            // These parts are written anew, or not at all, and the default above names their type.
+            if canon.hasSuffix(".rels") { continue }
             let displayPath = partRecords[canon]?.originalPath ?? norm
             mergedOverrides[canon] = (displayPath, mime)
         }
@@ -270,37 +274,6 @@ extension OPCPackage {
         return "/" + encodedSegments.joined(separator: "/")
     }
 
-    static func encodePercentEscapesForZIP(_ rawZipPath: String) -> String {
-        guard rawZipPath.utf8.contains(0x25) else { return rawZipPath }
-        let bytes = Array(rawZipPath.utf8)
-        var needsEscape = false
-        var idx = 0
-        while idx < bytes.count {
-            if bytes[idx] == 0x25, idx + 2 < bytes.count,
-               hexVal(bytes[idx + 1]) != nil,
-               hexVal(bytes[idx + 2]) != nil {
-                needsEscape = true
-                break
-            }
-            idx += 1
-        }
-        guard needsEscape else { return rawZipPath }
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count + 4)
-        idx = 0
-        while idx < bytes.count {
-            if bytes[idx] == 0x25, idx + 2 < bytes.count,
-               hexVal(bytes[idx + 1]) != nil,
-               hexVal(bytes[idx + 2]) != nil {
-                out.append(contentsOf: [0x25, 0x32, 0x35])
-            } else {
-                out.append(bytes[idx])
-            }
-            idx += 1
-        }
-        return String(decoding: out, as: UTF8.self)
-    }
-
     package static func percentDecodePath(_ raw: String) -> String {
         guard raw.utf8.contains(0x25) else { return raw }
         let bytes = Array(raw.utf8)
@@ -322,25 +295,13 @@ extension OPCPackage {
     }
 
     static func percentEncodeTargetSegment(_ segment: Substring) -> String {
-        var needsEncoding = false
-        for byte in segment.utf8 where byte == 0x20 || byte == 0x25 || byte == 0x23 || byte == 0x3F {
-            needsEncoding = true
-            break
-        }
-        if !needsEncoding {
-            return String(segment)
-        }
+        // Part names are ASCII URIs.
+        let isPlain = { (byte: UInt8) in byte > 0x20 && byte < 0x7F && byte != 0x25 && byte != 0x23 && byte != 0x3F }
+        guard !segment.utf8.allSatisfy(isPlain) else { return String(segment) }
+        let digits = Array("0123456789ABCDEF".utf8)
         var out: [UInt8] = []
-        out.reserveCapacity(segment.utf8.count + 6)
         for byte in segment.utf8 {
-            switch byte {
-            case 0x20: out.append(contentsOf: [0x25, 0x32, 0x30]) // %20
-            case 0x25: out.append(contentsOf: [0x25, 0x32, 0x35]) // %25
-            case 0x23: out.append(contentsOf: [0x25, 0x32, 0x33]) // %23
-            case 0x3F: out.append(contentsOf: [0x25, 0x33, 0x46]) // %3F
-            default:
-                out.append(byte)
-            }
+            out += isPlain(byte) ? [byte] : [0x25, digits[Int(byte >> 4)], digits[Int(byte & 15)]]
         }
         return String(decoding: out, as: UTF8.self)
     }

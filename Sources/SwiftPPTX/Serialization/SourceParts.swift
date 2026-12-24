@@ -28,8 +28,10 @@ extension PackageSerializer {
             package.setBinaryPart(path, contentType: type, data: source.bytes)
             return
         }
+        let masters = sameMasters ? root?.firstChild(localName: "sldMasterIdLst")?.children(localName: "sldMasterId") : nil
         var document = try buildPresentationDocument(
-            slideMasterRelIds: slideMasterRelIds, notesMasterRelId: notesMasterRelId,
+            slideMasterRelIds: slideMasterRelIds, masterIDs: masters?.compactMap { $0[attribute: "id"] } ?? [],
+            notesMasterRelId: notesMasterRelId,
             handoutMasterRelId: handoutMasterRelId, slideRelIds: slideRelIds
         )
         if var root {
