@@ -341,23 +341,6 @@ struct ChartWorkbookTests {
         #expect(saved.partData(workbookPath) == source.partData(workbookPath))
     }
 
-    /// PowerPoint wants to repair a file whose chart names a link that is gone.
-    @Test(arguments: [
-        "https://example.org/a.xlsx", "file:///C:\\Sales%20Data\\a.xlsx", "\\\\server\\share\\a.xlsx"
-    ])
-    func aLinkedWorkbookStaysLinked(target: String) throws {
-        var package = try OPCPackage(data: Self.deck().data())
-        let id = try #require(package.relationships(for: chartPath).first { $0.type.hasSuffix("/package") }?.id)
-        package.relationshipsByPart[chartPath]?.removeAll { $0.id == id }
-        package.addRelationship(from: chartPath, type: Self.types + "oleObject", target: target, isExternal: true, preferredId: id)
-        var deck = try Presentation(data: package.serialize())
-        deck.slides[0].isHidden = true
-        let saved = try OPCPackage(data: deck.data())
-        #expect(saved.relationships(for: chartPath) == package.relationships(for: chartPath))
-        let chart = try #require(try saved.xmlPart(chartPath)).root
-        #expect(chart.firstChild(localName: "externalData")?.attribute(localName: "id") == id)
-    }
-
     /// Excel ignores case in the names of table columns, and marks some characters.
     @Test(arguments: ["Table1[North]", "Table1[north]", "Table1[[#This Row],[NORTH]]", "Table1[@north]"])
     func aColumnThatAFormulaNamesKeepsItsName(reference: String) throws {

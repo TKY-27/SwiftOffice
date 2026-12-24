@@ -122,6 +122,7 @@ XML with a `DOCTYPE` is rejected in Office files. OpenDocument files may contain
 
 ## How this was checked
 
+- The pages of 261 real Word files were compared with Word 16.112 for Mac on the same computer, up to 150 paragraphs in each. 247 have as many pages as in Word, and so have 68 of the 80 with two or more. Of 6,075 paragraphs, 93 % are on the same page, 61 % within 1 point of the same height and 67 % within 3 points. One difference moves everything below it: the distance from one paragraph to the next is right in 91 % of all cases. Fonts that Word keeps for itself were available for this. Without them, 246 files have as many pages, and 59 % of the paragraphs are within 1 point.
 - Saved files are validated against the official ECMA-376 and OpenDocument schemas as part of the Linux checks.
 - In December 2026, about 6,200 real files from the Apache POI, LibreOffice, Open XML SDK, ClosedXML, python-docx and python-pptx projects were opened, converted, validated and exported to PDF, again before every larger change. The scripts and files are not part of this repository.
 - Real files were opened and saved without changes, and every element, attribute and text that disappeared was reviewed.

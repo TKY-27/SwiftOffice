@@ -660,7 +660,10 @@ extension PackageSerializer {
             var existing = package.relationshipsByPart[normSource] ?? []
             var seenIds = Set(existing.map(\.id))
             for var rel in rels where seenIds.insert(rel.id).inserted {
-                if !rel.isExternal {
+                if rel.isExternal, normSource.hasPrefix("/ppt/charts/") {
+                    guard let safe = LinkSafety.exportAddress(rel.target) else { continue }
+                    rel.target = safe
+                } else if !rel.isExternal {
                     let path = OPCPackage.resolveTarget(rel.target, relativeTo: normSource)
                     guard let destination = resolveOutputPartPath(path) else { continue }
                     if destination != path { rel.target = OPCPackage.relativeTarget(to: destination, from: normSource) }

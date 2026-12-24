@@ -84,3 +84,46 @@ extension WordDocument {
         return expanded
     }
 }
+
+extension WordPartReader {
+    /// What a paragraph of the table shows, up to the end of its field.
+    static func visibleTextBeforeTOCClose(_ element: SwiftOfficeCore.XMLElement) -> String {
+        var result = ""
+        var inInstruction = false
+        var stopped = false
+        var localDepth = 0
+
+        func walk(_ el: SwiftOfficeCore.XMLElement) {
+            guard !stopped else { return }
+            switch el.localName {
+            case "pPr", "rPr", "del", "moveFrom", "instrText", "delInstrText":
+                return
+            case "fldChar":
+                switch el.attribute(localName: "fldCharType") {
+                case "begin":
+                    localDepth += 1
+                    inInstruction = true
+                case "separate":
+                    inInstruction = false
+                case "end":
+                    if localDepth > 0 {
+                        localDepth -= 1
+                        inInstruction = false
+                    } else {
+                        stopped = true
+                    }
+                default:
+                    break
+                }
+            case "t":
+                if !inInstruction { result += el.textContent }
+            case "tab", "ptab":
+                if !inInstruction { result += "\t" }
+            default:
+                el.elementChildren.forEach(walk)
+            }
+        }
+        walk(element)
+        return result
+    }
+}
