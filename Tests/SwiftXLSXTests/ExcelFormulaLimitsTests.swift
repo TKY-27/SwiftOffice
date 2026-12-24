@@ -12,6 +12,9 @@ struct ExcelFormulaLimitsTests {
         "ROW(1)", "ROW(\"A1\")", "ROW(SUM(A1))", "ROW(IFERROR(A1,A2))", "COUNTIF({1,2},1)", "COUNTIF(A1:A2*1,1)", "COUNTIF(+A1,1)",
         "COUNTIF(FILTER(A1:A2,A1:A2),1)", "COUNTIF(,1)", "SUMIF(A1:A2,1,)", "SUMIFS(A1,1,1)", "OFFSET(1,1,1)", "SUBTOTAL(9,1)",
         "RANK(1,{1,2})",
+        "GETPIVOTDATA(A1,A2,A3,A4,A5)", "SORTBY(A1:A3,B1:B3,1,C1:C3)", "LET(A1,1,A1)", "LAMBDA(A1,1)", "LET(rate,RATE(1),rate)",
+        "LET(rate,LAMBDA(x,x+1),ABS(rate,2))",
+        "ISREF(c)", "ISREF(rc)", "ISREF(r1c1)", "[1]Sheet!A1", "'[1]My sheet'!A1", "SUM([2]!Sales)", "[Book1.xlsx]Sheet1!A1",
         "ISFORMULA(1)", "1E+308", "1E-310", "{1,1E+308}", "1+#SPILL!", "#CALC!", "IF(1,ABS(1,2))", "SHEETS(A1 |)"
     ]
     private static let accepted = [
@@ -22,7 +25,10 @@ struct ExcelFormulaLimitsTests {
         "COUNTIF(LET(x,A1,x),1)", "COUNTIF((A1:A2,B1),1)", "AGGREGATE(14,4,{1,2},1)", "SHEET(1)", "9.99999999999999E+307",
         "1E-309", "{#CALC!}",
         "#GETTING_DATA", "NOSUCHFUNCTION(1,2,3)", "ROW(NOSUCHFUNCTION(1))", "SUMIFS(A1:A2,A1:A2,1,B1:B2,2)", "server|topic!item",
-        "cmd|' /C calc'!A0", "[1]!Sales[Net]"
+        "cmd|' /C calc'!A0", "[1]!Sales[Net]", "[0]!Name",
+        "LET(c,1,c)",
+        "ISREF(cc)", "ISREF(r2)", "ISREF(g100000000)", "LET(rate,LAMBDA(x,x+1),rate(2))", "LAMBDA(rate,rate(2))(LAMBDA(x,x+1))",
+        "SORTBY(A1:A3,B1:B3,1,C1:C3,1)", "GETPIVOTDATA(A1,A2,A3)", "LAMBDA(a,[b],a)(1)"
     ]
 
     @Test(arguments: refused)
@@ -37,6 +43,60 @@ struct ExcelFormulaLimitsTests {
     @Test(arguments: accepted)
     func isSaved(formula: String) throws {
         #expect(Cell.formulaProblem(formula) == nil)
+    }
+
+    /// Files number the other workbooks that they have links to.
+    @Test func onlyWorkbooksWithALinkCanBeNamed() {
+        for formula in ["[1]Data!A1", "'[1]My ''own'' data'!A1", "SUM([1]Data:Last!A1,Table1[1])", "[1]!Total",
+            "\"[7]S!A1\"&Sales[[#All],[7]]"] {
+            #expect(Cell.formulaProblem(formula, externalLinks: 1) == nil, "\(formula)")
+        }
+        #expect(Cell.formulaProblem("[2]Data!A1", externalLinks: 1) != nil && Cell.formulaProblem("[1]Data!A1", externalLinks: 0) != nil)
+        #expect(Cell.formulaProblem("'A\"'!A1+[1]S!B2+'B\"'!A1", externalLinks: 0) != nil)
+        #expect(Cell.externalWorkbooks(in: "T[a'[b]+'C:\\[My book.xls]S''s'!A1+[2]A:B!C3+[@x]") == ["My book.xls", "2"])
+        #expect(Cell.formulaProblem("Table1[1]+Sales[[#All],[7]]", externalLinks: 0) == nil)
+    }
+
+    /// A name of `LET` hides the function, in the file as well.
+    @Test func aNameThatIsAlsoAFunction() throws {
+        var sheet = Worksheet(name: "S")
+        sheet["A1"] = Cell(formula: "LET(sort,LAMBDA(x,x+1),sort(2))")
+        var book = try Workbook(data: Workbook(sheets: [sheet]).data())
+        #expect(book.sheets[0]["A1"]?.formula?.uppercased() == "LET(SORT,LAMBDA(X,X+1),SORT(2))")
+        book.recalculate()
+        #expect(book.sheets[0]["A1"]?.value == 3)
+        let xml = try #require(try OPCPackage(data: Workbook(sheets: [sheet]).data()).partData("/xl/worksheets/sheet1.xml"))
+        #expect(String(decoding: xml, as: UTF8.self).contains("_xlpm.SORT(2)"))
+    }
+
+    @Test func aFormulaIsNotTooLong() throws {
+        let long = Array(repeating: "UNICHAR(65)", count: 920).joined(separator: "&")
+        let writer = StreamingXLSXWriter { _ in }
+        #expect(throws: OfficeError.self) { try writer.writeRow([StreamingCell(column: 1, value: 1, formula: long)]) }
+    }
+
+    /// Bytes that are lost once make the file useless, even if the destination takes the later ones.
+    @Test func aWorkbookWithAGapCannotBeFinished() throws {
+        for failing in 1...12 {
+            var calls = 0, output = Data()
+            let writer = StreamingXLSXWriter { data in
+                calls += 1
+                if calls == failing { throw CocoaError(.fileWriteOutOfSpace) }
+                output.append(data)
+            }
+            func write() throws {
+                try writer.writeRow([1, "text"])
+                try writer.startSheet(named: "Second")
+                try writer.writeRow([2])
+                try writer.finish()
+            }
+            #expect(throws: CocoaError.self) { try write() }
+            #expect(throws: OfficeError.self) { try writer.finish() }
+        }
+        let writer = StreamingXLSXWriter { _ in }
+        #expect(throws: OfficeError.self) { try writer.writeRow([StreamingCell(column: 1, value: 1, formula: "ABS(1,2)")]) }
+        try writer.writeRow([1])
+        try writer.finish()
     }
 
     @Test func nestingAndArgumentCount() {
@@ -166,6 +226,8 @@ struct ExcelFormulaLimitsTests {
         #expect(try label(book) == "Sum & more")
         book.sheets[0]["A3"] = 7
         #expect(try label(book) == nil)
+        book.sheets[0]["A3"] = Cell("ABC", formula: "\"ABC\"")
+        #expect(try label(book) == nil)
     }
 
     /// Numbers next to dates are not declared as numbers.
@@ -183,5 +245,25 @@ struct ExcelFormulaLimitsTests {
         #expect(amount[attribute: "containsDate"] == "1" && amount[attribute: "containsMixedTypes"] == "1")
         #expect(amount[attribute: "containsNumber"] == nil && amount[attribute: "containsSemiMixedTypes"] == "0")
         #expect(amount[attribute: "minDate"] == amount[attribute: "maxDate"] && amount[attribute: "minDate"] != nil)
+    }
+
+    /// Excel has no dates before 1900 and shows their number.
+    @Test(arguments: [false, true])
+    func aPivotSourceWithDatesBeforeTheFirst(uses1904: Bool) throws {
+        var source = Worksheet(name: "Data", rows: [["Region", "Day", "Empty"], ["North", 1], ["South", 3]])
+        source["B2"] = Cell(.date(Date(timeIntervalSince1970: -3_000_000_000)))
+        source["B3"] = Cell(.date(Date(timeIntervalSince1970: -3_000_086_400)))
+        var book = Workbook(sheets: [source], uses1904DateSystem: uses1904)
+        book.pivotTables = [PivotTable(
+            name: "P", sourceSheetName: "Data", sourceRange: try CellRange("A1:C3"), targetSheetName: "Pivot",
+            targetOrigin: try CellAddress("A3"), rowFields: ["Day"], valueFields: [.init(sourceColumn: "Region", aggregation: .count)]
+        )]
+        try book.refreshPivotTables()
+        let cache = try #require(try OPCPackage(data: book.data()).xmlPart("/xl/pivotCache/pivotCacheDefinition1.xml")).root
+        let fields = try #require(cache.firstChild(localName: "cacheFields")).elementChildren
+            .compactMap { $0.firstChild(localName: "sharedItems") }
+        #expect(Set(fields[1].elementChildren.compactMap { $0[attribute: "v"].flatMap(Double.init) }).count == 2)
+        #expect(fields[1][attribute: "containsDate"] == nil)
+        #expect(fields[2][attribute: "containsNonDate"] == "0" && fields[2][attribute: "containsBlank"] == "1")
     }
 }

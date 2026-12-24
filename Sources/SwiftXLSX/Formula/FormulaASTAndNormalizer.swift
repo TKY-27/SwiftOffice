@@ -721,12 +721,12 @@ package enum ExcelNameNormalizer {
     ) -> String {
         let norm = normalizeFunctionName(rawName)
         let xmlName: String
-        if xlfnXlwsFunctions.contains(norm) {
+        if boundParams.contains(norm) {
+            xmlName = "_xlpm." + norm
+        } else if xlfnXlwsFunctions.contains(norm) {
             xmlName = "_xlfn._xlws." + norm
         } else if xlfnFunctions.contains(norm) {
             xmlName = "_xlfn." + norm
-        } else if boundParams.contains(norm) {
-            xmlName = "_xlpm." + norm
         } else {
             xmlName = norm
         }

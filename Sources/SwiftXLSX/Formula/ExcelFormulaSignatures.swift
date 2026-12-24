@@ -1,15 +1,16 @@
-/// Measured in Excel 16.112: the fewest and the most arguments, 2 if they come in pairs, and the positions that must be
-/// references (`4+`: this one and all after it, `1/`: this one and every second after it). Functions that Excel does not
-/// know are not here, because it accepts those with any arguments.
+/// Measured in Excel 16.112: the fewest and the most arguments, 2 if they come in pairs, `=` and one more count that is
+/// accepted as an exception, and the positions that must be references (`4+`: this one and all after it, `1/`: this one and
+/// every second after it). Functions that Excel does not know are not here, because it accepts those with any arguments.
 extension ExcelFormulaLimits {
     static let signatures: [String: Signature] = {
         var result: [String: Signature] = [:]
         for line in table.split(separator: "\n") {
             let halves = line.split(separator: ":")
             let rule = halves[0].split(separator: " ")
+            let exceptions = rule.compactMap { $0.hasPrefix("=") ? Int($0.dropFirst()) : nil }
             let signature = Signature(
-                minimum: Int(rule[0]) ?? 0, maximum: Int(rule[1]) ?? 255, step: Int(rule[2]) ?? 1,
-                references: rule.dropFirst(3).map(Signature.Positions.init)
+                minimum: Int(rule[0]) ?? 0, maximum: Int(rule[1]) ?? 255, step: Int(rule[2]) ?? 1, exception: exceptions.first,
+                references: rule.dropFirst(3 + exceptions.count).map(Signature.Positions.init)
             )
             for name in halves[1].split(separator: " ") { result[String(name)] = signature }
         }
@@ -60,10 +61,10 @@ extension ExcelFormulaLimits {
         2 4 1: EXPAND FORECAST.ETS.SEASONALITY INDEX NETWORKDAYS.INTL REGEXEXTRACT WORKDAY.INTL XMATCH
         2 5 1: ADDRESS
         2 6 1: TEXTAFTER TEXTBEFORE TEXTSPLIT
-        2 254 1: GETPIVOTDATA
+        2 254 2 =3: GETPIVOTDATA
         2 254 2: IFS
         2 254 2 0/: COUNTIFS
-        2 255 1: CHOOSE CHOOSECOLS CHOOSEROWS MAP NPV SORTBY
+        2 255 1: CHOOSE CHOOSECOLS CHOOSEROWS MAP NPV
         2 255 1 1+: SUBTOTAL
         3 3 1: BINOM.INV CHISQ.DIST CONFIDENCE CONFIDENCE.NORM CONFIDENCE.T CONVERT CRITBINOM DATE DATEDIF EXPON.DIST \
         EXPONDIST F.DIST.RT F.INV F.INV.RT FDIST FINV FORECAST FORECAST.LINEAR GAMMA.INV GAMMAINV LOGINV LOGNORM.INV \
@@ -79,6 +80,7 @@ extension ExcelFormulaLimits {
         3 255 1: SWITCH TEXTJOIN
         3 255 1 4+: AGGREGATE
         3 255 2: LET
+        3 255 2 =2: SORTBY
         3 255 2 0 1/: AVERAGEIFS MAXIFS MINIFS SUMIFS
         4 4 1: BINOM.DIST BINOMDIST F.DIST GAMMA.DIST GAMMADIST HYPGEOMDIST ISPMT LOGNORM.DIST NEGBINOM.DIST NORM.DIST \
         NORMDIST REPLACE REPLACEB SERIESSUM SYD T.TEST TTEST WEIBULL WEIBULL.DIST

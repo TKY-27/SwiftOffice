@@ -14,6 +14,10 @@ extension SwiftOfficeCLI {
 
     static func runConvert(_ parsed: ParsedArgs) throws -> Int32 {
         let format = try targetFormat(parsed, option: "to")
+        let known = documentFormats + exportFormats.filter { $0 != "json" }
+        guard known.contains(format) || OfficePackageVariant(rawValue: format) != nil else {
+            throw CLIUsageError(message: "Unknown format '\(format)'. Use one of: \(known.joined(separator: ", "))")
+        }
         let outputPassword = try resolveOutputPassword(parsed, inputPaths: parsed.positionals)
         let opened = try open(parsed)
         if pictureFormats.contains(format), case .spreadsheet(let workbook) = opened.document,
@@ -265,6 +269,8 @@ extension SwiftOfficeCLI {
         let input = try Input(parsed)
         let password = try input.requiredPassword()
         let bytes = try readInputBytes(parsed.positionals[0], limits: input.limits)
+        // Encrypted files of every generation are compound files.
+        guard CFBContainer.hasCFBSignature(bytes) else { throw OfficeError.invalidArgument("The file has no password") }
         let decrypted = try OOXMLCrypto.decrypt(bytes, password: password, limits: input.limits)
         _ = try OfficeDocument(data: decrypted, limits: input.limits, allowMacros: input.allowMacros)
         try writeOutput(decrypted, to: output, binary: true)

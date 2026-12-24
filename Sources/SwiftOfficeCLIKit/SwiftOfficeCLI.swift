@@ -200,7 +200,12 @@ package enum SwiftOfficeCLI {
             password = try resolvePassword(parsed, inputPaths: files ?? parsed.positionals)
             limits = try resolveLimits(parsed)
             allowMacros = parsed.has("allow-macros")
-            standardInput = parsed.value("input-format").map { URL(fileURLWithPath: "input.\($0)") }
+            standardInput = try parsed.value("input-format").map { format in
+                guard ["csv", "tsv"].contains(format.lowercased()) else {
+                    throw CLIUsageError(message: "Unknown format '\(format)' for --input-format. Use csv or tsv")
+                }
+                return URL(fileURLWithPath: "input.\(format)")
+            }
         }
 
         func open(_ path: String, allowMacros override: Bool = false) throws -> OpenedDocument {
