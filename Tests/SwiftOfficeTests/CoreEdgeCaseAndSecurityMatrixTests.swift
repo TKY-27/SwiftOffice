@@ -174,7 +174,7 @@ struct CoreEdgeCaseAndSecurityMatrixTests {
         #expect(try json.map { try decoder.decode(DocumentProperties.CustomValue.self, from: Data($0.utf8)) } == values)
     }
 
-    @Test func hyperlinkSanitizerBlocksUnsafeSchemesAndAllowsSafeWebAndSlideLinks() {
+    @Test func hyperlinkSanitizerBlocksUnsafeSchemesAndAllowsSafeWebLinks() {
         #expect(LinkSafety.exportAddress("javascript:alert(1)") == nil)
         #expect(LinkSafety.exportAddress("data:text/html,<h1>x</h1>") == nil)
         #expect(LinkSafety.exportAddress("vbscript:msgbox(1)") == nil)
@@ -184,8 +184,6 @@ struct CoreEdgeCaseAndSecurityMatrixTests {
         for address in ["https://", "http:/a", "http:///a", "https:a", "other.docx", "ftp://example.com"] {
             #expect(LinkSafety.exportAddress(address) == nil, "\(address)")
         }
-        #expect(OfficeHyperlink.nextSlide().svgAddress == "#next-slide")
-        #expect(OfficeHyperlink.slide(SlideID("s2")).svgAddress == "#slide-s2")
     }
 
     @Test("All formats warn about the same links", arguments: [

@@ -301,6 +301,37 @@ extension ZIPArchive {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    /// Zero-allocation ASCII case-insensitive substring (or suffix when `atEnd` is true) match
+    /// against a lowercase ASCII literal.
+    static func asciiContainsLower(_ haystack: String, needle: StaticString, atEnd: Bool = false) -> Bool {
+        let needleLen = needle.utf8CodeUnitCount
+        guard needleLen > 0 else { return true }
+        var copy = haystack
+        return copy.withUTF8 { hBuf in
+            guard hBuf.count >= needleLen else { return false }
+            let nPtr = needle.utf8Start
+            let first = nPtr[0]
+            let lastStart = hBuf.count - needleLen
+            var i = atEnd ? lastStart : 0
+            while i <= lastStart {
+                let b = hBuf[i]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+                if lb == first {
+                    var j = 1
+                    while j < needleLen {
+                        let hb = hBuf[i + j]
+                        let lhb = (hb >= 0x41 && hb <= 0x5A) ? (hb + 32) : hb
+                        if lhb != nPtr[j] { break }
+                        j += 1
+                    }
+                    if j == needleLen { return true }
+                }
+                i += 1
+            }
+            return false
+        }
+    }
+
     /// End record plus the longest comment. Both ZIP readers search this range, so they accept the same archives.
     static let maxEOCDSearchLength = 22 + 65_535
 

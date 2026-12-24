@@ -9,6 +9,8 @@ Package.resolved
 **/__pycache__/
 *.py[cod]
 **/build/
+/Scripts/validate-openxml/bin/
+/Scripts/validate-openxml/obj/
 **/*.egg-info/
 dist/
 **/dist/

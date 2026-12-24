@@ -78,6 +78,14 @@ enum DocumentSanitizer {
         } else {
             doc.sections = sections
         }
+        // What referred to a note may have been removed above. Nobody would see the note.
+        if shouldFlattenRevisions, !doc.footnotes.isEmpty || !doc.endnotes.isEmpty,
+           let rest = try WordDocument.withoutUnreferencedNotes(doc.data(limits: limits), limits: limits) {
+            let variant = doc.variant
+            doc = try WordDocument(data: rest.data, limits: limits, allowMacros: true)
+            doc.variant = variant
+            report.removedHiddenItems += rest.count
+        }
         var scrubber = DocumentSanitizerPackageScrubber(options: options, limits: limits, depth: depth)
         if let clean = try scrubber.scrub(doc.data(limits: limits)) {
             let variant = doc.variant
@@ -128,7 +136,7 @@ enum DocumentSanitizer {
                 isRightToLeft: sec.isRightToLeft
             )
         }
-        return WordDocument(
+        var clean = WordDocument(
             sections: cleanSections,
             hasDifferentEvenPages: doc.hasDifferentEvenPages,
             footnotes: doc.footnotes,
@@ -137,6 +145,9 @@ enum DocumentSanitizer {
             properties: doc.properties,
             variant: .docx
         )
+        // Other programs write text boxes where Word does not open them.
+        _ = clean.unpackNestedTextBoxes()
+        return clean
     }
 
     static func sanitizeWorkbook(
@@ -314,6 +325,7 @@ enum DocumentSanitizer {
         dst.hiddenRows = src.hiddenRows
         dst.hiddenColumns = src.hiddenColumns
         dst.visibility = src.visibility
+        dst.recordArrayResults()
         return dst
     }
 

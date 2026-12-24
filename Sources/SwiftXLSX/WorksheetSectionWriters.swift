@@ -141,7 +141,8 @@ extension Worksheet {
             root.replaceOrderedChild("autoFilter", with: afNode, order: wsOrder)
         }
         if original?.mergedRanges != mergedRanges {
-            let mergeNodes = mergedRanges.map {
+            // Excel does not merge a single cell.
+            let mergeNodes = mergedRanges.filter { $0.normalized.start != $0.normalized.end }.map {
                 SwiftOfficeCore.XMLElement("mergeCell", [("ref", $0.description)])
             }
             let merges = SwiftOfficeCore.XMLElement(
@@ -394,6 +395,11 @@ extension Worksheet {
         for oldCP in oldCommentParts {
             Workbook.purgePart(oldCP, from: &package)
         }
+        // Strict workbooks name the drawing of the notes inside alternate content.
+        root.children.removeAll {
+            guard case .element(let element) = $0, element.localName == "AlternateContent" else { return false }
+            return element.elementChildren.contains { $0.firstChild(localName: "legacyDrawing") != nil }
+        }
         guard !comments.isEmpty || !preservedNonNoteVMLFragments.isEmpty else {
             root.replaceOrderedChild("legacyDrawing", with: nil, order: wsOrder)
             return
@@ -490,12 +496,19 @@ extension Worksheet {
                 nameSuffix += 1
             }
 
+            var table = table
+            // The formats of a table are numbers of entries in the styles of its workbook.
+            if existingLink == nil, let source = table.sourceTableElement,
+               try table.sourcePath.flatMap({ try package.xmlPart($0)?.root }) != source {
+                table.sourceTableElement = source.removingFormatNumbers()
+            }
             let tableDoc = Self.buildTablePartDocument(
                 table: table,
                 uniqueAttrID: uniqueAttrID,
                 finalTableName: finalTableName,
                 colNames: table.columnNames,
-                totals: table.totals(in: cells)
+                totals: table.totals(in: cells),
+                oldTotals: table.totals(in: original?.cells ?? [:])
             )
             try package.setXMLPart(
                 tablePart,
@@ -525,9 +538,17 @@ extension Worksheet {
         uniqueAttrID: Int,
         finalTableName: String,
         colNames: [String],
-        totals: [CellValue?]
+        totals: [TableTotal],
+        oldTotals: [TableTotal]
     ) -> SwiftOfficeCore.XMLDocument {
-        let normRange = table.range.normalized
+        var normRange = table.range.normalized
+        // Excel repairs a table without a data row. It keeps an empty one itself.
+        let isEmpty = table.hasHeaderRow && !table.hasTotalsRow && normRange.rowCount == 1 && normRange.end.row < CellAddress.maxRow
+        if isEmpty {
+            normRange = CellRange(
+                uncheckedStart: normRange.start, end: CellAddress(uncheckedRow: normRange.end.row + 1, column: normRange.end.column)
+            )
+        }
         let existingCols = table.sourceTableElement?
             .firstChild(localName: "tableColumns")?
             .children(localName: "tableColumn") ?? []
@@ -537,22 +558,20 @@ extension Worksheet {
         let byName = Dictionary(existingCols.compactMap { column in
             column[attribute: "name"].map { ($0.lowercased(), column) }
         }, uniquingKeysWith: { first, _ in first })
-        func encoded(_ text: String) -> String { SpreadsheetXML.escape(text).replacingOccurrences(of: "\n", with: "_x000a_") }
+        let encoded = SpreadsheetXML.escapeAttribute
         let colElements = colNames.enumerated().map { index, name in
-            let encodedName = encoded(name)
-            if var column = byName[encodedName.lowercased()] {
-                column[attribute: "name"] = encodedName
-                // The label is in the cell as well. Excel refuses a file in which they differ.
-                if column[attribute: "totalsRowLabel"] != nil, index < totals.count {
-                    var label: String?
-                    if case .text(let text)? = totals[index] { label = encoded(text) }
-                    column[attribute: "totalsRowLabel"] = label
-                }
-                return column
+            let encodedName = encoded(name), known = byName[encodedName.lowercased()]
+            var column = known ?? SwiftOfficeCore.XMLElement("tableColumn")
+            if known == nil {
+                while used.contains(nextID) { nextID += 1 }
+                used.insert(nextID)
+                column[attribute: "id"] = String(nextID)
             }
-            while used.contains(nextID) { nextID += 1 }
-            used.insert(nextID)
-            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encodedName)])
+            column[attribute: "name"] = encodedName
+            if index < totals.count, known == nil || totals[index] != oldTotals[index] {
+                totals[index].write(to: &column, name: name, table: finalTableName, label: totals[index].label.map(encoded))
+            }
+            return column
         }
 
         let autoFilterEl: SwiftOfficeCore.XMLElement?
@@ -637,5 +656,21 @@ extension Worksheet {
             with: extensions.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: extensions),
             order: SpreadsheetSchemaOrder.worksheet
         )
+    }
+}
+
+private extension SwiftOfficeCore.XMLElement {
+    func removingFormatNumbers() -> Self {
+        var result = self
+        for attribute in attributes where attribute.localName.lowercased().hasSuffix("dxfid") { result[attribute: attribute.name] = nil }
+        result.children = children.compactMap { child in
+            guard case .element(let element) = child else { return child }
+            // Filtering or sorting by a color means nothing without the format that has it.
+            let needsFormat = ["colorFilter", "sortCondition"].contains(element.localName) && element[attribute: "dxfId"] != nil
+            let rest = element.removingFormatNumbers()
+            let isEmptied = ["filterColumn", "sortState"].contains(element.localName) && rest.elementChildren.isEmpty
+            return needsFormat || isEmptied ? nil : .element(rest)
+        }
+        return result
     }
 }

@@ -96,7 +96,6 @@ enum DelimitedTextCodec {
     /// Western text also forms valid Shift_JIS by accident, so this looks for adjacent double-byte characters, a pair
     /// that is typical of Japanese, or a word of half-width kana. The whole file must be valid as well.
     private static func isShiftJIS(_ raw: Data) -> Bool {
-        guard String(data: raw, encoding: .utf8) == nil else { return false }
         let bytes = [UInt8](raw)
         func isLetter(at position: Int) -> Bool {
             guard bytes.indices.contains(position) else { return false }
@@ -137,13 +136,13 @@ enum DelimitedTextCodec {
 
     static func decodeAutoDetectedText(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
-        if isShiftJIS(data) { return LegacyTextCodec.decode(data, codePage: 932) }
-        return data.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) -> String in
+        // UInt8 has size/alignment 1; count >= 3 and count >= 2 guard prefix indices and rebased tail slices.
+        let bomOrUTF16: String? = data.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) -> String? in
             let bytes = rawBuf.bindMemory(to: UInt8.self)
             let count = bytes.count
             if count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-                let slice = UnsafeBufferPointer(rebasing: bytes[3..<count])
-                return decodeStrictUTF8(slice) ?? decodeLatin1OrCP1252(slice)
+                return String(data: data.dropFirst(3), encoding: .utf8)
+                    ?? decodeLatin1OrCP1252(UnsafeBufferPointer(rebasing: bytes[3..<count]))
             }
             if count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
                 return decodeUTF16(UnsafeBufferPointer(rebasing: bytes[2..<count]), littleEndian: true)
@@ -151,10 +150,14 @@ enum DelimitedTextCodec {
             if count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
                 return decodeUTF16(UnsafeBufferPointer(rebasing: bytes[2..<count]), littleEndian: false)
             }
-            if let bomlessUTF16 = detectAndDecodeBOMLessUTF16(bytes) {
-                return bomlessUTF16
-            }
-            return decodeStrictUTF8(bytes) ?? decodeLatin1OrCP1252(bytes)
+            return detectAndDecodeBOMLessUTF16(bytes)
+        }
+        if let bomOrUTF16 { return bomOrUTF16 }
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        if isShiftJIS(data) { return LegacyTextCodec.decode(data, codePage: 932) }
+        // UInt8 has size/alignment 1; bindMemory covers exactly data.count bytes.
+        return data.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) -> String in
+            decodeLatin1OrCP1252(rawBuf.bindMemory(to: UInt8.self))
         }
     }
 
@@ -164,6 +167,7 @@ enum DelimitedTextCodec {
         let pairCount = min(count, 512) / 2
         var evenZeroCount = 0
         var oddZeroCount = 0
+        // pairCount <= count / 2, so pairIdx * 2 + 1 < count for every pairIdx in 0..<pairCount.
         for pairIdx in 0..<pairCount {
             if bytes[pairIdx * 2] == 0 { evenZeroCount += 1 }
             if bytes[pairIdx * 2 + 1] == 0 { oddZeroCount += 1 }
@@ -177,24 +181,11 @@ enum DelimitedTextCodec {
         return nil
     }
 
-    private static func decodeStrictUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
-        var iterator = bytes.makeIterator()
-        var codec = UTF8()
-        var scalars = String.UnicodeScalarView()
-        scalars.reserveCapacity(bytes.count)
-        while true {
-            switch codec.decode(&iterator) {
-            case .scalarValue(let scalar): scalars.append(scalar)
-            case .emptyInput: return String(scalars)
-            case .error: return nil
-            }
-        }
-    }
-
     private static func decodeUTF16(_ bytes: UnsafeBufferPointer<UInt8>, littleEndian: Bool) -> String {
         let pairCount = bytes.count / 2
         var units: [UInt16] = []
         units.reserveCapacity(pairCount)
+        // pairCount == bytes.count / 2, so pairIdx * 2 + 1 < bytes.count for every pairIdx in 0..<pairCount.
         for pairIdx in 0..<pairCount {
             let first = UInt16(bytes[pairIdx * 2])
             let second = UInt16(bytes[pairIdx * 2 + 1])
@@ -228,6 +219,14 @@ enum DelimitedTextCodec {
         _ str: String, mode: DelimitedTextOptions.FormulaEscaping
     ) -> Bool {
         guard mode != .none else { return false }
+        let utf8 = str.utf8
+        guard let b0 = utf8.first else { return false }
+        // Fast path: ordinary printable ASCII that is neither whitespace nor a formula trigger.
+        if b0 >= 0x21 && b0 < 0x80 {
+            if b0 != 0x3D && b0 != 0x2B && b0 != 0x2D && b0 != 0x40 && b0 != 0x7C {
+                return false
+            }
+        }
         guard let firstScalar = str.unicodeScalars.first else { return false }
         let v0 = firstScalar.value
         if v0 == 0x09 || v0 == 0x0A || v0 == 0x0D || v0 == 0x0B || v0 == 0x0C {
@@ -246,18 +245,56 @@ enum DelimitedTextCodec {
         return true
     }
 
-    static func convertField(_ raw: String, options: DelimitedTextOptions) -> CellValue {
-        guard !raw.isEmpty else { return options.infersTypes ? .blank : .text("") }
-        if options.unescapesProtectedFormulas, let unescaped = stripFormulaEscapePrefix(raw) {
-            return .text(unescaped)
+    private static let pow10Table: [Double] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    ]
+
+    static func convertUTF8Field(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        options: DelimitedTextOptions
+    ) -> CellValue {
+        let len = bytes.count
+        guard len > 0 else { return options.infersTypes ? .blank : .text("") }
+        let b0 = bytes[0]
+        if options.unescapesProtectedFormulas && b0 == 0x27 {
+            let raw = String(decoding: bytes, as: UTF8.self)
+            return .text(stripFormulaEscapePrefix(raw) ?? raw)
         }
-        guard options.infersTypes else { return .text(raw) }
-        if knownErrors.contains(raw), let error = ExcelError(rawValue: raw) { return .error(error) }
-        if raw.count == 4 && raw.uppercased() == "TRUE" { return .boolean(true) }
-        if raw.count == 5 && raw.uppercased() == "FALSE" { return .boolean(false) }
-        if let parsedNumber = parseInferredNumber(raw) { return .number(parsedNumber) }
-        if let parsedDate = StreamingDateCodec.parseISO8601Date(raw) { return .date(parsedDate) }
-        return .text(raw)
+        guard options.infersTypes else {
+            return .text(String(decoding: bytes, as: UTF8.self))
+        }
+        if b0 == 0x23 { // '#'
+            let raw = String(decoding: bytes, as: UTF8.self)
+            if knownErrors.contains(raw), let error = ExcelError(rawValue: raw) { return .error(error) }
+            return .text(raw)
+        }
+        // len == 4 guards bytes[1...3], len == 5 guards bytes[1...4], len >= 10 guards bytes[4].
+        if len == 4 && (b0 == 0x54 || b0 == 0x74)
+            && (bytes[1] | 0x20) == 0x72 && (bytes[2] | 0x20) == 0x75 && (bytes[3] | 0x20) == 0x65 {
+            return .boolean(true)
+        }
+        if len == 5 && (b0 == 0x46 || b0 == 0x66)
+            && (bytes[1] | 0x20) == 0x61 && (bytes[2] | 0x20) == 0x6C
+            && (bytes[3] | 0x20) == 0x73 && (bytes[4] | 0x20) == 0x65 {
+            return .boolean(false)
+        }
+        if (b0 >= 0x30 && b0 <= 0x39) || b0 == 0x2B || b0 == 0x2D || b0 == 0x2E {
+            if let parsed = parseInferredNumberUTF8(bytes) {
+                return .number(parsed)
+            }
+            if b0 >= 0x30 && b0 <= 0x39 && len >= 10 && bytes[4] == 0x2D {
+                let raw = String(decoding: bytes, as: UTF8.self)
+                if let parsedDate = StreamingDateCodec.parseISO8601Date(raw) { return .date(parsedDate) }
+                return .text(raw)
+            }
+        }
+        return .text(String(decoding: bytes, as: UTF8.self))
+    }
+
+    static func convertField(_ raw: String, options: DelimitedTextOptions) -> CellValue {
+        var copy = raw
+        return copy.withUTF8 { convertUTF8Field($0, options: options) }
     }
 
     private static func stripFormulaEscapePrefix(_ raw: String) -> String? {
@@ -267,93 +304,179 @@ enum DelimitedTextCodec {
     }
 
     private static func parseInferredNumber(_ raw: String) -> Double? {
-        let utf8 = Array(raw.utf8)
-        guard !utf8.isEmpty else { return nil }
-        var idx = (utf8[0] == 0x2B || utf8[0] == 0x2D) ? 1 : 0
-        guard idx < utf8.count else { return nil }
+        var copy = raw
+        return copy.withUTF8 { parseInferredNumberUTF8($0) }
+    }
+
+    private static func parseInferredNumberUTF8(_ utf8: UnsafeBufferPointer<UInt8>) -> Double? {
+        let end = utf8.count
+        guard end > 0 else { return nil }
+        var idx = 0
+        let isNegative = utf8[idx] == 0x2D
+        if isNegative || utf8[idx] == 0x2B { idx += 1 }
+        guard idx < end else { return nil }
+
         let sigStart = idx
         var intDigits = 0
-        while idx < utf8.count && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 {
+        var mantissa: UInt64 = 0
+        while idx < end && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 {
             intDigits += 1
+            if intDigits <= 15 {
+                mantissa = mantissa * 10 + UInt64(utf8[idx] - 0x30)
+            }
             idx += 1
         }
         if intDigits > 1 && utf8[sigStart] == 0x30 { return nil }
+        guard intDigits <= 15 else { return nil }
 
         var fracDigits = 0
-        if idx < utf8.count && utf8[idx] == 0x2E {
+        if idx < end && utf8[idx] == 0x2E {
             idx += 1
-            while idx < utf8.count && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 {
+            while idx < end && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 {
                 fracDigits += 1
+                if intDigits + fracDigits <= 15 {
+                    mantissa = mantissa * 10 + UInt64(utf8[idx] - 0x30)
+                }
                 idx += 1
             }
         }
         guard intDigits > 0 || fracDigits > 0 else { return nil }
 
+        // Exact single-rounding IEEE-754 fast path: both mantissa (< 10^15 < 2^53) and 10^fracDigits are exact.
+        if idx == end && intDigits + fracDigits <= 15 {
+            let absVal = fracDigits == 0 ? Double(mantissa) : (Double(mantissa) / pow10Table[fracDigits])
+            return isNegative ? -absVal : absVal
+        }
+
         let mantissaEnd = idx
-        if idx < utf8.count && (utf8[idx] == 0x65 || utf8[idx] == 0x45) {
+        if idx < end && (utf8[idx] == 0x65 || utf8[idx] == 0x45) {
             idx += 1
-            if idx < utf8.count && (utf8[idx] == 0x2B || utf8[idx] == 0x2D) { idx += 1 }
+            if idx < end && (utf8[idx] == 0x2B || utf8[idx] == 0x2D) { idx += 1 }
             let expStart = idx
-            while idx < utf8.count && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 { idx += 1 }
+            while idx < end && utf8[idx] >= 0x30 && utf8[idx] <= 0x39 { idx += 1 }
             guard idx > expStart else { return nil }
         }
-        guard idx == utf8.count else { return nil }
-        guard intDigits <= 15, let val = Double(raw), val.isFinite else { return nil }
+        guard idx == end else { return nil }
+        let raw = String(decoding: utf8, as: UTF8.self)
+        guard let val = Double(raw), val.isFinite else { return nil }
         if intDigits + fracDigits > 15 || !val.isNormal {
-            let digits = utf8[sigStart..<mantissaEnd].filter { $0 != 0x2E }
-            guard let first = digits.firstIndex(where: { $0 != 0x30 }),
-                  let last = digits.lastIndex(where: { $0 != 0x30 }) else { return 0 }
-            guard val.isNormal, last - first < 15 else { return nil }
+            var firstNonZero = -1
+            var lastNonZero = -1
+            var digitPos = 0
+            for pos in sigStart..<mantissaEnd where utf8[pos] != 0x2E {
+                if utf8[pos] != 0x30 {
+                    if firstNonZero < 0 { firstNonZero = digitPos }
+                    lastNonZero = digitPos
+                }
+                digitPos += 1
+            }
+            guard firstNonZero >= 0 else { return 0 }
+            guard val.isNormal, lastNonZero - firstNonZero < 15 else { return nil }
         }
         return val
     }
 
     /// Write only populated cells and intervening separators, including for sparse sheets.
     static func serialize(_ sheet: Worksheet, options: DelimitedTextOptions) throws -> String {
-        _ = try options.checkedSeparator()
-        let delimiter = options.separator
-        let lineEnd = options.lineEnding.rawValue
-        var output = options.writesUTF8BOM ? "\u{FEFF}" : ""
-        guard !sheet.cells.isEmpty else { return output }
-        var maxRow = 0
+        let sepScalar = try options.checkedSeparator()
+        let sepBytes = Array(String(sepScalar).utf8)
+        let lineEndBytes = Array(options.lineEnding.rawValue.utf8)
+        var out: [UInt8] = []
+        if options.writesUTF8BOM { out.append(contentsOf: [0xEF, 0xBB, 0xBF]) }
+        guard !sheet.cells.isEmpty else { return String(decoding: out, as: UTF8.self) }
+
+        var sortedAddrs = Array(sheet.cells.keys)
+        sortedAddrs.sort()
+        let maxRow = sortedAddrs.last?.row ?? 0
         var maxCol = 0
-        for address in sheet.cells.keys {
-            if address.row > maxRow { maxRow = address.row }
-            if address.column > maxCol { maxCol = address.column }
-        }
+        for address in sortedAddrs where address.column > maxCol { maxCol = address.column }
         guard maxRow > 0 && maxCol > 0 else { return "" }
 
-        let delimStr = String(delimiter)
-        if sheet.cells.count <= Int.max / 12 { output.reserveCapacity(sheet.cells.count * 12) }
+        if sortedAddrs.count <= Int.max / 12 { out.reserveCapacity(sortedAddrs.count * 12) }
 
         // If padding alone would exceed the part limit, omit trailing empty fields.
         // Keep leading columns and empty records so populated cells retain their coordinates.
-        let paddingLimit = SecurityLimits.standard.maxEntryUncompressedSize / delimStr.utf8.count
+        let paddingLimit = SecurityLimits.standard.maxEntryUncompressedSize / sepBytes.count
         let rectangular = maxCol - 1 <= paddingLimit / maxRow
+        let asciiSep: UInt8? = sepBytes.count == 1 ? sepBytes[0] : nil
         var row = 1, column = 1
-        for address in sheet.cells.keys.sorted() {
+        for address in sortedAddrs {
             guard let cell = sheet.cells[address] else { continue }
             if address.row > row {
                 if rectangular {
-                    output += String(repeating: delimStr, count: maxCol - column)
+                    appendRepeated(sepBytes, count: maxCol - column, into: &out)
                     let gap = address.row - row - 1
                     if gap > 0 {
-                        let emptyRow = lineEnd + String(repeating: delimStr, count: maxCol - 1)
-                        output += String(repeating: emptyRow, count: gap)
+                        var emptyRow = lineEndBytes
+                        appendRepeated(sepBytes, count: maxCol - 1, into: &emptyRow)
+                        appendRepeated(emptyRow, count: gap, into: &out)
                     }
-                    output += lineEnd
+                    out.append(contentsOf: lineEndBytes)
                 } else {
-                    output += String(repeating: lineEnd, count: address.row - row)
+                    appendRepeated(lineEndBytes, count: address.row - row, into: &out)
                 }
                 row = address.row
                 column = 1
             }
-            if address.column > column { output += String(repeating: delimStr, count: address.column - column) }
+            if address.column > column {
+                if let asciiSep, address.column - column == 1 {
+                    out.append(asciiSep)
+                } else {
+                    appendRepeated(sepBytes, count: address.column - column, into: &out)
+                }
+            }
             column = address.column
-            appendEscapedField(try formatCellForCSV(cell.value, options: options), delimiter: delimiter, to: &output)
+            let field = try formatCellForCSV(cell.value, options: options)
+            appendEscapedFieldUTF8(field, asciiSep: asciiSep, sepScalar: sepScalar, into: &out)
         }
-        if rectangular { output += String(repeating: delimStr, count: maxCol - column) }
-        return output
+        if rectangular { appendRepeated(sepBytes, count: maxCol - column, into: &out) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func appendRepeated(_ bytes: [UInt8], count: Int, into out: inout [UInt8]) {
+        guard count > 0, !bytes.isEmpty else { return }
+        if bytes.count == 1 {
+            let b = bytes[0]
+            for _ in 0..<count { out.append(b) }
+            return
+        }
+        for _ in 0..<count { out.append(contentsOf: bytes) }
+    }
+
+    private static func appendEscapedFieldUTF8(
+        _ field: String,
+        asciiSep: UInt8?,
+        sepScalar: UnicodeScalar,
+        into out: inout [UInt8]
+    ) {
+        guard !field.isEmpty else { return }
+        var copy = field
+        copy.withUTF8 { buf in
+            let needsQuoting: Bool
+            if let asciiSep {
+                var found = false
+                for b in buf where b == asciiSep || b == 0x22 || b == 0x0A || b == 0x0D {
+                    found = true
+                    break
+                }
+                needsQuoting = found
+            } else {
+                needsQuoting = field.unicodeScalars.contains {
+                    $0 == sepScalar || $0 == "\"" || $0 == "\n" || $0 == "\r"
+                }
+            }
+            guard needsQuoting else {
+                out.append(contentsOf: buf)
+                return
+            }
+            out.append(0x22) // '"'
+            for b in buf {
+                if b == 0x22 { out.append(0x22) }
+                out.append(b)
+            }
+            out.append(0x22) // '"'
+        }
     }
 
     private static func formatCellForCSV(_ value: CellValue, options: DelimitedTextOptions) throws -> String {
@@ -377,22 +500,6 @@ enum DelimitedTextCodec {
         case .error(let error):
             return error.rawValue
         }
-    }
-
-    private static func appendEscapedField(_ field: String, delimiter: Character, to output: inout String) {
-        guard !field.isEmpty else { return }
-        let separator = delimiter.unicodeScalars.first
-        let needsQuoting = field.unicodeScalars.contains { $0 == separator || $0 == "\"" || $0 == "\n" || $0 == "\r" }
-        guard needsQuoting else {
-            output.append(field)
-            return
-        }
-        output.append("\"")
-        for scalar in field.unicodeScalars {
-            if scalar == "\"" { output.append("\"") }
-            output.unicodeScalars.append(scalar)
-        }
-        output.append("\"")
     }
 }
 

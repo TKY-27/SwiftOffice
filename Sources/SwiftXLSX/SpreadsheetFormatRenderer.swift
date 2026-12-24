@@ -253,25 +253,74 @@ struct DecimalDigits: Sendable, Equatable {
         if absValue == 0.0 || absValue.isNaN || absValue.isInfinite {
             self.digits = [0]; self.exponent = 0; return
         }
-        let formatted = String(format: "%.14e", abs(absValue)).lowercased()
-        let parts = formatted.split(separator: "e", maxSplits: 1)
-        var parsedDigits: [Int] = []
-        parsedDigits.reserveCapacity(15)
-        if let mantissa = parts.first {
-            for ch in mantissa {
-                if let ascii = ch.asciiValue, ascii >= 48, ascii <= 57 {
-                    parsedDigits.append(Int(ascii - 48))
+        let mag = abs(absValue)
+        // If Swift's shortest round-trip decimal has <= 15 significant digits, |mag - d| <= 0.5 ulp(mag)
+        // < 0.12 * 10^(e-14) < 0.5 * 10^(e-14), so it is guaranteed identical to %.14e rounding.
+        if mag.isNormal, let fast = Self.parseShortDecimal(String(mag)) {
+            self.digits = fast.digits
+            self.exponent = fast.exponent
+            return
+        }
+        let parsed = Self.parseShortDecimal(String(format: "%.14e", mag)) ?? ([0], 0)
+        self.digits = parsed.digits
+        self.exponent = parsed.exponent
+    }
+
+    private static func parseShortDecimal(_ text: String) -> (digits: [Int], exponent: Int)? {
+        var copy = text
+        return copy.withUTF8 { buf -> (digits: [Int], exponent: Int)? in
+            let count = buf.count
+            var digits: [Int] = []
+            digits.reserveCapacity(15)
+            var seenDot = false
+            var seenNonZero = false
+            var intSigCount = 0
+            var leadingFracZeros = 0
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b >= 0x30 && b <= 0x39 {
+                    let d = Int(b - 0x30)
+                    if !seenNonZero {
+                        if d != 0 {
+                            seenNonZero = true
+                            digits.append(d)
+                            if !seenDot { intSigCount += 1 }
+                        } else if seenDot {
+                            leadingFracZeros += 1
+                        }
+                    } else {
+                        if digits.count >= 15 { return nil }
+                        digits.append(d)
+                        if !seenDot { intSigCount += 1 }
+                    }
+                } else if b == 0x2E {
+                    seenDot = true
+                } else if b == 0x65 || b == 0x45 {
+                    i += 1
+                    break
+                } else {
+                    return nil
                 }
+                i += 1
             }
-        }
-        let exp = parts.count == 2 ? (Int(parts[1]) ?? 0) : 0
-        while parsedDigits.count > 1 && parsedDigits.last == 0 {
-            parsedDigits.removeLast()
-        }
-        if parsedDigits.isEmpty || (parsedDigits.count == 1 && parsedDigits[0] == 0) {
-            self.digits = [0]; self.exponent = 0
-        } else {
-            self.digits = parsedDigits; self.exponent = exp
+            var rawExp = 0
+            if i < count {
+                var neg = false
+                if buf[i] == 0x2D || buf[i] == 0x2B {
+                    neg = buf[i] == 0x2D
+                    i += 1
+                }
+                while i < count && buf[i] >= 0x30 && buf[i] <= 0x39 {
+                    rawExp = rawExp * 10 + Int(buf[i] - 0x30)
+                    i += 1
+                }
+                if neg { rawExp = -rawExp }
+            }
+            while digits.count > 1 && digits.last == 0 { digits.removeLast() }
+            guard !digits.isEmpty else { return ([0], 0) }
+            let exp = (intSigCount > 0 ? (intSigCount - 1) : (-leadingFracZeros - 1)) + rawExp
+            return (digits, exp)
         }
     }
 
@@ -427,8 +476,20 @@ extension SpreadsheetFormat {
     /// Quantizes a finite `Double` to Excel's 15-significant-digit identity.
     package static func canonical15DigitBits(_ value: Double) -> UInt64 {
         guard value.isFinite, value != 0.0 else { return 0 }
+        let mag = abs(value)
+        // Exact integers < 1e15 and exact dyadic 16ths (k/16 = k*625/10^4) with |value| < 1e11
+        // already have <= 15 significant decimal digits, so 15-digit quantization is the identity.
+        if mag < 1e15 && value.rounded(.towardZero) == value {
+            return value.bitPattern
+        }
+        if mag < 1e11 {
+            let scaled = value * 16.0
+            if scaled.rounded(.towardZero) == scaled {
+                return value.bitPattern
+            }
+        }
         let sign = value < 0 ? -1.0 : 1.0
-        let q = sign * DecimalDigits(abs(value)).toDouble()
+        let q = sign * DecimalDigits(mag).toDouble()
         return (q == 0.0 ? 0.0 : q).bitPattern
     }
 
@@ -810,10 +871,16 @@ extension SpreadsheetFormat {
         var scaled = absValue
         for _ in 0..<spec.percentCount { scaled *= 100.0 }
 
-        // Larger numbers have no fraction, and the parts below would not fit into an integer.
-        guard scaled < 1e15 else { return (prependMinus ? "-" : "") + SpreadsheetFormat.canonicalNumberString(scaled) }
-
         let hasIntegerPart = !spec.integerPlaceholders.isEmpty
+        var maxDen = 1
+        for _ in 0..<max(1, min(spec.denominatorPlaceholders.count, 7)) { maxDen *= 10 }
+        maxDen -= 1
+        // Larger numbers have no fraction, and the parts below would not fit into an integer.
+        let largestPart = Double(spec.fixedDenominator ?? maxDen) * (hasIntegerPart ? 1 : max(1, scaled))
+        guard scaled < 1e15, largestPart < 9e18 else {
+            return (prependMinus ? "-" : "") + SpreadsheetFormat.canonicalNumberString(scaled)
+        }
+
         var wholePart: Int64 = 0
         var numerator: Int64 = 0
         var denominator: Int64 = 1
@@ -833,10 +900,6 @@ extension SpreadsheetFormat {
                 numerator = Int64(roundedNumerator)
             }
         } else {
-            let denomDigits = max(1, min(spec.denominatorPlaceholders.count, 7))
-            var maxDen = 1
-            for _ in 0..<denomDigits { maxDen *= 10 }
-            maxDen -= 1
             let w = scaled.rounded(.down)
             let baseWhole = Int64(w)
             let (p, q) = bestRationalApproximation(of: max(0.0, scaled - w), maxDenominator: maxDen)
