@@ -7,7 +7,9 @@ cd "$(dirname "$0")"
 home=${FUZZ_HOME:-/tmp/fuzz}
 
 if [ "$1" = build ]; then
-  options=(-c release --sanitize=address -Xswiftc -sanitize=fuzzer -Xswiftc -enable-testing -Xswiftc -DLIBFUZZER)
+  # The default of -sanitize=fuzzer is a kind of coverage that libFuzzer no longer reads, so this names the kind.
+  options=(-c release --sanitize=address -Xswiftc -sanitize=fuzzer -Xswiftc -enable-testing -Xswiftc -DLIBFUZZER
+    -Xswiftc -sanitize-coverage=edge,trace-cmp,inline-8bit-counters,pc-table)
   swift build "${options[@]}"
   mkdir -p "$home"
   cp "$(swift build "${options[@]}" --show-bin-path)/Fuzz" "$home/"
@@ -23,6 +25,7 @@ chmod +x "$home/Fuzz"
 mkdir -p "$home/corpus" "$home/found"
 limits=(-timeout=30 -rss_limit_mb=2560 -malloc_limit_mb=1024 -max_len=400000 -len_control=0)
 
+"$home/Fuzz" -runs=1 2>&1 | grep "inline 8-bit counters" || { echo "This build measures no coverage"; exit 1; }
 "$home/Fuzz" "$home/corpus" "$home/seeds/$corpus" "${limits[@]}" -fork="$(nproc)" -ignore_crashes=1 -ignore_ooms=1 \
   -ignore_timeouts=1 -max_total_time=$((minutes * 60)) -artifact_prefix="$home/found/" 2>&1 \
   | grep -E --line-buffered "^#|ERROR|Fatal error|ORACLE|INFO: (Loaded|seed corpus)" | cut -c1-300 | awk 'NR < 40 || NR % 50 == 0 || !/^#/ { print } { last = $0 } END { print last }'
