@@ -424,6 +424,12 @@ struct ODTContentReader {
 struct ODSContentReader {
     let limits: SecurityLimits
     let catalog: ODFStyleCatalog
+    private var names = OpenFormulaNames([])
+
+    init(limits: SecurityLimits, catalog: ODFStyleCatalog) {
+        self.limits = limits
+        self.catalog = catalog
+    }
 
     private struct TableScanState {
         var rowCursor = 1
@@ -464,11 +470,19 @@ struct ODSContentReader {
     private static let maxGridRow = 1_048_576
     private static let maxGridColumn = 16_384
 
-    func read(pkg: LoadedODFPackage) throws(OfficeError) -> Workbook {
+    mutating func read(pkg: LoadedODFPackage) throws(OfficeError) -> Workbook {
         guard let body = ODFXML.firstChild(pkg.contentRoot, local: "body"),
               let sheetRoot = ODFXML.firstChild(body, local: "spreadsheet") else {
             throw .damaged("Missing <office:spreadsheet> body in .ods content.xml")
         }
+        // The names stand behind the sheets that use them.
+        let inSheets = sheetRoot.elementChildren.filter { ODFXML.hasLocalName($0, "table") }.flatMap(\.elementChildren)
+        let containers = (sheetRoot.elementChildren + inSheets).filter {
+            ["named-expressions", "database-ranges"].contains(ODFXML.localName(of: $0.name))
+        }
+        names = OpenFormulaNames(containers.flatMap(\.elementChildren).compactMap {
+            ODFXML.attr($0, "table:name", local: "name")
+        })
         let report = ConversionIssues()
         var uses1904 = false
         var precisionAsShown = false
@@ -521,9 +535,10 @@ struct ODSContentReader {
     private func parseNamedExpressions(_ container: XMLElement, into map: inout [String: String]) {
         for child in container.elementChildren {
             guard let name = ODFXML.attr(child, "table:name", local: "name"), !name.isEmpty else { continue }
-            let key = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
+            let key = names.excelName(name)
             let local = ODFXML.localName(of: child.name)
-            if local == "database-range", !name.hasPrefix("__Anonymous_"),
+            // A database range may have the name of an expression. Formulas mean the expression.
+            if local == "database-range", !name.hasPrefix("__Anonymous_"), map[key] == nil,
                let addr = ODFXML.attr(child, "table:target-range-address", local: "target-range-address") {
                 let ref = OpenFormulaConverter.toExcelFormula("[\(addr)]")
                 guard let bang = ref.lastIndex(of: "!"), let range = try? CellRange(String(ref[ref.index(after: bang)...])) else {
@@ -537,7 +552,7 @@ struct ODSContentReader {
                 map[key] = OpenFormulaConverter.toExcelFormula("[\(addr)]")
             } else if local == "named-expression",
                       let expr = ODFXML.attr(child, "table:expression", local: "expression") {
-                map[key] = OpenFormulaConverter.toExcelFormula(expr)
+                map[key] = OpenFormulaConverter.toExcelFormula(expr, names: names)
             }
         }
     }
@@ -840,7 +855,7 @@ struct ODSContentReader {
 
         var formula: String?
         if let rawF = ODFXML.attr(elem, "table:formula", local: "formula") {
-            let conv = OpenFormulaConverter.toExcelFormula(rawF, currentSheet: sheetName)
+            let conv = OpenFormulaConverter.toExcelFormula(rawF, currentSheet: sheetName, names: names)
             if !conv.isEmpty { formula = conv }
         }
         let hasFormula = formula != nil

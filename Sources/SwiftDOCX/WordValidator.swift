@@ -141,7 +141,7 @@ extension WordDocument {
         var reportedDuplicateIDs: Set<String> = []
     }
 
-    private static func collectAllBookmarks(
+    static func collectAllBookmarks(
         sections: [WordSection],
         footnotes: [WordNote],
         endnotes: [WordNote],
@@ -210,10 +210,11 @@ extension WordDocument {
                         ))
                     }
                 }
+                p.content.forEachShape {
+                    collectBookmarks(in: $0.textBlocks, location: location, collector: &collector, into: &issues)
+                }
                 for inline in p.content {
-                    if case .shape(let shape) = inline {
-                        collectBookmarks(in: shape.textBlocks, location: location, collector: &collector, into: &issues)
-                    } else if case .preserved(let node) = inline {
+                    if case .preserved(let node) = inline {
                         collectPreservedBookmarks(in: node.xml, location: location, collector: &collector, into: &issues)
                     }
                 }

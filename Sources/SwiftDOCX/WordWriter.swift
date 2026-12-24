@@ -159,6 +159,7 @@ struct WordWriter {
     var nextSDTID = 1_000_001
     var claimedPreservedParts: Set<String> = []
     var preservedPartRelationshipIDs: [String: String] = [:]
+    var bookmarkNames = WordBookmarkNames()
     var tocEntries: [(level: Int, title: String, anchor: String)] = []
     /// Parts whose relationships were dropped; removed at the end if nothing else references them.
     var orphanCandidates: Set<String> = []
@@ -255,6 +256,7 @@ struct WordWriter {
         var allSections = document.sections
         protectUntouchedPreservedHeaderFooterParts(in: allSections)
         prepareTOCBookmarksIfNeeded(in: &allSections)
+        try shortenBookmarkNames(in: allSections)
         var bodyComments = Self.buildCommentTracker(for: allSections.flatMap(\.blocks))
 
         var body: [SwiftOfficeCore.XMLElement] = []
@@ -336,20 +338,48 @@ struct WordWriter {
         try package.setXMLPart(path, contentType: ThemePart.contentType, document: ThemePart.document(document.resolvedStyles.theme))
     }
 
+    private func storyPaths(in package: OPCPackage) -> [String] {
+        let stories = package.relationships(for: mainPath).filter { relationship in
+            !relationship.isExternal
+                && ["/header", "/footer", "/footnotes", "/endnotes", "/comments"].contains(where: relationship.type.hasSuffix)
+        }
+        return [mainPath] + stories.map { OPCPackage.resolveTarget($0.target, relativeTo: mainPath) }
+    }
+
+    private func bookmarks(in sections: [WordSection]) -> Set<String> {
+        var issues: [ValidationIssue] = []
+        return WordDocument.collectAllBookmarks(
+            sections: sections, footnotes: document.footnotes, endnotes: document.endnotes, comments: document.comments, into: &issues
+        )
+    }
+
+    private mutating func shortenBookmarkNames(in sections: [WordSection]) throws(OfficeError) {
+        let names = bookmarks(in: sections)
+        guard names.contains(where: WordBookmarkNames.isLong) else { return }
+        // Parts that are kept as they are may refer to the names that the file had already.
+        var kept: Set<String> = []
+        func collect(_ element: SwiftOfficeCore.XMLElement) {
+            if element.localName == "bookmarkStart", let name = element.attribute(localName: "name") { kept.insert(name) }
+            for case .element(let child) in element.children { collect(child) }
+        }
+        if let sourcePackage {
+            for path in storyPaths(in: sourcePackage) {
+                if let root = try sourcePackage.xmlPart(path, limits: limits)?.root { collect(root) }
+            }
+        }
+        bookmarkNames = WordBookmarkNames(names, keeping: kept)
+    }
+
     /// Keeps the entries of people that a comment or tracked change in the parts just written names.
     private mutating func dropPeopleNobodyMentions() throws(OfficeError) {
-        let relationships = package.relationships(for: mainPath).filter { !$0.isExternal }
-        let people = relationships.filter { $0.type.hasSuffix("/people") }
+        let people = package.relationships(for: mainPath).filter { !$0.isExternal && $0.type.hasSuffix("/people") }
         guard !people.isEmpty else { return }
-        let stories = relationships.filter { relationship in
-            ["/header", "/footer", "/footnotes", "/endnotes", "/comments"].contains(where: relationship.type.hasSuffix)
-        }
         var authors: Set<String> = []
         func collect(_ element: SwiftOfficeCore.XMLElement) {
             if let author = element.attribute(localName: "author") { authors.insert(author) }
             for case .element(let child) in element.children { collect(child) }
         }
-        for path in [mainPath] + stories.map({ OPCPackage.resolveTarget($0.target, relativeTo: mainPath) }) {
+        for path in storyPaths(in: package) {
             if let root = try package.xmlPart(path, limits: limits)?.root { collect(root) }
         }
         for relationship in people {
@@ -387,6 +417,7 @@ struct WordWriter {
             elements = elements.compactMap { WordRangeMarkup.withoutComments(removedComments, in: $0) }
         }
         WordRangeMarkup.repairPairs(in: &elements)
+        bookmarkNames.replace(in: &elements)
     }
 
     private static func attachSectPr(
@@ -418,14 +449,7 @@ struct WordWriter {
         }
         guard hasTOC else { return }
 
-        var usedBookmarks = Set<String>()
-        for sec in allSections {
-            for blk in sec.blocks {
-                if case .paragraph(let p) = blk {
-                    for bm in p.bookmarks { usedBookmarks.insert(bm) }
-                }
-            }
-        }
+        let usedBookmarks = Set(bookmarks(in: allSections).map { $0.lowercased() })
 
         var tocSeq = 1
         var collected: [(level: Int, title: String, anchor: String)] = []
@@ -439,10 +463,9 @@ struct WordWriter {
                 if let existing = para.bookmarks.first {
                     anchor = existing
                 } else {
-                    while usedBookmarks.contains("_Toc\(tocSeq)") { tocSeq += 1 }
+                    while usedBookmarks.contains("_toc\(tocSeq)") { tocSeq += 1 }
                     anchor = "_Toc\(tocSeq)"
                     tocSeq += 1
-                    usedBookmarks.insert(anchor)
                     para.bookmarks.append(anchor)
                     allSections[sIdx].blocks[bIdx] = .paragraph(para)
                 }

@@ -153,7 +153,7 @@ extension WordWriter {
         let (oldNames, newNames) = (Set(old), Set(new))
         let removed = old.filter { !newNames.contains($0) }
         let removedNames = Set(removed)
-        let added = new.filter { !$0.isEmpty && !oldNames.contains($0) }.map(Self.bookmarkName)
+        let added = new.filter { !$0.isEmpty && !oldNames.contains($0) }
         let renamed = Dictionary(zip(removed, added), uniquingKeysWith: { first, _ in first })
         func update(_ element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement? {
             var copy = element

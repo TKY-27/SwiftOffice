@@ -7,8 +7,55 @@ import SwiftXLSX
 
 // MARK: - OpenFormula <-> Excel Formula Converter
 
+/// The names of a spreadsheet as Excel can have them. Two names stay two names.
+struct OpenFormulaNames {
+    private var renamed: [String: String] = [:]
+    private var taken: Set<String> = []
+    /// The last number behind each name, so that many equal ones do not take long.
+    private var numbers: [String: Int] = [:]
+
+    init(_ names: [String]) {
+        var changed: [String: String] = [:]
+        for name in names {
+            let clean = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
+            if clean == name {
+                taken.insert(name.lowercased())
+            } else if changed[name.lowercased()] == nil {
+                changed[name.lowercased()] = clean
+            }
+        }
+        for name in changed.keys.sorted() {
+            guard let clean = changed[name] else { continue }
+            let unique = free(clean)
+            taken.insert(unique.name.lowercased())
+            numbers[clean.lowercased()] = unique.number
+            renamed[name] = unique.name
+        }
+    }
+
+    private func free(_ clean: String) -> (name: String, number: Int) {
+        var (name, number) = (clean, numbers[clean.lowercased()] ?? 1)
+        while taken.contains(name.lowercased()) {
+            number += 1
+            name = "\(clean.prefix(240))_\(number)"
+        }
+        return (name, number)
+    }
+
+    /// A name that the file does not define must not become one that it does.
+    func excelName(_ name: String) -> String {
+        if let known = renamed[name.lowercased()] { return known }
+        let clean = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
+        return clean == name ? name : free(clean).name
+    }
+}
+
 package enum OpenFormulaConverter {
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
+        toExcelFormula(raw, currentSheet: currentSheet, names: OpenFormulaNames([]))
+    }
+
+    static func toExcelFormula(_ raw: String, currentSheet: String? = nil, names: OpenFormulaNames) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var hasBracketedCells = false
         for prefix in ["of:", "oooc:", "msoxl:"] where text.lowercased().hasPrefix(prefix) {
@@ -37,6 +84,9 @@ package enum OpenFormulaConverter {
                 }
                 inQuotes.toggle()
                 idx += 1
+            } else if !inQuotes, chr == "$", let (name, end) = markedName(chars, at: idx) {
+                output += names.excelName(name)
+                idx = end
             } else if !inQuotes && chr == "'" {
                 let start = idx
                 guard quotedName(chars, at: &idx) != nil else { return output + String(chars[start...]) }
@@ -46,7 +96,7 @@ package enum OpenFormulaConverter {
                 let isFunction = end < chars.count && chars[end] == "("
                 // `2E5` is a number. Any other word outside brackets is a name, even if Excel has a cell called so.
                 let isName = hasBracketedCells && !isFunction && output.last?.isNumber != true && output.last != "."
-                output += isName && Workbook.isReadAsCell(token) ? "_" + token : token
+                output += isName ? names.excelName(token) : token
                 idx = end
                 if isFunction {
                     let name = token.uppercased()
@@ -88,6 +138,14 @@ package enum OpenFormulaConverter {
             }
         }
         return output
+    }
+
+    /// `$$name` or `$$'any name'`.
+    private static func markedName(_ chars: [Character], at start: Int) -> (name: String, end: Int)? {
+        var end = start + 2
+        guard end < chars.count, chars[start + 1] == "$" else { return nil }
+        if let name = quotedName(chars, at: &end) { return (name, end) }
+        return scanUnquotedSheetIdent(chars, at: start + 2).map { (String(chars[(start + 2)..<$0]), $0) }
     }
 
     private static func findClosingBracket(_ chars: [Character], from start: Int) -> Int? {

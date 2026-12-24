@@ -397,7 +397,7 @@ public struct WordParagraph: Sendable, Hashable, Codable {
     public var shadingColor: OfficeColor?
     public var borders: WordBorders?
     public var tabStops: [WordTabStop]
-    /// Names of the bookmarks on this paragraph. Word allows 40 characters, so saving cuts longer names, also in links to them.
+    /// Names of the bookmarks on this paragraph. Word allows 40 characters, so saving shortens longer names, also in links to them.
     public var bookmarks: [String]
     public var contentControl: WordContentControlInfo?
     /// Comment IDs active across this paragraph even when the paragraph has no text runs.

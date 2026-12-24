@@ -125,12 +125,26 @@ extension WordWriter {
             XMLElement("w:rPrDefault", elements: run.map { [$0] } ?? []),
             XMLElement("w:pPrDefault", elements: [properties(base)])
         ])]
-        for style in definitions.values.sorted(by: { $0.styleID < $1.styleID }) where style.styleType == "paragraph" {
+        let paragraphStyles = definitions.values.filter { $0.styleType == "paragraph" }.sorted { $0.styleID < $1.styleID }
+        var taken = Set(paragraphStyles.map { $0.definition.name.lowercased() })
+        var numbers: [String: Int] = [:]
+        for style in paragraphStyles {
             let def = style.definition
             var attrs = [("w:type", "paragraph"), ("w:styleId", def.id)]
             if def.id == "Normal" { attrs.append(("w:default", "1")) }
-            // In Word, a comma separates the name of a style from its other names.
-            var children = [XMLElement("w:name", [("w:val", String(def.name.map { $0 == "," ? ";" : $0 }))])]
+            var name = def.name
+            if name.contains(",") {
+                // In Word, a comma separates the name of a style from its other names.
+                let wanted = String(name.map { $0 == "," ? ";" : $0 })
+                var number = numbers[wanted.lowercased()] ?? 1
+                name = wanted
+                while !taken.insert(name.lowercased()).inserted {
+                    number += 1
+                    name = "\(wanted) \(number)"
+                }
+                numbers[wanted.lowercased()] = number
+            }
+            var children = [XMLElement("w:name", [("w:val", name)])]
             if let parent = def.parent { children.append(XMLElement("w:basedOn", [("w:val", parent)])) }
             children.append(properties(def))
             if let run = runProperties(def.text, hyperlink: false) { children.append(run) }

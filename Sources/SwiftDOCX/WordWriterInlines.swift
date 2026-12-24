@@ -243,7 +243,7 @@ extension WordWriter {
             : [SwiftOfficeCore.XMLElement("w:pPr", elements: properties)]
 
         var activeBookmarkIDs: [String] = []
-        for bm in paragraph.bookmarks.map(Self.bookmarkName) where !bm.isEmpty {
+        for bm in paragraph.bookmarks where !bm.isEmpty {
             let idStr = String(bookmarkID)
             bookmarkID += 1
             activeBookmarkIDs.append(idStr)
@@ -813,13 +813,6 @@ extension WordWriter {
         return SwiftOfficeCore.XMLElement("w:r", elements: [rubyNode])
     }
 
-    /// Word allows 40 characters. Links are cut in the same way, so they still lead to the bookmark.
-    static func bookmarkName(_ name: String) -> String {
-        var name = name
-        while name.utf16.count > 40 { name.removeLast() }
-        return name
-    }
-
     private mutating func hyperlink(
         _ link: String,
         runs: [SwiftOfficeCore.XMLElement],
@@ -828,7 +821,7 @@ extension WordWriter {
         if link.hasPrefix("#") {
             return SwiftOfficeCore.XMLElement(
                 "w:hyperlink",
-                [("w:anchor", Self.bookmarkName(String(link.dropFirst()))), ("w:history", "1")],
+                [("w:anchor", String(link.dropFirst())), ("w:history", "1")],
                 elements: runs
             )
         }

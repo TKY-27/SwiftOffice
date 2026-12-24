@@ -212,7 +212,7 @@ struct OfficeRepairTests {
 
     // MARK: OpenDocument
 
-    private func openDocument(_ content: String, _ kind: String) throws -> Data {
+    static func openDocument(_ content: String, _ kind: String) throws -> Data {
         let spaces = ["office", "table", "text", "style"].map { "xmlns:\($0)=\"urn:oasis:names:tc:opendocument:xmlns:\($0):1.0\"" }
         let xml = "<office:document-content \(spaces.joined(separator: " ")) "
             + "xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" office:version=\"1.3\">\(content)"
@@ -232,7 +232,7 @@ struct OfficeRepairTests {
             "<table:table-row><table:table-cell table:formula=\"of:=\(formula)\" office:value-type=\"float\" office:value=\"7\"/>"
                 + "</table:table-row>"
         }
-        let data = try openDocument(
+        let data = try Self.openDocument(
             "<office:body><office:spreadsheet><table:table table:name=\"S\">\(cell("tax2024*2E5+[.B1]"))</table:table>"
                 + "<table:named-expressions><table:named-expression table:name=\"tax2024\" table:expression=\"of:=7\"/>"
                 + "</table:named-expressions></office:spreadsheet></office:body>", "spreadsheet"
@@ -261,7 +261,7 @@ struct OfficeRepairTests {
         let note = "<text:note text:note-class=\"footnote\"><text:note-body><text:p>Note\(box("<text:p>In note</text:p>"))</text:p>"
             + "</text:note-body></text:note>"
         let nested = box("<text:p>Outer\(box("<text:p>Inner</text:p>"))</text:p>")
-        let data = try openDocument(
+        let data = try Self.openDocument(
             "<office:body><office:text><text:p>Text\(note)</text:p><text:p>\(nested)</text:p></office:text></office:body>", "text"
         )
         guard case .word(let word) = try OfficeDocument(data: data) else { throw OfficeError.invalidArgument("no text") }
@@ -276,7 +276,7 @@ struct OfficeRepairTests {
 
     @Test("A style name of OpenDocument does not turn into several names in Word")
     func openDocumentStyleName() throws {
-        let data = try openDocument(
+        let data = try Self.openDocument(
             "<office:styles><style:style style:name=\"S\" style:display-name=\"Bulleted, indented\" style:family=\"paragraph\"/>"
                 + "</office:styles><office:body><office:text><text:p text:style-name=\"S\">a</text:p></office:text></office:body>", "text"
         )
@@ -286,7 +286,7 @@ struct OfficeRepairTests {
 
     @Test("Of a list of fonts in OpenDocument, the first one is taken")
     func openDocumentFonts() throws {
-        let data = try openDocument(
+        let data = try Self.openDocument(
             "<office:font-face-decls><style:font-face style:name=\"F\" svg:font-family=\"'Liberation Serif', 'Times New Roman'\"/>"
                 + "</office:font-face-decls><office:automatic-styles><style:style style:name=\"T\" style:family=\"text\">"
                 + "<style:text-properties style:font-name=\"F\"/></style:style></office:automatic-styles><office:body><office:text>"
