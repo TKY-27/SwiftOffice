@@ -217,7 +217,20 @@ package indirect enum FormulaAST: Equatable, Sendable {
     case invocation(callee: FormulaAST, arguments: [FormulaAST])
 }
 
-// MARK: - Prefix Normalization and OOXML `_xlfn.` / `_xlws.` / `_xlpm.` / `_xlfn._xleta.` Qualification
+extension FormulaAST {
+    var lambdaParameter: (name: String, optional: Bool)? {
+        switch self {
+        case .named(nil, let raw):
+            let optional = raw.uppercased().hasPrefix("_XLOP.")
+            return (ExcelNameNormalizer.normalizeIdentifier(optional ? String(raw.dropFirst(6)) : raw), optional)
+        case .structuredReference(let ref) where ref.tableName == nil && ref.items.isEmpty && ref.startColumn == ref.endColumn:
+            return ref.startColumn.map { ($0, true) }
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Prefix Normalization and OOXML `_xlfn.` / `_xlws.` / `_xlpm.` / `_xleta.` Qualification
 
 package enum ExcelNameNormalizer {
     private static let prefixes: [String] = ["_XLFN.", "_XLWS.", "_XLPM.", "_XLETA."]
@@ -346,11 +359,32 @@ package enum ExcelNameNormalizer {
                 }
                 continue
             }
+            if ch == "[" {
+                var depth = 0
+                while i < chars.count {
+                    let c = chars[i]
+                    if c == "'" && i + 1 < chars.count {
+                        out.append(c); out.append(chars[i + 1]); i += 2; continue
+                    }
+                    out.append(c)
+                    if c == "[" { depth += 1 } else if c == "]" {
+                        depth -= 1
+                        if depth <= 0 { i += 1; break }
+                    }
+                    i += 1
+                }
+                continue
+            }
+
             let prevIsIdent = i > 0 && (
                 chars[i - 1].isLetter || chars[i - 1].isNumber ||
-                chars[i - 1] == "_" || chars[i - 1] == "."
+                chars[i - 1] == "_" || chars[i - 1] == "." || chars[i - 1] == "\\"
             )
             if ch == "_", !prevIsIdent {
+                if let end = optionalParameter(chars, at: i, into: &out) {
+                    i = end
+                    continue
+                }
                 var strippedAny = false
                 var scanning = true
                 while scanning {
@@ -378,6 +412,18 @@ package enum ExcelNameNormalizer {
             i += 1
         }
         return String(out)
+    }
+
+    private static func optionalParameter(_ chars: [Character], at i: Int, into out: inout [Character]) -> Int? {
+        let start = i + 6
+        guard start < chars.count, String(chars[i..<start]).uppercased() == "_XLOP." else { return nil }
+        var end = start
+        while end < chars.count, chars[end].isLetter || chars[end].isNumber || chars[end] == "_" || chars[end] == "\\" {
+            end += 1
+        }
+        guard end > start else { return nil }
+        out.append(contentsOf: "[\(String(chars[start..<end]))]")
+        return end
     }
 
     private static func spillReference(_ chars: [Character], from start: Int) -> Range<Int>? {
@@ -418,7 +464,7 @@ package enum ExcelNameNormalizer {
         return current
     }
 
-    /// Restores OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, `_xlfn._xleta.`, and `_xlfn.SINGLE(...)` prefixes for `<f>`
+    /// Restores OOXML `_xlfn.`, `_xlws.`, `_xlpm.`, `_xleta.`, and `_xlfn.SINGLE(...)` prefixes for `<f>`
     /// while leaving legacy formulas (`B2*2`, `SUM(A1:A10)`) character-for-character identical.
     package static func qualifyFormulaForXML(_ raw: String) -> String {
         guard needsXMLQualification(raw) else { return raw }
@@ -707,10 +753,9 @@ package enum ExcelNameNormalizer {
             var lambdaBound = boundParams
             var serializedArgs: [String] = []
             for idx in 0..<(args.count - 1) {
-                if case .named(nil, let pRaw) = args[idx] {
-                    let pClean = normalizeIdentifier(pRaw)
-                    serializedArgs.append("_xlpm." + pClean)
-                    lambdaBound.insert(pClean.uppercased())
+                if let parameter = args[idx].lambdaParameter {
+                    serializedArgs.append((parameter.optional ? "_xlop." : "_xlpm.") + parameter.name)
+                    lambdaBound.insert(parameter.name.uppercased())
                 } else {
                     serializedArgs.append(serializeASTForXML(args[idx], boundParams: boundParams, parentBP: 0))
                 }
@@ -730,7 +775,7 @@ package enum ExcelNameNormalizer {
             if idx == etaSlot, case .named(nil, let ident) = argAST {
                 let clean = normalizeFunctionName(ident)
                 if !boundParams.contains(clean) && etaCapableFunctions.contains(clean) {
-                    return "_xlfn._xleta." + clean
+                    return "_xleta." + clean
                 }
             }
             return serializeASTForXML(argAST, boundParams: boundParams, parentBP: 0)

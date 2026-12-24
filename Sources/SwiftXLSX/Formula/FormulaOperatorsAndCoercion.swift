@@ -425,12 +425,14 @@ extension FormulaEvaluationEngine {
     }
 
     static func parseFormattedNumber(_ trimmed: String) -> Double? {
-        var s = trimmed
+        var s = trimmed.unicodeScalars.contains { $0.value >= 0xFF01 } ? EastAsianTextTables.convertToASC(trimmed) : trimmed
         var negative = false
         if s.hasPrefix("(") && s.hasSuffix(")") {
             negative = true
             s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         }
+        let percent = s.hasSuffix("%")
+        if percent { s = String(s.dropLast()).trimmingCharacters(in: .whitespaces) }
         if s.hasPrefix("-") {
             negative.toggle()
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
@@ -439,6 +441,16 @@ extension FormulaEvaluationEngine {
         }
         if s.hasPrefix("$") || s.hasPrefix("¥") || s.hasPrefix("€") || s.hasPrefix("£") {
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        if s.contains("/") {
+            guard !percent else { return nil }
+            let parts = s.split(separator: " ")
+            guard parts.count == 2, let whole = UInt(parts[0]) else { return nil }
+            let fraction = parts[1].split(separator: "/", omittingEmptySubsequences: false)
+            guard fraction.count == 2, let numerator = UInt(fraction[0]),
+                  let denominator = UInt(fraction[1]), denominator > 0 else { return nil }
+            let value = Double(whole) + Double(numerator) / Double(denominator)
+            return negative ? -value : value
         }
         if s.contains(",") {
             let parts = s.split(separator: ".", omittingEmptySubsequences: false)
@@ -452,7 +464,7 @@ extension FormulaEvaluationEngine {
             s = s.replacingOccurrences(of: ",", with: "")
         }
         guard let val = Double(s), val.isFinite else { return nil }
-        return negative ? -val : val
+        return (negative ? -val : val) / (percent ? 100 : 1)
     }
 
     static func staticCoerceNumber(_ scalar: ScalarValue, uses1904: Bool) -> Result<Double, ExcelError> {
@@ -465,10 +477,6 @@ extension FormulaEvaluationEngine {
         case .text(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return .failure(.value) }
-            if trimmed.hasSuffix("%") {
-                let sub = trimmed.dropLast().trimmingCharacters(in: .whitespaces)
-                if let n = Double(sub), n.isFinite { return .success(n / 100.0) }
-            }
             if let d = Double(trimmed), d.isFinite { return .success(d) }
             if let f = parseFormattedNumber(trimmed) { return .success(f) }
             if let ds = ExcelDateConverter.parseDateString(trimmed, uses1904: uses1904) { return .success(ds) }
@@ -486,6 +494,10 @@ extension FormulaEvaluationEngine {
         case .number(let n):
             guard n.isFinite else { return .failure(.num) }
             if abs(n) >= 1e-9 && abs(n) < 1e-4 { return .success(SpreadsheetFormat.formatGeneralNumber(n)) }
+            if abs(n) >= 1e15 && abs(n) < 1e18 {
+                let digits = DecimalDigits(abs(n)).roundedFixed(decimalPlaces: 0).integerDigits
+                return .success(n < 0 ? "-" + digits : digits)
+            }
             return .success(SpreadsheetFormat.canonicalNumberString(n))
         case .date(let d):
             let serial = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)

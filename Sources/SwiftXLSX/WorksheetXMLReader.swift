@@ -14,6 +14,7 @@ extension Worksheet {
         let phonetics: [String?]
         let richSIs: [SwiftOfficeCore.XMLElement?]
         let dynamicArrayCMIndices: Set<Int>
+        let richErrors: [Int: RichError]
         let epoch1904: Bool
         let limits: SecurityLimits
     }
@@ -79,6 +80,7 @@ extension Worksheet {
         phonetics: [String?],
         richSIs: [SwiftOfficeCore.XMLElement?] = [],
         dynamicArrayCMIndices: Set<Int> = [],
+        richErrors: [Int: RichError] = [:],
         epoch1904: Bool,
         limits: SecurityLimits,
         remaining: inout Int
@@ -94,7 +96,7 @@ extension Worksheet {
             strings: strings,
             phonetics: phonetics,
             richSIs: richSIs,
-            dynamicArrayCMIndices: dynamicArrayCMIndices,
+            dynamicArrayCMIndices: dynamicArrayCMIndices, richErrors: richErrors,
             epoch1904: epoch1904,
             limits: limits
         )
@@ -326,6 +328,10 @@ extension Worksheet {
                 formula: fInfo.formula,
                 phoneticText: parsedVal.phonetic
             )
+            if case .error = parsedVal.value, let vm = cell[attribute: "vm"].flatMap(Int.init), let record = ctx.richErrors[vm] {
+                builtCell.value = .error(record.error)
+                builtCell.richError = record
+            }
             builtCell.usesImplicitIntersection = fInfo.formula != nil && fInfo.legacyRange == nil
                 && !(cellCM.map(ctx.dynamicArrayCMIndices.contains) ?? false)
             builtCell.spillTargetRange = fInfo.spillRange

@@ -276,6 +276,7 @@ public final class StreamingXLSXWriter: @unchecked Sendable {
     fileprivate var centralEntries: [ZipCentralEntry] = []
     fileprivate var sheetNames: [String] = []
     fileprivate var hasDynamicArrays = false
+    fileprivate let richErrors = RichErrorWriter()
     fileprivate var activeSheet: ActiveSheetState?
     private var isFinished = false
     /// Some bytes are missing from the output, so it can no longer become a workbook.
@@ -560,7 +561,8 @@ private extension StreamingXLSXWriter {
             // Date -> serial conversion is inexact, so dates keep the 15-digit form instead of float noise.
             buffer.append(contentsOf: "<v>\(SpreadsheetFormat.general(serial))</v></c>".utf8)
         case .error(let errCode):
-            buffer.append(contentsOf: "<c r=\"\(cellRef)\" t=\"e\">".utf8)
+            let vm = richErrors.index(for: RichError(error: errCode)).map { " vm=\"\($0)\"" } ?? ""
+            buffer.append(contentsOf: "<c r=\"\(cellRef)\" t=\"e\"\(vm)>".utf8)
             buffer.append(contentsOf: (formulaXML ?? "").utf8)
             buffer.append(contentsOf: "<v>\(errCode.savedValue)</v></c>".utf8)
         }
@@ -590,7 +592,7 @@ private extension StreamingXLSXWriter {
         buffer.append(contentsOf: "</t></is></c>".utf8)
     }
 
-    /// Normalizes formula text and qualifies Excel 365 functions (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xlfn._xleta.`).
+    /// Normalizes formula text and qualifies Excel 365 functions (`_xlfn.`, `_xlws.`, `_xlpm.`, `_xleta.`).
     func normalizeFormula(_ rawFormula: String?) -> String? {
         guard let rawFormula else { return nil }
         let stripped = rawFormula.hasPrefix("=") ? String(rawFormula.dropFirst()) : rawFormula
@@ -688,8 +690,17 @@ private extension StreamingXLSXWriter {
         try writeBufferedXMLPart(name: "[Content_Types].xml", xml: buildContentTypesXML())
         try writeBufferedXMLPart(name: "_rels/.rels", xml: buildRootRelsXML())
         try writeBufferedXMLPart(name: "xl/styles.xml", xml: buildStylesXML())
-        if hasDynamicArrays {
-            let metadata = try XMLWriter.serialize(Workbook.resolveOrPlanXLDAPRMetadata(existingRoot: nil).mergedDocument)
+        if hasDynamicArrays || !richErrors.isEmpty {
+            var document = Workbook.resolveOrPlanXLDAPRMetadata(existingRoot: nil).mergedDocument
+            if !richErrors.isEmpty {
+                var parts = [RichErrorWriter.Part: SwiftOfficeCore.XMLElement]()
+                richErrors.append(to: &document.root, parts: &parts)
+                for part in RichErrorWriter.Part.allCases {
+                    let bytes = try XMLWriter.serialize(.init(root: parts[part] ?? part.root()))
+                    try writeBufferedXMLPart(name: "xl/" + part.target, xml: String(decoding: bytes, as: UTF8.self))
+                }
+            }
+            let metadata = try XMLWriter.serialize(document)
             try writeBufferedXMLPart(name: "xl/metadata.xml", xml: String(decoding: metadata, as: UTF8.self))
         }
         try writeBufferedXMLPart(name: "xl/workbook.xml", xml: buildWorkbookXML())
@@ -709,9 +720,14 @@ private extension StreamingXLSXWriter {
             xml += "<Override PartName=\"/xl/worksheets/sheet\(idx).xml\" "
                 + "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
         }
-        if hasDynamicArrays {
+        if hasDynamicArrays || !richErrors.isEmpty {
             xml += "<Override PartName=\"/xl/metadata.xml\" "
                 + "ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>"
+        }
+        if !richErrors.isEmpty {
+            for part in RichErrorWriter.Part.allCases {
+                xml += "<Override PartName=\"/xl/\(part.target)\" ContentType=\"\(part.contentType)\"/>"
+            }
         }
         xml += "</Types>"
         return xml
@@ -773,10 +789,15 @@ private extension StreamingXLSXWriter {
         xml += "<Relationship Id=\"rId\(stylesRelId)\" "
             + "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" "
             + "Target=\"styles.xml\"/>"
-        if hasDynamicArrays {
+        if hasDynamicArrays || !richErrors.isEmpty {
             xml += "<Relationship Id=\"rId\(stylesRelId + 1)\" "
                 + "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" "
                 + "Target=\"metadata.xml\"/>"
+        }
+        if !richErrors.isEmpty {
+            for (index, part) in RichErrorWriter.Part.allCases.enumerated() {
+                xml += "<Relationship Id=\"rId\(stylesRelId + index + 2)\" Type=\"\(part.relationship)\" Target=\"\(part.target)\"/>"
+            }
         }
         return xml + "</Relationships>"
     }
