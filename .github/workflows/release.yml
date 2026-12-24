@@ -261,11 +261,8 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Write the SBOMs and the Homebrew formula
+      - name: Write the Homebrew formula and the SBOMs
         run: |
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
-            --version "$VERSION" --linux-swift 6.0.3 --windows-swift 6.3.3 --out-dir dist dist/*
-
           curl -fsSL --retry 5 -o source.tar.gz "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_REF.tar.gz"
           # Fails if the tag or the branch has moved since the start.
           test "$(gzip -dc source.tar.gz | git get-tar-commit-id)" = "$GITHUB_SHA"
@@ -275,6 +272,10 @@ jobs:
           grep -q "RELEASE_SHA256 = \"$SHA\"" dist/swiftoffice.rb
           grep -q "/refs/tags/$VERSION.tar.gz" dist/swiftoffice.rb
           ruby -c dist/swiftoffice.rb
+
+          # Last, so that it lists every file but SHA256SUMS.txt, which has the checksums of the SBOMs.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
+            --version "$VERSION" --linux-swift 6.0.3 --windows-swift 6.3.3 --out-dir dist dist/*
       - name: Write the checksums and the release notes
         run: |
           (cd dist && sha256sum -- * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .)

@@ -767,7 +767,7 @@ package struct CriteriaMatcher: Sendable {
             candNumOpt = n
         case .date(let d):
             candNumOpt = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)
-        case .text(let s) where op == .equal || op == .notEqual:
+        case .text(let s) where op == .equal:
             candNumOpt = Double(s.trimmingCharacters(in: .whitespaces))
         default:
             candNumOpt = nil

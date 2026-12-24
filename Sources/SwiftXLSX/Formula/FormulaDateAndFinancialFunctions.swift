@@ -56,6 +56,7 @@ extension FormulaEvaluationEngine {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if isDate {
             if let d = ExcelDateConverter.parseDateString(trimmed, uses1904: uses1904) { return .number(floor(d)) }
+            if let t = ExcelDateConverter.parseTimeString(trimmed) { return .number(floor(t)) }
             let year = Calendar(identifier: .gregorian).component(.year, from: now())
             guard let d = ExcelDateEngine.parseDateString(trimmed, uses1904: uses1904, defaultYear: year) else { throw .value }
             return .number(floor(d))
@@ -106,9 +107,7 @@ extension FormulaEvaluationEngine {
         case "ISOWEEKNUM":
             return try liftArgs(arguments, arity: 1...1, context: context) { a throws(ExcelError) in
                 let serial = floor(try a.date(0))
-                guard serial >= 0.0 else { throw .num }
-                let c = try FixedIncomeDayCount.civilFromSerial(Int(serial), uses1904: uses1904)
-                return .number(Double(Self.computeISOWeekNumber(year: c.year, month: c.month, day: c.day)))
+                return try Self.computeWeekNum(serial: serial, retType: 21, uses1904: uses1904)
             }
         case "WEEKNUM":
             return try liftArgs(
@@ -205,7 +204,9 @@ extension FormulaEvaluationEngine {
         guard serial >= 0.0 else { throw .num }
         let c = try FixedIncomeDayCount.civilFromSerial(Int(serial), uses1904: uses1904)
         if retType == 21 {
-            return .number(Double(computeISOWeekNumber(year: c.year, month: c.month, day: c.day)))
+            // Serial 60 is the fictitious leap day. Excel counts weekdays continuously across it.
+            let days = Int(serial) - (uses1904 ? 24_107 : 25_569)
+            return .number(Double(computeISOWeekNumber(jdn: days)))
         }
         let startDowISO: Int = switch retType {
         case 1, 17: 7
@@ -220,7 +221,7 @@ extension FormulaEvaluationEngine {
         let jan1 = try FixedIncomeDayCount.serialFromCivil(year: c.year, month: 1, day: 1, uses1904: uses1904)
         let jan1Dow = try FixedIncomeDayCount.civilFromSerial(jan1, uses1904: uses1904).isoWeekday
         let offset = (jan1Dow - startDowISO + 7) % 7
-        return .number(Double((Int(serial) - jan1 + offset) / 7 + 1))
+        return .number(floor((serial - Double(jan1) + Double(offset)) / 7) + 1)
     }
 
     private mutating func evaluateWorkdayFunction(
@@ -278,8 +279,7 @@ extension FormulaEvaluationEngine {
         }
     }
 
-    private static func computeISOWeekNumber(year: Int, month: Int, day: Int) -> Int {
-        let jdn = FixedIncomeDayCount.civilToDaysSince1970(year: year, month: month, day: day)
+    private static func computeISOWeekNumber(jdn: Int) -> Int {
         let isoDow = ((jdn + 3) % 7 + 7) % 7 + 1
         let thursdayJDN = jdn + (4 - isoDow)
         let thuCivil = FixedIncomeDayCount.daysSince1970ToCivil(thursdayJDN)
@@ -295,7 +295,7 @@ extension FormulaEvaluationEngine {
         }
         if case .text(let maskStr) = argScalar(arguments, idx, context: context) {
             let chars = Array(maskStr)
-            guard chars.count == 7, chars.allSatisfy({ $0 == "0" || $0 == "1" }), chars.contains("0") else {
+            guard chars.count == 7, chars.allSatisfy({ $0 == "0" || $0 == "1" }) else {
                 throw .value
             }
             return chars.map { $0 == "1" }
@@ -751,6 +751,14 @@ extension FormulaEvaluationEngine {
         startPeriod: Double, endPeriod: Double, factor: Double, noSwitch: Bool
     ) throws(ExcelError) -> Double {
         if cost == 0.0 || startPeriod == endPeriod { return 0.0 }
+        // Excel aligns the switching schedule to the start, with a fractional first period.
+        let stub = noSwitch ? 0 : startPeriod - floor(startPeriod)
+        if stub > 0 {
+            let first = min(max(0, cost - salvage), max(cost * factor, cost - salvage) * (stub / life))
+            let remaining = life - stub
+            return try computeVDBCore(cost: cost - first, salvage: salvage, life: remaining, startPeriod: floor(startPeriod),
+                                      endPeriod: endPeriod - stub, factor: factor * (remaining / life), noSwitch: false)
+        }
         let maxIdx = try stepCount(ceil(endPeriod))
         var bookVal = cost, switched = false, slRate = 0.0, totalDep = 0.0
         for idx in 0..<maxIdx {
