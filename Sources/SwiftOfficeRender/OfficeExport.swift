@@ -90,24 +90,23 @@ public struct PlainTextOptions: Sendable, Hashable {
 }
 
 extension OfficeHyperlink {
-    /// The address of the link in an SVG picture.
-    package var svgAddress: String? {
-        switch self {
-        case .url(let raw, _):
-            return LinkSafety.exportAddress(raw)
-        case .slide(let slideID, _):
-            let clean = slideID.rawValue.filter {
-                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
-            }
-            return clean.isEmpty ? nil : "#slide-\(clean)"
-        case .nextSlide:
-            return "#next-slide"
-        case .previousSlide:
-            return "#previous-slide"
-        case .firstSlide:
-            return "#first-slide"
-        case .lastSlide:
-            return "#last-slide"
+    /// The page that a link leads to; `nil` for addresses and where the file has no such page.
+    func target(from page: Int, of count: Int, slides: [SlideID: Int]) -> Int? {
+        let target: Int? = switch self {
+        case .url: nil
+        case .slide(let id, _): slides[id]
+        case .nextSlide: page + 1
+        case .previousSlide: page - 1
+        case .firstSlide: 0
+        case .lastSlide: count - 1
         }
+        return target.flatMap { (0..<count).contains($0) ? $0 : nil }
     }
+}
+
+/// The pages that an HTML file has around a drawing. Each stands in an element with the ID `page` and its number.
+struct SVGPageLinks {
+    let page: Int
+    let count: Int
+    let slides: [SlideID: Int]
 }

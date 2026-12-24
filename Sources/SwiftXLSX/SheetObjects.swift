@@ -24,11 +24,12 @@ struct SheetObject {
 
     /// A shape that the sheet shows and prints; `nil` for controls and everything else that is only kept.
     init?(_ anchor: PreservedDrawingAnchor) {
-        let shapes = anchor.element.elementChildren.filter { ["sp", "cxnSp", "grpSp"].contains($0.localName) }
-        let prints = anchor.element.firstChild(localName: "clientData")?[attribute: "fPrintsWithSheet"]
+        let element = MarkupCompatibility.unwrap(anchor.element).first ?? anchor.element
+        let shapes = element.elementChildren.filter { ["sp", "cxnSp", "grpSp"].contains($0.localName) }
+        let prints = element.firstChild(localName: "clientData")?[attribute: "fPrintsWithSheet"]
         guard let shape = shapes.first, prints.map(SpreadsheetXML.flag) != false,
               !SpreadsheetXML.flag(shape.drawingProperties?[attribute: "hidden"]),
-              let place = try? Worksheet.parseAnchorPlacement(anchor.element) else { return nil }
+              let place = try? Worksheet.parseAnchorPlacement(element) else { return nil }
         (from, fromOffset, size) = (place.start.0, place.start.1, place.size)
         (to, toOffset) = (place.end?.0, place.end?.1 ?? .zero)
         content = .shape(shape, links: anchor.relationships)

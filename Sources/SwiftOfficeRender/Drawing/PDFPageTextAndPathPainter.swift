@@ -453,24 +453,13 @@ extension PDFPageContext {
             + "\(PDFNum.fmt(box.urx)) \(PDFNum.fmt(box.ury))]"
 
         if case .url(let raw, _) = hyperlink {
-            guard let safeURL = LinkSafety.exportAddress(raw) else { return }
+            guard let safeURL = LinkSafety.pageAddress(raw) else { return }
             let action = "<< /S /URI /URI \(PDFNum.escapeLiteralString(safeURL)) >>"
             annotations.append("<< /Type /Annot /Subtype /Link /Rect \(rectArray) /Border [0 0 0] /A \(action) >>")
             return
         }
-        if let targetIdx = resolveSlideJumpTarget(hyperlink), targetIdx >= 0, targetIdx < pageObjIDs.count {
+        if let targetIdx = hyperlink.target(from: pageIndex, of: pageCount, slides: slideIDToIndex), targetIdx < pageObjIDs.count {
             appendPageJumpAnnotation(rectArray: rectArray, targetIndex: targetIdx)
-        }
-    }
-
-    private func resolveSlideJumpTarget(_ hyperlink: OfficeHyperlink) -> Int? {
-        switch hyperlink {
-        case .url: return nil
-        case .slide(let targetID, _): return slideIDToIndex[targetID]
-        case .nextSlide: return pageIndex + 1 < pageCount ? pageIndex + 1 : nil
-        case .previousSlide: return pageIndex > 0 ? pageIndex - 1 : nil
-        case .firstSlide: return pageCount > 0 ? 0 : nil
-        case .lastSlide: return pageCount > 0 ? pageCount - 1 : nil
         }
     }
 
@@ -817,7 +806,8 @@ extension PDFPageContext {
     }
 
     /// Shows shaped glyphs: neighbours that follow each other as the font says in one string, all others where they belong.
-    /// A cluster of several glyphs carries its text itself, because no single glyph stands for it.
+    /// A cluster of several glyphs carries its text itself, because no single glyph stands for it. Some viewers ask the glyphs
+    /// all the same, so the first one has the text and the others have none.
     private mutating func appendPlacedGlyphs(
         of chunk: PDFSegmentedChunk, fontKey: String, face: SFNTFontFace, renderSize: Double, tracking: Double,
         doc: inout PDFDocumentBuilder, move: (Double, Double) -> String
@@ -838,14 +828,15 @@ extension PDFPageContext {
                 flush()
                 commands += Self.beginMarking(chunk.glyphs[index].utf16Units)
             }
-            for glyph in chunk.glyphs[index..<end] {
+            for (number, glyph) in chunk.glyphs[index..<end].enumerated() {
                 guard let place = glyph.placement else { continue }
                 let target = (x: place.x * renderSize + Double(cluster) * tracking, y: place.y * renderSize)
                 if tracking != 0 || pen.map({ abs($0.x - target.x) > 0.005 || abs($0.y - target.y) > 0.005 }) ?? true {
                     flush()
                     commands += move(target.x, target.y)
                 }
-                let code = doc.allocateEmbeddedGlyphCode(fontKey: fontKey, glyphID: glyph.glyphID, utf16Units: glyph.utf16Units)
+                let units = number == 0 ? glyph.utf16Units : []
+                let code = doc.allocateEmbeddedGlyphCode(fontKey: fontKey, glyphID: glyph.glyphID, utf16Units: units)
                 hex += String(format: "%04X", code)
                 pen = (target.x + Double(face.scaledWidth1000(for: glyph.glyphID)) / 1_000 * renderSize, target.y)
             }

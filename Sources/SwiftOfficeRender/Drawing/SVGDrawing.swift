@@ -38,6 +38,8 @@ private struct SVGFrameMapping {
 /// and validated raster data are emitted.
 struct SVGDrawing {
     let theme: Theme
+    /// `nil` in a file with a single page, where links to others lead nowhere.
+    var pageLinks: SVGPageLinks?
 
     func render(
         _ elements: [PageElement],
@@ -855,7 +857,7 @@ extension SVGDrawing {
             for level in stride(from: depth - 1, to: 0, by: -1) {
                 tspan = SwiftOfficeCore.XMLElement("tspan", override(level), elements: [tspan])
             }
-            if let link = sp.hyperlink, let href = link.svgAddress {
+            if let link = sp.hyperlink, let href = address(of: link) {
                 spanChildren.append(SwiftOfficeCore.XMLElement("a", [("href", href)], elements: [tspan]))
             } else {
                 spanChildren.append(tspan)
@@ -946,7 +948,7 @@ extension SVGDrawing {
                         position.append(("transform", "rotate(90 \(number(x)) \(number(y + size / 2)))"))
                     }
                     let glyphNode = SwiftOfficeCore.XMLElement("text", position + attributes, text: String(ch))
-                    if let link = run.hyperlink, let href = link.svgAddress {
+                    if let link = run.hyperlink, let href = address(of: link) {
                         glyphs.append(SwiftOfficeCore.XMLElement("a", [("href", href)], elements: [glyphNode]))
                     } else {
                         glyphs.append(glyphNode)
@@ -962,11 +964,16 @@ extension SVGDrawing {
     /// Viewers draw the text with their own fonts.
     private static func shown(_ text: String, style: TextStyle) -> String { SymbolFont.widespread(text, font: style.fonts.latin) }
 
+    private func address(of link: OfficeHyperlink) -> String? {
+        if case .url(let raw, _) = link { return LinkSafety.pageAddress(raw) }
+        return pageLinks.flatMap { link.target(from: $0.page, of: $0.count, slides: $0.slides) }.map { "#page\($0 + 1)" }
+    }
+
     fileprivate func wrapWithHyperlink(
         _ hyperlink: OfficeHyperlink?,
         elements: [SwiftOfficeCore.XMLElement]
     ) -> [SwiftOfficeCore.XMLElement] {
-        guard !elements.isEmpty, let hyperlink, let href = hyperlink.svgAddress else {
+        guard !elements.isEmpty, let hyperlink, let href = address(of: hyperlink) else {
             return elements
         }
         return [SwiftOfficeCore.XMLElement("a", [("href", href)], elements: elements)]

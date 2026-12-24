@@ -2,13 +2,17 @@ import Foundation
 import SwiftOfficeCore
 
 /// A workbook that was opened. Elements that were read from it can go back only into itself: references to its theme and
-/// palette, and extensions that this library does not know, mean something else or nothing in another one.
+/// palette, and extensions that this library does not know, mean something else or nothing in another one. A sheet that
+/// moves to another workbook takes the parts of its shapes from `package`.
 final class SpreadsheetImport: Sendable {
+    let package: OPCPackage
     /// The colors that `theme` and `indexed` stand for.
     let theme: [String]
     let indexed: [String]
 
-    init(theme: [String], indexed: [String]) { (self.theme, self.indexed) = (theme, indexed) }
+    init(package: OPCPackage, theme: [String], indexed: [String]) {
+        (self.package, self.theme, self.indexed) = (package, theme, indexed)
+    }
 }
 
 /// What a rule was read from. Saving changes in its elements what differs between the rule and `read`, and nothing else.

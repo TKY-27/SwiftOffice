@@ -145,4 +145,13 @@ struct SlideTitleTests {
         #expect(xml.contains("type=\"slidenum\""))
         #expect(try Presentation(data: deck.data()).slides[0].title == "1Qzx77")
     }
+
+    @Test("XML has no vertical tab or form feed, so they become line breaks", arguments: ["\u{B}", "\u{C}"])
+    func lineBreakCharacters(_ character: String) throws {
+        let text = "A" + character + "B"
+        #expect(try Presentation(data: Presentation(slides: [Slide(title: text)]).data()).slides[0].title == "A\nB")
+        var deck = try deck(styled)
+        deck.slides[0].title = text
+        #expect(try Presentation(data: deck.data()).slides[0].title == "A\nB")
+    }
 }

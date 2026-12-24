@@ -20,6 +20,8 @@ let files = try pages.exportPages(.svg, to: folder)
 
 `exportPages(_:to:)` writes one numbered file for each page. `pageCount()` counts pages, and for workbooks and presentations it does so without building them. `markdown()` and `plainText(options:)` give the text without pages. Apple platforms also have `thumbnail(at:maxPixelSize:)`.
 
+Web, mail and phone links work in PDF, SVG and HTML, also those of worksheet cells. Links to files are left out, and so are links to places inside a workbook. Links between slides work in PDF and HTML; an SVG file has only one slide.
+
 All of this works on every platform. On Apple platforms Core Graphics draws the pictures. Elsewhere SwiftOffice draws them itself.
 
 ## Fonts

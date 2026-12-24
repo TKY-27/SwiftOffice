@@ -268,7 +268,8 @@ enum IncrementalSharedStringsScanner {
             let construct = try stream.frameConstruct(at: ltPos)
             switch construct.kind {
             case .openTag(let localRange, _, let afterGt, let isSelfClosing):
-                if stream.tagEquals(localRange, "si") {
+                // Some early producers name the items <sstItem>.
+                if stream.tagEquals(localRange, "si") || stream.tagEquals(localRange, "sstItem") {
                     // Earlier items are already discarded, so the node limit bounds one item, start tag included.
                     stream.xmlNodeCount = 1
                     defer { stream.xmlNodeCount = 0 }
@@ -285,7 +286,7 @@ enum IncrementalSharedStringsScanner {
                             scanPos = inner.afterGt
                             if case .closeTag(let closeRange, let closeAfterGt) = inner.kind,
                                stream.xmlDepth < siDepth,
-                               stream.tagEquals(closeRange, "si") {
+                               stream.tagEquals(closeRange, "si") || stream.tagEquals(closeRange, "sstItem") {
                                 siEnd = closeAfterGt
                                 break
                             }
@@ -402,9 +403,9 @@ final class IncrementalWorksheetRowScanner {
                 }
 
                 var unresolved = false
-                var parsedRow = stream.buffer.withUnsafeBufferPointer { ptr in
-                    WorksheetByteScannerPrimitives.parseRowSlice(
-                        ptr,
+                var parsedRow = try stream.buffer.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
+                    try WorksheetByteScannerPrimitives.parseRowSlice(
+                        raw.bindMemory(to: UInt8.self),
                         attrStart: attrStartRel,
                         bodyStart: afterGt,
                         limit: rowEnd,
@@ -417,9 +418,9 @@ final class IncrementalWorksheetRowScanner {
                 if unresolved {
                     try preScanAllSharedMastersIfNeeded()
                     var retryUnresolved = false
-                    parsedRow = stream.buffer.withUnsafeBufferPointer { ptr in
-                        WorksheetByteScannerPrimitives.parseRowSlice(
-                            ptr,
+                    parsedRow = try stream.buffer.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
+                        try WorksheetByteScannerPrimitives.parseRowSlice(
+                            raw.bindMemory(to: UInt8.self),
                             attrStart: attrStartRel,
                             bodyStart: afterGt,
                             limit: rowEnd,
@@ -524,7 +525,7 @@ enum WorksheetByteScannerPrimitives {
         context: StreamingSheetContext,
         sharedFormulas: inout [Int: (base: CellAddress, formula: String)],
         hadUnresolvedShared: inout Bool
-    ) -> StreamingRow {
+    ) throws(OfficeError) -> StreamingRow {
         var rowIndex = fallbackRowIndex
         var rawRowStyle: Int?
         var customFormatExplicitFalse = false
@@ -562,7 +563,7 @@ enum WorksheetByteScannerPrimitives {
             }
             let tag = parseLocalTagSlice(bytes, from: ltPos + 1, limit: limit)
             if sliceEqualsASCII(bytes, range: tag.range, ascii: "c") {
-                let outcome = parseCellElement(
+                let outcome = try parseCellElement(
                     bytes,
                     attrStart: tag.afterName,
                     limit: limit,
@@ -595,7 +596,7 @@ enum WorksheetByteScannerPrimitives {
         context: StreamingSheetContext,
         sharedFormulas: inout [Int: (base: CellAddress, formula: String)],
         hadUnresolvedShared: inout Bool
-    ) -> (resolvedColumn: Int, entry: StreamingCell?, nextCursor: Int) {
+    ) throws(OfficeError) -> (resolvedColumn: Int, entry: StreamingCell?, nextCursor: Int) {
         var header = ParsedCellHeader(
             row: rowIndex,
             column: fallbackColumn,
@@ -650,7 +651,7 @@ enum WorksheetByteScannerPrimitives {
             }
         }
 
-        let materialized = materializeCellEntry(header: header, children: children, context: context)
+        let materialized = try materializeCellEntry(header: header, children: children, context: context)
         return (header.column, materialized, children.nextCursor)
     }
 
@@ -768,8 +769,8 @@ enum WorksheetByteScannerPrimitives {
         header: ParsedCellHeader,
         children: ScannedCellChildren,
         context: StreamingSheetContext
-    ) -> StreamingCell? {
-        let value = resolveCellValue(header: header, children: children, context: context)
+    ) throws(OfficeError) -> StreamingCell? {
+        let value = try resolveCellValue(header: header, children: children, context: context)
         guard value != nil || children.formula != nil || !children.arrayAttributes.isEmpty else { return nil }
         var cell = StreamingCell(column: header.column, value: value ?? .blank, formula: children.formula)
         if children.formula != nil { cell.isDynamic = header.hasMetadata }
@@ -785,15 +786,15 @@ enum WorksheetByteScannerPrimitives {
         header: ParsedCellHeader,
         children: ScannedCellChildren,
         context: StreamingSheetContext
-    ) -> CellValue? {
+    ) throws(OfficeError) -> CellValue? {
         switch header.cellType {
         case .inlineString:
             return (children.inlineText ?? children.rawValue).map(CellValue.text)
         case .sharedString:
-            guard let raw = children.rawValue,
-                  let sstIndex = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  context.sharedStrings.indices.contains(sstIndex) else {
-                return children.rawValue.map(CellValue.text)
+            let raw = (children.rawValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return nil }
+            guard let sstIndex = Int(raw), context.sharedStrings.indices.contains(sstIndex) else {
+                throw .invalidCell("\(CellAddress(uncheckedRow: header.row, column: header.column))")
             }
             return .text(context.sharedStrings[sstIndex])
         case .formulaString:

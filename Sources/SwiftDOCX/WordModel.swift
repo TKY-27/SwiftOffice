@@ -657,6 +657,8 @@ public struct WordComment: Sendable, Hashable, Codable, Identifiable {
     var timestamp: WordTimestamp?
     /// The comment of the imported file that this one still is, whatever the caller changed since.
     var origin = WordOpaque<WordNumberedOrigin>()
+    /// Set while saving, on a copy that a further reference needs.
+    var copied = WordOpaque<WordCopiedComment>()
 
     private enum CodingKeys: String, CodingKey {
         case id, author, initials, blocks

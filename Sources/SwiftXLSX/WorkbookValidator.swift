@@ -33,6 +33,14 @@ extension Workbook {
             ))
         }
 
+        issues += invalidLengths()
+        issues += invalidNames().map { sheet, name in
+            ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_NAME", location: sheet.map { .sheet($0, name: sheets[$0].name) }, elementName: name,
+                message: "The defined name '\(name)' is used twice, looks like a cell, or has characters that Excel does not allow."
+            )
+        }
+
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
         let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")
@@ -43,7 +51,7 @@ extension Workbook {
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
             if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
-            if let source, !sheet.hasSameConditionalFormats(as: sheet.sourcePath.flatMap { source.originals[$0] }),
+            if let source, !sheet.hasSameConditionalFormats(as: source.original(of: sheet)),
                sheet.losesConditionalFormatExtensions(in: source.home) {
                 issues.append(ValidationIssue(
                     severity: .warning, code: "XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST", location: sheetLoc,
@@ -74,7 +82,7 @@ extension Workbook {
                 into: &issues
             )
             Self.validateSheetSizes(
-                on: sheet, original: sheet.sourcePath.flatMap { source?.originals[$0] }, sheetLoc: sheetLoc, into: &issues
+                on: sheet, original: source?.original(of: sheet), sheetLoc: sheetLoc, into: &issues
             )
             Self.validateSheetDrawings(
                 on: sheet,
@@ -109,7 +117,7 @@ extension Workbook {
 
     // An unchanged imported tab name retains its original ST_Xstring spelling in workbook.xml.
     func sheetNameLength(_ sheet: Worksheet) -> Int {
-        if let path = sheet.sourcePath, source?.originals[path]?.name == sheet.name {
+        if source?.original(of: sheet)?.name == sheet.name {
             return SpreadsheetXML.unescape(sheet.name).utf16.count
         }
         return sheet.name.utf16.count
@@ -179,41 +187,26 @@ extension Workbook {
         seenTableNames: inout Set<String>,
         into issues: inout [ValidationIssue]
     ) {
-        for idxA in sheet.mergedRanges.indices {
-            let a = sheet.mergedRanges[idxA]
-            for idxB in (idxA + 1)..<sheet.mergedRanges.count {
-                let b = sheet.mergedRanges[idxB]
-                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
-                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
-                if rowsOverlap && colsOverlap {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "XLSX_OVERLAPPING_MERGES",
-                        location: sheetLoc,
-                        elementName: sheet.name,
-                        message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
-                    ))
-                }
-            }
+        for (earlier, later) in overlaps(among: sheet.mergedRanges) {
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_OVERLAPPING_MERGES",
+                location: sheetLoc,
+                elementName: sheet.name,
+                message: "Merged ranges \(sheet.mergedRanges[earlier]) and \(sheet.mergedRanges[later]) "
+                    + "overlap on worksheet '\(sheet.name)'."
+            ))
         }
-        for idxA in sheet.tables.indices {
-            let a = sheet.tables[idxA].range.normalized
-            for idxB in (idxA + 1)..<sheet.tables.count {
-                let b = sheet.tables[idxB].range.normalized
-                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
-                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
-                if rowsOverlap && colsOverlap {
-                    let msg = "Tables '\(sheet.tables[idxA].name)' (\(a)) and "
-                        + "'\(sheet.tables[idxB].name)' (\(b)) overlap on worksheet '\(sheet.name)'."
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "XLSX_OVERLAPPING_TABLES",
-                        location: sheetLoc,
-                        elementName: sheet.tables[idxB].name,
-                        message: msg
-                    ))
-                }
-            }
+        for (earlier, later) in overlaps(among: sheet.tables.map(\.range)) {
+            let (a, b) = (sheet.tables[earlier], sheet.tables[later])
+            issues.append(ValidationIssue(
+                severity: .error,
+                code: "XLSX_OVERLAPPING_TABLES",
+                location: sheetLoc,
+                elementName: b.name,
+                message: "Tables '\(a.name)' (\(a.range.normalized)) and '\(b.name)' (\(b.range.normalized)) "
+                    + "overlap on worksheet '\(sheet.name)'."
+            ))
         }
         for tbl in sheet.tables {
             let lowerTbl = tbl.name.lowercased()
@@ -235,6 +228,34 @@ extension Workbook {
                 ))
             }
         }
+    }
+
+    /// Indices of ranges that share cells. Names each range at most once as the second of a pair: a small file can hold
+    /// thousands of equal ranges, and all their pairs would fill the memory.
+    private static func overlaps(among ranges: [CellRange]) -> [(Int, Int)] {
+        let ranges = ranges.map(\.normalized)
+        var found: [(Int, Int)] = []
+        // Goes down the sheet. `open` holds ranges without a column in common, from left to right.
+        var open: [Int] = []
+        for index in ranges.indices.sorted(by: { (ranges[$0].start.row, $0) < (ranges[$1].start.row, $1) }) {
+            let range = ranges[index]
+            var low = 0, high = open.count
+            while low < high {
+                let middle = (low + high) / 2
+                if ranges[open[middle]].end.column < range.start.column { low = middle + 1 } else { high = middle }
+            }
+            var isFree = true
+            while low < open.count, ranges[open[low]].start.column <= range.end.column {
+                if ranges[open[low]].end.row >= range.start.row {
+                    found.append((min(open[low], index), max(open[low], index)))
+                    isFree = false
+                    break
+                }
+                open.remove(at: low)
+            }
+            if isFree { open.insert(index, at: low) }
+        }
+        return found.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
     }
 
     /// Sizes that are still as in the source file are kept when saving.

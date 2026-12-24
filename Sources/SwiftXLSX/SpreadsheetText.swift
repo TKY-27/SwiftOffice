@@ -97,8 +97,9 @@ extension Worksheet {
         while true {
             while end < bytes.count, bytes[end] != separator, bytes[end] != 10, bytes[end] != 13 { end += 1 }
             let address = try CellAddress(row: row, column: column)
-            let raw = String(decoding: bytes[first..<end], as: UTF8.self)
-            let value = DelimitedTextCodec.convertField(raw, options: options)
+            let value = DelimitedTextCodec.convertUTF8Field(
+                UnsafeBufferPointer(rebasing: bytes[first..<end]), options: options
+            )
             if value != .blank { cells[address] = Cell(value) }
             guard end < bytes.count else { break }
             if bytes[end] == separator {
@@ -135,20 +136,38 @@ extension Worksheet {
     }
 
     /// Large sparse sheets use address/value rows instead of materializing the entire grid.
-    func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
+    private func visitTextRows(epoch1904: Bool, _ emitRow: (Int, (Int) -> String) -> Void) {
         if let bounds = rectangularBounds {
-            if bounds.rows > 0 {
-                for row in 1...bounds.rows {
-                    body((1...bounds.columns).map {
-                        self[row, $0].map { $0.shownText(epoch1904: epoch1904) } ?? ""
-                    })
+            guard bounds.rows > 0 else { return }
+            for row in 1...bounds.rows {
+                emitRow(bounds.columns) { colIndex in
+                    // bounds.rows/columns are maxima over valid CellAddress keys, so row and colIndex + 1 are in range.
+                    let addr = CellAddress(uncheckedRow: row, column: colIndex + 1)
+                    return cells[addr].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 }
             }
         } else {
-            body(["Cell", "Value"])
+            emitRow(2) { $0 == 0 ? "Cell" : "Value" }
             for address in cells.keys.sorted() {
                 let text = cells[address].map { $0.shownText(epoch1904: epoch1904) } ?? ""
-                body([address.description, text])
+                emitRow(2) { $0 == 0 ? address.description : text }
+            }
+        }
+    }
+
+    /// Large sparse sheets use address/value rows instead of materializing the entire grid.
+    func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
+        visitTextRows(epoch1904: epoch1904) { count, cellText in
+            body((0..<count).map(cellText))
+        }
+    }
+
+    func appendPlainTextRows(epoch1904: Bool, into out: inout [UInt8]) {
+        visitTextRows(epoch1904: epoch1904) { count, cellText in
+            out.append(0x0A)
+            for col in 0..<count {
+                if col > 0 { out.append(0x09) }
+                out.append(contentsOf: cellText(col).utf8)
             }
         }
     }
@@ -165,15 +184,24 @@ extension Workbook {
     /// without a result are calculated. With `includesComments`, the notes follow the cells of their sheet.
     public func plainText(options: PlainTextOptions = PlainTextOptions()) -> String {
         let use1904 = uses1904DateSystem
-        return withMissingResults().sheets.map { sheet in
-            var result = sheet.name
-            sheet.forEachTextRow(epoch1904: use1904) { result += "\n" + $0.joined(separator: "\t") }
-            guard options.includesComments else { return result }
-            for (address, note) in sheet.comments.sorted(by: { $0.key < $1.key }) {
-                result += "\n[\(address)] " + (note.author.isEmpty ? "" : note.author + ": ") + note.text
+        let calculated = withMissingResults()
+        var out: [UInt8] = []
+        let totalCells = calculated.sheets.reduce(0) { $0 + $1.cells.count }
+        out.reserveCapacity(min(totalCells, 2_000_000) * 12 + 64)
+        for (sheetIndex, sheet) in calculated.sheets.enumerated() {
+            if sheetIndex > 0 {
+                out.append(0x0A)
+                out.append(0x0A)
             }
-            return result
-        }.joined(separator: "\n\n")
+            out.append(contentsOf: sheet.name.utf8)
+            sheet.appendPlainTextRows(epoch1904: use1904, into: &out)
+            guard options.includesComments else { continue }
+            for (address, note) in sheet.comments.sorted(by: { $0.key < $1.key }) {
+                let line = "\n[\(address)] " + (note.author.isEmpty ? "" : note.author + ": ") + note.text
+                out.append(contentsOf: line.utf8)
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// One table for each sheet, also hidden ones, with the same content as `plainText()`.

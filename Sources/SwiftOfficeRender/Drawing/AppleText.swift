@@ -15,31 +15,10 @@ struct ApplePDFLinkRecorder {
         let pdfRect = localRect.applying(context.ctm).standardized
         guard pdfRect.width > 0, pdfRect.height > 0 else { return }
 
-        switch hyperlink {
-        case .url(let raw, _):
-            if let safeURL = LinkSafety.exportAddress(raw).flatMap(URL.init(string:)) {
-                context.setURL(safeURL as CFURL, for: pdfRect)
-            }
-        case .slide(let targetID, _):
-            if let target = slideIDToIndex[targetID] {
-                context.setDestination(Self.destinationName(for: target), for: pdfRect)
-            }
-        case .nextSlide:
-            if pageIndex + 1 < pageCount {
-                context.setDestination(Self.destinationName(for: pageIndex + 1), for: pdfRect)
-            }
-        case .previousSlide:
-            if pageIndex > 0 {
-                context.setDestination(Self.destinationName(for: pageIndex - 1), for: pdfRect)
-            }
-        case .firstSlide:
-            if pageCount > 0 {
-                context.setDestination(Self.destinationName(for: 0), for: pdfRect)
-            }
-        case .lastSlide:
-            if pageCount > 0 {
-                context.setDestination(Self.destinationName(for: pageCount - 1), for: pdfRect)
-            }
+        if case .url(let raw, _) = hyperlink {
+            if let safeURL = LinkSafety.pageAddress(raw).flatMap(URL.init(string:)) { context.setURL(safeURL as CFURL, for: pdfRect) }
+        } else if let target = hyperlink.target(from: pageIndex, of: pageCount, slides: slideIDToIndex) {
+            context.setDestination(Self.destinationName(for: target), for: pdfRect)
         }
     }
 

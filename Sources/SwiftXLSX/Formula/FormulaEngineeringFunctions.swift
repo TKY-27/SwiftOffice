@@ -399,17 +399,11 @@ extension FormulaEvaluationEngine {
     }
 
     static func formatComplex(re: Double, im: Double, suffix: Character) -> String {
-        let r = re == 0.0 ? 0.0 : re, m = im == 0.0 ? 0.0 : im
-        if m == 0.0 { return SpreadsheetFormat.canonicalNumberString(r) }
-        let signedIm = (m == 1.0)
-            ? "\(suffix)"
-            : ((m == -1.0) ? "-\(suffix)" : "\(SpreadsheetFormat.canonicalNumberString(m))\(suffix)")
-        if r == 0.0 { return signedIm }
-        if m > 0 {
-            let posIm = (m == 1.0) ? "\(suffix)" : "\(SpreadsheetFormat.canonicalNumberString(m))\(suffix)"
-            return "\(SpreadsheetFormat.canonicalNumberString(r))+\(posIm)"
-        }
-        return "\(SpreadsheetFormat.canonicalNumberString(r))\(signedIm)"
+        func number(_ value: Double) -> String { SpreadsheetFormat.formulaNumberString(value, width: 21) }
+        if im == 0 { return number(re) }
+        let coefficient = abs(im) == 1 ? "" : number(abs(im))
+        let sign = im < 0 ? "-" : (re == 0 ? "" : "+")
+        return (re == 0 ? "" : number(re)) + sign + coefficient + String(suffix)
     }
 
     // MARK: - Roman, Radix and Bitwise Helpers

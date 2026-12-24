@@ -53,9 +53,10 @@ struct FormulaCalls {
         return call
     }
 
-    /// Remembers a word that a separator follows if it is a name of `LET` or `LAMBDA`.
-    mutating func name(_ word: String) {
-        guard let call = open.last, call.isLet && call.separators.count.isMultiple(of: 2) || call.isLambda else { return }
+    /// Remembers a word that a separator follows, and returns `true`, if it is a name of `LET` or `LAMBDA`.
+    @discardableResult
+    mutating func name(_ word: String) -> Bool {
+        guard let call = open.last, call.isLet && call.separators.count.isMultiple(of: 2) || call.isLambda else { return false }
         let word = word.uppercased()
         if call.isLet {
             open[open.count - 1].pending = word
@@ -63,6 +64,7 @@ struct FormulaCalls {
             names[word, default: 0] += 1
             open[open.count - 1].names.append(word)
         }
+        return true
     }
 
     /// Whether the word is a name of the formula here, and not a function.

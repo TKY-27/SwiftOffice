@@ -14,7 +14,7 @@ extension WordDocument {
 
     private func plainData(limits: SecurityLimits) throws(OfficeError) -> Data {
         if let sourcePackage, isUnmodifiedSinceImport() { return sourcePackage }
-        let issues = colorIssues()
+        let issues = colorIssues() + nestedTextBoxIssues()
         guard issues.isEmpty else { throw .invalidContent(ValidationReport(issues: issues)) }
         let document = withResolvedColors()
         if sourcePackage != nil, let patched = try document.patchedSource(limits: limits) { return patched }
@@ -159,6 +159,7 @@ struct WordWriter {
     var nextSDTID = 1_000_001
     var claimedPreservedParts: Set<String> = []
     var preservedPartRelationshipIDs: [String: String] = [:]
+    var bookmarkNames = WordBookmarkNames()
     var tocEntries: [(level: Int, title: String, anchor: String)] = []
     /// Parts whose relationships were dropped; removed at the end if nothing else references them.
     var orphanCandidates: Set<String> = []
@@ -210,19 +211,19 @@ struct WordWriter {
         package.overrideContentTypes[mainPath] = mainContentType
 
         var regenerated = ["/image", "/hyperlink", "/header", "/footer", "/chart"]
-        // `document` is the caller's here; the claims above turn an unedited part into itself.
+        // `document` is the caller's here; the claims above turn an unedited part into itself, or add copies of notes and comments.
         let imported = document.importedSnapshot?.snapshot
         func isAsRead(_ stories: [[WordBlock]], _ read: [[WordBlock]]?) -> Bool {
             read.map { zip(stories, $0).allSatisfy { $0.hasSameSources(as: $1) } } ?? false
         }
-        if imported?.comments != document.comments
+        if imported?.comments != document.comments || self.document.comments.count != document.comments.count
             || !isAsRead(document.comments.map(\.blocks), imported?.comments.map(\.blocks)) {
             regenerated.append("/comments")
             if document.comments.isEmpty { regenerated += WordCommentThreads.relationshipSuffixes }
         }
-        if imported?.footnotes != document.footnotes
+        if imported?.footnotes != document.footnotes || self.document.footnotes.count != document.footnotes.count
             || !isAsRead(document.footnotes.map(\.blocks), imported?.footnotes.map(\.blocks)) { regenerated.append("/footnotes") }
-        if imported?.endnotes != document.endnotes
+        if imported?.endnotes != document.endnotes || self.document.endnotes.count != document.endnotes.count
             || !isAsRead(document.endnotes.map(\.blocks), imported?.endnotes.map(\.blocks)) { regenerated.append("/endnotes") }
         var kept: [OPCRelationship] = []
         for rel in package.relationships(for: mainPath) {
@@ -255,6 +256,7 @@ struct WordWriter {
         var allSections = document.sections
         protectUntouchedPreservedHeaderFooterParts(in: allSections)
         prepareTOCBookmarksIfNeeded(in: &allSections)
+        try shortenBookmarkNames(in: allSections)
         var bodyComments = Self.buildCommentTracker(for: allSections.flatMap(\.blocks))
 
         var body: [SwiftOfficeCore.XMLElement] = []
@@ -307,8 +309,10 @@ struct WordWriter {
         WordSchema.finalizeRootNamespaces(on: &root, preserving: story?.root)
         try package.setXMLPart(mainPath, contentType: mainContentType, document: SwiftOfficeCore.XMLDocument(root: root))
 
+        let sourceRoot = story?.root
         let fnSepIDs = try writeNotesPart(kind: "footnote", notes: document.footnotes)
         let enSepIDs = try writeNotesPart(kind: "endnote", notes: document.endnotes)
+        try dropUnreferencedNotes(body: root, source: sourceRoot)
         try writeCommentsPart(document.comments)
         try writeSettingsPartIfNeeded(footnoteSeparatorIDs: fnSepIDs, endnoteSeparatorIDs: enSepIDs)
         if !document.properties.isEmpty || document.sourcePackage != nil {
@@ -319,7 +323,7 @@ struct WordWriter {
         try styles.write(into: &package)
         try numbering.write(into: &package, mainPath: mainPath)
         try dropPeopleNobodyMentions()
-        removeOrphans()
+        package.removeUnusedParts(orphanCandidates)
         try WordConformance.repair(&package, mainPath: mainPath, limits: limits)
         package.removeMacros(savingAs: document.variant)
         // Drawings name their content by an address, also in XML that comes from the source.
@@ -342,20 +346,66 @@ struct WordWriter {
         try package.setXMLPart(path, contentType: ThemePart.contentType, document: ThemePart.document(document.resolvedStyles.theme))
     }
 
+    /// Notes without a reference go, as in Word. Text that had none in the file already stays.
+    private mutating func dropUnreferencedNotes(
+        body: SwiftOfficeCore.XMLElement, source: SwiftOfficeCore.XMLElement?
+    ) throws(OfficeError) {
+        let referenced = WordUnreferencedNotes.references(in: body)
+        let notes = document.footnotes.map { ("footnote \($0.id)", $0) } + document.endnotes.map { ("endnote \($0.id)", $0) }
+        let unreferenced = notes.filter { !referenced.contains($0.0) }
+        guard !unreferenced.isEmpty else { return }
+        let before = source.map(WordUnreferencedNotes.references) ?? []
+        let old = Set(unreferenced.filter { name, note in
+            note.origin.value.map { $0.token === document.home && $0.id == note.id } == true && !before.contains(name)
+        }.map(\.0))
+        orphanCandidates.formUnion(try WordUnreferencedNotes.drop(
+            from: &package, mainPath: mainPath, referenced: referenced, limits: limits,
+            keeping: { old.contains($0) && !WordUnreferencedNotes.holdsDrawing($1) }
+        ).targets)
+    }
+
+    private func storyPaths(in package: OPCPackage) -> [String] {
+        let stories = package.relationships(for: mainPath).filter { relationship in
+            !relationship.isExternal
+                && ["/header", "/footer", "/footnotes", "/endnotes", "/comments"].contains(where: relationship.type.hasSuffix)
+        }
+        return [mainPath] + stories.map { OPCPackage.resolveTarget($0.target, relativeTo: mainPath) }
+    }
+
+    private func bookmarks(in sections: [WordSection]) -> Set<String> {
+        var issues: [ValidationIssue] = []
+        return WordDocument.collectAllBookmarks(
+            sections: sections, footnotes: document.footnotes, endnotes: document.endnotes, comments: document.comments, into: &issues
+        )
+    }
+
+    private mutating func shortenBookmarkNames(in sections: [WordSection]) throws(OfficeError) {
+        let names = bookmarks(in: sections)
+        guard names.contains(where: WordBookmarkNames.isLong) else { return }
+        // Parts that are kept as they are may refer to the names that the file had already.
+        var kept: Set<String> = []
+        func collect(_ element: SwiftOfficeCore.XMLElement) {
+            if element.localName == "bookmarkStart", let name = element.attribute(localName: "name") { kept.insert(name) }
+            for case .element(let child) in element.children { collect(child) }
+        }
+        if let sourcePackage {
+            for path in storyPaths(in: sourcePackage) {
+                if let root = try sourcePackage.xmlPart(path, limits: limits)?.root { collect(root) }
+            }
+        }
+        bookmarkNames = WordBookmarkNames(names, keeping: kept)
+    }
+
     /// Keeps the entries of people that a comment or tracked change in the parts just written names.
     private mutating func dropPeopleNobodyMentions() throws(OfficeError) {
-        let relationships = package.relationships(for: mainPath).filter { !$0.isExternal }
-        let people = relationships.filter { $0.type.hasSuffix("/people") }
+        let people = package.relationships(for: mainPath).filter { !$0.isExternal && $0.type.hasSuffix("/people") }
         guard !people.isEmpty else { return }
-        let stories = relationships.filter { relationship in
-            ["/header", "/footer", "/footnotes", "/endnotes", "/comments"].contains(where: relationship.type.hasSuffix)
-        }
         var authors: Set<String> = []
         func collect(_ element: SwiftOfficeCore.XMLElement) {
             if let author = element.attribute(localName: "author") { authors.insert(author) }
             for case .element(let child) in element.children { collect(child) }
         }
-        for path in [mainPath] + stories.map({ OPCPackage.resolveTarget($0.target, relativeTo: mainPath) }) {
+        for path in storyPaths(in: package) {
             if let root = try package.xmlPart(path, limits: limits)?.root { collect(root) }
         }
         for relationship in people {
@@ -393,6 +443,8 @@ struct WordWriter {
             elements = elements.compactMap { WordRangeMarkup.withoutComments(removedComments, in: $0) }
         }
         WordRangeMarkup.repairPairs(in: &elements)
+        bookmarkNames.replace(in: &elements)
+        WordControlRepair.repair(in: &elements)
     }
 
     private static func attachSectPr(
@@ -424,14 +476,7 @@ struct WordWriter {
         }
         guard hasTOC else { return }
 
-        var usedBookmarks = Set<String>()
-        for sec in allSections {
-            for blk in sec.blocks {
-                if case .paragraph(let p) = blk {
-                    for bm in p.bookmarks { usedBookmarks.insert(bm) }
-                }
-            }
-        }
+        let usedBookmarks = Set(bookmarks(in: allSections).map { $0.lowercased() })
 
         var tocSeq = 1
         var collected: [(level: Int, title: String, anchor: String)] = []
@@ -445,10 +490,9 @@ struct WordWriter {
                 if let existing = para.bookmarks.first {
                     anchor = existing
                 } else {
-                    while usedBookmarks.contains("_Toc\(tocSeq)") { tocSeq += 1 }
+                    while usedBookmarks.contains("_toc\(tocSeq)") { tocSeq += 1 }
                     anchor = "_Toc\(tocSeq)"
                     tocSeq += 1
-                    usedBookmarks.insert(anchor)
                     para.bookmarks.append(anchor)
                     allSections[sIdx].blocks[bIdx] = .paragraph(para)
                 }
@@ -795,7 +839,7 @@ extension WordWriter {
 
         for note in notes {
             var noteBlocks = try blocks(note.blocks, part: path, pageTextWidth: document.sections[0].pageSetup.textWidth)
-            if noteBlocks.isEmpty { noteBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
+            if !Self.endsWithParagraph(noteBlocks) { noteBlocks.append(SwiftOfficeCore.XMLElement("w:p")) }
             if let firstPIdx = noteBlocks.firstIndex(where: { $0.localName == "p" }) {
                 var firstP = noteBlocks[firstPIdx]
                 if firstP.firstDescendant(localName: refMarkerLocal) == nil {
@@ -874,7 +918,7 @@ extension WordWriter {
             if let initials = comment.initials { attrs.append(("w:initials", initials)) }
             if let timestamp = comment.timestamp { attrs.append(("w:date", timestamp.text)) }
             var cmBlocks = try blocks(comment.blocks, part: path, pageTextWidth: document.sections[0].pageSetup.textWidth)
-            if cmBlocks.isEmpty { cmBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
+            if !Self.endsWithParagraph(cmBlocks) { cmBlocks.append(SwiftOfficeCore.XMLElement("w:p")) }
             threads.identify(&cmBlocks, as: comment)
             children.append(SwiftOfficeCore.XMLElement("w:comment", attrs, elements: cmBlocks))
         }
@@ -993,38 +1037,6 @@ extension WordWriter {
             for rel in package.relationships(for: current) where !rel.isExternal {
                 queue.append(OPCPackage.resolveTarget(rel.target, relativeTo: current))
             }
-        }
-    }
-
-    mutating func removeOrphans() {
-        guard !orphanCandidates.isEmpty else { return }
-        var refCounts: [String: Int] = [:]
-        for (source, rels) in package.relationshipsByPart {
-            for rel in rels where !rel.isExternal {
-                let target = OPCPackage.resolveTarget(rel.target, relativeTo: source)
-                refCounts[target, default: 0] += 1
-            }
-        }
-
-        var queue = orphanCandidates.filter { refCounts[$0, default: 0] == 0 }
-        var processed = Set<String>()
-        while let candidate = queue.popFirst() {
-            guard processed.insert(candidate).inserted,
-                  refCounts[candidate, default: 0] == 0,
-                  package.hasPart(candidate) else {
-                continue
-            }
-            for rel in package.relationships(for: candidate) where !rel.isExternal {
-                let subTarget = OPCPackage.resolveTarget(rel.target, relativeTo: candidate)
-                let updated = max(0, refCounts[subTarget, default: 0] - 1)
-                refCounts[subTarget] = updated
-                if updated == 0 {
-                    queue.insert(subTarget)
-                }
-            }
-            package.removePart(candidate)
-            package.overrideContentTypes[candidate] = nil
-            package.relationshipsByPart[candidate] = nil
         }
     }
 }

@@ -117,6 +117,19 @@ struct BIFFFormulaBook {
     }
 
     mutating func resolveNames() {
+        // `TAX2024` became a cell when sheets got more columns. Excel puts `_` before such a name, too.
+        var taken = Set(names.compactMap { $0?.name.lowercased() })
+        var renamed: [String: String] = [:]
+        for index in names.indices {
+            guard let name = names[index]?.name, Workbook.isReadAsCell(name) else { continue }
+            let lower = name.lowercased()
+            if renamed[lower] == nil {
+                var free = "_" + name
+                while !taken.insert(free.lowercased()).inserted { free = "_" + free }
+                renamed[lower] = free
+            }
+            names[index]?.name = renamed[lower] ?? name
+        }
         for case let entry? in names {
             guard let parsed = entry.formula, let text = try? render(parsed, at: nil) else { continue }
             if let scope = entry.scope { locals[scope, default: [:]][entry.name] = text } else { globals[entry.name] = text }
