@@ -357,7 +357,7 @@ extension WordFlow {
         let edges = (left: max(0, min(indent, indent + metrics.firstLineIndent)), right: usableWidth)
         let rules = WordParagraphBreakRules(
             keepsLinesTogether: keepsLinesTogether, widowControl: metrics.widowControl, keepsWithNext: keepsWithNext && nextBlock != nil,
-            shading: paragraph.shadingColor ?? cascade.inherited(\.shadingColor),
+            shading: cascade.shading(for: paragraph),
             borders: paragraph.borders ?? cascade.inherited(\.borders),
             left: isRTL ? width - edges.right : edges.left, right: isRTL ? width - edges.left : edges.right
         )
