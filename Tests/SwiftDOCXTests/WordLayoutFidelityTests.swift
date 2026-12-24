@@ -395,10 +395,10 @@ struct WordLayoutFidelityTests {
         let pages = try Self.pages(Self.open(filler + Self.table(row, columns: 2)))
         #expect(pages.count == 2)
         #expect(pages[0].filter { $0.text.hasPrefix("c") }.count == linesOnFirstPage)
-        let content = pages.flatMap { $0 }.map(\.text).filter { $0.hasPrefix("c") }
-        #expect(content == (1...12).map { "c\($0)" })
+        let texts: [String] = pages.flatMap { $0 }.map(\.text)
+        #expect(texts.filter { $0.hasPrefix("c") } == (1...12).map { "c\($0)" })
         for page in pages { #expect(page.allSatisfy { $0.frame.maxY.points <= 350.01 }) }
-        #expect(pages.flatMap { $0 }.filter { $0.text == "side" }.count == 1)
+        #expect(texts.filter { $0 == "side" }.count == 1)
     }
 
     private static func mergedRows(merged: Int, rows: Int) -> String {
