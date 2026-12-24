@@ -20,10 +20,12 @@ public final class OfficeFontRegistry: @unchecked Sendable {
     private var nextFontID = 1
     private var customFaces: [(id: Int, alias: String?, face: SFNTFontFace)] = []
     private var systemFontPaths: [URL] = []
+    /// The names of these files as in `normalizeKey`.
+    private var systemFontStems: [String] = []
     private var loadedSystemByPath: [String: [SFNTFontFace]] = [:]
-    private var familyIndex: [String: [SFNTFontFace]] = [:]
-    /// Families whose files have all been looked for. Before that, the index may know only some of their styles.
-    private var searchedFamilies: Set<String> = []
+    /// Faces by the name they were asked for. They depend on that name and the installed and registered fonts only, never on
+    /// what else was loaded before: the same document has to look the same every time.
+    private var facesByName: [String: [SFNTFontFace]] = [:]
     private var orderedFallbacks: [SFNTFontFace] = []
     private var didLoadFallbacks = false
     private var resolvedFonts: [FontRequest: SFNTFontFace?] = [:]
@@ -36,7 +38,10 @@ public final class OfficeFontRegistry: @unchecked Sendable {
         let italic: Bool
     }
 
-    private init() {}
+    /// The folders with the fonts of the system; `nil` for the usual ones.
+    private let folders: [URL]?
+
+    init(folders: [URL]? = nil) { self.folders = folders }
 
     /// Adds the fonts of a TrueType, OpenType or collection file (`.ttf`, `.otf`, `.ttc`). They take precedence over
     /// installed fonts with the same name. `familyAlias` is another name under which documents may ask for them.
@@ -58,8 +63,8 @@ public final class OfficeFontRegistry: @unchecked Sendable {
             let id = nextFontID
             nextFontID += 1
             customFaces.insert((id: id, alias: familyAlias, face: face), at: 0)
-            indexFaceLocked(face, extraAlias: familyAlias, prepend: true)
         }
+        facesByName.removeAll()
         resolvedFonts.removeAll()
         textFonts.removeAll()
         scriptFaces.removeAll()
@@ -150,8 +155,7 @@ extension OfficeFontRegistry {
         defer { lock.unlock() }
         ensureDiscoveredLocked()
         let key = Self.normalizeKey(family)
-        loadMatchingSystemFontPathsLocked(matchingKey: key)
-        return Self.selectBestStyle(from: familyIndex[key] ?? [], bold: bold, italic: italic)
+        return Self.selectBestStyle(from: facesLocked(named: key), bold: bold, italic: italic)
     }
 
     private func resolveFontLocked(family: String?, bold: Bool, italic: Bool) -> SFNTFontFace? {
@@ -160,16 +164,9 @@ extension OfficeFontRegistry {
         var candidates = [SFNTFontFace]()
         if let family, !family.isEmpty {
             let key = Self.normalizeKey(family)
-            loadMatchingSystemFontPathsLocked(matchingKey: key)
-            candidates.append(contentsOf: familyIndex[key] ?? [])
+            candidates = facesLocked(named: key)
             if candidates.isEmpty {
-                for aliasKey in Self.fallbackFamilyKeys(for: key) {
-                    loadMatchingSystemFontPathsLocked(matchingKey: aliasKey)
-                    if let hit = familyIndex[aliasKey], !hit.isEmpty {
-                        candidates.append(contentsOf: hit)
-                        break
-                    }
-                }
+                candidates = Self.fallbackFamilyKeys(for: key).lazy.map(facesLocked).first { !$0.isEmpty } ?? []
             }
         }
 
@@ -408,25 +405,29 @@ extension OfficeFontRegistry {
         ]
     }
 
-    fileprivate func indexFaceLocked(_ face: SFNTFontFace, extraAlias: String?, prepend: Bool) {
-        var keys = Set<String>()
-        keys.insert(Self.normalizeKey(face.familyName))
-        keys.insert(Self.normalizeKey(face.typographicFamilyName))
-        keys.insert(Self.normalizeKey(face.fullName))
-        keys.insert(Self.normalizeKey(face.postScriptName))
-        for loc in face.localizedNames {
-            keys.insert(Self.normalizeKey(loc))
+    private static func has(_ face: SFNTFontFace, name key: String, alias: String? = nil) -> Bool {
+        let names = [face.familyName, face.typographicFamilyName, face.fullName, face.postScriptName, alias ?? ""] + face.localizedNames
+        return names.contains { normalizeKey($0) == key }
+    }
+
+    /// Registered and installed faces with a name.
+    private func facesLocked(named key: String) -> [SFNTFontFace] {
+        guard !key.isEmpty else { return [] }
+        if let known = facesByName[key] { return known }
+        func installed(in files: [URL]) -> [SFNTFontFace] {
+            files.flatMap(loadFontFileLocked).filter { Self.has($0, name: key) }
         }
-        if let extraAlias, !extraAlias.isEmpty {
-            keys.insert(Self.normalizeKey(extraAlias))
+        var found = installed(in: filesLocked(for: key))
+        if found.isEmpty {
+            // Names such as "Arial Gras" stand only inside a file of the family, here "Arial Bold".
+            let stems = systemFontStems.filter { $0.count >= 4 && key.hasPrefix($0) }
+            if let family = stems.max(by: { ($0.count, $0) < ($1.count, $1) }) { found = installed(in: filesLocked(for: family)) }
         }
-        for key in keys where !key.isEmpty {
-            if prepend {
-                familyIndex[key, default: []].insert(face, at: 0)
-            } else {
-                familyIndex[key, default: []].append(face)
-            }
-        }
+        let faces = customFaces.filter { Self.has($0.face, name: key, alias: $0.alias) }.map(\.face) + found
+        // Names come from untrusted documents.
+        if facesByName.count >= 4_096 { facesByName.removeAll() }
+        facesByName[key] = faces
+        return faces
     }
 
     fileprivate func ensureDiscoveredLocked() {
@@ -435,6 +436,12 @@ extension OfficeFontRegistry {
 
         #if !os(WASI)
         let fm = FileManager.default
+        defer { systemFontStems = systemFontPaths.map { Self.normalizeKey($0.deletingPathExtension().lastPathComponent) } }
+        var seenPaths = Set<String>()
+        if let folders {
+            for folder in folders { collectFontFiles(in: folder, fm: fm, depth: 0, seen: &seenPaths, into: &systemFontPaths) }
+            return
+        }
         var roots = [URL]()
         let env = ProcessInfo.processInfo.environment
 
@@ -460,7 +467,6 @@ extension OfficeFontRegistry {
         }
         #endif
 
-        var seenPaths = Set<String>()
         for root in roots {
             collectFontFiles(in: root, fm: fm, depth: 0, seen: &seenPaths, into: &systemFontPaths)
         }
@@ -483,7 +489,8 @@ extension OfficeFontRegistry {
               ) else {
             return
         }
-        for item in items {
+        // The system gives the files in any order.
+        for item in items.sorted(by: { $0.path < $1.path }) {
             if out.count >= 8_192 { break }
             let ext = item.pathExtension.lowercased()
             if Self.supportedExtensions.contains(ext) {
@@ -509,11 +516,6 @@ extension OfficeFontRegistry {
         }
         let faces = SFNTFontFace.parseFaces(from: data)
         loadedSystemByPath[key] = faces
-        for face in faces {
-            indexFaceLocked(face, extraAlias: nil, prepend: false)
-        }
-        // A file can also provide families that were looked up before it was loaded.
-        resolvedFonts.removeAll(keepingCapacity: true)
         return faces
     }
 
@@ -540,21 +542,14 @@ extension OfficeFontRegistry {
         return out
     }
 
-    fileprivate func loadMatchingSystemFontPathsLocked(matchingKey: String) {
-        guard !matchingKey.isEmpty, !searchedFamilies.contains(matchingKey) else { return }
-        // Names come from untrusted documents.
-        if searchedFamilies.count >= 4_096 { searchedFamilies.removeAll() }
-        searchedFamilies.insert(matchingKey)
-        let patterns = Self.stemAliasPatterns(for: matchingKey)
-        var loadedCount = 0
-        for url in systemFontPaths {
-            let stem = Self.normalizeKey(url.deletingPathExtension().lastPathComponent)
-            if patterns.contains(where: { stem.contains($0) || $0.contains(stem) }) {
-                _ = loadFontFileLocked(url)
-                loadedCount += 1
-                if loadedCount >= 24 { break }
-            }
+    /// The files whose name suggests a family.
+    private func filesLocked(for key: String) -> [URL] {
+        let patterns = Self.stemAliasPatterns(for: key)
+        let fitting = systemFontStems.indices.lazy.filter { index in
+            let stem = self.systemFontStems[index]
+            return patterns.contains { stem.contains($0) || $0.contains(stem) }
         }
+        return fitting.prefix(24).map { systemFontPaths[$0] }
     }
 
     fileprivate func ensureFallbackPoolLocked() {
