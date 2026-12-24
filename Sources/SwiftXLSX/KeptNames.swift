@@ -67,15 +67,13 @@ extension Workbook {
     func invalidNames() -> [(sheet: Int?, name: String)] {
         let forbidden = CharacterSet(charactersIn: "!\"#$%&'()*+,-/:;<=>@[]^`{|}~").union(.whitespacesAndNewlines)
         func invalid(_ names: [String: String], sheet: Int?) -> [(sheet: Int?, name: String)] {
-            let sheetName = sheet.map { index in
-                (sheets[index].sourcePath.flatMap { source?.originals[$0]?.name } ?? sheets[index].name).lowercased()
-            }
-            var seen = Set<String>()
+            let known = sheet.map { sheets[$0].sourcePath.flatMap { source?.originals[$0]?.definedNames } } ?? source?.originalNames
+            func isKnown(_ name: String) -> Bool { known?[name] != nil }
+            var seen = Set(names.keys.filter(isKnown).map { $0.lowercased() })
             let found = names.keys.sorted().filter { name in
-                let lower = name.lowercased()
-                if !seen.insert(lower).inserted { return true }
-                if source?.preservedDefinedNameElements[DefinedNameKey(sheetNameLower: sheetName, nameLower: lower)] != nil { return false }
-                return name.isEmpty || name.utf16.count > 255 || name.first?.isNumber == true || name.first == "."
+                if isKnown(name) { return false }
+                return !seen.insert(name.lowercased()).inserted || name.isEmpty || name.utf16.count > 255
+                    || name.first?.isNumber == true || name.first == "."
                     || name.rangeOfCharacter(from: forbidden) != nil || Self.isReadAsCell(name)
             }
             return found.map { (sheet, $0) }

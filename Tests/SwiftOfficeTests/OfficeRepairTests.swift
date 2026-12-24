@@ -114,6 +114,21 @@ struct OfficeRepairTests {
         #expect(saved.sheets[0]["C5"]?.style.fontName == "Georgia" && saved.sheets[0]["A2"]?.style.fontName == "Verdana")
     }
 
+    /// Excel would rename one of them. That is no reason to refuse a change somewhere else.
+    @Test func namesOfTheFileStayWhateverTheyAre() throws {
+        let made = Workbook(sheets: [Worksheet(name: "S", rows: [[1, 2]])], definedNames: ["Alpha": "S!$A$1"])
+        var package = try OPCPackage(data: made.data())
+        let path = "/xl/workbook.xml", end = "</definedNames>"
+        let more = #"<definedName name="alpha">S!$B$1</definedName><definedName name="R1">1</definedName>"# + end
+        package.setBinaryPart(path, data: Data(try Self.text(package, path).replacingOccurrences(of: end, with: more).utf8))
+        var book = try Workbook(data: package.serialize())
+        book.sheets[0]["A3"] = 3
+        let saved = try Workbook(data: book.data())
+        #expect(saved.definedNames == ["Alpha": "S!$A$1", "alpha": "S!$B$1", "R1": "1"])
+        book.definedNames["ALPHA"] = "1"
+        #expect(throws: OfficeError.self) { try book.data() }
+    }
+
     @Test("Defined names that Excel deletes are reported and not saved",
         arguments: ["TAX2024", "Tax0001", "R1C1", "c", "two words", "1st", "a-b", ""])
     func invalidNames(name: String) throws {
