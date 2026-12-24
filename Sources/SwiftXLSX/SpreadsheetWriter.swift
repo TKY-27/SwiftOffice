@@ -818,6 +818,8 @@ extension Workbook {
 
     static func purgePart(_ part: String, from package: inout OPCPackage) {
         let norm = OPCPackage.normalizePartPath(part)
+        // An address outside the file resolves to the package itself, whose relationships must stay.
+        guard norm != "/" else { return }
         package.removePart(norm)
         package.overrideContentTypes[norm] = nil
         package.relationshipsByPart[norm] = nil

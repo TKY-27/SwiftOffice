@@ -246,8 +246,8 @@ enum PackageReader {
 
         for (index, sldIdEl) in sldIdElements.enumerated() {
             guard let rId = relIdAttribute("id", on: sldIdEl),
-                  let rel = presRelsById[rId],
-                  !rel.isExternal else { continue }
+                  let rel = presRelsById[rId], !rel.isExternal,
+                  isRelType(rel.type, matching: OPCRelationshipTypes.slide, suffix: "/slide") else { continue }
             let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: presPath)
             let numericID = sldIdEl[attribute: "id"]
             var customNameID: SlideID?

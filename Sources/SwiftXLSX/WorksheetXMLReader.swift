@@ -703,7 +703,8 @@ extension Worksheet {
             let rich = richSIs.indices.contains(id) ? richSIs[id] : nil
             return (.text(strings[id]), ph, rich)
         case "inlineStr":
-            guard let isNode = node.firstChild(localName: "is") else { return (.text(""), nil, nil) }
+            // LibreOffice writes the result of a formula like this, in <v>.
+            guard let isNode = node.firstChild(localName: "is") else { return (.text(SpreadsheetXML.unescape(raw)), nil, nil) }
             if isNode.children.count == 1, case .element(let t) = isNode.children[0], t.localName == "t" {
                 return (.text(SpreadsheetXML.unescape(t.textContent)), nil, nil)
             }

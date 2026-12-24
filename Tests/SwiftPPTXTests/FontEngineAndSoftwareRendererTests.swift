@@ -454,6 +454,35 @@ enum SyntheticSFNTBuilder {
             makeBoxTrueTypeGlyph(xMin: 0, yMin: 0, xMax: 900, yMax: 900),
             composite([(flags: 0x0002, gid: 4, args: [0x05, 0x05])])
         ]
+        return packGlyphs(
+            glyphs, characters: [(0x0041, 3), (0x0042, 5)], widths: [500, 600, 600, 700, 900, 900],
+            familyName: familyName, postScriptName: postScriptName
+        )
+    }
+
+    /// Glyphs 1 to 15 each consist of eight copies of the next one, so 'A' would have 8^15 boxes.
+    static func makeNestedTrueTypeFont(familyName: String, postScriptName: String) -> Data {
+        var glyphs: [[UInt8]] = [[]]
+        for next in UInt16(2)...16 {
+            var glyph = [UInt8]()
+            for value: Int16 in [-1, 0, 0, 100, 100] { putI16(&glyph, value) }
+            for copy in 0..<8 {
+                putU16(&glyph, copy < 7 ? 0x0022 : 0x0002)
+                putU16(&glyph, next)
+                glyph += [1, 1]
+            }
+            glyphs.append(glyph)
+        }
+        glyphs.append(makeBoxTrueTypeGlyph(xMin: 0, yMin: 0, xMax: 100, yMax: 100))
+        return packGlyphs(
+            glyphs, characters: [(0x0041, 1)], widths: Array(repeating: 500, count: glyphs.count),
+            familyName: familyName, postScriptName: postScriptName
+        )
+    }
+
+    private static func packGlyphs(
+        _ glyphs: [[UInt8]], characters: [(UInt32, UInt32)], widths: [UInt16], familyName: String, postScriptName: String
+    ) -> Data {
         var glyf = [UInt8]()
         var loca = [UInt8]()
         for glyph in glyphs {
@@ -465,13 +494,13 @@ enum SyntheticSFNTBuilder {
         return packSFNT(
             version: 0x0001_0000,
             tables: [
-                (tag("cmap"), makeCmapFormat12(mappings: [(0x0041, 3), (0x0042, 5)])),
+                (tag("cmap"), makeCmapFormat12(mappings: characters)),
                 (tag("glyf"), glyf),
                 (tag("head"), makeHeadTable(indexToLocFormat: 1)),
-                (tag("hhea"), makeHheaTable(numHMetrics: 6)),
-                (tag("hmtx"), makeHmtxTable(widths: [500, 600, 600, 700, 900, 900])),
+                (tag("hhea"), makeHheaTable(numHMetrics: UInt16(glyphs.count))),
+                (tag("hmtx"), makeHmtxTable(widths: widths)),
                 (tag("loca"), loca),
-                (tag("maxp"), makeMaxpTable(isCFF: false, numGlyphs: 6)),
+                (tag("maxp"), makeMaxpTable(isCFF: false, numGlyphs: UInt16(glyphs.count))),
                 (tag("name"), makeNameTable(familyName: familyName, postScriptName: postScriptName))
             ]
         )

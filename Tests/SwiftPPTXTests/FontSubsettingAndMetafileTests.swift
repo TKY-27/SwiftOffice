@@ -54,6 +54,15 @@ struct FontSubsettingAndMetafileTests {
         #expect(subset.count < full.count)
     }
 
+    @Test("Compound glyphs that consist of each other take little time and memory", .timeLimit(.minutes(1)))
+    func nestedCompoundGlyphsAreBounded() throws {
+        let data = SyntheticSFNTBuilder.makeNestedTrueTypeFont(familyName: "Nested", postScriptName: "Nested")
+        let face = try #require(SFNTFontFace.parseFaces(from: data).first)
+        let segments = try #require(face.outlineSegments(for: 1))
+        #expect(!segments.isEmpty)
+        #expect(segments.count < 100_000)
+    }
+
     @Test func componentWalkerFollowsMoreComponentsAndArgumentSizes() {
         // Two components: word args + scale, then byte args (last).
         let glyph: [UInt8] = [0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0,

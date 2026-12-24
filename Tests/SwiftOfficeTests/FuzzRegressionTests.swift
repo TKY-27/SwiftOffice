@@ -30,6 +30,24 @@ struct FuzzRegressionTests {
         #expect(try OfficeDocument(data: archive.serialize()).plainText().contains("First"))
     }
 
+    @Test("A slide master in the list of slides is not taken for a slide")
+    func masterInSlideList() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "First"), Slide(title: "Second")]).data())
+        let path = "ppt/presentation.xml"
+        let relationships = package.relationships(for: path)
+        let master = try #require(relationships.first { $0.type == OPCRelationshipTypes.slideMaster })
+        let slide = try #require(relationships.first { $0.type == OPCRelationshipTypes.slide })
+        var document = try #require(try package.xmlPart(path))
+        document.root.mapElements { list in
+            guard list.localName == "sldIdLst" else { return }
+            list.mapElements { entry in
+                if entry[attribute: "r:id"] == slide.id { entry[attribute: "r:id"] = master.id }
+            }
+        }
+        try package.setXMLPart(path, contentType: OPCContentTypes.presentation, document: document)
+        #expect(try Presentation(data: package.serialize()).slides.count == 1)
+    }
+
     @Test("A merged range as large as the sheet is converted without visiting its cells", .timeLimit(.minutes(1)))
     func hugeMergedRange() throws {
         var sheet = Worksheet(name: "S", rows: [["a", "b", "c", "d"], ["e", "f", "g", "h"]])
@@ -62,5 +80,102 @@ struct FuzzRegressionTests {
         let found = Workbook(sheets: [sheet]).validate().issues.filter { $0.code == "XLSX_OVERLAPPING_MERGES" }
         #expect(found.count == 2_000)
         #expect(found.last?.message.contains("D1:E2 and E2:F3") == true)
+    }
+
+    @Test("A fraction with more digits than an integer holds is shown as a number", arguments: [
+        ("#/9000000000000000000", 45_000.75, "45000.75"), ("??/???????", 1.5e14, "150000000000000"), ("# ??/??", 2.5, "2  1/2 ")
+    ])
+    func hugeFractions(code: String, value: Double, shown: String) {
+        #expect(SpreadsheetFormat.formatValue(value, formatCode: code).text == shown)
+    }
+
+    @Test("Wrong counts in the statistics of a presentation do not stop a save", arguments: ["-1", "9223372036854775807"])
+    func wrongSlideCounts(count: String) throws {
+        let vt = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+        func variant(_ value: String) -> String { "<vt:variant>\(value)</vt:variant>" }
+        let groups = [("Fonts", count), ("Theme", count), ("Titles", "1")].map { name, number in
+            variant("<vt:lpstr>\(name)</vt:lpstr>") + variant("<vt:i4>\(number)</vt:i4>")
+        }
+        let markup = """
+        <Properties xmlns="\(OPCNamespaces.extendedProperties)" xmlns:vt="\(vt)"><Words>\(count)</Words><Slides>\(count)</Slides>\
+        <HeadingPairs><vt:vector size="6" baseType="variant">\(groups.joined())</vt:vector></HeadingPairs>\
+        <TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>First</vt:lpstr></vt:vector></TitlesOfParts></Properties>
+        """
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "First")]).data())
+        package.setBinaryPart("docProps/app.xml", contentType: OPCContentTypes.extendedProperties, data: Data(markup.utf8))
+        var deck = try Presentation(data: package.serialize())
+        deck.slides.append(Slide(title: "Second"))
+        #expect(try Presentation(data: deck.data()).slides.map(\.title) == ["First", "Second"])
+    }
+
+    private static func workbook(changing relationships: (inout [OPCRelationship]) -> Void) throws -> Data {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "S", rows: [["a", 1]])]).data())
+        let key = try #require(package.relationshipsByPart.keys.first { $0.lowercased().hasSuffix("xl/workbook.xml") })
+        relationships(&package.relationshipsByPart[key, default: []])
+        return try package.serialize()
+    }
+
+    @Test("A calculation chain at a web address does not cost an edited workbook its main part")
+    func calculationChainOutsideFile() throws {
+        let data = try Self.workbook { relationships in
+            relationships.append(OPCRelationship(
+                id: "chain", type: OPCNamespaces.relationships + "/calcChain", target: "http://example.com/calcChain.xml"
+            ))
+        }
+        var book = try Workbook(data: data)
+        book.sheets[0]["C3"] = "edited"
+        #expect(try Workbook(data: book.data()).sheets[0]["C3"]?.value == .text("edited"))
+    }
+
+    @Test("A workbook that uses one part for two purposes is refused, because a save would destroy one of them", arguments: [
+        ("/styles", "sharedStrings.xml"), ("/styles", ""), ("/sharedStrings", "worksheets/sheet1.xml"), ("/theme", "styles.xml")
+    ])
+    func partWithTwoPurposes(kind: String, target: String) throws {
+        let data = try Self.workbook { relationships in
+            for index in relationships.indices where relationships[index].type.hasSuffix(kind) { relationships[index].target = target }
+        }
+        #expect(throws: OfficeError.self) { try Workbook(data: data) }
+    }
+
+    @Test("A damaged part without content does not make the saved file unreadable")
+    func emptyCompressedPart() throws {
+        let slice = CompressedEntrySlice(
+            rawCompressed: Data(), method: ZIPArchive.methodDeflate, crc32: 1, uncompressedSize: 1_108, maxCompressionRatio: 0
+        )
+        let entries = [ZIPEntry(path: "a.bin", payload: .compressed(slice)), ZIPEntry(path: "b.xml", data: Data("<b/>".utf8))]
+        let saved = try ZIPArchive(data: ZIPArchive(entries: entries).serialize())
+        #expect(throws: OfficeError.self) { try saved.entries[0].decodedData() }
+        #expect(try saved.entries[1].decodedData() == Data("<b/>".utf8))
+    }
+
+    /// A workbook with one sheet, whose cells and shared strings are given as XML.
+    private static func workbook(cells: String, strings: String) throws -> Data {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "S", rows: [["a"]])]).data())
+        let sheet = try #require(package.partPaths.first { $0.contains("worksheets/sheet") && !$0.hasSuffix(".rels") })
+        let table = try #require(package.partPaths.first { $0.hasSuffix("sharedStrings.xml") })
+        let namespace = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+        let rows = "<worksheet \(namespace)><sheetData><row r=\"1\">\(cells)</row></sheetData></worksheet>"
+        package.setBinaryPart(sheet, data: Data(rows.utf8))
+        package.setBinaryPart(table, data: Data("<sst \(namespace)>\(strings)</sst>".utf8))
+        return try package.serialize()
+    }
+
+    @Test("Both readers find strings that are stored in an uncommon way")
+    func uncommonStrings() throws {
+        let data = try Self.workbook(
+            cells: #"<c r="A1" t="s"><v>1</v></c><c r="B1" t="inlineStr"><f>A1</f><v>Result</v></c><c r="C1" t="s"><v/></c>"#,
+            strings: "<sstItem><t>zero</t></sstItem><sstItem><t>one</t></sstItem>"
+        )
+        let sheet = try Workbook(data: data).sheets[0]
+        let row = try #require(try StreamingXLSXReader(data: data).rows(ofSheetAt: 0).nextRow())
+        #expect([sheet["A1"]?.value, sheet["B1"]?.value] == [.text("one"), .text("Result")])
+        #expect([row.value(atColumn: 1), row.value(atColumn: 2), row.value(atColumn: 3)] == [.text("one"), .text("Result"), .blank])
+    }
+
+    @Test("A number of a shared string that does not exist is an error in both readers, not a text")
+    func missingSharedString() throws {
+        let data = try Self.workbook(cells: #"<c r="A1" t="s"><v>7</v></c>"#, strings: "<si><t>zero</t></si>")
+        #expect(throws: OfficeError.self) { try Workbook(data: data) }
+        #expect(throws: OfficeError.self) { try StreamingXLSXReader(data: data).rows(ofSheetAt: 0).nextRow() }
     }
 }

@@ -121,7 +121,7 @@ extension ZIPArchive {
             uncompSize = slice.uncompressedSize
             crc = slice.crc32
             // An empty DEFLATE stream still has two bytes, so an entry without any can only be stored.
-            method = slice.rawCompressed.isEmpty ? methodStored : slice.method
+            method = slice.rawCompressed.isEmpty && slice.uncompressedSize == 0 ? methodStored : slice.method
             payload = slice.rawCompressed
 
         case .compressed:

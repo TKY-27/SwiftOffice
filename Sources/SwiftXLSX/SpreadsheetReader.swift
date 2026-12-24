@@ -72,6 +72,7 @@ enum SpreadsheetXML {
             try body(item.detached(from: readNamespaces()))
         }
         guard let root else { return false }
+        guard root.localName == "sst" else { throw OfficeError.invalidWorkbook("The shared strings part has other content") }
         // Some early producers name the items <sstItem>.
         if isEmpty { try root.children(localName: "sstItem").forEach { try body($0.detached(from: root)) } }
         return true
@@ -700,6 +701,19 @@ extension Workbook {
         return (loadedSheets, originals, drawingIDs, tabs)
     }
 
+    /// Saving writes each of these parts for its purpose. With two purposes, one content would replace the other.
+    private static func checkPurposes(of relationships: [OPCRelationship], workbookPath: String) throws {
+        let kinds: Set<Substring> = ["worksheet", "styles", "sharedStrings", "sheetMetadata", "calcChain", "theme"]
+        var purposes: [String: Substring] = [OPCPackage.canonicalKey(OPCPackage.normalizePartPath(workbookPath)): "workbook"]
+        for relationship in relationships {
+            guard let kind = relationship.type.split(separator: "/").last, kinds.contains(kind),
+                  let path = OPCPackage.resolveInternalTarget(of: relationship, relativeTo: workbookPath) else { continue }
+            guard purposes.updateValue(kind, forKey: OPCPackage.canonicalKey(path)) ?? kind == kind else {
+                throw OfficeError.invalidWorkbook("The part \(path) has two purposes")
+            }
+        }
+    }
+
     private static func loadWorkbookResources(
         package: OPCPackage,
         workbookPath: String,
@@ -707,6 +721,7 @@ extension Workbook {
         remaining: inout Int
     ) throws -> LoadedWorkbookResources {
         let relationships = package.relationships(for: workbookPath)
+        try checkPurposes(of: relationships, workbookPath: workbookPath)
         func target(_ kind: String) throws -> String? {
             try relationships.first { $0.type.hasSuffix("/" + kind) }
                 .map { try SpreadsheetXML.path($0, from: workbookPath) }
@@ -715,6 +730,9 @@ extension Workbook {
         let themePalette = SpreadsheetStyles.parseThemePalette(themeRoot)
         let stylePath = try target("styles")
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits).withDefaultNamespace() }
+        guard styleRoot == nil || styleRoot?.localName == "styleSheet" else {
+            throw OfficeError.invalidWorkbook("The styles part has other content")
+        }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
         let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
         let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, themePalette: themePalette)
