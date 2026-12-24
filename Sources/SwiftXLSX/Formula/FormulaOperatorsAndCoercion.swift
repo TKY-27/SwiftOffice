@@ -164,70 +164,13 @@ extension FormulaEvaluationEngine {
             return .scalar(.error(.ref))
         }
 
-        let norm = table.range.normalized
-        let firstDataRow = norm.start.row + (table.hasHeaderRow ? 1 : 0)
-        let lastDataRow = norm.end.row - (table.hasTotalsRow ? 1 : 0)
-
-        let colStart: Int
-        let colEnd: Int
-        if let startColName = sref.startColumn {
-            guard let c1Offset = table.columnNames.firstIndex(where: { $0.caseInsensitiveCompare(startColName) == .orderedSame }) else {
-                return .scalar(.error(.ref))
-            }
-            let endColName = sref.endColumn ?? startColName
-            guard let c2Offset = table.columnNames.firstIndex(where: { $0.caseInsensitiveCompare(endColName) == .orderedSame }) else {
-                return .scalar(.error(.ref))
-            }
-            colStart = norm.start.column + min(c1Offset, c2Offset)
-            colEnd = norm.start.column + max(c1Offset, c2Offset)
-        } else {
-            colStart = norm.start.column
-            colEnd = norm.end.column
-        }
-
-        let items = sref.items.isEmpty ? [.data] : sref.items
-        if items.contains(.thisRow) {
-            guard let curAddr = context.currentAddress,
-                  curAddr.row >= firstDataRow && curAddr.row <= lastDataRow else {
-                return .scalar(.error(.value))
-            }
-            let r = CellRange(
-                uncheckedStart: CellAddress(uncheckedRow: curAddr.row, column: colStart),
-                end: CellAddress(uncheckedRow: curAddr.row, column: colEnd)
-            )
+        switch table.cells(of: sref, row: context.currentAddress?.row) {
+        case .failure(let failure): return .scalar(.error(failure.error))
+        case .success(let range):
             return .reference(EvaluatedReference(area: ReferenceArea(
-                startSheetIndex: tableSheetIdx, endSheetIndex: tableSheetIdx, rawRange: r
+                startSheetIndex: tableSheetIdx, endSheetIndex: tableSheetIdx, rawRange: range
             )))
         }
-
-        var rowMin = Int.max, rowMax = Int.min
-        for spec in items {
-            switch spec {
-            case .all:
-                rowMin = min(rowMin, norm.start.row); rowMax = max(rowMax, norm.end.row)
-            case .data:
-                guard firstDataRow <= lastDataRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, firstDataRow); rowMax = max(rowMax, lastDataRow)
-            case .headers:
-                guard table.hasHeaderRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, norm.start.row); rowMax = max(rowMax, norm.start.row)
-            case .totals:
-                guard table.hasTotalsRow else { return .scalar(.error(.ref)) }
-                rowMin = min(rowMin, norm.end.row); rowMax = max(rowMax, norm.end.row)
-            case .thisRow:
-                break
-            }
-        }
-
-        guard rowMin <= rowMax else { return .scalar(.error(.ref)) }
-        return .reference(EvaluatedReference(area: ReferenceArea(
-            startSheetIndex: tableSheetIdx,
-            endSheetIndex: tableSheetIdx,
-            rawRange: CellRange(
-                uncheckedStart: CellAddress(uncheckedRow: rowMin, column: colStart),
-                end: CellAddress(uncheckedRow: rowMax, column: colEnd)
-            )
-        )))
     }
 
     mutating func resolveSpillOperator(on base: FormulaValue) -> FormulaValue {
