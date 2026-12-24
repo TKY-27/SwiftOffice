@@ -261,8 +261,10 @@ struct DocumentSanitizerPackageScrubber {
         let package: OPCPackage
         do {
             package = try OPCPackage(data: data, limits: limits)
-        } catch OfficeError.damaged(_, part: _?) {
-            return nil
+        } catch {
+            // A pattern in the `catch` itself crashes Swift compilers that are built with assertions, as on Windows.
+            if case .damaged(_, part: _?) = error { return nil }
+            throw error
         }
         guard (try? package.officeVariant()) != nil else { return nil }
         return try OfficeDocument(data: data, limits: limits, allowMacros: true)
