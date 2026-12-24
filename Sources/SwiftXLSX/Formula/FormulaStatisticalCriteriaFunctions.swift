@@ -446,7 +446,7 @@ extension FormulaEvaluationEngine {
         if let cIdx = colIdx {
             // Every row that an index gives for one exact value matches, so a saved column needs no look at them.
             if usesSavedResults, let keys = matcher.exactLookupKeys, keys.count == 1 {
-                matchCount = cIdx.slice(of: cIdx.exactBuckets[keys[0]] ?? []).count
+                matchCount = Int64(cIdx.slice(of: cIdx.exactBuckets[keys[0]] ?? []).count)
             } else if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
                 missingInput.spend(cands.count)
                 for r in cands where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }

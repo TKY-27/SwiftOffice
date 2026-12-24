@@ -43,8 +43,7 @@ struct ExcelResultsTests {
 
     @Test(arguments: ["ExcelResults", "ExcelBoundaries"])
     func recordedExcelResults(_ fixture: String) throws {
-        let url = try #require(Bundle.module.url(forResource: fixture, withExtension: "json", subdirectory: "Fixtures"))
-        let recording = try JSONDecoder().decode(Recording.self, from: Data(contentsOf: url))
+        let recording = try JSONDecoder().decode(Recording.self, from: fixtureData("\(fixture).json"))
         let table = SpreadsheetTable(name: "Sales", sheetName: "Data", range: try CellRange("G1:J7"),
                                      columnNames: ["Name", "Age", "City", "Pay"])
         var data = Worksheet(name: "Data", tables: [table])
