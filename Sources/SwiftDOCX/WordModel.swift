@@ -760,6 +760,11 @@ public struct WordPreservedElement: Sendable, Hashable, Codable {
         self.xml = xml
         self.relationships = relationships
     }
+
+    /// The picture font of a `w:sym`, such as Wingdings.
+    var pictureFont: String? {
+        xml.firstDescendant(localName: "sym")?.attribute(localName: "font").flatMap { SymbolFont.isPictureFont($0) ? $0 : nil }
+    }
 }
 
 /// An Office Math (`m:oMath` / `m:oMathPara`) mathematical expression.

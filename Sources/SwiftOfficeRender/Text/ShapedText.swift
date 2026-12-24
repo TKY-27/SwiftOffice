@@ -190,7 +190,9 @@ package enum ComplexScript {
 extension TextRun {
     /// The runs of a paragraph, cut where the direction changes. Lines are broken afterwards, so a number or a hyphen
     /// goes the same way wherever in a line it ends up (UAX #9). Text that only goes from left to right stays as it is.
+    /// Signs of a second font, such as an arrow in Wingdings among letters in Arial, become runs in that font.
     package static func directed(_ runs: [TextRun], isRightToLeft: Bool) -> [TextRun] {
+        let runs = runs.flatMap(\.withSignsApart)
         guard !runs.contains(where: { $0.style.bidiLevel != nil }),
               let levels = BidirectionalText.levels(
                   of: runs.map { ($0.plainText, $0.style.isRightToLeft == true) }, isRightToLeft: isRightToLeft
@@ -200,17 +202,30 @@ extension TextRun {
 
     /// The run in pieces of one level each; `levels` has one for every character.
     package func cut(at levels: ArraySlice<UInt8>) -> [TextRun] {
-        var parts: [(text: String, level: UInt8)] = []
-        for (character, level) in zip(plainText, levels) {
-            if parts.last?.level == level {
+        cut(at: levels) { $0.bidiLevel = $1 }
+    }
+
+    private var withSignsApart: [TextRun] {
+        guard let font = style.fonts.symbol, SymbolFont.isPictureFont(font), !SymbolFont.isPictureFont(style.fonts.latin) else {
+            return [self]
+        }
+        let isSign = plainText.map { character in character.unicodeScalars.allSatisfy { (0xF000...0xF0FF).contains($0.value) } }
+        guard isSign.contains(true) else { return [self] }
+        return cut(at: isSign[...]) { if $1 { $0.fonts.latin = font } }
+    }
+
+    private func cut<Mark: Equatable>(at marks: ArraySlice<Mark>, style: (inout TextStyle, Mark) -> Void) -> [TextRun] {
+        var parts: [(text: String, mark: Mark)] = []
+        for (character, mark) in zip(plainText, marks) {
+            if parts.last?.mark == mark {
                 parts[parts.count - 1].text.append(character)
             } else {
-                parts.append((String(character), level))
+                parts.append((String(character), mark))
             }
         }
         return parts.map { part in
             var run = self
-            run.style.bidiLevel = part.level
+            style(&run.style, part.mark)
             if parts.count > 1 { run.content = .text(part.text) }
             return run
         }

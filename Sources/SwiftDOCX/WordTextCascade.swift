@@ -159,7 +159,8 @@ struct WordRunAppearance {
     let isHidden: Bool
 
     func rendered(_ text: String) -> String {
-        isUppercased ? text.uppercased() : text
+        let text = SymbolFont.text(text, font: style.fonts.latin)
+        return isUppercased ? text.uppercased() : text
     }
 
     /// The text cut into runs of one style.

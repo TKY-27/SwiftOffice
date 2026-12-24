@@ -640,7 +640,7 @@ extension PDFPageContext {
             for run in paragraph.runs {
                 let size = max(1.0, (run.style.fontSize ?? 18.0) * fontScale)
                 let tracking = (run.style.characterSpacing ?? 0.0) * fontScale
-                for ch in run.plainText {
+                for ch in run.shownText {
                     if ch.isNewline || (body.wrapsText && curY > rect.y && curY + size > rect.y + rect.height) {
                         right -= advance
                         curY = rect.y

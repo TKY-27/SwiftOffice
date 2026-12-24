@@ -281,7 +281,7 @@ struct WordHTML {
                     output += "<span class=\"math\">\(Self.escapeText(math.text))</span>"
                 }
             case .preserved(let node):
-                if !node.plainText.isEmpty { output += Self.escapeText(node.plainText) }
+                output += Self.escapeText(SymbolFont.widespread(node.plainText, font: node.pictureFont))
             }
         }
         return output
@@ -310,7 +310,7 @@ struct WordHTML {
     }
 
     private func run(_ run: WordRun) -> String {
-        var text = Self.escapeText(run.text)
+        var text = Self.escapeText(SymbolFont.widespread(run.shownText, font: run.format.fontName))
         let format = run.format
         var css: [String] = []
         if let font = format.fontName {

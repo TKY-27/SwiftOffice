@@ -378,8 +378,8 @@ extension KinsokuTextLayout {
         bStyle.fontSize = baseSize
         return TextRun.directed([TextRun(bulletString, style: bStyle)], isRightToLeft: pStyle.isRightToLeft).map { run in
             KinsokuStyledSpan(
-                text: run.plainText, style: run.style, hyperlink: nil, fontSize: baseSize,
-                widthPoints: measure(run.style, run.plainText, baseSize, TextContext()).reduce(0, +)
+                text: run.shownText, style: run.style, hyperlink: nil, fontSize: baseSize,
+                widthPoints: measure(run.style, run.shownText, baseSize, TextContext()).reduce(0, +)
             )
         }
     }
@@ -404,7 +404,7 @@ extension KinsokuTextLayout {
     ) -> [IndexedGrapheme] {
         var segGraphemes: [IndexedGrapheme] = []
         for (rIdx, run) in segRuns.enumerated() {
-            let text = run.plainText
+            let text = run.shownText
             guard !text.isEmpty else { continue }
             let rSize = max(1.0, (run.style.fontSize ?? defaultFontSize) * fontScale)
             let context = TextContext(

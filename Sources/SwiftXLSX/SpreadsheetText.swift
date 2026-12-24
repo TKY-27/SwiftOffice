@@ -140,17 +140,23 @@ extension Worksheet {
             if bounds.rows > 0 {
                 for row in 1...bounds.rows {
                     body((1...bounds.columns).map {
-                        self[row, $0].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                        self[row, $0].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                     })
                 }
             }
         } else {
             body(["Cell", "Value"])
             for address in cells.keys.sorted() {
-                let text = cells[address].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                let text = cells[address].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 body([address.description, text])
             }
         }
+    }
+}
+
+private extension Cell {
+    func shownText(epoch1904: Bool) -> String {
+        SymbolFont.text(SpreadsheetFormat.display(self, epoch1904: epoch1904), font: style.fontName)
     }
 }
 

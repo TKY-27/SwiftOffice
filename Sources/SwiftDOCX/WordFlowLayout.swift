@@ -289,8 +289,8 @@ struct WordFlow {
             format.isItalic = own.isItalic ?? format.isItalic
             format.color = own.color ?? format.color
             format.fontSize = own.fontSize ?? format.fontSize
-            // Symbol fonts are already mapped to Unicode glyphs.
-            if level?.kind == .numbered { format.fontName = own.fontName ?? format.fontName }
+            // Bullets are Unicode by now, but the signs of picture fonts are drawn best with those.
+            if level?.kind == .numbered || SymbolFont.isPictureFont(own.fontName) { format.fontName = own.fontName ?? format.fontName }
         }
         let style = cascade.appearance(of: format).style
         var typesetter = WordTypesetter([TextRun(text, style: style)])
@@ -622,7 +622,9 @@ extension WordFlow {
             appendChartInline(wordChart, state: &state)
         case .preserved(let node):
             if !node.plainText.isEmpty {
-                state.append(TextRun(node.plainText, style: state.defaultStyle), levels: levels)
+                var style = state.defaultStyle
+                if let font = node.pictureFont { style.fonts.latin = font }
+                state.append(TextRun(node.plainText, style: style), levels: levels)
             } else {
                 reserveRoom(for: node, state: &state)
             }

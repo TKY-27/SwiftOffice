@@ -93,6 +93,7 @@ extension Cell {
         let wraps = (style.wrapsText || alignment == .justified || alignment == .distributed) && !isNumeric
         var runs = richRuns(font: font, zoom: zoom, shown: formatted.text, palette: appearance.palette)
             ?? [CellTextRun(text: formatted.text, style: font)]
+        for index in runs.indices { runs[index].text = SymbolFont.text(runs[index].text, font: runs[index].style.fonts.latin) }
         var autofit = TextAutofit.none
         if let direction = rotatedDirection {
             // Along the turned line, the bottom of the cell is where text that runs upwards starts.
