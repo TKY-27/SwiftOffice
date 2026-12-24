@@ -14,6 +14,8 @@ struct WordHeadingRecord: Equatable {
     let displayPage: Int
     /// The page number in the format of the section.
     let pageLabel: String
+    /// The heading has the text of the file.
+    var isRead = false
 }
 
 struct WordPaginationOutput {
@@ -692,6 +694,13 @@ extension WordDocument {
         var bodyForeground: [PageElement] = []
         var referencedFootnotes: [Int] = []
         var maxColBottom = pageStart
+        // `w:vAlign`: the text stands in the middle or at the bottom of the page.
+        let textHeight = pageCols.map(\.height).max() ?? 0
+        let textTop = switch section.preservedSectPr?.firstChild(localName: "vAlign")?.attribute(localName: "val") {
+        case "center": pageStart + max(0, body.height - textHeight) / 2
+        case "bottom": pageStart + max(0, body.height - textHeight)
+        default: pageStart
+        }
 
         for (cIdx, col) in pageCols.enumerated() {
             let colX = left + Double(cIdx) * (geometry.colWidth + geometry.colGap)
@@ -699,9 +708,9 @@ extension WordDocument {
                 page: section.pageLabel(curPageNum),
                 totalPages: state.knownTotalPages
             )
-            bodyBackground += reevaluated.placedBackground(x: colX, y: pageStart)
-            bodyForeground += reevaluated.placed(x: colX, y: pageStart)
-            maxColBottom = max(maxColBottom, pageStart + reevaluated.height)
+            bodyBackground += reevaluated.placedBackground(x: colX, y: textTop)
+            bodyForeground += reevaluated.placed(x: colX, y: textTop)
+            maxColBottom = max(maxColBottom, textTop + reevaluated.height)
             for fnID in reevaluated.footnoteIDs where !referencedFootnotes.contains(fnID) {
                 referencedFootnotes.append(fnID)
                 state.footnotePages[fnID] = state.footnotePages[fnID] ?? state.builtPages.count
@@ -841,64 +850,10 @@ extension WordDocument {
                 title: h.title,
                 anchor: anchor,
                 displayPage: activeStartDisplayPage + pageOffset,
-                pageLabel: pageLabel(activeStartDisplayPage + pageOffset)
+                pageLabel: pageLabel(activeStartDisplayPage + pageOffset),
+                isRead: h.isRead
             ))
         }
-    }
-
-    func expandTOCBlocks(
-        in blocks: [WordBlock],
-        headings: [WordHeadingRecord],
-        textWidth: Double
-    ) -> [WordBlock] {
-        var expanded: [WordBlock] = []
-        for block in blocks {
-            guard case .paragraph(let para) = block else {
-                expanded.append(block)
-                continue
-            }
-            var tocLevel: Int?
-            for inline in para.content {
-                if case .field(let field) = inline, case .toc(let maxLvl) = field.kind {
-                    tocLevel = maxLvl
-                    break
-                }
-            }
-            guard let maxLvl = tocLevel, !headings.isEmpty else {
-                expanded.append(block)
-                continue
-            }
-            let matching = headings.filter { $0.level <= maxLvl }
-            if matching.isEmpty {
-                expanded.append(block)
-                continue
-            }
-            for item in matching {
-                let indent = Double(max(0, item.level - 1)) * 14.0
-                let linkTarget = "#\(item.anchor)"
-                var entryPara = WordParagraph(
-                    content: [
-                        .text(WordRun(item.title, hyperlink: linkTarget)),
-                        .tab,
-                        .text(WordRun(item.pageLabel, hyperlink: linkTarget))
-                    ],
-                    indentLeft: indent,
-                    tabStops: [WordTabStop(position: max(72, textWidth), alignment: .right, leader: .dot)]
-                )
-                if let source = para.source.value, let style = resolvedStyles.paragraphStyleIDByName["toc \(item.level)"] {
-                    // Entries look like those that the file has for this level.
-                    (entryPara.style, entryPara.indentLeft) = (.custom(style), nil)
-                    let sample = source.core.lazy.compactMap { $0.firstChild(localName: "pPr") }.first {
-                        $0.firstChild(localName: "pStyle")?.attribute(localName: "val") == style
-                    }
-                    let own = sample?.firstChild(localName: "tabs").map(WordPartReader.parseTabStops) ?? []
-                    let inherited = WordTextCascade(sheet: resolvedStyles, table: [], paragraph: entryPara).paragraph.flatMap(\.tabStops)
-                    if !(own + inherited).isEmpty { entryPara.tabStops = own }
-                }
-                expanded.append(.paragraph(entryPara))
-            }
-        }
-        return expanded
     }
 
     func buildEndnoteBlocks(_ numbers: WordNoteNumbers, width: Double) -> [WordBlock] {
@@ -917,11 +872,14 @@ extension WordDocument {
             for (bIdx, blk) in note.blocks.enumerated() {
                 if bIdx == 0, case .paragraph(var firstPara) = blk {
                     let label = numbers.endnotes[note.id].map { $0.value == nil ? "" : $0.label } ?? String(note.id)
-                    // The file says how its notes look, and has the space behind the number.
-                    let isRead = note.origin.value != nil
-                    let format = WordRunFormat(fontSize: isRead ? nil : 9, verticalPosition: .superscript)
-                    firstPara.content.insert(.text(WordRun(isRead || label.isEmpty ? label : label + " ", format: format)), at: 0)
-                    if !isRead { firstPara.spacingAfter = 3 }
+                    if note.origin.value != nil {
+                        // The file says how its notes look.
+                        firstPara.content.insert(noteMark(label, before: firstPara), at: 0)
+                    } else {
+                        let format = WordRunFormat(fontSize: 9, verticalPosition: .superscript)
+                        firstPara.content.insert(.text(WordRun(label.isEmpty ? "" : label + " ", format: format)), at: 0)
+                        firstPara.spacingAfter = 3
+                    }
                     result.append(.paragraph(firstPara))
                 } else {
                     result.append(blk)
@@ -929,6 +887,12 @@ extension WordDocument {
             }
         }
         return result
+    }
+
+    /// The number at the start of a note. Files usually have the space behind it.
+    private func noteMark(_ label: String, before paragraph: WordParagraph) -> WordInline {
+        let hasSpace = label.isEmpty || paragraph.plainText.first?.isWhitespace == true
+        return .text(WordRun(hasSpace ? label : label + " ", format: WordRunFormat(verticalPosition: .superscript)))
     }
 
     /// The line above the notes stands in a paragraph of its own.
@@ -969,8 +933,8 @@ extension WordDocument {
                 if idx == 0, case .paragraph(var p) = blk {
                     let label = numbers.footnotes[note.id].map { $0.value == nil ? "" : $0.label } ?? String(note.id)
                     if note.origin.value != nil {
-                        // The file says how its notes look, and has the space behind the number.
-                        p.content.insert(.text(WordRun(label, format: WordRunFormat(verticalPosition: .superscript))), at: 0)
+                        // The file says how its notes look.
+                        p.content.insert(noteMark(label, before: p), at: 0)
                         blocks.append(.paragraph(p))
                         continue
                     }
@@ -1042,6 +1006,8 @@ struct WordColumn {
     var pageBackgroundElements: [PageElement] = []
     var footnoteIDs: [Int] = []
     var height = 0.0
+    /// The part of a line below its text that line spacing adds.
+    var leading = 0.0
     /// What the objects of a header or footer keep free, from its top.
     var wrapAreas: [WordWrapArea] = []
 
@@ -1119,4 +1085,5 @@ struct WordRecordedHeading {
     let title: String
     let bookmark: String?
     let columnIndex: Int
+    var isRead = false
 }

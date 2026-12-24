@@ -155,6 +155,7 @@ struct WordParagraphLayoutState {
             skipped = lower.skipped
         }
         var result = WordColumn(height: skipped + height)
+        result.leading = parts.lazy.map(\.leading).min() ?? 0
         for part in parts {
             // Parts of different height stand on the same base.
             let y = result.height - part.height
@@ -186,6 +187,7 @@ struct WordParagraphLayoutState {
             var moved = WordColumn(footnoteIDs: first.footnoteIDs, height: first.height + borderRoom.above)
             moved.backgroundElements = first.backgroundTranslated(x: 0, y: borderRoom.above)
             moved.elements = first.translated(x: 0, y: borderRoom.above)
+            moved.leading = first.leading
             lineColumns[0] = moved
             borderRoom.above = 0
         }
@@ -423,12 +425,17 @@ struct WordLine {
         // Furigana and formulas belong to the text. A line that holds only pictures is at least as high as an empty one.
         // Floating objects are not on the line: it is as high as without them.
         let natural = textHeight == 0 && !hasMultiLayerItems ? state.emptyHeight : max(textHeight, hasMultiLayerItems ? contentHeight : 0)
-        // Text on a grid takes whole grid lines, however small it is.
-        let snapped = state.linePitch.map { pitch in max(1, ((natural - 0.05) / pitch).rounded(.up)) * pitch } ?? natural
+        // Text and pictures on a grid take whole grid lines, however small they are.
+        func snap(_ height: Double) -> Double {
+            state.linePitch.map { pitch in max(1, ((height - 0.05) / pitch).rounded(.up)) * pitch } ?? height
+        }
+        let snapped = snap(natural)
+        // Line spacing scales the text. Below a higher picture stands what it adds to a line of text.
         let lineHeight: Double = switch state.lineSpacingRule {
-        case .multiple: max(contentHeight > natural ? contentHeight : 0, snapped * state.lineSpacing)
+        case .multiple where contentHeight > natural: max(snap(contentHeight), snapped) + max(0, state.lineSpacing - 1) * snapped
+        case .multiple: snapped * state.lineSpacing
         case .exact: max(1, state.lineSpacing)
-        case .atLeast: max(contentHeight, max(snapped, state.lineSpacing))
+        case .atLeast: max(snap(contentHeight), max(snapped, state.lineSpacing))
         }
         let h = min(state.maxColumnHeight, max(1, lineHeight))
         // Room above and below the text. LibreOffice puts the baseline at four fifths of an exact height.
@@ -445,6 +452,7 @@ struct WordLine {
         // Lines are laid out from where they start, which is the right edge if text runs from right to left.
         func mirrored(_ x: Double, width: Double) -> Double { state.effectiveRTL ? state.fullColumnWidth - x - width : x }
         var result = WordColumn(footnoteIDs: footnoteIDs, height: h)
+        if state.lineSpacingRule == .multiple, state.lineSpacing > 1 { result.leading = max(0, h - max(snapped, contentHeight)) }
         let isSingleText = elements.count == 1 && !hasMultiLayerItems && elementBottomOffsets.first == 0
             && textHeight > 0
         if let marker {

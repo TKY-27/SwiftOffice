@@ -318,7 +318,7 @@ extension WordFlow {
 
     private mutating func record(_ headings: [WordRecordedHeading], at index: Int, column: Int) {
         recordedHeadings.insert(contentsOf: headings.map {
-            WordRecordedHeading(level: $0.level, title: $0.title, bookmark: $0.bookmark, columnIndex: column)
+            WordRecordedHeading(level: $0.level, title: $0.title, bookmark: $0.bookmark, columnIndex: column, isRead: $0.isRead)
         }, at: index)
     }
 }

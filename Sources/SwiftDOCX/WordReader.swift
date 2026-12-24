@@ -321,6 +321,8 @@ struct WordStyleSheet {
             .attribute(localName: "val").flatMap(WordPartReader.alignment)
         if let spacing = pPr.firstChild(localName: "spacing") {
             res.spacingBefore = spacing.points("before")
+            res.linesBefore = spacing.attribute(localName: "beforeLines").flatMap(Double.init).map { $0 / 100 }
+            res.linesAfter = spacing.attribute(localName: "afterLines").flatMap(Double.init).map { $0 / 100 }
             res.hasAutomaticSpaceBefore = spacing.attribute(localName: "beforeAutospacing").map(WordXML.isOn)
             res.hasAutomaticSpaceAfter = spacing.attribute(localName: "afterAutospacing").map(WordXML.isOn)
             res.spacingAfter = spacing.points("after")

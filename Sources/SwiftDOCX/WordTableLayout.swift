@@ -241,6 +241,9 @@ extension WordFlow {
                 header = sub.current
                 counters = sub.counters
                 firstRow = headerCount
+            } else if sub.completed.isEmpty, !isAtTop, sub.current.height > effectiveColumnLimit(adding: []) - current.height - spacing {
+                // Header rows stay together all the same.
+                try nextColumn()
             }
         }
         try composeRows(firstRow..<table.rows.count, of: table, geometry: geometry, header: header)

@@ -58,9 +58,9 @@ struct WordFlow {
     var spacingAbove: Double?
     /// What the distance to the next paragraph depends on in the one directly above.
     var paragraphAbove: (style: String, isContextual: Bool, isAfterAutomatic: Bool, list: Int?)?
-    /// Borders of the paragraph directly above, and the paragraph directly below the one that is being laid out.
-    var boxAbove: WordParagraphBox?
-    var paragraphBelow: WordParagraph?
+    /// Whether the paragraph that is being laid out shares its borders with the ones directly above and below.
+    var isJoinedAbove = false
+    var isJoinedBelow = false
     var recordedHeadings: [WordRecordedHeading] = []
     /// The column of the first row of the last table.
     var firstTableColumn: Int?
@@ -99,7 +99,7 @@ struct WordFlow {
             }
             let columnAbove = completed.count
             firstTableColumn = nil
-            paragraphBelow = if idx + 1 < blocks.count, case .paragraph(let next) = blocks[idx + 1] { next } else { nil }
+            (isJoinedAbove, isJoinedBelow) = (isJoinedBelow, sharesBorders(blocks, idx))
             var column: Int?
             defer { idx += 1 }
             switch blocks[idx] {
@@ -122,7 +122,7 @@ struct WordFlow {
                 } else {
                     try compose(table.rows.flatMap(\.cells).flatMap(\.blocks))
                 }
-                (paragraphAbove, boxAbove) = (nil, nil)
+                paragraphAbove = nil
                 column = firstTableColumn
             }
             if let kept = chain, kept.index < idx, let column, column > columnAbove {
@@ -146,6 +146,17 @@ struct WordFlow {
             ?? WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph).inherited(\.keepsWithNext) ?? false
     }
 
+    /// Whether one box is around a paragraph and the block below it.
+    private func sharesBorders(_ blocks: [WordBlock], _ index: Int) -> Bool {
+        guard index + 1 < blocks.count, case .paragraph(let upper) = blocks[index], case .paragraph(let lower) = blocks[index + 1],
+              let box = box(of: upper) else { return false }
+        return box == self.box(of: lower)
+    }
+
+    private func box(of paragraph: WordParagraph) -> WordParagraphBox? {
+        WordParagraphBox(paragraph, cascade: WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph))
+    }
+
     private func startsPage(_ block: WordBlock) -> Bool {
         guard case .paragraph(let paragraph) = block else { return false }
         if [.pageBreak, .columnBreak].contains(paragraph.content.first) { return true }
@@ -155,7 +166,12 @@ struct WordFlow {
 
     /// Lays out a cell's blocks, including the space after the last paragraph, which Word keeps in cells.
     mutating func composeCell(_ blocks: [WordBlock]) throws {
-        try compose(blocks)
+        var blocks = blocks[...]
+        // A cell has to end with a paragraph. Behind a table, Word gives an empty one no height.
+        if case .paragraph(let last) = blocks.last, last.content.isEmpty, last.list == nil, case .table = blocks.dropLast().last {
+            blocks.removeLast()
+        }
+        try compose(Array(blocks))
         if paragraphAbove?.isAfterAutomatic != true { current.height += spacing }
         spacing = 0
         // A cell is as high as the objects in it that text goes around.
@@ -398,9 +414,10 @@ extension WordFlow {
             anchorCount += 1
         }
         let title = paragraph.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let headingLevel = start.headingLevel, depth == 0, !title.isEmpty {
+        if let headingLevel = start.headingLevel, depth == 0, !title.isEmpty, paragraph.isTOCEntry.value != true {
             recordedHeadings.append(WordRecordedHeading(
-                level: headingLevel, title: title, bookmark: paragraph.bookmarks.first, columnIndex: firstColumn
+                level: headingLevel, title: title, bookmark: paragraph.bookmarks.first, columnIndex: firstColumn,
+                isRead: paragraph.source.value?.original.content == paragraph.content
             ))
         }
         spacing = start.spacingAfter
@@ -423,13 +440,13 @@ extension WordFlow {
         let keepsLinesTogether = paragraph.keepsLinesTogether ?? cascade.inherited(\.keepsLinesTogether) ?? false
         let isRTL = paragraph.isRightToLeft ?? cascade.inherited(\.isRightToLeftParagraph) ?? false
         let (markerText, listLevel) = marker(for: paragraph.list)
-        let metrics = WordParagraphMetrics(paragraph, cascade: cascade, listLevel: listLevel)
+        let metrics = WordParagraphMetrics(paragraph, cascade: cascade, listLevel: listLevel, linePitch: linePitch)
         let defaultStyle = cascade.appearance().style
         let usableWidth = max(12, width - min(width * 0.6, metrics.indentRight))
         let indent = min(usableWidth - 1, metrics.indentLeft)
         let tabStops = cascade.tabStops(for: paragraph)
         let placed = placeMarker(
-            markerText, level: listLevel, format: paragraph.mark.value ?? WordRunFormat(), cascade: cascade,
+            markerText, level: listLevel, format: paragraph.mark.value?.value ?? WordRunFormat(), cascade: cascade,
             tabStops: tabStops, metrics: metrics
         )
         let firstIndent = min(usableWidth - 1, placed?.textStart ?? indent + metrics.firstLineIndent)
@@ -442,19 +459,14 @@ extension WordFlow {
             firstIndent: firstIndent, indent: indent, pointSize: defaultStyle.fontSize ?? 11,
             effectiveAlignment: paragraph.alignment ?? cascade.inherited(\.alignment),
             effectiveRTL: isRTL, cascade: cascade, defaultStyle: defaultStyle,
-            emptyHeight: OfficeTextFont.lineHeight(of: paragraph.mark.value.map { cascade.appearance(of: $0).style } ?? defaultStyle),
+            emptyHeight: OfficeTextFont.lineHeight(of: paragraph.mark.value.map { cascade.appearance(of: $0.value).style } ?? defaultStyle),
             metrics: metrics,
             linePitch: linePitch, tabStops: tabStops, marker: placed?.marker
         )
         startLines(of: &state, with: inlines[...], lead: lead)
         let edges = (left: min(indent, indent + metrics.firstLineIndent), right: usableWidth)
-        let box = WordParagraphBox(paragraph, cascade: cascade)
-        let isJoinedBelow = box != nil && box == paragraphBelow.flatMap {
-            WordParagraphBox($0, cascade: WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: $0))
-        }
-        let isJoinedAbove = box != nil && box == boxAbove && current.height > 0
-        boxAbove = box
-        var borders = box?.borders
+        let isJoinedAbove = isJoinedAbove && current.height > 0
+        var borders = paragraph.borders ?? cascade.inherited(\.borders)
         if isJoinedAbove { borders?.top = nil }
         if isJoinedBelow { borders?.bottom = nil }
         state.borderRoom = (WordParagraphBox.height(of: borders?.top), WordParagraphBox.height(of: borders?.bottom))
@@ -492,8 +504,8 @@ extension WordFlow {
         let after = spacing
         if current.height > 0 || spacingAbove != nil {
             spacing = resolvedStyles.layout.addsParagraphSpacing ? spacing + before : max(spacing, before)
-        } else if keepsSpacingAtTop {
-            spacing = before
+        } else {
+            spacing = keepsSpacingAtTop ? before : 0
         }
         paragraphAbove = (style, metrics.contextualSpacing, metrics.isAfterAutomatic, list)
         return spacing - after
@@ -548,7 +560,8 @@ extension WordFlow {
 
         state.flushRuns()
         let endsWithBreak = paragraph.content.last == .pageBreak || paragraph.content.last == .columnBreak
-        if state.hasContent || (state.lineColumns.isEmpty && !endsWithBreak) {
+        // Behind a line break at the end, the paragraph has one more line.
+        if state.hasContent || flattened.last == .lineBreak || (state.lineColumns.isEmpty && !endsWithBreak) {
             // `w:jc="distribute"` stretches the last line too.
             let jc = paragraph.source.value?.firstChild("pPr")?.firstChild(localName: "jc")
             state.endLine(justified: jc?.attribute(localName: "val") == "distribute")
@@ -597,6 +610,8 @@ extension WordFlow {
         case .preserved(let node):
             if !node.plainText.isEmpty {
                 state.append(TextRun(node.plainText, style: state.defaultStyle), levels: levels)
+            } else {
+                reserveRoom(for: node, state: &state)
             }
         case .shape, .pageBreak, .columnBreak, .field, .commentReference, .revision:
             break
@@ -772,6 +787,18 @@ extension WordFlow {
         state.line.advance += boxW
         state.line.height = max(state.line.height, baseH + rtHeight)
         state.line.ascentHeight = max(state.line.ascentHeight, baseH + rtHeight)
+    }
+
+    /// A drawing in the line that cannot be shown, such as SmartArt, leaves its room empty.
+    private func reserveRoom(for node: WordPreservedElement, state: inout WordParagraphLayoutState) {
+        guard let extent = node.xml.firstDescendant(localName: "inline")?.firstChild(localName: "extent"),
+              let width = extent.attribute(localName: "cx").flatMap(Double.init).map({ $0 / WordXML.emuPerPoint }),
+              let height = extent.attribute(localName: "cy").flatMap(Double.init).map({ $0 / WordXML.emuPerPoint }),
+              (1...1_584).contains(width), (1...1_584).contains(height) else { return }
+        state.flushRuns()
+        placeInline(width: width, height: height, state: &state) {
+            .shape(AutoShape(.rectangle, frame: $0, fill: .none, stroke: nil))
+        }
     }
 
     /// Puts a drawing into the line, or into the next one if it does not fit behind the text. Larger ones shrink.
@@ -979,7 +1006,8 @@ extension WordFlow {
                 limit = effectiveColumnLimit(adding: footnotes)
             }
             bottom += line.height
-            guard bottom <= limit + 0.01 else { break }
+            // What a line spacing above 1 adds below the last line may stand in the margin.
+            guard bottom - line.leading <= limit + 0.01 else { break }
             count += 1
         }
         return count

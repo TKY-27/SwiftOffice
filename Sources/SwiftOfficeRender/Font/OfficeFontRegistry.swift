@@ -115,7 +115,7 @@ extension OfficeFontRegistry {
         }
         lock.unlock()
         guard !matches.isEmpty else { return nil }
-        return Self.selectBestStyle(from: matches, bold: bold, italic: italic)
+        return Self.selectBestStyle(from: matches, family: key, bold: bold, italic: italic)
     }
 
     /// Memoized because layout resolves a font per character and a miss scans every system font path.
@@ -151,7 +151,7 @@ extension OfficeFontRegistry {
         ensureDiscoveredLocked()
         let key = Self.normalizeKey(family)
         loadMatchingSystemFontPathsLocked(matchingKey: key)
-        return Self.selectBestStyle(from: familyIndex[key] ?? [], bold: bold, italic: italic)
+        return Self.selectBestStyle(from: familyIndex[key] ?? [], family: key, bold: bold, italic: italic)
     }
 
     private func resolveFontLocked(family: String?, bold: Bool, italic: Bool) -> SFNTFontFace? {
@@ -177,7 +177,7 @@ extension OfficeFontRegistry {
             ensureFallbackPoolLocked()
             candidates = customFaces.map(\.face) + orderedFallbacks
         }
-        return Self.selectBestStyle(from: candidates, bold: bold, italic: italic)
+        return Self.selectBestStyle(from: candidates, family: Self.normalizeKey(family ?? ""), bold: bold, italic: italic)
     }
 
     package func resolveGlyph(
@@ -379,13 +379,17 @@ extension OfficeFontRegistry {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    fileprivate static func selectBestStyle(from faces: [SFNTFontFace], bold: Bool, italic: Bool) -> SFNTFontFace? {
+    /// Faces such as Arial Black share the typographic family "Arial" with others, but are a family of their own by name.
+    fileprivate static func selectBestStyle(
+        from faces: [SFNTFontFace], family: String, bold: Bool, italic: Bool
+    ) -> SFNTFontFace? {
         guard !faces.isEmpty else { return nil }
         var (bestFace, bestScore): (SFNTFontFace?, Int) = (nil, Int.min)
         for face in faces {
             var score = 0
             score += (face.isBoldFace == bold) ? 10 : -5
             score += (face.isItalicFace == italic) ? 8 : -4
+            if faces.count > 1, normalizeKey(face.familyName) == family { score += 30 }
             if !bold && !italic && face.subfamilyName.lowercased() == "regular" { score += 3 }
             if score > bestScore {
                 bestScore = score

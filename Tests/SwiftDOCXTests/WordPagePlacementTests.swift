@@ -43,11 +43,20 @@ struct WordPagePlacementTests {
     /// Page and top left corner of every text, by the text.
     private static func places(_ document: WordDocument) throws -> [String: Place] {
         var result: [String: Place] = [:]
-        for (index, page) in try document.allPages().enumerated() {
-            for case .textBox(let box) in page.elements where result[box.text.plainText] == nil {
-                result[box.text.plainText] = Place(page: index + 1, x: box.frame.x.points, y: box.frame.y.points)
+        func collect(_ elements: [PageElement], page: Int, x: Double, y: Double) {
+            for element in elements {
+                if case .group(let group) = element {
+                    let inner = group.childCoordinateFrame ?? group.frame
+                    collect(
+                        group.elements, page: page, x: x + group.frame.x.points - inner.x.points,
+                        y: y + group.frame.y.points - inner.y.points
+                    )
+                }
+                guard case .textBox(let box) = element, result[box.text.plainText] == nil else { continue }
+                result[box.text.plainText] = Place(page: page, x: x + box.frame.x.points, y: y + box.frame.y.points)
             }
         }
+        for (index, page) in try document.allPages().enumerated() { collect(page.elements, page: index + 1, x: 0, y: 0) }
         return result
     }
 
@@ -109,7 +118,42 @@ struct WordPagePlacementTests {
         #expect((places["beside"]?.x ?? 0) >= 150)
     }
 
+    @Test func anEmptyParagraphBehindANestedTableHasNoHeight() throws {
+        let nested = Self.table(["inner"], "")
+        let outer = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr><w:tc>\(nested)<w:p/></w:tc></w:tr></w:tbl>"
+        #expect(try isClose(Self.places(outer + Self.paragraph("below"))["below"]?.y, 50 + Self.line))
+    }
+
     // MARK: - Paragraphs
+
+    @Test func distancesInLinesCountInLinesOfTheGrid() throws {
+        let spaced = "<w:spacing w:before=\"20\" w:beforeLines=\"50\"/>"
+        let body = Self.paragraph("one") + Self.paragraph("two", spaced)
+        #expect(try isClose(Self.places(body)["two"]?.y, 50 + Self.line + 6), "without a grid, a line has 12 points")
+        let grid = Self.section("<w:docGrid w:type=\"lines\" w:linePitch=\"400\"/>")
+        let places = try Self.places(body, section: grid)
+        #expect(isClose((places["two"]?.y ?? 0) - (places["one"]?.y ?? 0), 20 + 10))
+    }
+
+    @Test func entriesOfATableOfContentsLookAsInTheFile() throws {
+        func character(_ type: String) -> String { "<w:r><w:fldChar w:fldCharType=\"\(type)\"/></w:r>" }
+        let entry = "<w:pPr><w:tabs><w:tab w:val=\"right\" w:pos=\"3000\"/></w:tabs><w:spacing w:after=\"100\"/></w:pPr>"
+        let start = character("begin") + "<w:r><w:instrText>TOC \\o</w:instrText></w:r>" + character("separate")
+        func text(_ title: String) -> String { "<w:r><w:t>\(title)</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>9</w:t></w:r>" }
+        let styles = Self.styles + "<w:style w:type=\"paragraph\" w:styleId=\"H\"><w:name w:val=\"heading 1\"/></w:style>"
+        let contents = "<w:p>\(entry)\(start)\(text("First"))</w:p><w:p>\(entry)\(text("Other"))\(character("end"))</w:p>"
+        let heading = Self.paragraph("First", "<w:pStyle w:val=\"H\"/><w:pageBreakBefore/>")
+        let document = try WordDocument(data: WordFixtures.package(
+            document: WordFixtures.wrap(contents + heading + Self.section()), styles: WordFixtures.wrapStyles(styles)
+        ))
+        let page = try document.pages().page(at: 0)
+        let boxes = page.elements.compactMap { element -> OfficeFrame? in
+            guard case .textBox(let box) = element else { return nil }
+            return ["2", "9"].contains(box.text.plainText) ? box.frame : nil
+        }
+        #expect(boxes.count == 2, "the page of the heading is known, the other entry stays as it is")
+        #expect(boxes.allSatisfy { isClose($0.maxX.points, 200) }, "at the tab stop of the file")
+    }
 
     @Test func bordersNeedRoomAndEqualNeighboursShareThem() throws {
         let sides = ["top", "bottom"].map { "<w:\($0) w:val=\"single\" w:sz=\"16\" w:space=\"4\"/>" }.joined()
@@ -143,6 +187,28 @@ struct WordPagePlacementTests {
     }
 
     // MARK: - Lines
+
+    @Test func aLineBreakAtTheEndMakesAnEmptyLine() throws {
+        let broken = Self.paragraph("one").replacingOccurrences(of: "</w:p>", with: "<w:r><w:br/></w:r></w:p>")
+        #expect(try isClose(Self.places(broken + Self.paragraph("two"))["two"]?.y, 50 + 2 * Self.line))
+    }
+
+    @Test func whatLineSpacingAddsBelowTheLastLineMayStandInTheMargin() throws {
+        // 13 lines of 22.66 points need 294.6 of the 300 points. For another line there are 5.4, and for its text alone too few.
+        let double = "<w:spacing w:line=\"480\" w:lineRule=\"auto\"/>"
+        let text = (1...14).map { Self.paragraph("x\($0)", double) }.joined()
+        #expect(try Self.places(text)["x14"]?.page == 2)
+        // Behind one single line there are 16.7 points, enough for the text of a double one.
+        #expect(try Self.places(Self.paragraph("first") + text)["x13"]?.page == 1)
+    }
+
+    @Test func aDrawingThatCannotBeShownKeepsItsRoom() throws {
+        let drawing = """
+        <w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="1" name="D"/><a:graphic>\
+        <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        """
+        #expect(try isClose(Self.places(drawing + Self.paragraph("below"))["below"]?.y, 50 + 50))
+    }
 
     @Test func aFullStopMayStandInTheMargin() throws {
         // 20 characters of 10 pt fill a line.
@@ -217,6 +283,12 @@ struct WordPagePlacementTests {
         #expect(isClose(places["x4"]?.x, 155))
         #expect(isClose(places["x4"]?.y, 50))
         #expect(places["below"].map { $0.page == 1 && isClose($0.y, 50 + 3 * Self.line) } == true)
+    }
+
+    @Test("Vertical alignment of the page", arguments: [("center", 194.3), ("bottom", 338.7), ("top", 50)])
+    func verticalAlignment(value: String, y: Double) throws {
+        let section = Self.section("<w:vAlign w:val=\"\(value)\"/>")
+        #expect(try isClose(Self.places(Self.paragraph("one"), section: section)["one"]?.y, y))
     }
 
     // MARK: - Margins

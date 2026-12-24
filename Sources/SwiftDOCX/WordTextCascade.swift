@@ -201,7 +201,7 @@ struct WordParagraphMetrics {
     let indentRight: Double
     let firstLineIndent: Double
 
-    init(_ paragraph: WordParagraph, cascade: WordTextCascade, listLevel: WordNumberingLevel?) {
+    init(_ paragraph: WordParagraph, cascade: WordTextCascade, listLevel: WordNumberingLevel?, linePitch: Double? = nil) {
         // Spacing value and rule belong together: a style that sets one replaces both.
         if let direct = paragraph.lineSpacing {
             (lineSpacing, lineSpacingRule) = (direct, paragraph.lineSpacingRule ?? .multiple)
@@ -211,21 +211,28 @@ struct WordParagraphMetrics {
             (lineSpacing, lineSpacingRule) = (1, .multiple)
         }
 
-        // A distance that was set after loading replaces the automatic one.
+        let gridLine = linePitch ?? 12
+        let automatic = cascade.sheet.layout.addsParagraphSpacing ? 5.0 : 14.0
         let source = paragraph.source.value
         let spacing = source?.firstChild("pPr")?.firstChild(localName: "spacing")
-        func isAutomatic(_ name: String, _ value: KeyPath<WordParagraph, Double?>, _ style: KeyPath<WordResolvedStyle, Bool?>) -> Bool {
-            if let source, source.original[keyPath: value] != paragraph[keyPath: value] { return false }
-            if source == nil, paragraph[keyPath: value] != nil { return false }
-            return spacing?.attribute(localName: name).map(WordXML.isOn) ?? cascade.inherited(style) ?? false
+        func distance(
+            _ value: KeyPath<WordParagraph, Double?>, _ name: String, _ style: KeyPath<WordResolvedStyle, Double?>,
+            _ lines: KeyPath<WordResolvedStyle, Double?>, _ isAutomatic: KeyPath<WordResolvedStyle, Bool?>
+        ) -> (points: Double, isAutomatic: Bool) {
+            // What was set after loading replaces everything else that the file says about the distance.
+            let own = paragraph[keyPath: value]
+            if own != source?.original[keyPath: value] { return (max(0, own ?? cascade.inherited(style) ?? 0), false) }
+            if spacing?.attribute(localName: name + "Autospacing").map(WordXML.isOn) ?? cascade.inherited(isAutomatic) ?? false {
+                return (automatic, true)
+            }
+            let count = spacing?.attribute(localName: name + "Lines").flatMap(Double.init).map { $0 / 100 } ?? cascade.inherited(lines)
+            if let count, count > 0 { return (min(100, count) * gridLine, false) }
+            return (max(0, own ?? cascade.inherited(style) ?? 0), false)
         }
-        isBeforeAutomatic = isAutomatic("beforeAutospacing", \.spacingBefore, \.hasAutomaticSpaceBefore)
-        isAfterAutomatic = isAutomatic("afterAutospacing", \.spacingAfter, \.hasAutomaticSpaceAfter)
-        let automatic = cascade.sheet.layout.addsParagraphSpacing ? 5.0 : 14.0
-        spacingBefore = isBeforeAutomatic
-            ? automatic : max(0, paragraph.spacingBefore ?? cascade.inherited(\.spacingBefore) ?? 0)
-        spacingAfter = isAfterAutomatic
-            ? automatic : max(0, paragraph.spacingAfter ?? cascade.inherited(\.spacingAfter) ?? 0)
+        (spacingBefore, isBeforeAutomatic) = distance(
+            \.spacingBefore, "before", \.spacingBefore, \.linesBefore, \.hasAutomaticSpaceBefore
+        )
+        (spacingAfter, isAfterAutomatic) = distance(\.spacingAfter, "after", \.spacingAfter, \.linesAfter, \.hasAutomaticSpaceAfter)
         contextualSpacing = paragraph.directSwitch("contextualSpacing") ?? cascade.inherited(\.contextualSpacing) ?? false
         widowControl = paragraph.directSwitch("widowControl") ?? cascade.inherited(\.widowControl) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true

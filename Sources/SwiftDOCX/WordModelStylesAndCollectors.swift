@@ -111,6 +111,9 @@ struct WordResolvedStyle: Sendable, Hashable {
     /// `w:beforeAutospacing` and `w:afterAutospacing`, the distances of paragraphs in web pages.
     var hasAutomaticSpaceBefore: Bool?
     var hasAutomaticSpaceAfter: Bool?
+    /// `w:beforeLines` and `w:afterLines`: distances in lines of the document grid.
+    var linesBefore: Double?
+    var linesAfter: Double?
     var lineSpacing: Double?
     var lineSpacingRule: WordLineSpacingRule?
     var indentLeft: Double?
