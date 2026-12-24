@@ -86,7 +86,11 @@ Warnings describe the content available to the writer. They cannot detect everyt
 ## Excel calculation
 
 - More than 450 functions are implemented. Unknown functions return `#NAME?`.
-- Results were compared with SciPy, the Python `formulas` package and values saved by other applications. Not every function has been checked against Excel itself.
+- [1,670 formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelResults.json) were calculated by Excel 16.112 for Mac with Japanese regional settings. SwiftOffice matches 1,645 recorded results, including spilled cells, within a relative tolerance of 1e-9 or an absolute tolerance of 1e-12. The fixture records both results and a reason for each difference.
+- Six Bessel results and the roots found by `RATE` and `XIRR` are more accurate in SwiftOffice. For the recorded `XIRR`, the remaining net present value is about 1e-12 in SwiftOffice and 1e-5 in Excel. The last digit printed by `IMSEC` also differs.
+- `DOLLAR` uses US currency formatting, `CODE` uses Unicode and `CHAR(10)` returns a line feed. The recording has yen, Mac character codes and a CRLF line ending. This Excel installation returned `#NAME?` for `ENCODEURL` and `JIS`. Five `GROUPBY` and `PIVOTBY` formulas in the recording had an extra `_xlfn.` before `_xleta.`. New files use Excel's spelling.
+- For bonds with one coupon left, `PRICE` and `YIELD` can use different period lengths on Actual/360 and Actual/365. They need not be exact inverses.
+- Newer errors such as `#SPILL!` and `#CALC!` are stored as [rich values](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/) with a `#VALUE!` fallback for older readers.
 - A formula from a file without dynamic arrays is calculated with implicit intersection, as Excel does. Formulas that you assign are dynamic. If one can fill several cells, it is saved as a dynamic array, even while it gives one value. LibreOffice shows such formulas in braces.
 - In about 66,000 formulas of real `.xlsx` files, all but 140 results match the saved ones, not counting one file whose saved values are not consistent. The known causes of the rest are missing sheets or names, and values that were never calculated. OpenDocument files and some bond functions differ more often.
 - One array holds at most about four million cells. A formula that needs more gives `#NUM!`, or keeps its saved value.
