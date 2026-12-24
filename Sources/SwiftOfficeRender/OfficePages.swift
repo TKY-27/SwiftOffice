@@ -177,7 +177,7 @@ public struct OfficePages: Sendable {
     /// Writes one file for each page, named `page-0001.png` and so on, and gives their URLs.
     ///
     /// Creates the folder when it is missing. Never replaces a file: when one of the names exists, the call throws
-    /// `OfficeError.fileAccess` and leaves the files that it wrote before.
+    /// `OfficeError.fileAccess`. The files appear when all pages are complete.
     @discardableResult
     public func exportPages(_ format: OfficeExportFormat, to directory: URL) throws -> [URL] {
         try OfficeExportFormat.writePages(count: count, format: format, directory: directory, prefix: "page") {
@@ -195,14 +195,46 @@ extension OfficeExportFormat {
         try OfficeError.accessingFile("Cannot create the folder '\(directory.path)'") {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-        return try (0..<count).map { index in
-            let name = prefix + String(format: "-%04d", index + 1) + "." + format.fileExtension
-            let url = directory.appendingPathComponent(name)
-            let content = try data(index)
-            try OfficeError.accessingFile("Cannot write '\(url.path)'") {
-                try content.write(to: url, options: replacing ? .atomic : .withoutOverwriting)
-            }
-            return url
+        let files = (1...count).map { number in
+            directory.appendingPathComponent(prefix + String(format: "-%04d", number) + "." + format.fileExtension)
         }
+        #if os(WASI)
+        for (index, file) in files.enumerated() {
+            let content = try data(index)
+            try OfficeError.accessingFile("Cannot write '\(file.path)'") {
+                try content.write(to: file, options: replacing ? .atomic : .withoutOverwriting)
+            }
+        }
+        #else
+        // No file appears or changes before all pages are complete.
+        let manager = FileManager.default
+        for file in files {
+            var isFolder: ObjCBool = false
+            guard !manager.fileExists(atPath: file.path, isDirectory: &isFolder) || replacing && !isFolder.boolValue else {
+                let other = isFolder.boolValue ? "folder" : "file"
+                throw OfficeError.fileAccess("Cannot write '\(file.path)', because a \(other) has this name")
+            }
+        }
+        let drafts = directory.appendingPathComponent(".\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try OfficeError.accessingFile("Cannot write to '\(directory.path)'") {
+            try manager.createDirectory(at: drafts, withIntermediateDirectories: false)
+        }
+        defer { try? manager.removeItem(at: drafts) }
+        for (index, file) in files.enumerated() {
+            let content = try data(index)
+            try OfficeError.accessingFile("Cannot write '\(file.path)'") {
+                try content.write(to: drafts.appendingPathComponent(file.lastPathComponent))
+            }
+        }
+        for file in files {
+            let draft = drafts.appendingPathComponent(file.lastPathComponent)
+            if replacing {
+                try SharedAtomicFileWriter.move(draft, to: file)
+            } else {
+                try OfficeError.accessingFile("Cannot write '\(file.path)'") { try manager.moveItem(at: draft, to: file) }
+            }
+        }
+        #endif
+        return files
     }
 }

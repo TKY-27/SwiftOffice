@@ -415,6 +415,10 @@ public struct WordParagraph: Sendable, Hashable, Codable {
     public var isRightToLeft: Bool?
     /// The imported `w:p`, written back while the paragraph is unedited.
     var source = WordOpaque<WordSource<WordParagraph>>()
+    /// The layout made this paragraph from a table of contents.
+    var isTOCEntry = WordOpaque<Bool>()
+    /// How the imported file formats the mark at the end, which gives an empty paragraph its height.
+    var mark = WordOpaque<WordBoxed<WordRunFormat>>()
 
     /// The imported `w:pPr` children, including those the model does not represent.
     package var preservedParagraphProperties: [SwiftOfficeCore.XMLElement] {

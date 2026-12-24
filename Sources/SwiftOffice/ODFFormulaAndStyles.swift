@@ -50,6 +50,28 @@ struct OpenFormulaNames {
     }
 }
 
+extension OpenFormulaConverter {
+    /// Excel holds 8,192 characters, so it is not worth the time to change a longer part of a formula.
+    private static let longestPart = 3 * 8192
+
+    /// `BETADIST(x;α;β;a;b;cumulative)` is `BETA.DIST(x,α,β,cumulative,a,b)` in Excel, whose own `BETADIST` has five arguments.
+    fileprivate static func moveCumulative(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.function == "BETADIST", call.separators.count == 5, output.utf8.count - call.start <= longestPart else { return }
+        func index(_ offset: Int) -> String.Index { output.utf8.index(output.startIndex, offsetBy: offset) }
+        let start = index(call.start), shape = index(call.start + "BETADIST".utf8.count)
+        let bounds = index(call.separators[2]), cumulative = index(call.separators[4])
+        let moved = "BETA.DIST" + output[shape..<bounds] + output[cumulative...] + output[bounds..<cumulative]
+        output.replaceSubrange(start..., with: moved)
+    }
+
+    /// `AREAS([.A1]~[.B2])` has one argument, which Excel writes as `AREAS((A1,B2))`.
+    fileprivate static func closeUnion(of call: FormulaCalls.Call, in output: inout String) {
+        guard call.isUnion, output.utf8.count - call.argument <= longestPart else { return }
+        output.insert("(", at: output.utf8.index(output.startIndex, offsetBy: call.argument))
+        output.append(")")
+    }
+}
+
 package enum OpenFormulaConverter {
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
         toExcelFormula(raw, currentSheet: currentSheet, names: OpenFormulaNames([]))
@@ -57,10 +79,10 @@ package enum OpenFormulaConverter {
 
     static func toExcelFormula(_ raw: String, currentSheet: String? = nil, names: OpenFormulaNames) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var hasBracketedCells = false
+        var namespace = "of:"
         for prefix in ["of:", "oooc:", "msoxl:"] where text.lowercased().hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count))
-            hasBracketedCells = prefix != "msoxl:"
+            namespace = prefix
             break
         }
         while text.hasPrefix("=") { text.removeFirst() }
@@ -71,7 +93,7 @@ package enum OpenFormulaConverter {
         var idx = 0
         var inQuotes = false
         var inArray = false
-        var defaults: [String] = []
+        var calls = FormulaCalls()
 
         while idx < chars.count {
             let chr = chars[idx]
@@ -93,29 +115,35 @@ package enum OpenFormulaConverter {
                 output += chars[start..<idx]
             } else if !inQuotes, let end = scanUnquotedSheetIdent(chars, at: idx) {
                 let token = String(chars[idx..<end])
-                let isFunction = end < chars.count && chars[end] == "("
-                // `2E5` is a number. Any other word outside brackets is a name, even if Excel has a cell called so.
-                let isName = hasBracketedCells && !isFunction && output.last?.isNumber != true && output.last != "."
-                output += isName ? names.excelName(token) : token
                 idx = end
-                if isFunction {
-                    let name = token.uppercased()
-                    if name == "CEILING" || name == "FLOOR" { output += ".MATH" }
-                    // Excel requires explicit result branches and rounding precision.
-                    switch name {
-                    case "IF": defaults.append(",TRUE(),FALSE()")
-                    case "ROUND", "ROUNDUP", "ROUNDDOWN": defaults.append(",0")
-                    default: defaults.append("")
-                    }
-                    output.append("(")
+                if end < chars.count, chars[end] == "(" {
+                    let differs = !calls.isName(token)
+                        && (namespace == "of:" || namespace == "oooc:" && ODFFunctionNames.isOldDifference(token))
+                    let (name, start) = (differs ? ODFFunctionNames.excelName(token) : token, output.utf8.count)
+                    output += name + "("
+                    calls.begin(token.uppercased(), isTranslated: differs, start: start, argument: output.utf8.count)
                     idx += 1
+                } else {
+                    let isParameter = FormulaCalls.isNext([";", ","], in: chars, from: end) && calls.name(token)
+                    // `2E5` is a number. Any other word outside brackets is a name, even if Excel has a cell called so.
+                    let isName = namespace != "msoxl:" && output.last?.isNumber != true && output.last != "."
+                    output += isName && !isParameter && !calls.isName(token) ? names.excelName(token) : token
                 }
             } else if !inQuotes && chr == "(" {
-                defaults.append("")
+                let isCall = output.last == ")"
                 output.append(chr)
+                calls.begin(isCall ? "" : nil, start: output.utf8.count, argument: output.utf8.count)
                 idx += 1
             } else if !inQuotes && chr == ")" {
-                output += defaults.popLast() ?? ""
+                if let call = calls.end(), let function = call.function {
+                    closeUnion(of: call, in: &output)
+                    let isEmpty = call.separators.isEmpty && output.utf8.count == call.argument
+                    if call.isTranslated, !isEmpty {
+                        let missing = ODFFunctionNames.missingArguments(of: function, count: call.separators.count + 1)
+                        output += missing.map { "," + $0 }.joined()
+                        moveCumulative(of: call, in: &output)
+                    }
+                }
                 output.append(chr)
                 idx += 1
             } else if !inQuotes && (chr == "{" || chr == "}") {
@@ -126,7 +154,12 @@ package enum OpenFormulaConverter {
                 output.append(";")
                 idx += 1
             } else if !inQuotes && (chr == ";" || chr == "~") {
-                if !inArray, chr == ";", !defaults.isEmpty { defaults[defaults.count - 1] = "" }
+                if chr == "~" {
+                    calls.markUnion()
+                } else if !inArray, let call = calls.open.last {
+                    if call.function != nil { closeUnion(of: call, in: &output) }
+                    calls.separate(at: output.utf8.count, next: output.utf8.count + 1)
+                }
                 output.append(",")
                 idx += 1
             } else if !inQuotes, chr == "[", let endIdx = findClosingBracket(chars, from: idx + 1) {
@@ -315,6 +348,7 @@ package enum OpenFormulaConverter {
         var idx = 0
         var inQuotes = false
         var inArray = false
+        var calls = FormulaCalls()
 
         while idx < chars.count {
             let chr = chars[idx]
@@ -346,8 +380,36 @@ package enum OpenFormulaConverter {
                 out.append("|")
                 idx += 1
             } else if chr == "," {
-                out.append(";")
+                // In parentheses that only group, a comma joins references.
+                let isUnion = !inArray && calls.open.last.map { $0.function == nil } == true
+                if !inArray, !isUnion { calls.separate() }
+                out.append(isUnion ? "~" : ";")
                 idx += 1
+            } else if chr == "(" {
+                calls.begin(out.last == ")" ? "" : nil)
+                out.append(chr)
+                idx += 1
+            } else if chr == ")" {
+                _ = calls.end()
+                out.append(chr)
+                idx += 1
+            } else if isTokenBoundary(chars, before: idx), let end = scanUnquotedSheetIdent(chars, at: idx), end < chars.count,
+                      FormulaCalls.isNext(["(", ","], in: chars, from: end), chars[end] == "(" || calls.isInCall {
+                let word = String(chars[idx..<end])
+                if chars[end] == "(" {
+                    out += (calls.isName(word) ? word : ODFFunctionNames.openFormulaName(word)) + "("
+                    calls.begin(word.uppercased())
+                    idx = end + 1
+                    continue
+                }
+                calls.name(word)
+                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined), !calls.isName(word) {
+                    out += reference.openFormula
+                    idx = reference.nextIndex
+                } else {
+                    out += word
+                    idx = end
+                }
             } else if let sheetMatch = matchUnquotedSheetRef(chars, at: idx) {
                 out += sheetMatch.openFormula
                 idx = sheetMatch.nextIndex

@@ -384,6 +384,40 @@ struct CLIIntegrationTests {
         }
     }
 
+    @Test("Pages replace older files only when every page can be written")
+    func pagesAreReplacedTogether() throws {
+        try Self.withFolder { folder in
+            let deck = folder.appendingPathComponent("deck.pptx"), first = folder.appendingPathComponent("out-0001.svg")
+            try Presentation(slides: [Slide(title: "One"), Slide(title: "Two")]).write(to: deck)
+            try Data("old".utf8).write(to: first)
+            let blocked = folder.appendingPathComponent("out-0002.svg")
+            try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+            let command = ["export", deck.path, "-o", folder.appendingPathComponent("out.svg").path]
+            #expect(throws: OfficeError.self) { try Self.captureCLI(command) }
+            #expect(try Data(contentsOf: first) == Data("old".utf8))
+            try FileManager.default.removeItem(at: blocked)
+            #expect(try Self.captureCLI(command).code == 0)
+            #expect(try String(contentsOf: first, encoding: .utf8).contains("One"))
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+            #expect(names == ["deck.pptx", "out-0001.svg", "out-0002.svg"])
+        }
+    }
+
+    @Test("Unknown formats are wrong usage, and a file without a password is not called damaged")
+    func messagesForFormatsAndPasswords() throws {
+        try Self.withFolder { folder in
+            let file = folder.appendingPathComponent("in.docx"), output = folder.appendingPathComponent("out.docx").path
+            try WordDocument(blocks: [.paragraph("Text")]).write(to: file)
+            #expect(throws: CLIUsageError.self) { try Self.captureCLI(["convert", file.path, "--to", "bogus", "-o", output]) }
+            #expect(throws: CLIUsageError.self) { try Self.captureCLI(["convert", file.path, "-o", output + ".bogus"]) }
+            #expect(throws: CLIUsageError.self) { try Self.captureCLI(["info", "--input-format", "xml", "-"], stdin: Data("a,b".utf8)) }
+            #expect(try Self.captureCLI(["convert", file.path, "--to", "dotx", "-o", output + ".dotx"]).code == 0)
+            #expect(throws: OfficeError.invalidArgument("The file has no password")) {
+                try Self.captureCLI(["decrypt", file.path, "--password", "x", "-o", output])
+            }
+        }
+    }
+
     @Test("Changing a protected file keeps its password")
     func passwordSurvivesChanges() throws {
         try Self.withFolder { folder in

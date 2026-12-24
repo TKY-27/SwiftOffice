@@ -128,8 +128,10 @@ extension Worksheet {
 
     func writeFilterMergesFormattingAndValidations(
         root: inout SwiftOfficeCore.XMLElement,
+        part: String,
         original: Worksheet?,
-        styles: inout SpreadsheetStyles
+        styles: inout SpreadsheetStyles,
+        package: inout OPCPackage
     ) throws {
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         if original?.autoFilterRange != autoFilterRange {
@@ -150,9 +152,9 @@ extension Worksheet {
             )
             root.replaceOrderedChild("mergeCells", with: mergeNodes.isEmpty ? nil : merges, order: wsOrder)
         }
-        if original?.conditionalFormats != conditionalFormats {
-            let cfElements = try buildConditionalFormattingElements(styles: &styles)
-            root.replaceAllOrderedChildren("conditionalFormatting", with: cfElements, order: wsOrder)
+        if !hasSameConditionalFormats(as: original) {
+            try writeConditionalFormats(into: &root, styles: &styles)
+            if let original { try updateRulesOfPivotTables(on: part, original: original, package: &package) }
         }
         if original?.dataValidations != dataValidations {
             let dvNode = buildDataValidationsElement()
@@ -455,7 +457,8 @@ extension Worksheet {
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>
     ) throws {
-        guard original?.tables != tables else { return }
+        let hasNewTotals = tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
+        guard original?.tables != tables || hasNewTotals else { return }
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         let retained = Set(tables.compactMap(\.sourcePath))
         var links = [String: String]()
@@ -507,7 +510,8 @@ extension Worksheet {
                 table: table,
                 uniqueAttrID: uniqueAttrID,
                 finalTableName: finalTableName,
-                colNames: table.columnNames
+                colNames: table.columnNames,
+                totals: table.totals(in: cells)
             )
             try package.setXMLPart(
                 tablePart,
@@ -536,7 +540,8 @@ extension Worksheet {
         table: SpreadsheetTable,
         uniqueAttrID: Int,
         finalTableName: String,
-        colNames: [String]
+        colNames: [String],
+        totals: [CellValue?]
     ) -> SwiftOfficeCore.XMLDocument {
         var normRange = table.range.normalized
         // Excel repairs a table without a data row. It keeps an empty one itself.
@@ -555,15 +560,22 @@ extension Worksheet {
         let byName = Dictionary(existingCols.compactMap { column in
             column[attribute: "name"].map { ($0.lowercased(), column) }
         }, uniquingKeysWith: { first, _ in first })
-        let colElements = colNames.map { name in
-            let encoded = SpreadsheetXML.escapeAttribute(name)
-            if var column = byName[encoded.lowercased()] {
-                column[attribute: "name"] = encoded
+        let encoded = SpreadsheetXML.escapeAttribute
+        let colElements = colNames.enumerated().map { index, name in
+            let encodedName = encoded(name)
+            if var column = byName[encodedName.lowercased()] {
+                column[attribute: "name"] = encodedName
+                // The label is in the cell as well. Excel refuses a file in which they differ.
+                if column[attribute: "totalsRowLabel"] != nil, index < totals.count {
+                    var label: String?
+                    if case .text(let text)? = totals[index] { label = encoded(text) }
+                    column[attribute: "totalsRowLabel"] = label
+                }
                 return column
             }
             while used.contains(nextID) { nextID += 1 }
             used.insert(nextID)
-            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encoded)])
+            return SwiftOfficeCore.XMLElement("tableColumn", [("id", String(nextID)), ("name", encodedName)])
         }
 
         let autoFilterEl: SwiftOfficeCore.XMLElement?
@@ -631,17 +643,22 @@ extension Worksheet {
         original: Worksheet?
     ) throws {
         guard original?.sparklineGroups != sparklineGroups else { return }
-        let wsOrder = SpreadsheetSchemaOrder.worksheet
-        var otherExts = (root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []).filter {
-            $0[attribute: "uri"]?.uppercased() != SparklineXMLCodec.extensionURI.uppercased()
-        }
-        if !sparklineGroups.isEmpty {
-            otherExts.append(try SparklineXMLCodec.serializeExtension(sparklineGroups))
-        }
+        let element = try sparklineGroups.isEmpty ? nil : SparklineXMLCodec.serializeExtension(sparklineGroups)
+        Self.replaceExtension(SparklineXMLCodec.extensionURI, with: element, in: &root)
+    }
+
+    static func replaceExtension(
+        _ uri: String, with element: SwiftOfficeCore.XMLElement?, in root: inout SwiftOfficeCore.XMLElement
+    ) {
+        var extensions = root.firstChild(localName: "extLst")?.children(localName: "ext") ?? []
+        let isOwn = { (ext: SwiftOfficeCore.XMLElement) in ext[attribute: "uri"]?.uppercased() == uri.uppercased() }
+        let place = extensions.firstIndex(where: isOwn) ?? extensions.endIndex
+        extensions.removeAll(where: isOwn)
+        if let element { extensions.insert(element, at: place) }
         root.replaceOrderedChild(
             "extLst",
-            with: otherExts.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: otherExts),
-            order: wsOrder
+            with: extensions.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: extensions),
+            order: SpreadsheetSchemaOrder.worksheet
         )
     }
 }

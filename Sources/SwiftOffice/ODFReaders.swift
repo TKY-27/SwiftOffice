@@ -592,7 +592,7 @@ struct ODSContentReader {
         OpenFormulaConverter.resolveLabels(in: &sheet)
         // Calc keeps formulas that it cannot read, with an error as the result. Excel files cannot hold them.
         for (address, cell) in sheet.cells {
-            guard let formula = cell.formula, Cell.formulaProblem(formula) != nil else { continue }
+            guard let formula = cell.formula, Cell.formulaProblem(formula, externalLinks: 0) != nil else { continue }
             sheet.cells[address]?.formula = nil
             sheet.cells[address]?.lostLegacyFormula = true
         }

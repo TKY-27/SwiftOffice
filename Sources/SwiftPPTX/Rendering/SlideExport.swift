@@ -27,7 +27,7 @@ extension Presentation: OfficeDocumentModel {
     /// Writes one file for each slide, named `slide-0001.png` and so on, and gives their URLs.
     ///
     /// Creates the folder when it is missing. Never replaces a file: when one of the names exists, the call throws
-    /// `OfficeError.fileAccess` and leaves the files that it wrote before.
+    /// `OfficeError.fileAccess`. The files appear when all slides are complete.
     @discardableResult
     public func exportPages(_ format: OfficeExportFormat, to directory: URL) throws -> [URL] {
         try OfficeExportFormat.writePages(count: slides.count, format: format, directory: directory, prefix: "slide") {

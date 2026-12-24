@@ -33,6 +33,8 @@ extension FormulaEvaluationEngine {
         }
     }
 
+    private static let nameOrigin = CellAddress(uncheckedRow: 1, column: 1)
+
     func lookupDefinedNameFormula(_ name: String, scopedSheetIndex: Int?) -> String? {
         let lower = name.lowercased()
         if let sIdx = scopedSheetIndex, let expr = sheetDefinedNamesByLower[sIdx]?[lower] {
@@ -66,7 +68,7 @@ extension FormulaEvaluationEngine {
                 guard activeNamedStack.insert(key).inserted else { return .scalar(.error(.calc)) }
                 defer { activeNamedStack.remove(key) }
                 var named = context.arrayContext
-                named.isDefinedName = true
+                named.origin = Self.nameOrigin
                 return evaluateFormulaString(expression, context: named)
             }
             guard case .single(let sName) = sheetQual, let sIdx = findSheetIndex(named: sName) else {
@@ -89,7 +91,7 @@ extension FormulaEvaluationEngine {
         if let expr = foundFormula {
             activeNamedStack.insert(cycleKey)
             var namedCtx = EvaluationContext(sheetIndex: targetSheetIndex, currentAddress: context.currentAddress)
-            namedCtx.isDefinedName = true
+            namedCtx.origin = Self.nameOrigin
             let value = evaluateFormulaString(expr, context: namedCtx)
             activeNamedStack.remove(cycleKey)
             return value

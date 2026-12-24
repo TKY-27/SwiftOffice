@@ -80,7 +80,7 @@ extension FormulaEvaluationEngine {
         if case .reference(let ref) = val, ref.areas.count == 1, let area = ref.areas.first, !area.is3D {
             let geom = area.rawRange.normalized
             let evalBound = effectiveRange(for: area, onSheetAt: area.startSheetIndex, clampToUsedBounds: true)
-            ensureFormulasEvaluated(onSheetAt: area.startSheetIndex, in: evalBound)
+            ensureFormulasEvaluated(onSheetAt: area.startSheetIndex, in: evalBound, isScanned: false)
             return .sheet(
                 sheetIndex: area.startSheetIndex,
                 startRow: geom.start.row,
@@ -205,31 +205,35 @@ extension FormulaEvaluationEngine {
         guard scanRows > 0, case .sheet(let sIdx, let r0, let c0, _, let cols) = grid, cols == 1 else {
             return nil
         }
-        return cachedCriteriaIndex(for: VectorSliceKey(
-            sheetIndex: sIdx,
-            startRow: r0,
-            endRow: r0 + scanRows - 1,
-            startCol: c0,
-            endCol: c0
-        ))
+        guard usesSavedResults else {
+            return cachedCriteriaIndex(for: VectorSliceKey(
+                sheetIndex: sIdx, startRow: r0, endRow: r0 + scanRows - 1, startCol: c0, endCol: c0
+            ))
+        }
+        // The ranges of COUNTIF($A$1:A1,A1) are different in every cell. Without cells that wait for their result, one index of
+        // the column serves them all.
+        let last = max(usedDimensions(forSheet: sIdx).maxRow, r0 + scanRows - 1)
+        var index = cachedCriteriaIndex(for: VectorSliceKey(sheetIndex: sIdx, startRow: 1, endRow: last, startCol: c0, endCol: c0))
+        (index.offset, index.length) = (r0 - 1, scanRows)
+        return index
     }
 
     private func indexedCandidateRows(matcher: CriteriaMatcher, index: ColumnCriteriaIndex) -> [Int]? {
         if let keys = matcher.exactLookupKeys {
             if keys.count == 1 {
-                return index.exactBuckets[keys[0]] ?? []
+                return index.rowsInSlice(index.exactBuckets[keys[0]] ?? [])
             }
             var out: [Int] = []
             for k in keys {
-                if let bucket = index.exactBuckets[k] { out.append(contentsOf: bucket) }
+                if let bucket = index.exactBuckets[k] { out.append(contentsOf: index.rowsInSlice(bucket)) }
             }
             return out
         }
         if matcher.isEmptyOnlyCriterion {
-            return index.emptyOnlyRows
+            return index.rowsInSlice(index.emptyOnlyRows)
         }
         if matcher.isEmptyOrEmptyStringCriterion {
-            return index.emptyOrEmptyStringRows
+            return index.rowsInSlice(index.emptyOrEmptyStringRows)
         }
         return nil
     }
@@ -301,7 +305,7 @@ extension FormulaEvaluationEngine {
                 rawRange: rawSpan
             )
             let evalRange = effectiveRange(for: refArea, onSheetAt: area.startSheetIndex, clampToUsedBounds: true)
-            ensureFormulasEvaluated(onSheetAt: area.startSheetIndex, in: evalRange)
+            ensureFormulasEvaluated(onSheetAt: area.startSheetIndex, in: evalRange, isScanned: false)
             return .sheet(
                 sheetIndex: area.startSheetIndex,
                 startRow: origin.row,
@@ -324,20 +328,22 @@ extension FormulaEvaluationEngine {
     ) -> ScalarValue {
         var sum = 0.0, count = 0
         if let cands = indexedCandidateRows(matcher: matcher, index: condIdx) {
-            for r in cands where r < scanRows && matcher.matches(condIdx.scalars[r]) {
-                let nv = targetIdx.numericValues[r]
+            missingInput.spend(cands.count)
+            for r in cands where r < scanRows && matcher.matches(condIdx.scalar(at: r)) {
+                let nv = targetIdx.number(at: r)
                 if !nv.isNaN {
                     sum += nv; count += 1
-                } else if case .error(let e) = targetIdx.scalars[r] {
+                } else if case .error(let e) = targetIdx.scalar(at: r) {
                     return .error(e)
                 }
             }
         } else {
-            for r in 0..<scanRows where matcher.matches(condIdx.scalars[r]) {
-                let nv = targetIdx.numericValues[r]
+            missingInput.spend(scanRows)
+            for r in 0..<scanRows where matcher.matches(condIdx.scalar(at: r)) {
+                let nv = targetIdx.number(at: r)
                 if !nv.isNaN {
                     sum += nv; count += 1
-                } else if case .error(let e) = targetIdx.scalars[r] {
+                } else if case .error(let e) = targetIdx.scalar(at: r) {
                     return .error(e)
                 }
             }
@@ -356,6 +362,7 @@ extension FormulaEvaluationEngine {
         var sum = 0.0, count = 0
         let condColSpan = gridUsedColSpan(condGrid)
         let scanCols = matcher.canMatchBlank ? max(condColSpan, gridUsedColSpan(targetGrid)) : condColSpan
+        missingInput.spend(scanRows * scanCols)
         for r in 0..<scanRows {
             for c in 0..<scanCols where matcher.matches(gridCell(condGrid, r: r, c: c)) {
                 switch gridCell(targetGrid, r: r, c: c) {
@@ -435,16 +442,22 @@ extension FormulaEvaluationEngine {
     ) -> Int {
         var matchCount = 0
         if let cIdx = colIdx {
-            if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
-                for r in cands where matcher.matches(cIdx.scalars[r]) { matchCount += 1 }
+            // Every row that an index gives for one exact value matches, so a saved column needs no look at them.
+            if usesSavedResults, let keys = matcher.exactLookupKeys, keys.count == 1 {
+                matchCount = cIdx.slice(of: cIdx.exactBuckets[keys[0]] ?? []).count
+            } else if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
+                missingInput.spend(cands.count)
+                for r in cands where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }
             } else {
-                for r in 0..<cIdx.length where matcher.matches(cIdx.scalars[r]) { matchCount += 1 }
+                missingInput.spend(cIdx.length)
+                for r in 0..<cIdx.length where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }
             }
             if matcher.canMatchBlank && targetGrid.rows > usedRows {
                 matchCount += (targetGrid.rows - usedRows)
             }
             return matchCount
         }
+        missingInput.spend(usedRows * usedCols)
         for r in 0..<usedRows {
             for c in 0..<usedCols where matcher.matches(gridCell(targetGrid, r: r, c: c)) {
                 matchCount += 1
@@ -622,13 +635,14 @@ extension FormulaEvaluationEngine {
         }
 
         let rowsToCheck: [Int] = bestCandidates ?? Array(0..<setup.scanRows)
+        missingInput.spend(rowsToCheck.count * pairCount)
         for r in rowsToCheck where indexedRowMatchesAll(row: r, matchers: matchers, indices: setup.critColIndices) {
             acc.matchCount += 1
             if setup.hasTargetRange, let tIdx = setup.targetColIdx {
-                let nv = tIdx.numericValues[r]
+                let nv = tIdx.number(at: r)
                 if !nv.isNaN {
                     acc.recordNumber(nv)
-                } else if case .error(let e) = tIdx.scalars[r] {
+                } else if case .error(let e) = tIdx.scalar(at: r) {
                     throw e
                 }
             }
@@ -644,7 +658,7 @@ extension FormulaEvaluationEngine {
         indices: [ColumnCriteriaIndex?]
     ) -> Bool {
         for p in 0..<matchers.count {
-            guard let cIdx = indices[p], matchers[p].matches(cIdx.scalars[row]) else {
+            guard let cIdx = indices[p], matchers[p].matches(cIdx.scalar(at: row)) else {
                 return false
             }
         }
@@ -658,6 +672,7 @@ extension FormulaEvaluationEngine {
         acc: inout CriteriaAccumulator
     ) throws(ExcelError) {
         let uses1904 = workbook.uses1904DateSystem
+        missingInput.spend(setup.scanRows * setup.scanCols)
         for r in 0..<setup.scanRows {
             for c in 0..<setup.scanCols
                 where gridCellMatchesAll(r: r, c: c, matchers: matchers, grids: setup.criteriaGrids) {

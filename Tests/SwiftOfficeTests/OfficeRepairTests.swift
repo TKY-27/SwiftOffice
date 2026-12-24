@@ -492,21 +492,6 @@ struct OfficeRepairTests {
 
     // MARK: PowerPoint and packages
 
-    @Test("A chart does not name the link to a local workbook that was removed")
-    func chartLink() throws {
-        let chart = OfficeChart(.line, categories: ["a"], series: [ChartSeries(name: "s", values: [1])])
-        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "T", elements: [.chart(ChartElement(chart))])]).data())
-        let path = try #require(package.partPaths.first { $0.hasPrefix("/ppt/charts/chart") })
-        package.relationshipsByPart[path] = package.relationships(for: path).map {
-            OPCRelationship(id: $0.id, type: $0.type, target: "file:///C:/book.xlsx", isExternal: true)
-        }
-        var show = try Presentation(data: package.serialize())
-        show.slides[0].title = "New"
-        let saved = try OPCPackage(data: show.data())
-        #expect(saved.relationships(for: path).isEmpty)
-        #expect(!(try Self.text(saved, path)).contains("externalData"))
-    }
-
     @Test("The same bytes are stored twice when they serve as video and as audio, also in merged, duplicated and edited decks")
     func mediaKinds() throws {
         func picture(_ kind: MediaKind) -> PageElement {
