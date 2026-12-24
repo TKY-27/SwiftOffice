@@ -219,13 +219,52 @@ extension Worksheet {
     }
 }
 
+/// What a table says about a cell of its totals row. Excel refuses a file in which it differs from the cell.
+struct TableTotal: Equatable {
+    private(set) var label: String?
+    private(set) var formula: String?
+
+    init(_ cell: Cell?) {
+        formula = cell?.formula
+        if formula == nil, case .text(let text)? = cell?.value { label = text }
+    }
+
+    /// The names of `SUBTOTAL(101,…)` and so on.
+    private static let functions = [
+        101: "average", 102: "countNums", 103: "count", 104: "max", 105: "min", 107: "stdDev", 109: "sum", 110: "var"
+    ]
+
+    /// `label` is the text as XML has it.
+    func write(to column: inout SwiftOfficeCore.XMLElement, name: String, table: String, label: String?) {
+        column[attribute: "totalsRowLabel"] = label
+        let function = function(ofColumn: name, table: table)
+        column[attribute: "totalsRowFunction"] = formula == nil ? nil : function ?? "custom"
+        let custom = function == nil ? formula.map(ExcelNameNormalizer.qualifyFormulaForXML) : nil
+        column.replaceOrderedChild(
+            "totalsRowFormula", with: custom.map { SwiftOfficeCore.XMLElement("totalsRowFormula", text: $0) },
+            order: ["calculatedColumnFormula": 10, "totalsRowFormula": 20, "xmlColumnPr": 30, "extLst": 40]
+        )
+    }
+
+    /// `sum` for `SUBTOTAL(109,[Amount])` in the column `Amount`.
+    private func function(ofColumn name: String, table: String) -> String? {
+        guard let formula, case .functionCall(let call, let arguments)? = try? FormulaParser().parse(formula),
+              call.uppercased() == "SUBTOTAL", arguments.count == 2, case .number(let number) = arguments[0],
+              case .structuredReference(let reference) = arguments[1], let function = Self.functions[Int(exactly: number) ?? 0],
+              (reference.tableName ?? table).caseInsensitiveCompare(table) == .orderedSame,
+              reference.items.isEmpty || reference.items == [.data], reference.endColumn ?? name == reference.startColumn ?? "",
+              reference.startColumn?.caseInsensitiveCompare(name) == .orderedSame else { return nil }
+        return function
+    }
+}
+
 extension SpreadsheetTable {
-    /// The values of the totals row, one for each column, without results of formulas.
-    func totals(in cells: [CellAddress: Cell]) -> [CellValue?] {
+    /// The totals row, one for each column.
+    func totals(in cells: [CellAddress: Cell]) -> [TableTotal] {
         guard hasTotalsRow else { return [] }
         let area = range.normalized
         return (area.start.column...area.end.column).map { column in
-            cells[CellAddress(uncheckedRow: area.end.row, column: column)].flatMap { $0.formula == nil ? $0.value : nil }
+            TableTotal(cells[CellAddress(uncheckedRow: area.end.row, column: column)])
         }
     }
 

@@ -205,29 +205,48 @@ struct ExcelFormulaLimitsTests {
         #expect(sheet["B1"]?.value == .error(.python))
     }
 
-    /// The table repeats the label of its totals row.
-    @Test func theLabelOfTotalsFollowsTheCell() throws {
-        var sheet = Worksheet(name: "S", rows: [["Item", "Price"], ["Desk", 5], ["Total", 5]])
-        var table = SpreadsheetTable(name: "Sales", sheetName: "S", range: try CellRange("A1:B3"), columnNames: ["Item", "Price"])
-        table.hasTotalsRow = true
-        sheet.tables = [table]
-        var package = try OPCPackage(data: Workbook(sheets: [sheet]).data())
-        let path = "/xl/tables/table1.xml"
-        let xml = String(decoding: try #require(package.partData(path)), as: UTF8.self)
-        let labelled = xml.replacingOccurrences(of: "name=\"Item\"", with: "name=\"Item\" totalsRowLabel=\"Total\"")
-        package.setBinaryPart(path, data: Data(labelled.utf8))
-        func label(_ book: Workbook) throws -> String? {
-            let table = try #require(try OPCPackage(data: book.data()).xmlPart(path)).root
-            return table.firstChild(localName: "tableColumns")?.firstChild(localName: "tableColumn")?[attribute: "totalsRowLabel"]
+    /// The table repeats what its totals row has.
+    @Test func theTableFollowsItsTotals() throws {
+        var sheet = Worksheet(name: "S", rows: [["Item", "Price"], ["Desk", 5], ["Total", Cell(5, formula: "SUBTOTAL(109,Sales[Price])")]])
+        sheet.tables = [SpreadsheetTable(
+            name: "Sales", sheetName: "S", range: try CellRange("A1:B3"), columnNames: ["Item", "Price"], hasTotalsRow: true
+        )]
+        func totals(_ book: Workbook) throws -> [String?] {
+            let table = try #require(try OPCPackage(data: book.data()).xmlPart("/xl/tables/table1.xml")).root
+            return table.firstChild(localName: "tableColumns")?.elementChildren.map { column in
+                let formula = column.firstChild(localName: "totalsRowFormula")?.textContent ?? ""
+                return column[attribute: "totalsRowLabel"] ?? column[attribute: "totalsRowFunction"].map { $0 + " " + formula }
+            } ?? []
         }
-        var book = try Workbook(data: package.serialize())
-        #expect(try label(book) == "Total")
-        book.sheets[0]["A3"] = "Sum & more"
-        #expect(try label(book) == "Sum & more")
-        book.sheets[0]["A3"] = 7
-        #expect(try label(book) == nil)
-        book.sheets[0]["A3"] = Cell("ABC", formula: "\"ABC\"")
-        #expect(try label(book) == nil)
+        var book = Workbook(sheets: [sheet])
+        #expect(try totals(book) == ["Total", "sum "])
+        book = try Workbook(data: book.data())
+        #expect(try totals(book) == ["Total", "sum "])
+        for (cell, expected) in [
+            (Cell("Sum & more"), "Sum & more"), (Cell(7), nil), (Cell("ABC", formula: "\"ABC\""), "custom \"ABC\""),
+            (Cell(1, formula: "SUBTOTAL(103,[Item])"), "count "),
+            (Cell(1, formula: "SUBTOTAL(103,[Price])"), "custom SUBTOTAL(103,[Price])"),
+            (Cell(1, formula: "SUBTOTAL(1E300,[Item])"), "custom SUBTOTAL(1E300,[Item])"),
+            (Cell(1, formula: "CONCAT(Sales[Item])"), "custom _xlfn.CONCAT(Sales[Item])")
+        ] as [(Cell, String?)] {
+            book.sheets[0]["A3"] = cell
+            #expect(try totals(book) == [expected, "sum "])
+        }
+    }
+
+    /// Excel refuses a file in which the box of a note reaches beyond the last row.
+    @Test func boxesOfNotesStayOnTheSheet() throws {
+        var sheet = Worksheet(name: "S")
+        for address in ["A1", "XFD1048576", "XFC5"] { sheet.comments[try CellAddress(address)] = CellComment(author: "a", text: "b") }
+        let package = try OPCPackage(data: Workbook(sheets: [sheet]).data())
+        let path = try #require(package.partPaths.first { $0.hasSuffix(".vml") })
+        let boxes = String(decoding: try #require(package.partData(path)), as: UTF8.self).components(separatedBy: "<x:Anchor>").dropFirst()
+        #expect(boxes.count == 3)
+        for box in boxes {
+            let numbers = box.prefix { $0 != "<" }.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            #expect(numbers[0] < numbers[4] && numbers[4] < CellAddress.maxColumn)
+            #expect(numbers[2] < numbers[6] && numbers[6] < CellAddress.maxRow)
+        }
     }
 
     /// Numbers next to dates are not declared as numbers.
