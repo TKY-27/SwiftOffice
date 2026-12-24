@@ -402,9 +402,9 @@ final class IncrementalWorksheetRowScanner {
                 }
 
                 var unresolved = false
-                var parsedRow = try stream.buffer.withUnsafeBufferPointer { ptr throws(OfficeError) in
+                var parsedRow = try stream.buffer.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
                     try WorksheetByteScannerPrimitives.parseRowSlice(
-                        ptr,
+                        raw.bindMemory(to: UInt8.self),
                         attrStart: attrStartRel,
                         bodyStart: afterGt,
                         limit: rowEnd,
@@ -417,9 +417,9 @@ final class IncrementalWorksheetRowScanner {
                 if unresolved {
                     try preScanAllSharedMastersIfNeeded()
                     var retryUnresolved = false
-                    parsedRow = try stream.buffer.withUnsafeBufferPointer { ptr throws(OfficeError) in
+                    parsedRow = try stream.buffer.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
                         try WorksheetByteScannerPrimitives.parseRowSlice(
-                            ptr,
+                            raw.bindMemory(to: UInt8.self),
                             attrStart: attrStartRel,
                             bodyStart: afterGt,
                             limit: rowEnd,

@@ -151,7 +151,9 @@ struct FuzzRegressionTests {
     private static func workbook(changing relationships: (inout [OPCRelationship]) -> Void) throws -> Data {
         var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "S", rows: [["a", 1]])]).data())
         let key = try #require(package.relationshipsByPart.keys.first { $0.lowercased().hasSuffix("xl/workbook.xml") })
-        relationships(&package.relationshipsByPart[key, default: []])
+        var changed = package.relationshipsByPart[key] ?? []
+        relationships(&changed)
+        package.relationshipsByPart[key] = changed
         return try package.serialize()
     }
 

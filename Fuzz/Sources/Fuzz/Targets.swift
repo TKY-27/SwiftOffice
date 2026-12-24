@@ -125,7 +125,7 @@ func hasUsualStructure(_ data: Data) -> Bool {
                 guard let row = child[attribute: "r"].flatMap(Int.init), row > last.row else { return false }
                 last.row = row
             } else if child.localName == "c" {
-                guard let address = child[attribute: "r"].flatMap(CellAddress.parseA1Cell), address.column > last.column,
+                guard let address = child[attribute: "r"].flatMap(CellAddress.parseA1Cell)?.address, address.column > last.column,
                       String(address.row) == element[attribute: "r"] else { return false }
                 last.column = address.column
             }
