@@ -239,6 +239,15 @@ extension Cell {
         return (result, .none)
     }
 
+    /// The displayed text with the signs that fonts such as Wingdings show instead of its letters.
+    func shownText(epoch1904: Bool) -> String {
+        let text = SpreadsheetFormat.display(self, epoch1904: epoch1904)
+        guard let runs = richRuns(font: TextStyle(fonts: FontSet(latin: style.fontName)), zoom: 1, shown: text, palette: []) else {
+            return SymbolFont.text(text, font: style.fontName)
+        }
+        return runs.map { SymbolFont.text($0.text, font: $0.style.fonts.latin) }.joined()
+    }
+
     /// The runs of rich text, if the cell still shows the text they were read with.
     private func richRuns(font: TextStyle, zoom: Double, shown: String, palette: [String]) -> [CellTextRun]? {
         guard let item = richTextSI else { return nil }

@@ -1,4 +1,6 @@
 import Foundation
+import SwiftDOCX
+import SwiftOffice
 import SwiftOfficeCore
 @testable import SwiftOfficeRender
 import SwiftPPTX
@@ -77,5 +79,36 @@ struct PictureFontTests {
         #expect(String(decoding: try book.export(.svg), as: UTF8.self).contains("✓"))
         let saved = try Workbook(data: book.data())
         #expect(saved.sheets[0]["A1"]?.value == .text("ü"))
+    }
+
+    @Test func partsOfCellsShowTheSigns() throws {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "S")]).data())
+        package.setBinaryPart("/xl/worksheets/sheet1.xml", data: Data("""
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is>\
+        <r><rPr><rFont val="Wingdings"/></rPr><t>ü</t></r><r><rPr><rFont val="Arial"/></rPr><t>für</t></r></is></c></row></sheetData>\
+        </worksheet>
+        """.utf8))
+        let book = try Workbook(data: package.serialize())
+        #expect(book.plainText().hasSuffix("✓für"))
+        #expect(book.sheets[0]["A1"]?.value == .text("üfür"))
+    }
+
+    /// Both work on the letters of the file, so what is found is also what is replaced.
+    @Test func searchingAgreesWithReplacing() throws {
+        let slideText = TextParagraph(runs: [TextRun("ü", style: TextStyle(fonts: FontSet(latin: "Wingdings"))), TextRun(" für")])
+        let slide = Slide(elements: [.textBox(TextBox(TextBody(paragraphs: [slideText]), frame: .pt(x: 0, y: 0, width: 99, height: 99)))])
+        let word = WordParagraph(content: [.text(WordRun("ü", format: WordRunFormat(fontName: "Wingdings"))), .text(WordRun(" für"))])
+        var sheet = Worksheet(name: "S")
+        try sheet.set(Cell(.text("ü für"), style: CellStyle(fontName: "Wingdings")), at: "A1")
+        for document in [
+            OfficeDocument(Presentation(slides: [slide])), OfficeDocument(WordDocument(blocks: [.paragraph(word)])),
+            OfficeDocument(Workbook(sheets: [sheet]))
+        ] {
+            #expect(document.plainText().contains("✓"))
+            for (text, count) in [("ü", 2), ("✓", 0)] {
+                var edited = document
+                #expect(document.search(text).count == count && edited.replaceText(text, with: "x") == count)
+            }
+        }
     }
 }

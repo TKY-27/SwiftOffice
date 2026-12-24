@@ -173,12 +173,6 @@ extension Worksheet {
     }
 }
 
-private extension Cell {
-    func shownText(epoch1904: Bool) -> String {
-        SymbolFont.text(SpreadsheetFormat.display(self, epoch1904: epoch1904), font: style.fontName)
-    }
-}
-
 extension Workbook {
     /// All sheets, also hidden ones, with their names. Cells are separated by tabs and look as in Excel. Formulas
     /// without a result are calculated. With `includesComments`, the notes follow the cells of their sheet.

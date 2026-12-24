@@ -67,12 +67,15 @@ package enum SymbolFont {
     /// Whether all characters of a font are pictures, also those that files store as Latin letters.
     package static func isPictureFont(_ font: String?) -> Bool { signs(of: font) != nil }
 
+    /// Leaves text as the file stores it. Searches need that, because replacing works on the letters.
+    @TaskLocal package static var keepsLetters = false
+
     /// What a text in `font` shows: pictures instead of letters in the picture fonts, and Unicode instead of `F0xx` in Symbol.
     /// Letters in Symbol stay, because some of its signs have the place of another one in Unicode. `symbols` is the font that a
     /// slide names for `F0xx` beside the one for letters.
     package static func text(_ text: String, font: String?, symbols: String? = nil) -> String {
         let isPictures = isPictureFont(font)
-        guard isPictures || symbols != nil || font?.lowercased() == "symbol" else { return text }
+        guard isPictures || symbols != nil || font?.lowercased() == "symbol", !keepsLetters else { return text }
         return String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
             guard isPictures || (0xF000...0xF0FF).contains(scalar.value) else { return scalar }
             return unicode(scalar, font: font) ?? (isPictures ? nil : unicode(scalar, font: symbols)) ?? scalar
