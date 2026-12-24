@@ -257,7 +257,7 @@ enum WordSchema {
             return source ?? SwiftOfficeCore.XMLAttribute(name, uri)
         }
         for preservedAttr in sourceRoot?.attributes ?? []
-        where preservedAttr.name != "mc:Ignorable" && !attrs.contains(where: { $0.name == preservedAttr.name }) {
+        where !preservedAttr.hasLocalName("Ignorable") && !attrs.contains(where: { $0.name == preservedAttr.name }) {
             attrs.append(preservedAttr)
         }
 

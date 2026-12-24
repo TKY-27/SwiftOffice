@@ -247,6 +247,8 @@ enum WordRangeMarkup {
             if edge == .start { before.append(element) } else { after.append(element) }
             return
         }
+        // The markers of a text box stay in it.
+        guard element.localName != "txbxContent" else { return }
         for case .element(let child) in element.children { collectOutliving(in: child, before: &before, after: &after) }
     }
 

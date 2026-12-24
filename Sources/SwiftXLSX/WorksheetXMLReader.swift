@@ -617,10 +617,10 @@ extension Worksheet {
                 errorStyle: errStyle,
                 formula1: node.firstChild(localName: "formula1")?.textContent,
                 formula2: node.firstChild(localName: "formula2")?.textContent,
-                promptTitle: node[attribute: "promptTitle"],
-                prompt: node[attribute: "prompt"],
-                errorTitle: node[attribute: "errorTitle"],
-                error: node[attribute: "error"]
+                promptTitle: node[attribute: "promptTitle"].map(SpreadsheetXML.unescape),
+                prompt: node[attribute: "prompt"].map(SpreadsheetXML.unescape),
+                errorTitle: node[attribute: "errorTitle"].map(SpreadsheetXML.unescape),
+                error: node[attribute: "error"].map(SpreadsheetXML.unescape)
             )
         }
     }

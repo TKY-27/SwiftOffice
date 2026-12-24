@@ -16,10 +16,10 @@ extension Worksheet {
             if dv.allowsBlank { attrs.append(("allowBlank", "1")) }
             if dv.showsInputMessage { attrs.append(("showInputMessage", "1")) }
             if dv.showsErrorMessage { attrs.append(("showErrorMessage", "1")) }
-            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", et)) }
-            if let err = dv.error, !err.isEmpty { attrs.append(("error", err)) }
-            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", pt)) }
-            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", pr)) }
+            if let et = dv.errorTitle, !et.isEmpty { attrs.append(("errorTitle", SpreadsheetXML.escapeAttribute(et))) }
+            if let err = dv.error, !err.isEmpty { attrs.append(("error", SpreadsheetXML.escapeAttribute(err))) }
+            if let pt = dv.promptTitle, !pt.isEmpty { attrs.append(("promptTitle", SpreadsheetXML.escapeAttribute(pt))) }
+            if let pr = dv.prompt, !pr.isEmpty { attrs.append(("prompt", SpreadsheetXML.escapeAttribute(pr))) }
             attrs.append(("sqref", sqref))
 
             var children: [SwiftOfficeCore.XMLElement] = []
@@ -104,8 +104,8 @@ extension Worksheet {
             let shapeID = maxUsedID + 1 + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
-            let anchorCol1 = min(CellAddress.maxColumn - 1, col0 + 1)
-            let anchorCol2 = min(CellAddress.maxColumn - 1, col0 + 3)
+            // Excel refuses a box that reaches beyond the last row.
+            let boxRow = min(row0, CellAddress.maxRow - 5), boxColumn = min(col0 + 1, CellAddress.maxColumn - 3)
             shapes += """
             <v:shape id="_x0000_s\(shapeID)" type="#_x0000_t202" \
             style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;\
@@ -114,7 +114,7 @@ extension Worksheet {
             <v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/>\
             <v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/></v:textbox>\
             <x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/>\
-            <x:Anchor>\(anchorCol1), 15, \(row0), 2, \(anchorCol2), 15, \(row0 + 4), 4</x:Anchor>\
+            <x:Anchor>\(boxColumn), 15, \(boxRow), 2, \(boxColumn + 2), 15, \(boxRow + 4), 4</x:Anchor>\
             <x:AutoFill>False</x:AutoFill><x:Row>\(row0)</x:Row><x:Column>\(col0)</x:Column></x:ClientData></v:shape>
             """
         }

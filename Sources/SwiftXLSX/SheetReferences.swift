@@ -334,7 +334,7 @@ extension SheetRenames {
                 updated = edit.name
             case ("tableColumn", "name"), ("cacheField", "name"):
                 guard let edit, let column = edit.columns[SpreadsheetXML.unescape(value).lowercased()] else { continue }
-                updated = SpreadsheetXML.escape(column).replacingOccurrences(of: "\n", with: "_x000a_")
+                updated = SpreadsheetXML.escapeAttribute(column)
             case ("worksheetSource", "name"), ("rangeSet", "name"):
                 guard node.attribute(localName: "id") == nil else { continue }
                 updated = formula(value, nil)

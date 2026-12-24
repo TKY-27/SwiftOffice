@@ -851,7 +851,7 @@ extension Workbook {
         return ids
     }
 
-    static func sanitizeTableIdentifier(_ raw: String, fallbackIndex: Int) -> String {
+    package static func sanitizeTableIdentifier(_ raw: String, fallbackIndex: Int) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var chars: [Character] = []
         chars.reserveCapacity(trimmed.count + 2)
@@ -869,7 +869,7 @@ extension Workbook {
         if let first = candidate.first, first.isNumber || first == "." {
             candidate = "_" + candidate
         }
-        if CellAddress.parseA1Cell(candidate) != nil {
+        if isReadAsCell(candidate) {
             candidate = "_" + candidate
         }
         if candidate.count > 250 {
@@ -1044,6 +1044,11 @@ extension Workbook {
             guard !pName.isEmpty, SpreadsheetXML.unescape(pName).utf16.count <= 31, !pName.hasPrefix("'"), !pName.hasSuffix("'"),
                   pName.rangeOfCharacter(from: CharacterSet(charactersIn: "[]:*?/\\\r\n")) == nil,
                   names.insert(pName.lowercased()).inserted else { throw OfficeError.invalidSheetName(pName) }
+        }
+        let tooLong = invalidLengths()
+        guard tooLong.isEmpty else { throw OfficeError.invalidContent(ValidationReport(issues: tooLong)) }
+        if let invalid = invalidNames().first {
+            throw OfficeError.invalidWorkbook("Excel does not accept the defined name '\(invalid.name)'")
         }
     }
 }
