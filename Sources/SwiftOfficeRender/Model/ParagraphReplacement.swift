@@ -1,5 +1,39 @@
 import SwiftOfficeCore
 
+private struct ParagraphWriter {
+    private(set) var finished: [XMLElement] = []
+    var current: XMLElement
+
+    init(like paragraph: XMLElement) {
+        current = XMLElement(paragraph.name, attributes: paragraph.attributes)
+    }
+
+    mutating func begin(_ paragraph: XMLElement) {
+        finished.append(current)
+        current = XMLElement(paragraph.name, attributes: paragraph.attributes)
+    }
+
+    /// A node of another paragraph brings the prefixes that this one declares.
+    mutating func write(_ node: XMLElement, of paragraph: XMLElement) {
+        var node = node
+        for item in paragraph.attributes where item.isNamespaceDeclaration && !current.attributes.contains(item)
+            && node[attribute: item.name] == nil { node.attributes.append(item) }
+        current.append(node)
+    }
+
+    mutating func write(_ lines: [String], like template: XMLElement?, of paragraph: XMLElement) {
+        for (number, line) in lines.enumerated() {
+            if number > 0 {
+                let properties = current.firstChild(localName: "pPr")
+                if let end = paragraph.firstChild(localName: "endParaRPr") { write(end, of: paragraph) }
+                begin(current)
+                if let properties { current.append(properties) }
+            }
+            if !line.isEmpty { write((template ?? XMLElement(current.prefixed("r"))).run(with: line), of: paragraph) }
+        }
+    }
+}
+
 extension XMLElement {
     /// Changes the words of a text body that differ, in the runs that hold them. All other nodes stay as they are.
     ///
@@ -23,9 +57,8 @@ extension XMLElement {
             for (index, child) in paragraph.children.enumerated() {
                 guard case .element(let node) = child else { continue }
                 let place = Place(paragraph: number, child: index), isBreak = node.localName == "br"
-                let words = isBreak ? "\n" : node.runText
-                letters += words.unicodeScalars.map { ($0, isBreak ? nil : place) }
-                gaps += words.unicodeScalars.map { _ in Place(paragraph: number, child: isBreak ? index + 1 : index) }
+                letters += node.bodyText.unicodeScalars.map { ($0, isBreak ? nil : place) }
+                gaps += node.bodyText.unicodeScalars.map { _ in Place(paragraph: number, child: isBreak ? index + 1 : index) }
             }
         }
 
@@ -50,27 +83,7 @@ extension XMLElement {
             }
         }
 
-        var result: [Self] = []
-        var current = Self(paragraphs[0].name, attributes: paragraphs[0].attributes)
-        /// A node of another paragraph brings the prefixes that this one declares.
-        func write(_ node: Self, of paragraph: Self) {
-            var node = node
-            for item in paragraph.attributes where item.isNamespaceDeclaration && !current.attributes.contains(item)
-                && node[attribute: item.name] == nil { node.attributes.append(item) }
-            current.append(node)
-        }
-        func write(_ lines: [String], like template: Self?, of paragraph: Self) {
-            for (number, line) in lines.enumerated() {
-                if number > 0 {
-                    let properties = current.firstChild(localName: "pPr")
-                    if let end = paragraph.firstChild(localName: "endParaRPr") { write(end, of: paragraph) }
-                    result.append(current)
-                    current.children = properties.map { [.element($0)] } ?? []
-                }
-                if !line.isEmpty { write((template ?? Self(current.prefixed("r"))).run(with: line), of: paragraph) }
-            }
-        }
-
+        var output = ParagraphWriter(like: paragraphs[0])
         var position = 0
         for (number, paragraph) in paragraphs.enumerated() {
             var isJoined = false
@@ -78,10 +91,9 @@ extension XMLElement {
                 isJoined = removed.contains(position)
                 position += 1
                 if isJoined {
-                    current.removeChildren("endParaRPr")
+                    output.current.removeChildren("endParaRPr")
                 } else {
-                    result.append(current)
-                    current = Self(paragraph.name, attributes: paragraph.attributes)
+                    output.begin(paragraph)
                 }
             }
             for index in 0...paragraph.children.count {
@@ -90,56 +102,67 @@ extension XMLElement {
                     let source = look.map { paragraphs[$0.paragraph] } ?? paragraph
                     var template: Self?
                     if let look, case .element(let node) = source.children[look.child] { template = node }
-                    write(words.lines, like: template, of: source)
+                    output.write(words.lines, like: template, of: source)
                 }
                 guard index < paragraph.children.count else { break }
                 guard case .element(let node) = paragraph.children[index] else {
-                    current.children.append(paragraph.children[index])
+                    output.current.children.append(paragraph.children[index])
                     continue
                 }
                 if isJoined, node.localName == "pPr" { continue }
-                let isBreak = node.localName == "br"
                 let start = position
-                position += isBreak ? 1 : node.runText.unicodeScalars.count
+                position += node.bodyText.unicodeScalars.count
                 let range = start..<position, additions = added[place] ?? [:]
                 let isIntact = !range.contains(where: removed.contains)
-                if isBreak || (isIntact && additions.isEmpty) {
-                    if isIntact { write(node, of: paragraph) }
+                if isIntact, additions.isEmpty {
+                    output.write(node, of: paragraph)
+                } else if node.localName == "br" {
+                    continue
                 } else if isIntact, node.localName == "fld", additions.keys.allSatisfy({ $0 == start || $0 == position }) {
-                    if let words = additions[start] { write(words.lines, like: node, of: paragraph) }
-                    write(node, of: paragraph)
-                    if let words = additions[position] { write(words.lines, like: node, of: paragraph) }
+                    if let words = additions[start] { output.write(words.lines, like: node, of: paragraph) }
+                    output.write(node, of: paragraph)
+                    if let words = additions[position] { output.write(words.lines, like: node, of: paragraph) }
                 } else {
-                    var lines = [""]
-                    for index in start...position {
-                        if let words = additions[index]?.lines {
-                            lines[lines.count - 1] += words[0]
-                            lines += words.dropFirst()
-                        }
-                        if index < position, !removed.contains(index) { lines[lines.count - 1].unicodeScalars.append(letters[index].scalar) }
+                    let lines = Self.lines(start...position, added: additions) { index in
+                        index < position && !removed.contains(index) ? letters[index].scalar : nil
                     }
-                    write(lines, like: node, of: paragraph)
+                    output.write(lines, like: node, of: paragraph)
                 }
             }
         }
-        result.append(current)
         let index = childIndex("p") ?? children.count
         children.removeAll { if case .element(let node) = $0 { node.localName == "p" } else { false } }
-        children.insert(contentsOf: result.map { .element($0) }, at: index)
+        children.insert(contentsOf: (output.finished + [output.current]).map { .element($0) }, at: index)
     }
 
-    /// The words of a run or field, and nothing for other nodes.
-    private var runText: String {
-        localName == "r" || localName == "fld" ? firstChild(localName: "t")?.textContent ?? "" : ""
+    /// The kept letters of a run with the new words between them, which can begin new lines.
+    private static func lines(
+        _ range: ClosedRange<Int>, added: [Int: ArraySlice<Unicode.Scalar>], kept: (Int) -> Unicode.Scalar?
+    ) -> [String] {
+        var lines = [""]
+        for index in range {
+            if let words = added[index]?.lines {
+                lines[lines.count - 1] += words[0]
+                lines += words.dropFirst()
+            }
+            if let letter = kept(index) { lines[lines.count - 1].unicodeScalars.append(letter) }
+        }
+        return lines
+    }
+
+    /// What a run, field or line break adds to the text of its paragraph.
+    private var bodyText: String {
+        if localName == "br" { return "\n" }
+        return localName == "r" || localName == "fld" ? firstChild(localName: "t")?.textContent ?? "" : ""
     }
 
     /// Where the first run of a paragraph would stand.
     private var textStart: Int { childIndex("pPr").map { $0 + 1 } ?? 0 }
 
-    private func prefixed(_ name: String) -> String { prefix.map { $0 + ":" + name } ?? name }
+    fileprivate func prefixed(_ name: String) -> String { prefix.map { $0 + ":" + name } ?? name }
 
     /// The run with other words, or a run that looks like the field.
-    private func run(with text: String) -> Self {
+    fileprivate func run(with text: String) -> Self {
         var run = self
         if localName == "fld" {
             run = Self(prefixed("r"), attributes: attributes.filter(\.isNamespaceDeclaration))

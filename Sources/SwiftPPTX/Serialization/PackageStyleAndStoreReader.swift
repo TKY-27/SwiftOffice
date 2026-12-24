@@ -280,7 +280,9 @@ extension PackageReader {
         }
         // The default of another file, where the part may go, can be another type.
         if let type = package.defaultContentTypes["xml"], type != "application/xml" {
-            for path in keptNormalizedPaths where path.hasSuffix(".xml") && contentTypesByPart[path] == nil { contentTypesByPart[path] = type }
+            for path in keptNormalizedPaths where path.hasSuffix(".xml") {
+                contentTypesByPart[path] = contentTypesByPart[path] ?? type
+            }
         }
 
         let preservedRootRels = rootRels.filter { rel in

@@ -121,6 +121,10 @@ struct PreservedPackageStore: Sendable, Equatable {
         return try? sourcePackage?.partData(norm, limits: limits)
     }
 
+    func relationships(for path: String) -> [OPCRelationship] {
+        preservedRelationshipsByPart[OPCPackage.normalizePartPath(path)] ?? sourcePackage?.relationships(for: path) ?? []
+    }
+
     func entryPayload(for path: String) -> ZIPEntryPayload? {
         let norm = OPCPackage.normalizePartPath(path)
         if let explicit = rawParts[norm] {

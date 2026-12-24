@@ -31,11 +31,7 @@ extension PackageSerializer {
     /// Whether the part of the source is in this package, and not another one with its name.
     private func isAtHome(_ source: ChartSource) -> Bool {
         guard let store = presentation.preservedStore, package.hasPart(source.path) else { return false }
-        let read = PreservedPackageStore(
-            sourcePackage: source.package,
-            preservedRelationshipsByPart: .init(uniqueKeysWithValues: source.package.relationshipsByPart.map { ($0.key, $0.value) })
-        )
-        return store.partsMatching(source.originalPath, of: read, from: source.path) != nil
+        return store.partsMatching(source.originalPath, of: PreservedPackageStore(sourcePackage: source.package), from: source.path) != nil
     }
 
     /// The part for a chart, with its workbook. An opened chart keeps everything that did not change.
@@ -83,8 +79,7 @@ extension PreservedPackageStore {
             guard seen[there] == nil else { continue }
             seen[there] = here
             guard entryPayload(for: here) == other.entryPayload(for: there) || partData(here) == other.partData(there) else { return nil }
-            let own = preservedRelationshipsByPart[OPCPackage.normalizePartPath(here)] ?? []
-            let read = other.preservedRelationshipsByPart[OPCPackage.normalizePartPath(there)] ?? []
+            let own = relationships(for: here), read = other.relationships(for: there)
             guard own.count == read.count else { return nil }
             for (own, read) in zip(own, read) {
                 guard own.id == read.id, own.type == read.type, own.isExternal == read.isExternal else { return nil }
