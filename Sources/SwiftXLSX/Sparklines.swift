@@ -177,7 +177,7 @@ package enum SparklineXMLCodec {
         if group.showsNegativePoints { attrs += " negative=\"1\"" }
         if group.showsAxis { attrs += " displayXAxis=\"1\"" }
         if group.includesHiddenCells { attrs += " displayHidden=\"1\"" }
-        if group.isRightToLeft { attrs += " isRightToLeft=\"1\"" }
+        if group.isRightToLeft { attrs += " rightToLeft=\"1\"" }
 
         var xml = "<x14:sparklineGroup\(attrs)>"
         xml += "<x14:colorSeries rgb=\"\(argb(group.seriesColor))\"/>"

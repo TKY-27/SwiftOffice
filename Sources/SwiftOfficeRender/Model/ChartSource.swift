@@ -140,9 +140,13 @@ extension OPCPackage {
             setBinaryPart(target, contentType: source.package.overrideContentTypes[current], data: data)
             if defaultContentTypes[ending] == nil { defaultContentTypes[ending] = source.package.defaultContentTypes[ending] }
             var relationships: [OPCRelationship] = []
+            var lost = Set<String>()
             for var relationship in source.package.relationships(for: current) {
                 if relationship.isExternal {
-                    guard let safe = LinkSafety.exportAddress(relationship.target) else { continue }
+                    guard let safe = LinkSafety.exportAddress(relationship.target) else {
+                        lost.insert(relationship.id)
+                        continue
+                    }
                     relationship.target = safe
                 } else {
                     let old = Self.resolveTarget(relationship.target, relativeTo: current)
@@ -156,7 +160,19 @@ extension OPCPackage {
                 relationships.append(relationship)
             }
             relationshipsByPart[target] = relationships
+            try removeExternalData(from: target, linkedBy: lost, limits: limits)
         }
+    }
+
+    /// A chart that names a relationship that is gone makes PowerPoint repair the file.
+    package mutating func removeExternalData(from chart: String, linkedBy lost: Set<String>, limits: SecurityLimits) throws(OfficeError) {
+        guard !lost.isEmpty, var document = try xmlPart(chart, limits: limits),
+              let id = document.root.firstChild(localName: "externalData")?.attribute(localName: "id"), lost.contains(id) else { return }
+        document.root.children.removeAll {
+            guard case .element(let element) = $0 else { return false }
+            return element.localName == "externalData"
+        }
+        try setXMLPart(chart, contentType: nil, document: document)
     }
 
     /// `/ppt/media/image7.png` for `/ppt/media/image1.png` when that and those between are taken.

@@ -234,6 +234,8 @@ extension OPCPackage {
         for (rawPath, mime) in overrides {
             let norm = normalizePartPath(rawPath)
             let canon = canonicalKey(norm)
+            // These parts are written anew, or not at all, and the default above names their type.
+            if canon.hasSuffix(".rels") { continue }
             let displayPath = partRecords[canon]?.originalPath ?? norm
             mergedOverrides[canon] = (displayPath, mime)
         }
@@ -383,25 +385,13 @@ extension OPCPackage {
     }
 
     static func percentEncodeTargetSegment(_ segment: Substring) -> String {
-        var needsEncoding = false
-        for byte in segment.utf8 where byte == 0x20 || byte == 0x25 || byte == 0x23 || byte == 0x3F {
-            needsEncoding = true
-            break
-        }
-        if !needsEncoding {
-            return String(segment)
-        }
+        // Part names are ASCII URIs: .NET, and so the Open XML SDK, refuses a package with others.
+        let isPlain = { (byte: UInt8) in byte > 0x20 && byte < 0x7F && byte != 0x25 && byte != 0x23 && byte != 0x3F }
+        guard !segment.utf8.allSatisfy(isPlain) else { return String(segment) }
+        let digits = Array("0123456789ABCDEF".utf8)
         var out: [UInt8] = []
-        out.reserveCapacity(segment.utf8.count + 6)
         for byte in segment.utf8 {
-            switch byte {
-            case 0x20: out.append(contentsOf: [0x25, 0x32, 0x30]) // %20
-            case 0x25: out.append(contentsOf: [0x25, 0x32, 0x35]) // %25
-            case 0x23: out.append(contentsOf: [0x25, 0x32, 0x33]) // %23
-            case 0x3F: out.append(contentsOf: [0x25, 0x33, 0x46]) // %3F
-            default:
-                out.append(byte)
-            }
+            out += isPlain(byte) ? [byte] : [0x25, digits[Int(byte >> 4)], digits[Int(byte & 15)]]
         }
         return String(decoding: out, as: UTF8.self)
     }

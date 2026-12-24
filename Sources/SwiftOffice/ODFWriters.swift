@@ -741,7 +741,9 @@ struct ODSContentWriter {
     }
 
     private func buildCellParagraphs(text: String, hyperlink: String?) -> [XMLElement] {
-        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+        // Excel can store control characters, OpenDocument cannot.
+        let text = String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        return text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             let segs = ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
             if let href = hyperlink, !href.isEmpty {
                 let inner = segs.isEmpty ? [XMLElement.odfText("text:span", [:], href)] : segs

@@ -517,6 +517,7 @@ struct ODSContentReader {
     private func parseNamedExpressions(_ container: XMLElement, into map: inout [String: String]) {
         for child in container.elementChildren {
             guard let name = ODFXML.attr(child, "table:name", local: "name"), !name.isEmpty else { continue }
+            let key = Workbook.sanitizeTableIdentifier(name, fallbackIndex: 1)
             let local = ODFXML.localName(of: child.name)
             if local == "database-range", !name.hasPrefix("__Anonymous_"),
                let addr = ODFXML.attr(child, "table:target-range-address", local: "target-range-address") {
@@ -526,13 +527,13 @@ struct ODSContentReader {
                 }
                 let start = range.start.formattedA1(isColumnAbsolute: true, isRowAbsolute: true)
                 let end = range.end.formattedA1(isColumnAbsolute: true, isRowAbsolute: true)
-                map[name] = String(ref[...bang]) + start + ":" + end
+                map[key] = String(ref[...bang]) + start + ":" + end
             } else if local == "named-range",
                let addr = ODFXML.attr(child, "table:cell-range-address", local: "cell-range-address") {
-                map[name] = OpenFormulaConverter.toExcelFormula("[\(addr)]")
+                map[key] = OpenFormulaConverter.toExcelFormula("[\(addr)]")
             } else if local == "named-expression",
                       let expr = ODFXML.attr(child, "table:expression", local: "expression") {
-                map[name] = OpenFormulaConverter.toExcelFormula(expr)
+                map[key] = OpenFormulaConverter.toExcelFormula(expr)
             }
         }
     }

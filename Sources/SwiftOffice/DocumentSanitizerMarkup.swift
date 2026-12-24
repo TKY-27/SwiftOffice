@@ -184,7 +184,7 @@ struct SanitizerMarkup {
     /// Containers that are invalid once their last entry is gone.
     private static let containers: Set<String> = [
         "hyperlinks", "oleObjects", "externalReferences", "definedNames", "dataValidations", "conditionalFormatting",
-        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst"
+        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "childTnLst"
     ]
 
     private static func isEmptied(_ element: CoreXMLElement) -> Bool {
@@ -349,6 +349,10 @@ struct SanitizerMarkup {
         case "OLEObject" where child[attribute: "Type"] == "Link", "oleObject" where child[attribute: "link"] != nil:
             if !lost { removedLinks += 1 }
             return .drop
+        case "audio":
+            // The sound of a slide animation. Its target is invalid without the file.
+            let target = child.firstChild(localName: "cMediaNode")?.firstChild(localName: "tgtEl")?.firstChild(localName: "sndTgt")
+            if let target, lostRelationship(target, scope: scope) { return .drop }
         case "media" where lost && child.attribute(localName: "embed") == nil:
             return .drop
         case "graphicFrame":

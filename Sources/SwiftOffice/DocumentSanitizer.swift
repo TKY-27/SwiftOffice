@@ -287,6 +287,7 @@ enum DocumentSanitizer {
         dst.hiddenRows = src.hiddenRows
         dst.hiddenColumns = src.hiddenColumns
         dst.visibility = src.visibility
+        dst.recordArrayResults()
         return dst
     }
 

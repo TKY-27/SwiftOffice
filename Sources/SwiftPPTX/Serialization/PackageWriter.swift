@@ -549,7 +549,7 @@ extension PackageSerializer {
         }
 
         copyPreservedStoreParts(from: store)
-        copyPreservedPartRelationships(from: store)
+        try copyPreservedPartRelationships(from: store)
         let outcome = try restorePresentationLevelRelationships(from: store)
         try syncMutatedPreservedThemeIfNeeded(from: store, slideMasterRelIds: outcome.slideMasterRelIds)
         return outcome
@@ -652,16 +652,20 @@ extension PackageSerializer {
         }
     }
 
-    private mutating func copyPreservedPartRelationships(from store: PreservedPackageStore) {
+    private mutating func copyPreservedPartRelationships(from store: PreservedPackageStore) throws(OfficeError) {
         for sourceKey in store.preservedRelationshipsByPart.keys.sorted() {
             guard let rels = store.preservedRelationshipsByPart[sourceKey], !rels.isEmpty else { continue }
             let normSource = OPCPackage.normalizePartPath(sourceKey)
             guard normSource != "/", package.hasPart(normSource) else { continue }
             var existing = package.relationshipsByPart[normSource] ?? []
             var seenIds = Set(existing.map(\.id))
+            var lost = Set<String>()
             for var rel in rels where seenIds.insert(rel.id).inserted {
                 if rel.isExternal, normSource.hasPrefix("/ppt/charts/") {
-                    guard let safe = LinkSafety.exportAddress(rel.target) else { continue }
+                    guard let safe = LinkSafety.exportAddress(rel.target) else {
+                        lost.insert(rel.id)
+                        continue
+                    }
                     rel.target = safe
                 } else if !rel.isExternal {
                     let path = OPCPackage.resolveTarget(rel.target, relativeTo: normSource)
@@ -671,6 +675,7 @@ extension PackageSerializer {
                 existing.append(rel)
             }
             package.relationshipsByPart[normSource] = existing
+            try package.removeExternalData(from: normSource, linkedBy: lost, limits: options.limits)
         }
     }
 

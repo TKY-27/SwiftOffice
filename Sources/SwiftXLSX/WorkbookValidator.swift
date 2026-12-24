@@ -33,6 +33,14 @@ extension Workbook {
             ))
         }
 
+        issues += invalidLengths()
+        issues += invalidNames().map { sheet, name in
+            ValidationIssue(
+                severity: .error, code: "XLSX_INVALID_NAME", location: sheet.map { .sheet($0, name: sheets[$0].name) }, elementName: name,
+                message: "The defined name '\(name)' is used twice, looks like a cell, or has characters that Excel does not allow."
+            )
+        }
+
         var seenSheetNames = Set<String>()
         var seenTableNames = Set<String>()
         let forbiddenChars = CharacterSet(charactersIn: ":\\/?*[]\r\n")

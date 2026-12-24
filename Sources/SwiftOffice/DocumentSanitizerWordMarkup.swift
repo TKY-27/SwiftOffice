@@ -491,6 +491,10 @@ enum WordXMLVanishStripper {
                 && isRunHidden(&child, styles: styles, tableHidden: tableHidden, paragraphHidden: paragraphHidden)
             if isHiddenRun || isHiddenRow(child) {
                 removed += 1
+                // A field can begin in visible text and end in hidden text. Word cannot open one without its end.
+                let marks = isHiddenRun ? child.children(localName: "fldChar") : []
+                let bareMarks = marks.map { CoreXMLElement($0.name, attributes: $0.attributes) }
+                if !marks.isEmpty { keptChildren.append(.element(CoreXMLElement(child.name, elements: bareMarks))) }
                 continue
             }
             // A visible run can hold a text box with hidden runs of its own.

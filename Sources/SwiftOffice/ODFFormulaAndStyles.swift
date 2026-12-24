@@ -10,8 +10,10 @@ import SwiftXLSX
 package enum OpenFormulaConverter {
     package static func toExcelFormula(_ raw: String, currentSheet: String? = nil) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var hasBracketedCells = false
         for prefix in ["of:", "oooc:", "msoxl:"] where text.lowercased().hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count))
+            hasBracketedCells = prefix != "msoxl:"
             break
         }
         while text.hasPrefix("=") { text.removeFirst() }
@@ -41,9 +43,12 @@ package enum OpenFormulaConverter {
                 output += chars[start..<idx]
             } else if !inQuotes, let end = scanUnquotedSheetIdent(chars, at: idx) {
                 let token = String(chars[idx..<end])
-                output += token
+                let isFunction = end < chars.count && chars[end] == "("
+                // `2E5` is a number. Any other word outside brackets is a name, even if Excel has a cell called so.
+                let isName = hasBracketedCells && !isFunction && output.last?.isNumber != true && output.last != "."
+                output += isName && Workbook.isReadAsCell(token) ? "_" + token : token
                 idx = end
-                if end < chars.count, chars[end] == "(" {
+                if isFunction {
                     let name = token.uppercased()
                     if name == "CEILING" || name == "FLOOR" { output += ".MATH" }
                     // Excel requires explicit result branches and rounding precision.
@@ -710,8 +715,7 @@ struct ODFStyleCatalog: Sendable {
                 for face in child.elementChildren where ODFXML.hasLocalName(face, "font-face") {
                     guard let name = ODFXML.attr(face, "style:name", local: "name") else { continue }
                     let fam = ODFXML.attr(face, "svg:font-family", local: "font-family") ?? name
-                    let cleaned = fam.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
-                    if !cleaned.isEmpty { fontFaces[name] = cleaned }
+                    if let family = Self.firstFamily(fam) { fontFaces[name] = family }
                 }
             } else if local == "styles" || local == "automatic-styles" {
                 parseStyleContainer(in: child)
@@ -825,9 +829,14 @@ struct ODFStyleCatalog: Sendable {
         if let logical = ODFXML.attr(prop, "style:font-name", local: "font-name") {
             def.fontName = fontFaces[logical] ?? logical
         } else if let direct = ODFXML.attr(prop, "fo:font-family", local: "font-family") {
-            let cleaned = direct.trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
-            if !cleaned.isEmpty { def.fontName = cleaned }
+            if let family = Self.firstFamily(direct) { def.fontName = family }
         }
+    }
+
+    /// `'Liberation Serif', 'Times New Roman'` is a list of fonts to try. Word and Excel store one name.
+    private static func firstFamily(_ list: String) -> String? {
+        list.split(separator: ",").lazy
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\" ")) }.first { !$0.isEmpty }
     }
 
     private func applyParagraphProps(_ prop: SwiftOfficeCore.XMLElement, into def: inout ODFStyleDefinition) {

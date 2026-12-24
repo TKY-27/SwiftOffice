@@ -90,7 +90,8 @@ struct BIFFFormulaBook {
               value.allSatisfy({ $0.isLetter || $0.isNumber || "._\\".contains($0) }) else {
             throw FormulaFailure.unsupported
         }
-        return value
+        // Excel renames `TAX2024` in the same way, because it became a cell when sheets got more columns.
+        return Workbook.isReadAsCell(value) ? "_" + value : value
     }
 
     private func readName(_ input: inout BinaryCursor) throws -> (String, Int?, ParsedFormula?) {

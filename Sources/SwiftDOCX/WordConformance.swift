@@ -49,7 +49,7 @@ enum WordConformance {
         var used = Set<String>()
         collectPrefixes(in: root, into: &used)
         let declared = Set(root.attributes.compactMap { $0.prefix == "xmlns" ? $0.localName : nil })
-        let ignorableIndex = root.attributes.firstIndex { $0.name == "mc:Ignorable" }
+        let ignorableIndex = root.attributes.firstIndex { $0.hasLocalName("Ignorable") }
         var tokens = ignorableIndex.map {
             root.attributes[$0].value.split(whereSeparator: \.isWhitespace).map(String.init)
         } ?? []

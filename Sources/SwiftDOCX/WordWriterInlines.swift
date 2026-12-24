@@ -132,6 +132,8 @@ extension WordWriter {
                     elements, in: paragraph.contentControl, isCopy: source?.origin.isCopy ?? false
                 ))
             case .table(let table):
+                // Word cannot open a table without a cell.
+                guard table.source.value != nil || !table.rows.allSatisfy(\.isUnwritable) else { continue }
                 numbering.beginSequence()
                 let source = table.source.value
                 let elements: [SwiftOfficeCore.XMLElement]
@@ -240,7 +242,7 @@ extension WordWriter {
             : [SwiftOfficeCore.XMLElement("w:pPr", elements: properties)]
 
         var activeBookmarkIDs: [String] = []
-        for bm in paragraph.bookmarks where !bm.isEmpty {
+        for bm in paragraph.bookmarks.map(Self.bookmarkName) where !bm.isEmpty {
             let idStr = String(bookmarkID)
             bookmarkID += 1
             activeBookmarkIDs.append(idStr)
@@ -575,7 +577,7 @@ extension WordWriter {
                 inDeletion: rev.type == .deletion,
                 comments: &comments
             )
-            children.append(SwiftOfficeCore.XMLElement(tag, attrs, elements: inner))
+            children += trackedChange(tag, attrs, around: inner)
         case .shape(let shape):
             let elements = verbatim(shape.source.value, of: shape, blocks: [], part: part, comments: &comments)
             var edited = elements == nil ? try patchedSource(of: shape, part: part) : nil
@@ -596,6 +598,44 @@ extension WordWriter {
                 children.append(remapped)
             }
         }
+    }
+
+    /// A tracked change cannot hold a link, so the link holds the change. Deleted text has element names of its own.
+    private mutating func trackedChange(
+        _ tag: String, _ attributes: [(String, String)], around content: [SwiftOfficeCore.XMLElement]
+    ) -> [SwiftOfficeCore.XMLElement] {
+        func deleted(_ element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+            guard element.prefix == "w", element.localName != "txbxContent" else { return element }
+            var copy = element
+            if element.name == "w:t" { copy.name = "w:delText" }
+            if element.name == "w:instrText" { copy.name = "w:delInstrText" }
+            copy.children = element.children.map { if case .element(let child) = $0 { .element(deleted(child)) } else { $0 } }
+            return copy
+        }
+        var result: [SwiftOfficeCore.XMLElement] = []
+        var isFirst = true
+        func change(_ elements: [SwiftOfficeCore.XMLElement]) -> SwiftOfficeCore.XMLElement {
+            var attributes = attributes
+            if !isFirst {
+                attributes[0].1 = String(revisionID)
+                revisionID += 1
+            }
+            isFirst = false
+            return SwiftOfficeCore.XMLElement(tag, attributes, elements: tag == "w:del" ? elements.map(deleted) : elements)
+        }
+        var open: [SwiftOfficeCore.XMLElement] = []
+        for element in content {
+            guard element.localName == "hyperlink" else {
+                open.append(element)
+                continue
+            }
+            if !open.isEmpty { result.append(change(open)) }
+            open = []
+            var link = element
+            link.children = [.element(change(element.elementChildren))]
+            result.append(link)
+        }
+        return open.isEmpty && !result.isEmpty ? result : result + [change(open)]
     }
 
     private mutating func emitMathElement(
@@ -619,10 +659,13 @@ extension WordWriter {
     ) -> SwiftOfficeCore.XMLElement {
         // The identifiers of a copy, or of content from another document, may be in use here.
         let isAtHome = node.origin.value.map { !$0.isCopy && $0.token === document.importToken } ?? true
-        let xml = isAtHome ? node.xml : withNewIdentifiers(node.xml)
+        var xml = isAtHome ? node.xml : withNewIdentifiers(node.xml)
         guard !node.relationships.isEmpty else { return xml }
+        // A rebuilt document, or another one, has none of the parts that the element shows.
+        let missing = node.relationships.filter { !$0.isExternal && !package.hasPart($0.target) }
+        if !missing.isEmpty { xml = Self.removingReferences(to: Set(missing.map(\.oldId)), from: xml, parentScope: [:]) }
         var idMap: [String: String] = [:]
-        for rel in node.relationships {
+        for rel in node.relationships where rel.isExternal || package.hasPart(rel.target) {
             let key = WordRelationshipKey(part: part, sourceID: rel.oldId, type: rel.type, target: rel.target)
             if let known = preservedRelationshipIDs[key] {
                 if known != rel.oldId { idMap[rel.oldId] = known }
@@ -641,6 +684,27 @@ extension WordWriter {
         }
         guard !idMap.isEmpty else { return xml }
         return Self.remapRelationshipAttributes(in: xml, using: idMap, parentScope: [:])
+    }
+
+    /// Removes headers, footers, pictures and objects whose relationship is gone. Word cannot open a file that names it.
+    private static func removingReferences(
+        to missing: Set<String>, from element: SwiftOfficeCore.XMLElement, parentScope: [String: String]
+    ) -> SwiftOfficeCore.XMLElement {
+        let owners: Set<String> = ["headerReference", "footerReference", "drawing", "pict", "object", "altChunk", "subDoc"]
+        func names(_ element: SwiftOfficeCore.XMLElement, _ parentScope: [String: String]) -> Bool {
+            let scope = MarkupCompatibility.collectNamespaces(on: element, inheriting: parentScope)
+            return element.attributes.contains {
+                missing.contains($0.value) && WordXML.isRelationshipAttribute($0, inScopeNamespaces: scope)
+            } || element.elementChildren.contains { names($0, scope) }
+        }
+        var copy = element
+        let scope = MarkupCompatibility.collectNamespaces(on: copy, inheriting: parentScope)
+        copy.children = copy.children.compactMap { child in
+            guard case .element(let inner) = child else { return child }
+            if owners.contains(inner.localName) { return names(inner, scope) ? nil : child }
+            return .element(removingReferences(to: missing, from: inner, parentScope: scope))
+        }
+        return copy
     }
 
     /// Remaps only attributes in the OPC relationships (`r:*`) or Office (`o:relid`) namespaces,
@@ -739,6 +803,13 @@ extension WordWriter {
         return SwiftOfficeCore.XMLElement("w:r", elements: [rubyNode])
     }
 
+    /// Word allows 40 characters. Links are cut in the same way, so they still lead to the bookmark.
+    static func bookmarkName(_ name: String) -> String {
+        var name = name
+        while name.utf16.count > 40 { name.removeLast() }
+        return name
+    }
+
     private mutating func hyperlink(
         _ link: String,
         runs: [SwiftOfficeCore.XMLElement],
@@ -747,7 +818,7 @@ extension WordWriter {
         if link.hasPrefix("#") {
             return SwiftOfficeCore.XMLElement(
                 "w:hyperlink",
-                [("w:anchor", String(link.dropFirst())), ("w:history", "1")],
+                [("w:anchor", Self.bookmarkName(String(link.dropFirst()))), ("w:history", "1")],
                 elements: runs
             )
         }

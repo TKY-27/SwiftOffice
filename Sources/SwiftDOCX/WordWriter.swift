@@ -782,7 +782,7 @@ extension WordWriter {
 
         for note in notes {
             var noteBlocks = try blocks(note.blocks, part: path, pageTextWidth: document.sections[0].pageSetup.textWidth)
-            if noteBlocks.isEmpty { noteBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
+            if !Self.endsWithParagraph(noteBlocks) { noteBlocks.append(SwiftOfficeCore.XMLElement("w:p")) }
             if let firstPIdx = noteBlocks.firstIndex(where: { $0.localName == "p" }) {
                 var firstP = noteBlocks[firstPIdx]
                 if firstP.firstDescendant(localName: refMarkerLocal) == nil {
@@ -861,7 +861,7 @@ extension WordWriter {
             if let initials = comment.initials { attrs.append(("w:initials", initials)) }
             if let timestamp = comment.timestamp { attrs.append(("w:date", timestamp.text)) }
             var cmBlocks = try blocks(comment.blocks, part: path, pageTextWidth: document.sections[0].pageSetup.textWidth)
-            if cmBlocks.isEmpty { cmBlocks = [SwiftOfficeCore.XMLElement("w:p")] }
+            if !Self.endsWithParagraph(cmBlocks) { cmBlocks.append(SwiftOfficeCore.XMLElement("w:p")) }
             threads.identify(&cmBlocks, as: comment)
             children.append(SwiftOfficeCore.XMLElement("w:comment", attrs, elements: cmBlocks))
         }

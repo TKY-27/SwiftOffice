@@ -451,8 +451,7 @@ extension PackageSerializer {
         from partPath: String
     ) -> SwiftOfficeCore.XMLElement? {
         func makeClick(rId: String?, action: String?, tooltip: String?) -> SwiftOfficeCore.XMLElement {
-            var attrs: [(String, String)] = []
-            if let rId { attrs.append(("r:id", rId)) }
+            var attrs = [("r:id", rId ?? "")]
             if let action { attrs.append(("action", action)) }
             if let tooltip, !tooltip.isEmpty { attrs.append(("tooltip", tooltip)) }
             return SwiftOfficeCore.XMLElement("a:hlinkClick", attrs)

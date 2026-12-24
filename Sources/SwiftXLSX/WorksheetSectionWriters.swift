@@ -139,7 +139,8 @@ extension Worksheet {
             root.replaceOrderedChild("autoFilter", with: afNode, order: wsOrder)
         }
         if original?.mergedRanges != mergedRanges {
-            let mergeNodes = mergedRanges.map {
+            // Excel does not merge a single cell.
+            let mergeNodes = mergedRanges.filter { $0.normalized.start != $0.normalized.end }.map {
                 SwiftOfficeCore.XMLElement("mergeCell", [("ref", $0.description)])
             }
             let merges = SwiftOfficeCore.XMLElement(
@@ -491,6 +492,12 @@ extension Worksheet {
                 nameSuffix += 1
             }
 
+            var table = table
+            // The formats of a table are numbers of entries in the styles of its workbook.
+            if existingLink == nil, let source = table.sourceTableElement,
+               try table.sourcePath.flatMap({ try package.xmlPart($0)?.root }) != source {
+                table.sourceTableElement = source.removingFormatNumbers()
+            }
             let tableDoc = Self.buildTablePartDocument(
                 table: table,
                 uniqueAttrID: uniqueAttrID,
@@ -526,7 +533,14 @@ extension Worksheet {
         finalTableName: String,
         colNames: [String]
     ) -> SwiftOfficeCore.XMLDocument {
-        let normRange = table.range.normalized
+        var normRange = table.range.normalized
+        // Excel repairs a table without a data row. It keeps an empty one itself.
+        let isEmpty = table.hasHeaderRow && !table.hasTotalsRow && normRange.rowCount == 1 && normRange.end.row < CellAddress.maxRow
+        if isEmpty {
+            normRange = CellRange(
+                uncheckedStart: normRange.start, end: CellAddress(uncheckedRow: normRange.end.row + 1, column: normRange.end.column)
+            )
+        }
         let existingCols = table.sourceTableElement?
             .firstChild(localName: "tableColumns")?
             .children(localName: "tableColumn") ?? []
@@ -624,5 +638,17 @@ extension Worksheet {
             with: otherExts.isEmpty ? nil : SwiftOfficeCore.XMLElement("extLst", elements: otherExts),
             order: wsOrder
         )
+    }
+}
+
+private extension SwiftOfficeCore.XMLElement {
+    func removingFormatNumbers() -> Self {
+        var result = self
+        for attribute in attributes where attribute.localName.lowercased().hasSuffix("dxfid") { result[attribute: attribute.name] = nil }
+        result.children = children.map { child in
+            guard case .element(let element) = child else { return child }
+            return .element(element.removingFormatNumbers())
+        }
+        return result
     }
 }
