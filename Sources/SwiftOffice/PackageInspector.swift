@@ -425,8 +425,8 @@ extension PackageInspector {
         static let maxCertificateSize = 65_536
         static let maxTransforms = 4
         static let maxManifestDepth = 8
-        /// Parsing and writing XML takes several times as long as hashing it.
-        static let canonicalizationCost = 8
+        /// Parsing and writing XML takes much longer than hashing it.
+        static let canonicalizationCost = 32
 
         /// Relationship parts are only known to the archive.
         let entries: [String: ZIPEntry]
@@ -434,7 +434,9 @@ extension PackageInspector {
 
         init(archive: ZIPArchive?, limits: SecurityLimits) {
             entries = Dictionary((archive?.entries ?? []).map { (Self.key($0.path), $0) }) { first, _ in first }
-            remaining = limits.maxTotalUncompressedSize
+            // Each signature of a file hashes all of it once.
+            let (total, isHuge) = limits.maxTotalUncompressedSize.multipliedReportingOverflow(by: 4)
+            remaining = isHuge ? Int.max : total
         }
 
         static func key(_ path: String) -> String { OPCPackage.canonicalKey(OPCPackage.normalizePartPath(path)) }

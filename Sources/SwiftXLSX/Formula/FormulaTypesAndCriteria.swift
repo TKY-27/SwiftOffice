@@ -265,12 +265,12 @@ extension Workbook {
     ///
     /// Nobody asked for this calculation, so it ends after an amount of work that a file from a stranger could exceed on
     /// purpose. Results that are missing then stay missing.
-    package func withMissingResults() -> Workbook {
+    package func withMissingResults(workLimit: Int = 200_000_000) -> Workbook {
         func isMissing(_ cell: Cell) -> Bool {
             cell.value == .blank && FormulaEvaluationEngine.isNonEmptyFormula(cell.formula)
         }
         guard sheets.contains(where: { $0.cells.values.contains(where: isMissing) }) else { return self }
-        let calculated = Self.recalculated(self, options: mergedFormulaOptions(.init()), workLimit: 200_000_000)
+        let calculated = Self.recalculated(self, options: mergedFormulaOptions(.init()), workLimit: workLimit)
         var result = self
         for index in sheets.indices {
             for (address, cell) in calculated.sheets[index].cells where sheets[index].cells[address].map(isMissing) ?? true {

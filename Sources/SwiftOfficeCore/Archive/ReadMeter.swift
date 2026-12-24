@@ -22,8 +22,8 @@ package final class ReadMeter: @unchecked Sendable {
         reads[key, default: 0] += 1
         guard reads[key, default: 0] > Self.freeReads else { return }
         repeatedBytes += size
-        guard repeatedBytes <= limits.maxEntryUncompressedSize else {
-            throw .limitExceeded("Repeated references to the same parts exceed maxEntryUncompressedSize")
+        guard repeatedBytes <= limits.maxTotalUncompressedSize else {
+            throw .limitExceeded("Repeated references to the same parts exceed maxTotalUncompressedSize")
         }
     }
 

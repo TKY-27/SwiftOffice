@@ -75,7 +75,7 @@ struct HostileFileTests {
             try copy.insert(String(repeating: section, count: sections), before: "<w:sectPr", in: WordThreats.main)
             return try copy.serialize(limits: SecurityLimits(maxCompressionRatio: 0))
         }
-        let limits = SecurityLimits(maxEntryUncompressedSize: 5_000_000, maxCompressionRatio: 0)
+        let limits = SecurityLimits(maxTotalUncompressedSize: 5_000_000, maxCompressionRatio: 0)
         #expect(try WordDocument(data: document(sections: 20), limits: limits).sections.count == 21)
         let hostile = try document(sections: 1_000)
         expectLimit { _ = try WordDocument(data: hostile, limits: limits) }
@@ -135,9 +135,14 @@ struct HostileFileTests {
     @Test("Text of a workbook ends its own calculation after a limit; asking for the calculation has none")
     func implicitCalculation() throws {
         var sheet = Worksheet(name: "A")
-        for row in 1 ... 2_000 { sheet[row, 1] = Cell(formula: "SUM(SEQUENCE(1000,1000))") }
-        sheet["B1"] = Cell(.number(7))
-        #expect(Workbook(sheets: [sheet]).plainText().contains("7"))
+        for row in 1 ... 100 { sheet[row, 1] = Cell(formula: "SUM(SEQUENCE(100,100))") }
+        let book = Workbook(sheets: [sheet])
+        let results = book.withMissingResults(workLimit: 100_000).sheets[0].cells.values.map(\.value)
+        #expect(results.contains(.number(50_005_000)) && results.contains(.blank))
+        #expect(Set(results).count == 2, "a result that is missing stays missing instead of being an error")
+        var calculated = book
+        calculated.recalculate()
+        #expect(calculated.sheets[0].cells.values.allSatisfy { $0.value == .number(50_005_000) })
 
         var small = Workbook(sheets: [Worksheet(name: "A")])
         small.sheets[0]["A1"] = Cell(formula: "SUM(SEQUENCE(1000,10))")
