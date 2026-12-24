@@ -84,7 +84,8 @@ struct WordPartReader {
         var tocTracker: MultiParagraphTOCTracker?
         var pendingMarkers: [SwiftOfficeCore.XMLElement] = []
 
-        for element in elements.flatMap({ Self.unwrappedShallowly($0, inScopeNamespaces: inScopeNamespaces) }) {
+        let unwrapped = elements.flatMap { Self.unwrappedShallowly($0, inScopeNamespaces: inScopeNamespaces) }
+        for element in unwrapped.flatMap(Self.separatingTables) {
             if tocTracker != nil, WordRangeMarkup.classify(element) != nil {
                 tocTracker?.elements.append(element)
                 try appendDecodedBlock( // Only keeps track of open comments.
@@ -154,6 +155,23 @@ struct WordPartReader {
             updateTOCCachedResult(in: &blocks, tracker: remaining)
         }
         return blocks
+    }
+
+    /// Some programs write a table into a paragraph, where the schema has no place for it. It comes between two halves.
+    private static func separatingTables(_ paragraph: SwiftOfficeCore.XMLElement) -> [SwiftOfficeCore.XMLElement] {
+        guard paragraph.localName == "p", paragraph.childIndex("tbl") != nil else { return [paragraph] }
+        let properties = paragraph.children.filter { if case .element(let node) = $0 { node.localName == "pPr" } else { false } }
+        var parts: [SwiftOfficeCore.XMLElement] = []
+        var current = SwiftOfficeCore.XMLElement(paragraph.name, attributes: paragraph.attributes)
+        for child in paragraph.children {
+            guard case .element(let node) = child, node.localName == "tbl" else {
+                current.children.append(child)
+                continue
+            }
+            parts += [current, node]
+            current = SwiftOfficeCore.XMLElement(paragraph.name, children: properties)
+        }
+        return parts + [current]
     }
 
     private func appendDecodedBlock(

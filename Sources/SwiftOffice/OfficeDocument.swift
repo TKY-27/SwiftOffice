@@ -642,6 +642,7 @@ extension OfficeDocument {
             workbook.finishSpreadsheetImport()
             return .spreadsheet(workbook)
         }
+        try ODFArchiveHelper.refuseOpenOffice1(archive: archive, limits: limits)
         if let pkg = try? OPCPackage(data: data, limits: limits), pkg.hasPart("/xl/workbook.bin") {
             if !allowMacros && pkg.containsMacroPayloadPartsOrRelationships() {
                 throw OfficeError.macrosNotAllowed(

@@ -682,7 +682,7 @@ struct ODSContentWriter {
             let comment = (try? CellAddress(row: row, column: activeCol)).flatMap { sheet.comments[$0] }
             var node = serializeCell(
                 rowCells[activeCol] ?? Cell(.blank), span: rowOrigins[activeCol], comment: comment,
-                definedNames: definedNames, registry: &registry
+                sheetName: sheet.name, definedNames: definedNames, registry: &registry
             )
             if runs.first?.contains(activeCol) == true { node.name = "table:covered-table-cell" }
             cells.append(node)
@@ -697,6 +697,7 @@ struct ODSContentWriter {
         _ cell: Cell,
         span: MergeSpan?,
         comment: CellComment?,
+        sheetName: String,
         definedNames: Set<String>,
         registry: inout ODFWriterRegistry
     ) -> XMLElement {
@@ -713,18 +714,20 @@ struct ODSContentWriter {
         if let formula = cell.formula, !formula.isEmpty {
             attrs["table:formula"] = OpenFormulaConverter.toOpenFormula(formula, definedNames: definedNames)
         } else if case .error(let error) = cell.value {
+            // LibreOffice writes an error that someone typed in the same way.
             attrs["table:formula"] = "of:=" + error.rawValue
         }
         if let styleName = registry.internCellStyle(cell.style) {
             attrs["table:style-name"] = styleName
         }
 
+        let link = cell.hyperlink.map { OpenFormulaConverter.toOpenLink($0, sheet: sheetName) }
         let displayStr = applyCellValueAttributes(cell.value, into: &attrs)
         var children: [XMLElement] = []
         if let text = displayStr {
-            children = buildCellParagraphs(text: text, hyperlink: cell.hyperlink)
+            children = buildCellParagraphs(text: text, hyperlink: link)
         } else if let href = cell.hyperlink, !href.isEmpty {
-            children = buildCellParagraphs(text: href, hyperlink: href)
+            children = buildCellParagraphs(text: href, hyperlink: link)
         }
         if let comment {
             // ODF 1.2 §9.1.4: <office:annotation> precedes the cell's <text:p> content.
@@ -763,6 +766,7 @@ struct ODSContentWriter {
             return flag ? "TRUE" : "FALSE"
         case .error(let err):
             attrs["office:value-type"] = "string"
+            attrs["calcext:value-type"] = "error"
             return err.rawValue
         case .text(let str):
             attrs["office:value-type"] = "string"
@@ -782,10 +786,10 @@ struct ODSContentWriter {
         return text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             let segs = ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
             if let href = hyperlink, !href.isEmpty {
-                let inner = segs.isEmpty ? [XMLElement.odfText("text:span", [:], href)] : segs
-                return XMLElement(odfName: "text:p", [:], elements: [
-                    XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: inner)
-                ])
+                var anchor = XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: [])
+                // LibreOffice leaves out a `text:span` in here and shows the address.
+                anchor.children = segs.isEmpty ? [.text(href)] : segs.flatMap { $0.name == "text:span" ? $0.children : [.element($0)] }
+                return XMLElement(odfName: "text:p", [:], elements: [anchor])
             }
             return XMLElement(odfName: "text:p", [:], elements: segs)
         }

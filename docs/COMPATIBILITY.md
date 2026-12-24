@@ -42,7 +42,7 @@ Parts that SwiftOffice does not model, such as custom XML and macros in files yo
 
 | Format | What is read | What is not |
 |---|---|---|
-| `.xls` and `.xlsb` | Values, formulas, names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
+| `.xls` and `.xlsb` | Values, formulas (`.xls` from Excel 97 on), names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
 | `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
 | `.ppt` | Slide text, tables, headers, footers, notes and embedded JPEG, PNG, WMF and EMF pictures at their slide anchors | PICT images, picture fills, editable embedded objects, comments, drawn shapes and design |
 | `.odt` | Text, paragraph styles and formatting, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |
@@ -59,11 +59,13 @@ LibreOffice can refuse a DOCX containing comment references in notes, headers or
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
+Errors keep their type. LibreOffice writes them in the language of the user, such as `#WERT!`, and they are read in 16 languages. An error that is not known becomes `#VALUE!`. Number formats keep digits, currencies, words, colors and conditions in both directions. Dates and times are written and read in one format each, and fractions as plain numbers.
+
 ## Conversion warnings
 
 Call `document.conversionIssues(to: .odt)` before converting. This runs the writer and discards the bytes. A warning identifies a kind of loss and its section, sheet, slide or package part when known. The command `swiftoffice convert` prints the same warnings to standard error. Warnings alone leave the exit status at zero. If writing fails, the query returns the error `CONVERSION_FAILED` with the reason, and `convertData` throws it.
 
-When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
+When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. `IMPORT_SHEET_RENAMED` names a sheet whose name Excel does not allow, for example because it is longer than 31 characters. It gets a shorter one, and formulas, names and links follow. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
 
 The table above describes **reading**. When writing OpenDocument, the following limits apply.
 
@@ -105,6 +107,7 @@ Excel 16.112 for Mac calculated the following formulas with Japanese regional se
 | [Coupon periods, distributions, dates and other boundaries](../Tests/SwiftOfficeTests/Fixtures/ExcelIntervals.json) | 338/398 (84.9%) | 386/398 (97.0%) |
 | [Other boundaries and ordinary formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelCommon.json) | 396/400 (99.0%) | 400/400 (100%) |
 | [Grouping, lookups and sorting](../Tests/SwiftOfficeTests/Fixtures/ExcelGroups.json) | 133/358 (37.2%) | 209/358 (58.4%) |
+| [Mathematics, statistics and unit conversions](../Tests/SwiftOfficeTests/Fixtures/ExcelMath.json) | 267/428 (62.4%) | 407/428 (95.1%) |
 
 We wrote these sets. The fourth set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
 
@@ -115,6 +118,8 @@ The initial comparison counts the rich error in `SEQUENCE(0)` as `#CALC!`. The f
 - SwiftOffice uses month/day/year for ambiguous short dates and English format names and totals labels. The Japanese recording interprets some dates as year/month/day. In formats combining dates and elapsed hours, SwiftOffice shows the elapsed hours even when this version of Excel displays 12.
 - With a perfect exponential fit, `LOGEST` treats the residual as zero and returns `#DIV/0!` for the F statistic. Excel's tiny rounding residuals produced finite F statistics. Decimal midpoints in `MROUND` can round differently.
 - Six Bessel results and the roots found by `RATE` and `XIRR` are more accurate in SwiftOffice. For the recorded `XIRR`, the remaining net present value is about 1e-12 in SwiftOffice and 1e-5 in Excel. The last digit printed by `IMSEC` also differs.
+- The 21 differences in the mathematics set are upper-tail quantiles from `CHISQ.INV.RT` and `CHIINV`. Excel lost precision or returned `#NUM!`. We checked the finite results by inverting the survival functions for one and ten degrees of freedom using bisection. For example, the probability above x for one degree of freedom is `erfc(sqrt(x/2))`.
+- In the recorded Excel version, `PROB` checks that probabilities sum to one at 15 significant digits. It accepts individual values outside [0, 1] when the sum passes, so a selected range can have a negative result.
 - `DOLLAR` uses US currency formatting, `CODE` uses Unicode and `CHAR(10)` returns a line feed. The recording has yen, Mac character codes and a CRLF line ending. This Excel installation returned `#NAME?` for `ENCODEURL` and `JIS`. Five `GROUPBY` and `PIVOTBY` formulas in the recording had an extra `_xlfn.` before `_xleta.`. New files use Excel's spelling.
 - For bonds with one coupon left, `PRICE` and `YIELD` can use different period lengths on Actual/360 and Actual/365. They need not be exact inverses.
 - Newer errors such as `#SPILL!` and `#CALC!` are stored as [rich values](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/) with a `#VALUE!` fallback for older readers.

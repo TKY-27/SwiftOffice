@@ -137,6 +137,7 @@ extension PPTBinaryImporter {
             if notes.isEmpty { notes = lists.listNotesByID[notesID] ?? [] }
             let blocks = mergedBlocks(listTexts: entry.texts, drawingTexts: container?.texts ?? [])
             var slide = buildSlide(blocks: blocks, rawNotes: notes + lists.notesHeaders, headers: container?.headers ?? lists.slideHeaders)
+            slide.isHidden = container?.isHidden ?? false
             try pictures.add(container, to: &slide, index: slides.count)
             slides.append(slide)
         }
