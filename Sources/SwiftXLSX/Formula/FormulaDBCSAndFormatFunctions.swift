@@ -460,7 +460,7 @@ extension FormulaEvaluationEngine {
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in
                 if case .error(let e) = a.values[0] { throw e }
                 let fmt = try a.str(1)
-                guard fmt.uppercased() != "GENERAL" else { throw .value }
+                guard !ParsedFormat.parse(fmt).sections.allSatisfy(\.isDirectiveOnly) else { throw .value }
                 var valToFormat = a.values[0]
                 if case .text = valToFormat, !SpreadsheetFormat.isPureTextFormat(fmt),
                    case .success(let n) = Self.staticCoerceNumber(valToFormat, uses1904: uses1904) {

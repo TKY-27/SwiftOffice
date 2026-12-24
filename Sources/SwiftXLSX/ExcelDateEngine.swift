@@ -649,6 +649,7 @@ package enum ExcelDateEngine {
         if let year = defaultYear, s.contains("/") || s.contains("-") {
             let parts = s.split(separator: s.contains("/") ? "/" : "-", omittingEmptySubsequences: false)
             if parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) {
+                if parts[0].count == 4, (1900...9999).contains(a), (1...12).contains(b) { return (a, b, 1) }
                 if (1...12).contains(a) { return (year, a, b) }
                 if (13...31).contains(a), (1...12).contains(b) { return (year, b, a) }
             }
@@ -726,10 +727,10 @@ package enum ExcelDateEngine {
         guard parts.count == 2 || parts.count == 3,
               var hr = Int(parts[0]),
               let mn = Int(parts[1]),
-              hr >= 0, mn >= 0, mn < 60 else { return nil }
+              hr >= 0, mn >= 0, mn <= 9999 else { return nil }
 
         if let ampm {
-            guard hr >= 1 && hr <= 12 else { return nil }
+            guard hr >= 1 && hr <= 12 && mn < 60 else { return nil }
             if ampm == 0 {
                 if hr == 12 { hr = 0 }
             } else if hr < 12 {
@@ -741,7 +742,7 @@ package enum ExcelDateEngine {
 
         var sec = 0.0
         if parts.count == 3 {
-            guard let sVal = Double(parts[2]), sVal >= 0.0 && sVal < 60.0 else { return nil }
+            guard let sVal = Double(parts[2]), sVal >= 0, sVal < (ampm == nil ? 10000 : 60) else { return nil }
             sec = sVal
         }
         return (Double(hr * 3600 + mn * 60) + sec) / secondsPerDay

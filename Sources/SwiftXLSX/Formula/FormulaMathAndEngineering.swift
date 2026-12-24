@@ -326,7 +326,7 @@ extension FormulaEvaluationEngine {
         case "MOD":
             return try liftBinaryNumber(arguments, context: context) { n, d throws(ExcelError) in
                 guard d != 0.0 else { throw .div0 }
-                // shortcut: refine the approximate Excel limit once probes around 2^50 / 1000 are available.
+                // Excel accepts 1,125,899,999,999 and rejects the next integer quotient.
                 guard abs(n / d) < 1_125_900_000_000 else { throw .num }
                 let remainder = n.truncatingRemainder(dividingBy: d)
                 return remainder != 0 && remainder.sign != d.sign ? remainder + d : remainder

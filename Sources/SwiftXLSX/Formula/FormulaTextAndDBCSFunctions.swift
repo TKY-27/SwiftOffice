@@ -23,6 +23,32 @@ extension FormulaEvaluationEngine {
         return try evaluateJoinSplitAndRegexTextFunction(name: name, arguments: arguments, context: context)
     }
 
+    // Excel maps one scalar at a time and leaves Greek Extended letters unchanged.
+    private static func excelCase(_ text: String, upper: Bool) -> String {
+        if text.utf8.allSatisfy({ $0 < 128 }) { return upper ? text.uppercased() : text.lowercased() }
+        var result = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if (0x1F00...0x1FFF).contains(scalar.value) {
+                result.append(scalar)
+            } else if !upper && scalar == "İ" {
+                result.append("i")
+            } else if upper && "άέήίόύώ".unicodeScalars.contains(scalar) {
+                result.append(contentsOf: scalar.properties.uppercaseMapping.decomposedStringWithCanonicalMapping.unicodeScalars.prefix(1))
+            } else {
+                let mapping = upper ? scalar.properties.uppercaseMapping : scalar.properties.lowercaseMapping
+                let mapped = mapping.unicodeScalars
+                // A case pair must fit in one scalar in both directions (ß and ligatures).
+                if mapped.count == 1, let target = mapped.first,
+                   upper || target.properties.uppercaseMapping.unicodeScalars.count == 1 {
+                    result.append(target)
+                } else {
+                    result.append(scalar)
+                }
+            }
+        }
+        return String(result)
+    }
+
     // MARK: - Case, Length, Trim, Clean, Repeat and Comparison
 
     private mutating func evaluateCaseAndTrimTextFunction(
@@ -36,23 +62,13 @@ extension FormulaEvaluationEngine {
             return try liftUnaryString(arguments, context: context) { .number(Double(textUnit.count($0))) }
         case "LOWER":
             return try liftUnaryString(arguments, context: context) { text in
-                let simple = text.replacingOccurrences(of: "İ", with: "i")
-                guard simple.contains("Σ") else { return .text(simple.lowercased()) }
-                let finalSigma = simple.replacingOccurrences(of: #"Σ(?!\p{L})"#, with: "ς", options: .regularExpression)
-                return .text(finalSigma.lowercased())
+                let simple = text.contains("Σ")
+                    ? text.replacingOccurrences(of: #"Σ(?!\p{L})"#, with: "ς", options: .regularExpression)
+                    : text
+                return .text(Self.excelCase(simple, upper: false))
             }
         case "UPPER":
-            return try liftUnaryString(arguments, context: context) { text in
-                // Excel uses one-to-one case mappings, so ligatures and ß do not expand.
-                let upper = text.uppercased()
-                guard upper.unicodeScalars.count != text.unicodeScalars.count else { return .text(upper) }
-                var result = String.UnicodeScalarView()
-                for scalar in text.unicodeScalars {
-                    let mapped = scalar.properties.uppercaseMapping.unicodeScalars
-                    result.append(mapped.count == 1 ? mapped.first ?? scalar : scalar)
-                }
-                return .text(String(result))
-            }
+            return try liftUnaryString(arguments, context: context) { .text(Self.excelCase($0, upper: true)) }
         case "PROPER":
             return try liftUnaryString(arguments, context: context) { .text(Self.toProperCase($0)) }
         case "TRIM":

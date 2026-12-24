@@ -436,12 +436,7 @@ extension FormulaEvaluationEngine {
         case .boolean(let b): return .success(b ? "TRUE" : "FALSE")
         case .number(let n):
             guard n.isFinite else { return .failure(.num) }
-            if abs(n) >= 1e-9 && abs(n) < 1e-4 { return .success(SpreadsheetFormat.formatGeneralNumber(n)) }
-            if abs(n) >= 1e15 && abs(n) < 1e18 {
-                let digits = DecimalDigits(abs(n)).roundedFixed(decimalPlaces: 0).integerDigits
-                return .success(n < 0 ? "-" + digits : digits)
-            }
-            return .success(SpreadsheetFormat.canonicalNumberString(n))
+            return .success(SpreadsheetFormat.formulaNumberString(n))
         case .date(let d):
             let serial = ExcelDateConverter.dateToSerial(d, uses1904: uses1904)
             return .success(SpreadsheetFormat.canonicalNumberString(serial))
