@@ -29,7 +29,7 @@ struct ConditionalFormatTests {
         """
     }
 
-    @Test("Rules apply to the cells that Excel shows", arguments: [
+    private static let ruleCases: [(String, String)] = [
         // A blank cell counts as 0, and text is greater than any number.
         (rule("cellIs", "2", on: "A1:A5", attributes: "operator=\"greaterThan\""), "A4 A5"),
         (rule("cellIs", "5", on: "A1:C5", attributes: "operator=\"lessThan\""), "A1 A2 A3 C1 C4"),
@@ -73,7 +73,9 @@ struct ConditionalFormatTests {
         // A formula that cannot be read or gives an error applies to no cell.
         (rule("expression", "A1+", on: "A1:A5"), ""),
         (rule("expression", "1/0", on: "A1:A5"), "")
-    ])
+    ]
+
+    @Test("Rules apply to the cells that Excel shows", arguments: ruleCases)
     func matches(rules: String, expected: String) throws {
         let page = try Fixture(rows: Self.values, formats: rules).page(on: Self.today)
         #expect(page.cells(filled: "00FF00") == expected)
@@ -167,7 +169,7 @@ struct ConditionalFormatTests {
         return (old, new)
     }
 
-    @Test("Bars are as long as Excel's", arguments: [
+    private static let barCases: [((String, String), [Double], [String])] = [
         (extendedBar("", ("autoMin", nil), ("autoMax", nil)), [0, 25, 50, 100], ["", "0-25", "0-50", "0-100"]),
         (extendedBar("", ("min", nil), ("max", nil)), [50, 75, 100, 100], ["", "0-50", "0-100", "0-100"]),
         (extendedBar("", ("num", "50"), ("num", "90")), [0, 70, 90, 500], ["", "0-50", "0-100", "0-100"]),
@@ -181,7 +183,9 @@ struct ConditionalFormatTests {
          [0, 25, 50, 100], ["", "75-100", "50-100", "0-100"]),
         // Excel 2007 keeps bars between 10 and 90 percent, and does not treat negative values differently.
         ((extendedBar("").0, ""), [-10, 0, 10, 30], ["0-10", "0-30", "0-50", "0-90"])
-    ])
+    ]
+
+    @Test("Bars are as long as Excel's", arguments: barCases)
     func barLengths(rule: (String, String), values: [Double], expected: [String]) throws {
         let page = try Fixture(rows: values.map { [.number($0)] }, formats: rule.0, extended: rule.1).page()
         #expect(try Self.bars(page, rows: 4) == expected)
@@ -229,13 +233,15 @@ struct ConditionalFormatTests {
         }
     }
 
-    @Test("Icons change at the thresholds of the file", arguments: [
+    private static let iconCases: [([(String, String, Bool)], String, [String])] = [
         ([("percent", "0", true), ("percent", "33", true), ("percent", "67", true)], "", [red, red, yellow, green, green]),
         ([("percent", "0", true), ("percent", "33", true), ("percent", "67", true)], "reverse=\"1\"", [green, green, yellow, red, red]),
         ([("num", "0", true), ("num", "20", true), ("num", "50", true)], "", [red, yellow, green, green, green]),
         ([("num", "0", true), ("num", "20", false), ("num", "50", false)], "", [red, red, yellow, green, green]),
         ([("percentile", "0", true), ("percentile", "50", true), ("formula", "$A$4", true)], "", [red, red, yellow, green, green])
-    ])
+    ]
+
+    @Test("Icons change at the thresholds of the file", arguments: iconCases)
     func iconThresholds(limits: [(String, String, Bool)], attributes: String, expected: [String]) throws {
         let fixture = Fixture(rows: [[0], [20], [50], [70], [100]], formats: Self.icons("3TrafficLights1", limits, attributes: attributes))
         #expect(try Self.colors(fixture.page()) == expected)
