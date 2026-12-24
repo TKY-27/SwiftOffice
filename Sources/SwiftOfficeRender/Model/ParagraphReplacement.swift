@@ -64,7 +64,7 @@ extension XMLElement {
             }
         }
 
-        let new = Array(text.unicodeScalars)
+        let new = Array(text.lineEndsAsNewlines.unicodeScalars)
         var removed: Set<Int> = []
         /// By run and by position in the text, and those without a run by what they stand before.
         var added: [Place: [Int: ArraySlice<Unicode.Scalar>]] = [:]
@@ -218,6 +218,13 @@ extension XMLElement {
             }
         }
         return result
+    }
+}
+
+extension String {
+    /// The text with `\n` for each line end. XML has no vertical tab, which PowerPoint copies for a line break in a title.
+    package var lineEndsAsNewlines: String {
+        replacingOccurrences(of: "\r\n|[\r\u{B}\u{C}]", with: "\n", options: .regularExpression)
     }
 }
 

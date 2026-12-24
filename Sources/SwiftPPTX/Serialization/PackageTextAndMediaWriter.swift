@@ -81,7 +81,7 @@ extension PackageSerializer {
     ) {
         switch run.content {
         case .text(let rawText):
-            let normalized = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let normalized = rawText.lineEndsAsNewlines
             if normalized.contains("\n") {
                 let segments = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                 for (segIdx, seg) in segments.enumerated() {
