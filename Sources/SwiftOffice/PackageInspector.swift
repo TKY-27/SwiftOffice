@@ -206,19 +206,6 @@ public struct SignatureInspectionDetail: Sendable, Hashable, Codable {
     }
 }
 
-extension OfficeDocument {
-    /// Looks into a file for its type, macros, embedded objects, links and signatures.
-    ///
-    /// Also accepts files that cannot be opened as a document, such as those with macros or a password. Throws
-    /// `OfficeError.wrongFileType` for other data.
-    public static func inspect(
-        data: Data,
-        limits: SecurityLimits = .standard
-    ) throws -> PackageInspectionReport {
-        try PackageInspector.inspect(data: data, limits: limits)
-    }
-}
-
 // MARK: - Inspection of Packages and Signatures
 
 enum PackageInspector {

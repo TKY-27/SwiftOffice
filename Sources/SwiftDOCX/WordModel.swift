@@ -442,7 +442,7 @@ public struct WordSection: Sendable, Hashable, Codable {
     public var evenPageFooter: [WordBlock]?
     public var breakType: WordSectionBreakType
     public var hasDifferentFirstPage: Bool
-    /// At least 1.
+    /// At least 1. The initializer raises smaller values.
     public var columnCount: Int
     /// Space between columns.
     public var columnSpacing: Double
