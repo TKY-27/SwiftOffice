@@ -336,7 +336,91 @@ struct SignatureCoverageTests {
         #expect(!duplicate.detail.isDigestVerified)
     }
 
+    /// A document with a signature part made by hand. It has no valid `SignatureValue`.
+    private func inspect(references: String, tail: String = "", limits: SecurityLimits = .standard) throws -> PackageInspectionReport {
+        var archive = try ZIPArchive(data: Self.document.get())
+        let xml = "<Signature xmlns=\"\(TestPackageSigner.dsig)\"><SignedInfo>\(references)</SignedInfo>\(tail)</Signature>"
+        archive.entries.append(ZIPEntry(path: "_xmlsignatures/sig1.xml", data: Data(xml.utf8)))
+        return try OfficeDocument.inspect(data: archive.serialize(), limits: limits)
+    }
+
+    private func reference(_ uri: String, digest: String = "AA==", transforms: String = "") -> String {
+        "<Reference URI=\"\(uri)\">\(transforms)<DigestMethod Algorithm=\"\(TestPackageSigner.sha256)\"></DigestMethod>"
+            + "<DigestValue>\(digest)</DigestValue></Reference>"
+    }
+
+    @Test("The relationship transform cannot stand for the text of a document, and a reference has at most one")
+    func relationshipTransformElsewhere() throws {
+        let transform = "<Transform Algorithm=\"\(XMLCanonicalizer.relationshipTransformURI)\"></Transform>"
+        let empty = Data("<Relationships xmlns=\"\(OPCNamespaces.packageRelationships)\"></Relationships>".utf8)
+        let digest = Data(OfficeCryptoPrimitives.hash(.sha256, empty)).base64EncodedString()
+        for (uri, count) in [("/word/document.xml?ContentType=\(OOX.wordType)document.main+xml", 1), ("/_rels/.rels", 2)] {
+            let transforms = "<Transforms>\(String(repeating: transform, count: count))</Transforms>"
+            let report = try inspect(references: reference(uri, digest: digest, transforms: transforms))
+            #expect(report.verifiedSignatureDigests == 0 && report.failedSignatureDigests == 1)
+            #expect(report.signatureDetails[0].uncoveredParts.contains("/word/document.xml"))
+        }
+        let once = try inspect(references: reference("/_rels/.rels", digest: digest, transforms: "<Transforms>\(transform)</Transforms>"))
+        #expect(once.verifiedSignatureDigests == 1, "it still applies to relationships")
+    }
+
+    @Test("A content part in the folder of the signatures must be signed like any other")
+    func contentAmongSignatures() throws {
+        var package = try OPCPackage(data: Self.document.get())
+        package.add("/_xmlsignatures/picture.bin", "image/png", "x")
+        package.link("/word/document.xml", "image", id: "rIdP", to: "/_xmlsignatures/picture.bin")
+        let signer = TestPackageSigner(omittedParts: ["/_xmlsignatures/picture.bin"])
+        let (report, detail) = try inspect(signer.sign(package.serialize()))
+        expectRejected(report)
+        #expect(detail.uncoveredParts == ["/_xmlsignatures/picture.bin"])
+    }
+
+    @Test("Manifests that name each other thousands of levels deep fail instead of using up the stack")
+    func nestedManifests() throws {
+        // Digests are filled in from the innermost object outwards, so every level is genuine.
+        func nested(_ levels: Int) throws -> PackageInspectionReport {
+            var objects = ""
+            var digest = Data(OfficeCryptoPrimitives.hash(.sha256, try #require(ZIPArchive(data: Self.document.get())["word/styles.xml"])))
+                .base64EncodedString()
+            var target = "/word/styles.xml"
+            for level in 1 ... levels {
+                let object = "<Object Id=\"o\(level)\"><Manifest>\(reference(target, digest: digest))</Manifest></Object>"
+                let root = try XMLCanonicalizer.parseForCanonicalization(Data(object.utf8))
+                let bytes = XMLCanonicalizer.canonicalize(root, inheritedNamespaces: ["": TestPackageSigner.dsig])
+                digest = Data(OfficeCryptoPrimitives.hash(.sha256, bytes)).base64EncodedString()
+                target = "#o\(level)"
+                objects += object
+            }
+            return try inspect(references: reference(target, digest: digest), tail: objects)
+        }
+        let office = try nested(2)
+        #expect(office.verifiedSignatureDigests == 3 && office.failedSignatureDigests == 0)
+        #expect(try nested(5_000).failedSignatureDigests == 1)
+    }
+
+    @Test("Signatures cannot ask for more hashing than the file may unpack to")
+    func repeatedWork() throws {
+        let limits = SecurityLimits(maxTotalUncompressedSize: 1_000_000)
+        #expect(try inspect(references: reference("/word/styles.xml"), limits: limits).failedSignatureDigests == 1)
+        #expect(throws: OfficeError.self) {
+            try inspect(references: String(repeating: reference("/word/styles.xml"), count: 2_000), limits: limits)
+        }
+        // Each transform would write the part again.
+        let transform = "<Transform Algorithm=\"\(XMLCanonicalizer.c14n10URI)\"></Transform>"
+        let transforms = "<Transforms>\(String(repeating: transform, count: 5))</Transforms>"
+        #expect(try inspect(references: reference("/word/styles.xml", transforms: transforms)).failedSignatureDigests == 1)
+    }
+
     // MARK: Certificates
+
+    @Test("A signature with more certificates than any real chain is not verified")
+    func manyCertificates() throws {
+        let genuine = TestKey.rsa.certificate
+        let some = try inspect(TestPackageSigner(certificates: [[UInt8]](repeating: genuine, count: 16)).sign(Self.document.get()))
+        #expect(some.report.verifiedSignatures == 1)
+        let many = try inspect(TestPackageSigner(certificates: [[UInt8]](repeating: genuine, count: 17)).sign(Self.document.get()))
+        expectRejected(many.report)
+    }
 
     @Test("A certificate swapped for another one with the same key is refused when XAdES names the signer")
     func substitutedCertificate() throws {
@@ -418,6 +502,49 @@ struct SignatureCoverageTests {
             signedBytes: message, signatureBytes: try bytes(r384) + bytes(s384), algorithmURI: ecdsa + "sha384",
             publicKey: .ecP384(qx: try bytes(x384), qy: try bytes(y384))
         ))
+    }
+
+    private struct Wycheproof: Decodable {
+        struct Case: Decodable {
+            let id: Int
+            let comment: String
+            let msg: String
+            let sig: String
+            let valid: Bool
+        }
+        struct Group: Decodable {
+            let file: String
+            let key: String?
+            let modulus: String?
+            let exponent: String?
+            let tests: [Case]
+        }
+        let groups: [Group]
+    }
+
+    @Test("Wycheproof: malformed, truncated and extreme ECDSA and RSA signatures")
+    func wycheproof() throws {
+        func bytes(_ hex: String) throws -> [UInt8] {
+            hex.isEmpty ? [] : try #require(BigUInt(hex: hex)).toBigEndianBytes(paddedTo: hex.count / 2)
+        }
+        let url = try #require(Bundle.module.url(forResource: "selection", withExtension: "json", subdirectory: "Fixtures/Wycheproof"))
+        for group in try JSONDecoder().decode(Wycheproof.self, from: Data(contentsOf: url)).groups {
+            let isRSA = group.file.hasPrefix("rsa"), isP256 = group.file.contains("secp256r1")
+            let key: X509PublicKey? = if let modulus = group.modulus, let exponent = group.exponent {
+                .rsa(modulus: Array(try bytes(modulus).drop { $0 == 0 }), exponent: try bytes(exponent))
+            } else {
+                X509CertificateParser.parseECPoint(try bytes(try #require(group.key)), coordLen: isP256 ? 32 : 48, isP256: isP256)
+            }
+            let hash = group.file.contains("sha256") ? "sha256" : group.file.contains("sha384") ? "sha384" : "sha512"
+            for test in group.tests {
+                let isValid = XMLDSigCryptoVerifier.verify(
+                    signedBytes: Data(try bytes(test.msg)), signatureBytes: try bytes(test.sig),
+                    algorithmURI: "http://www.w3.org/2001/04/xmldsig-more#\(isRSA ? "rsa" : "ecdsa")-\(hash)",
+                    publicKey: try #require(key), allowDERECDSA: !group.file.contains("p1363")
+                )
+                #expect(isValid == test.valid, "\(group.file) \(test.id): \(test.comment)")
+            }
+        }
     }
 
     @Test("RSA exponents that are even, too small or wider than 64 bits are refused before use")

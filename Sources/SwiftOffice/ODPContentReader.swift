@@ -8,7 +8,7 @@ private typealias XMLElement = SwiftOfficeCore.XMLElement
 // MARK: - .odp Reader
 
 struct ODPContentReader {
-    let archive: ZIPArchive
+    let pictures: ODFPictures
     let limits: SecurityLimits
     let catalog: ODFStyleCatalog
 
@@ -117,7 +117,7 @@ struct ODPContentReader {
         }
         if let imgNode = ODFXML.firstChild(frameElem, local: "image"),
            let href = ODFXML.attr(imgNode, "xlink:href", local: "href"),
-           let imgData = try ODFArchiveHelper.extractEntry(href, from: archive, limits: limits),
+           let imgData = try pictures.data(href),
            !imgData.isEmpty {
             let image = ImageAsset(data: imgData)
             acc.elements.append(.picture(Picture(image, frame: frame, placement: .stretch, rotation: place.rotation)))

@@ -69,8 +69,10 @@ struct SignatureCoverage {
                 }
             }
         }
-        for path in package.partPaths where !Self.isSignaturePart(path) {
+        for path in package.partPaths {
             let key = path.lowercased()
+            // The content could use a part that only lies in the folder of the signatures.
+            if Self.isSignaturePart(path) && !contentTargets.contains(key) { continue }
             // A part that the content also uses is content, even when it claims to be document properties.
             if propertyParts.contains(key) && !contentTargets.contains(key) { continue }
             if !parts.contains(key) { uncovered.append(path) }

@@ -243,12 +243,6 @@ enum UnsafeLinkDetector {
             verbEnd += 1
         }
         guard verbEnd > 0 else { return false }
-        if verbEnd < chars.count {
-            let delim = chars[verbEnd]
-            guard delim.isWhitespace || delim == "\"" || delim == "'" || delim == "\\" else {
-                return false
-            }
-        }
         let verb = String(chars[0 ..< verbEnd]).uppercased()
         if unconditionalUnsafeFieldVerbs.contains(verb) {
             return true
