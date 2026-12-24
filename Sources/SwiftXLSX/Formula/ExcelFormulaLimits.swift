@@ -1,6 +1,8 @@
 /// What Excel accepts in the formulas of a file. A single formula beyond it, and Excel asks to repair the whole workbook.
 enum ExcelFormulaLimits {
     static let maximumNestedFunctions = 65
+    /// Just below 1E-309, which Excel still accepts. Written out, the number is a compiler warning.
+    private static let smallestNumber = 9.9e-301 * 1e-9
 
     /// How many arguments a function takes, and which of them must be references.
     struct Signature {
@@ -59,7 +61,7 @@ enum ExcelFormulaLimits {
     }
 
     private static func problem(with number: Double) -> String? {
-        guard number >= 1e308 || (number > 0 && number < 1e-309) else { return nil }
+        guard number >= 1e308 || (number > 0 && number < smallestNumber) else { return nil }
         return "The number \(number) is outside the range of Excel."
     }
 
