@@ -98,6 +98,10 @@ class Package:
         self.known = {urllib.parse.unquote(name).lower(): name for name in stored}
         for name in repeated([name.lower() for name in self.names]):
             self.add("part-twice", name)
+        # Measured with Word and PowerPoint 16.112: no spelling of other characters opens, and a space only as %20.
+        for raw, name in zip(stored, self.names):
+            if not name.isascii() or " " in raw:
+                self.add("part-name-not-ascii", name)
         self.trees = {}
         self.read_types()
         self.relations = {}

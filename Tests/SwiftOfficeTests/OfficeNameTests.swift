@@ -125,4 +125,31 @@ struct OfficeNameTests {
             }
         }
     }
+
+    @Test("Parts with letters outside ASCII in their names get new names, which types and relationships follow")
+    func partNames() throws {
+        var package = OPCPackage()
+        package.setBinaryPart("/media/画像.png", defaultExtensionType: ("png", "image/png"), data: Data([1]))
+        package.setBinaryPart("/media/part.png", data: Data([2]))
+        package.setBinaryPart("/フォルダ/Cortázar 1.wav", contentType: "audio/x-wav", data: Data([3]))
+        package.setBinaryPart("/media/a.音", defaultExtensionType: ("音", "audio/x"), data: Data([4]))
+        package.setBinaryPart("/media/a b.png", data: Data([5]))
+        for target in ["media/%E7%94%BB%E5%83%8F.png", "media/part.png", "/フォルダ/Cortázar%201.wav#t=1", "media/a.音", "media/a%20b.png"] {
+            package.addRelationship(from: "/", type: "urn:t", target: target)
+        }
+        package.addRelationship(from: "/フォルダ/Cortázar 1.wav", type: "urn:t", target: "../media/part.png")
+        package.addRelationship(from: "/フォルダ/Cortázar 1.wav", type: "urn:t", target: "https://example.com/é", isExternal: true)
+        package.overrideContentTypes["/media/_rels/a.xml.rels"] = OPCContentTypes.relationships
+        let data = try package.serialize()
+        let names = try ZIPArchive(data: data).entries.map(\.path)
+        #expect(names.allSatisfy { $0.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F } } && names.contains("media/a%20b.png"))
+        let types = String(decoding: try #require(ZIPArchive(data: data)["[Content_Types].xml"]), as: UTF8.self)
+        #expect(types.utf8.allSatisfy { $0 < 0x7F } && !types.contains("a.xml.rels"))
+        let saved = try OPCPackage(data: data)
+        let targets = saved.relationships(for: "/").map(\.target)
+        #expect(targets == ["media/part1.png", "media/part.png", "part/Cortzar1.wav#t=1", "media/a", "media/a%20b.png"])
+        #expect(targets.map { saved.partData(OPCPackage.resolveTarget($0, relativeTo: "/"))?.first } == [1, 2, 3, 4, 5])
+        #expect(saved.contentType(forPart: "/part/Cortzar1.wav") == "audio/x-wav" && saved.contentType(forPart: "/media/a") == "audio/x")
+        #expect(saved.relationships(for: "/part/Cortzar1.wav").map(\.target) == ["../media/part.png", "https://example.com/é"])
+    }
 }

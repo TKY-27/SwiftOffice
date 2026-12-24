@@ -7,6 +7,10 @@ extension OPCPackage {
         isReproducible: Bool = true,
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Data {
+        try withASCIIPartNames().serializeParts(isReproducible: isReproducible, limits: limits)
+    }
+
+    private func serializeParts(isReproducible: Bool, limits: SecurityLimits) throws(OfficeError) -> Data {
         var entries: [ZIPEntry] = []
 
         // 1. [Content_Types].xml first
@@ -202,7 +206,7 @@ extension OPCPackage {
             var attrs: [(String, String)] = [
                 ("Id", rel.id),
                 ("Type", rel.type),
-                ("Target", rel.isExternal ? rel.target : percentEncodeNonASCII(rel.target))
+                ("Target", rel.target)
             ]
             if rel.isExternal {
                 attrs.append(("TargetMode", "External"))
@@ -270,12 +274,6 @@ extension OPCPackage {
         return "/" + encodedSegments.joined(separator: "/")
     }
 
-    /// A target that is kept must still lead to its part, whose name is escaped.
-    private static func percentEncodeNonASCII(_ text: String) -> String {
-        guard !text.utf8.allSatisfy({ $0 < 0x80 }) else { return text }
-        return text.unicodeScalars.map { $0.isASCII ? String($0) : percentEncodeTargetSegment(Substring(String($0))) }.joined()
-    }
-
     package static func percentDecodePath(_ raw: String) -> String {
         guard raw.utf8.contains(0x25) else { return raw }
         let bytes = Array(raw.utf8)
@@ -297,7 +295,7 @@ extension OPCPackage {
     }
 
     static func percentEncodeTargetSegment(_ segment: Substring) -> String {
-        // Part names are ASCII URIs: .NET, and so the Open XML SDK, refuses a package with others.
+        // Part names are ASCII URIs.
         let isPlain = { (byte: UInt8) in byte > 0x20 && byte < 0x7F && byte != 0x25 && byte != 0x23 && byte != 0x3F }
         guard !segment.utf8.allSatisfy(isPlain) else { return String(segment) }
         let digits = Array("0123456789ABCDEF".utf8)
