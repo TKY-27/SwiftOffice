@@ -404,6 +404,12 @@ public struct WordParagraph: Sendable, Hashable, Codable {
     var readComments = WordOpaque<WordReadComments>()
     public var keepsWithNext: Bool?
     public var keepsLinesTogether: Bool?
+    /// Avoid a single line of this paragraph at either end of a page.
+    public var widowControl: Bool?
+    /// Suppress spacing on this side of a gap between paragraphs of the same style.
+    public var contextualSpacing: Bool?
+    package var clearedTabStops: [Double] = []
+    package var clearsShading = false
     public var startsNewPage: Bool?
     public var isRightToLeft: Bool?
     /// The imported `w:p`, written back while the paragraph is unedited.
@@ -449,6 +455,7 @@ public struct WordParagraph: Sendable, Hashable, Codable {
         case firstLineIndent
         case keepsWithNext
         case keepsLinesTogether
+        case widowControl, contextualSpacing, clearedTabStops, clearsShading
         case startsNewPage
         case shadingColor
         case borders
@@ -474,6 +481,8 @@ public struct WordParagraph: Sendable, Hashable, Codable {
         firstLineIndent: Double? = nil,
         keepsWithNext: Bool? = nil,
         keepsLinesTogether: Bool? = nil,
+        widowControl: Bool? = nil,
+        contextualSpacing: Bool? = nil,
         startsNewPage: Bool? = nil,
         shadingColor: OfficeColor? = nil,
         borders: WordBorders? = nil,
@@ -497,6 +506,8 @@ public struct WordParagraph: Sendable, Hashable, Codable {
         self.firstLineIndent = firstLineIndent
         self.keepsWithNext = keepsWithNext
         self.keepsLinesTogether = keepsLinesTogether
+        self.widowControl = widowControl
+        self.contextualSpacing = contextualSpacing
         self.startsNewPage = startsNewPage
         self.shadingColor = shadingColor
         self.borders = borders
@@ -533,6 +544,10 @@ public struct WordParagraph: Sendable, Hashable, Codable {
         self.firstLineIndent = try container.decodeIfPresent(Double.self, forKey: .firstLineIndent)
         self.keepsWithNext = try container.decodeIfPresent(Bool.self, forKey: .keepsWithNext)
         self.keepsLinesTogether = try container.decodeIfPresent(Bool.self, forKey: .keepsLinesTogether)
+        widowControl = try container.decodeIfPresent(Bool.self, forKey: .widowControl)
+        contextualSpacing = try container.decodeIfPresent(Bool.self, forKey: .contextualSpacing)
+        clearedTabStops = try container.decodeIfPresent([Double].self, forKey: .clearedTabStops) ?? []
+        clearsShading = try container.decodeIfPresent(Bool.self, forKey: .clearsShading) ?? false
         self.startsNewPage = try container.decodeIfPresent(Bool.self, forKey: .startsNewPage)
         self.shadingColor = try container.decodeIfPresent(OfficeColor.self, forKey: .shadingColor)
         self.borders = try container.decodeIfPresent(WordBorders.self, forKey: .borders)
@@ -563,6 +578,10 @@ public struct WordParagraph: Sendable, Hashable, Codable {
         try container.encodeIfPresent(firstLineIndent, forKey: .firstLineIndent)
         try container.encodeIfPresent(keepsWithNext, forKey: .keepsWithNext)
         try container.encodeIfPresent(keepsLinesTogether, forKey: .keepsLinesTogether)
+        try container.encodeIfPresent(widowControl, forKey: .widowControl)
+        try container.encodeIfPresent(contextualSpacing, forKey: .contextualSpacing)
+        if !clearedTabStops.isEmpty { try container.encode(clearedTabStops, forKey: .clearedTabStops) }
+        if clearsShading { try container.encode(true, forKey: .clearsShading) }
         try container.encodeIfPresent(startsNewPage, forKey: .startsNewPage)
         try container.encodeIfPresent(shadingColor, forKey: .shadingColor)
         try container.encodeIfPresent(borders, forKey: .borders)

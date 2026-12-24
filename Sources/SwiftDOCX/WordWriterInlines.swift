@@ -351,10 +351,12 @@ extension WordWriter {
         return ([numPr(level: min(max(list.level, 0), 8), numID: numbering.numID(for: list))], sourceNumPr)
     }
 
-    private func modeledParagraphProperties(_ paragraph: WordParagraph) -> [SwiftOfficeCore.XMLElement] {
+    func modeledParagraphProperties(_ paragraph: WordParagraph) -> [SwiftOfficeCore.XMLElement] {
         var properties: [SwiftOfficeCore.XMLElement] = []
         Self.appendToggle("w:keepNext", paragraph.keepsWithNext, to: &properties)
         Self.appendToggle("w:keepLines", paragraph.keepsLinesTogether, to: &properties)
+        Self.appendToggle("w:widowControl", paragraph.widowControl, to: &properties)
+        Self.appendToggle("w:contextualSpacing", paragraph.contextualSpacing, to: &properties)
         Self.appendToggle("w:pageBreakBefore", paragraph.startsNewPage, to: &properties)
         if let borders = paragraph.borders,
            let bdrEl = serializeBorders(name: "w:pBdr", borders: borders, includeInside: false) {
@@ -365,9 +367,14 @@ extension WordWriter {
                 "w:shd",
                 [("w:val", "clear"), ("w:color", "auto"), ("w:fill", shd)]
             ))
+        } else if paragraph.clearsShading {
+            properties.append(SwiftOfficeCore.XMLElement("w:shd", [("w:val", "clear"), ("w:fill", "auto")]))
         }
-        if !paragraph.tabStops.isEmpty {
-            let tabs = paragraph.tabStops.map { stop -> SwiftOfficeCore.XMLElement in
+        if !paragraph.tabStops.isEmpty || !paragraph.clearedTabStops.isEmpty {
+            var tabs = paragraph.clearedTabStops.map {
+                SwiftOfficeCore.XMLElement("w:tab", [("w:val", "clear"), ("w:pos", WordXML.twips($0))])
+            }
+            tabs += paragraph.tabStops.map { stop -> SwiftOfficeCore.XMLElement in
                 var attrs = [("w:val", stop.alignment.rawValue), ("w:pos", WordXML.twips(stop.position))]
                 if stop.leader != .none {
                     attrs.append(("w:leader", stop.leader.rawValue))

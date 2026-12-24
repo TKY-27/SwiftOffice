@@ -112,6 +112,12 @@ struct WordTextCascade {
         )
     }
 
+    func shading(for paragraph: WordParagraph) -> OfficeColor? {
+        if let color = paragraph.shadingColor { return color }
+        if paragraph.clearsShading { return nil }
+        return levels.last { $0.clearsShading || $0.shadingColor != nil }?.shadingColor
+    }
+
     /// Tab stops of all levels plus the paragraph's own, sorted by position.
     func tabStops(for paragraph: WordParagraph) -> [WordTabStop] {
         var stops: [Double: WordTabStop] = [:]
@@ -119,9 +125,7 @@ struct WordTextCascade {
             level.clearedTabStops.forEach { stops[$0] = nil }
             level.tabStops.forEach { stops[$0.position] = $0 }
         }
-        if let tabs = paragraph.source.value?.firstChild("pPr")?.firstChild(localName: "tabs") {
-            WordPartReader.parseClearedTabStops(tabs).forEach { stops[$0] = nil }
-        }
+        paragraph.clearedTabStops.forEach { stops[$0] = nil }
         paragraph.tabStops.forEach { stops[$0.position] = $0 }
         return stops.values.sorted { $0.position < $1.position }
     }
@@ -177,7 +181,7 @@ struct WordRunAppearance {
 }
 
 extension WordParagraph {
-    /// A direct `w:pPr` switch the model does not represent, such as `w:contextualSpacing`.
+    /// A direct `w:pPr` switch the model does not represent.
     func directSwitch(_ name: String) -> Bool? {
         source.value?.firstChild("pPr")?.firstChild(localName: name).map { WordXML.isOn($0) }
     }
@@ -210,8 +214,8 @@ struct WordParagraphMetrics {
 
         spacingBefore = max(0, paragraph.spacingBefore ?? cascade.inherited(\.spacingBefore) ?? 0)
         spacingAfter = max(0, paragraph.spacingAfter ?? cascade.inherited(\.spacingAfter) ?? 0)
-        contextualSpacing = paragraph.directSwitch("contextualSpacing") ?? cascade.inherited(\.contextualSpacing) ?? false
-        widowControl = paragraph.directSwitch("widowControl") ?? cascade.inherited(\.widowControl) ?? true
+        contextualSpacing = paragraph.contextualSpacing ?? cascade.inherited(\.contextualSpacing) ?? false
+        widowControl = paragraph.widowControl ?? cascade.inherited(\.widowControl) ?? true
         snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true
 
         func indent(

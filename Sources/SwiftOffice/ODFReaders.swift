@@ -84,11 +84,15 @@ struct ODTContentReader {
         }
         var section = WordSection(blocks: try parseBlocks(in: textRoot, listStack: [], state: &state))
         if let page = pkg.pageLayouts.page(of: state.flow.first) { section.pageSetup = page }
-        if let masters = pkg.masterStyles { try readHeaders(masters, section: &section, state: &state) }
+        if let masters = pkg.masterStyles, let masterCatalog = pkg.masterCatalog {
+            let reader = ODTContentReader(archive: archive, limits: limits, catalog: masterCatalog)
+            try reader.readHeaders(masters, section: &section, state: &state)
+        }
         var doc = WordDocument(
             sections: [section], hasDifferentEvenPages: section.evenPageHeader != nil || section.evenPageFooter != nil,
             footnotes: state.footnotes, endnotes: state.endnotes, comments: state.comments, properties: pkg.properties
         )
+        catalog.installStyles(in: &doc)
         doc.importIssues = state.report.issues
         return doc
     }
@@ -170,43 +174,25 @@ struct ODTContentReader {
         listCtx: ListContext?,
         state: inout ReadState
     ) throws(OfficeError) -> WordParagraph {
-        let resolved = catalog.resolve(
-            styleName: ODFXML.attr(elem, "text:style-name", local: "style-name"),
-            family: "paragraph"
-        )
-        if let name = resolved.masterPage { state.masters.insert(name) }
+        let name = elem.attribute(localName: "style-name")
+        let resolved = catalog.resolve(styleName: name, family: "paragraph")
+        if let master = resolved.masterPage { state.masters.insert(master) }
         let before = state.flow.begin(resolved)
-        let paraStyle: WordParagraphStyle
-        if resolved.isTitle {
-            paraStyle = .title
-        } else if isHeading {
-            let rawLvl = Int(ODFXML.attr(elem, "text:outline-level", local: "outline-level") ?? "1") ?? 1
-            paraStyle = .heading(max(1, min(6, rawLvl)))
-        } else if let lvl = resolved.outlineLevel, (1 ... 6).contains(lvl) {
-            paraStyle = .heading(lvl)
-        } else {
-            paraStyle = .normal
-        }
-
-        let scope = InlineScope(
-            format: WordRunFormat(
-                isBold: resolved.isBold,
-                isItalic: resolved.isItalic,
-                isUnderlined: resolved.isUnderline,
-                fontName: resolved.fontName,
-                fontSize: resolved.fontSize,
-                color: resolved.fontColor.map(OfficeColor.hex)
-            ),
-            link: nil
-        )
+        let heading = isHeading ? Int(elem.attribute(localName: "outline-level") ?? "1") ?? 1 : nil
+        let automatic = name.flatMap { catalog.stylesByKey["paragraph|" + $0] }?.isCommon == false
+        var paragraph = automatic ? resolved.paragraph.own : WordParagraph()
+        paragraph.style = catalog.paragraphStyle(resolved, heading: heading)
+        let scope = InlineScope(format: automatic ? resolved.paragraph.text : WordRunFormat(), link: nil)
         var inlines: [WordInline] = []
         try collectInlines(from: elem, scope: scope, state: &state, into: &inlines)
 
-        let listItem: WordListItem?
-        if let ctx = listCtx, !isHeading {
-            listItem = nextItem(of: ctx, state: &state)
+        if var ctx = listCtx, !isHeading {
+            ctx.styleName = ctx.styleName ?? resolved.paragraph.listStyle
+            paragraph.list = nextItem(of: ctx, state: &state)
+            if let list = ctx.styleName, let indent = catalog.listIndents[list]?[ctx.level + 1] {
+                indent.apply(to: &paragraph, inherited: resolved.paragraph.effective)
+            }
         } else {
-            listItem = nil
             state.listNumbers.endAnonymousLists()
         }
         if before == .column { inlines.insert(.columnBreak, at: 0) }
@@ -214,10 +200,10 @@ struct ODTContentReader {
             guard ["bookmark", "bookmark-start"].contains(ODFXML.localName(of: node.name)) else { return nil }
             return ODFXML.attr(node, "text:name", local: "name")
         }
-        return WordParagraph(
-            content: inlines, style: paraStyle, alignment: resolved.alignment, list: listItem,
-            startsNewPage: before == .page ? true : nil, bookmarks: bookmarks
-        )
+        paragraph.content = inlines
+        paragraph.startsNewPage = before == .page ? true : nil
+        paragraph.bookmarks = bookmarks
+        return paragraph
     }
 
     private func collectInlines(

@@ -281,6 +281,10 @@ extension WordParagraph {
                 $0.restore(\.tabStops)
                 $0.restore(\.keepsWithNext)
                 $0.restore(\.keepsLinesTogether)
+                $0.restore(\.widowControl)
+                $0.restore(\.contextualSpacing)
+                $0.restore(\.clearedTabStops)
+                $0.restore(\.clearsShading)
                 $0.restore(\.startsNewPage)
                 $0.restore(\.isRightToLeft)
             }
