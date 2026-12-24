@@ -859,7 +859,8 @@ extension FormulaEvaluationEngine {
             missingInput.wasNeeded = true
             return .scalar(.error(.num))
         }
-        missingInput.spend(1)
+        // An operation takes as long as reading several cells.
+        missingInput.spend(4)
         guard !missingInput.isWorkUsedUp else { return .scalar(.error(.num)) }
         return evaluateNode(ast, context: context)
     }
@@ -987,6 +988,8 @@ extension FormulaEvaluationEngine {
             currentAddress: currentAddress,
             localBindings: bindings
         )
+        // Every call copies the names that the function knows.
+        missingInput.spend(40 + bindings.count)
         lambdaCallDepth += 1
         defer { lambdaCallDepth -= 1 }
         return evaluateAST(closure.body, context: callCtx)

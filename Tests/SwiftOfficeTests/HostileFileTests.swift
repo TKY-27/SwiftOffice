@@ -37,6 +37,18 @@ struct HostileFileTests {
         #expect(try OfficeDocument.inspect(data: data).partCount > 3_000)
     }
 
+    @Test("Thousands of links in one part get their IDs quickly, and gaps are still filled")
+    func manyRelationships() {
+        var package = OPCPackage()
+        for index in 0 ..< 20_000 {
+            package.addRelationship(from: "/a.xml", type: "t", target: "https://example.invalid/\(index)", isExternal: true)
+        }
+        #expect(Set(package.relationships(for: "/a.xml").map(\.id)).count == 20_000)
+        package.relationshipsByPart["/a.xml"] = ["rId1", "rId3", "x"].map { OPCRelationship(id: $0, type: "t", target: "b") }
+        #expect(package.addRelationship(from: "/a.xml", type: "t", target: "c") == "rId2")
+        #expect(package.addRelationship(from: "/a.xml", type: "t", target: "c", preferredId: "x") == "rId4")
+    }
+
     @Test("Parts are found without regard to case, and the last spelling is kept")
     func partDictionary() {
         var values: PartDictionary<[Int]> = ["/Word/Document.xml": [1]]

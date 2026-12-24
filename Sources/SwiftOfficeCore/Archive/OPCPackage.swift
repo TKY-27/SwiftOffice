@@ -549,23 +549,22 @@ extension OPCPackage {
         let normSource = Self.normalizePartPath(sourcePart)
         let key = partRecords[Self.canonicalKey(normSource)]?.originalPath ?? normSource
 
-        var list = relationshipsByPart[key] ?? []
-        let usedIds = Set(list.map(\.id))
-
-        let chosenId: String
-        if let preferredId, !preferredId.isEmpty, !usedIds.contains(preferredId) {
-            chosenId = preferredId
-        } else {
-            var num = 1
-            while usedIds.contains("rId\(num)") {
-                num += 1
-            }
-            chosenId = "rId\(num)"
-        }
-
-        list.append(OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal))
-        relationshipsByPart[key] = list
+        let chosenId = Self.freeRelationshipID(in: relationshipsByPart[key] ?? [], preferred: preferredId)
+        let relationship = OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal)
+        // In place, because copying the list for each of thousands of links takes minutes.
+        if relationshipsByPart[key]?.append(relationship) == nil { relationshipsByPart[key] = [relationship] }
         return chosenId
+    }
+
+    private static func freeRelationshipID(in list: [OPCRelationship], preferred: String?) -> String {
+        if let preferred, !preferred.isEmpty, !list.contains(where: { $0.id == preferred }) { return preferred }
+        // Usual while a document is written: they count up without a gap.
+        let next = "rId\(list.count + 1)"
+        if list.last.map({ $0.id == "rId\(list.count)" }) ?? true, !list.contains(where: { $0.id == next }) { return next }
+        let used = Set(list.map(\.id))
+        var number = 1
+        while used.contains("rId\(number)") { number += 1 }
+        return "rId\(number)"
     }
 
     package func relationships(for sourcePart: String) -> [OPCRelationship] {

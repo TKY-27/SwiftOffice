@@ -293,22 +293,26 @@ enum SpreadsheetXML {
         var out = ""
         out.reserveCapacity(n + 8)
         var i = 0
+        // Where the text begins that stays as it is. It is copied in one piece.
+        var kept = 0
 
         while i < n {
-            if let nextIdx = consumeProtectedToken(chars, from: i, into: &out) {
-                i = nextIdx
-                continue
-            }
             let ch = chars[i]
-            if !isIdentifierPreceding(chars, before: i),
-               let (shifted, nextIdx) = tryShiftReference(chars, from: i, dRow: dRow, dCol: dCol) {
+            if ch == "\"" || ch == "'" || ch == "[" {
+                out += text(chars[kept..<i])
+                i = consumeProtectedToken(chars, from: i, into: &out) ?? n
+                kept = i
+            } else if ch == "$" || ch.isASCIIDigit || ch.isASCIILetter, !isIdentifierPreceding(chars, before: i),
+                      let (shifted, nextIdx) = tryShiftReference(chars, from: i, dRow: dRow, dCol: dCol) {
+                out += text(chars[kept..<i])
                 out += shifted
                 i = nextIdx
-                continue
+                kept = i
+            } else {
+                i += 1
             }
-            out.unicodeScalars.append(ch)
-            i += 1
         }
+        out += text(chars[kept...])
         return out
     }
 
