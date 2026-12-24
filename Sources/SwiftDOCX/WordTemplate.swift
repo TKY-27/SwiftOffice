@@ -272,7 +272,7 @@ struct WordSubstitution: Sendable {
             case "\t":
                 flushSegment()
                 nodes.append(.element(SwiftOfficeCore.XMLElement("\(prefix)tab")))
-            case "\n", "\r\n", "\r":
+            case _ where ch.isNewline:
                 flushSegment()
                 nodes.append(.element(SwiftOfficeCore.XMLElement("\(prefix)br")))
             default:
