@@ -173,29 +173,27 @@ extension Workbook {
         }
     }
 
+    /// Excel repairs a file in which merged cells overlap.
+    static func validateMerges(on sheet: Worksheet, sheetLoc: DocumentLocation, into issues: inout [ValidationIssue]) {
+        let ranges = sheet.mergedRanges.map(\.normalized).sorted { $0.start < $1.start }
+        for (index, range) in ranges.enumerated() {
+            for other in ranges[(index + 1)...].prefix(while: { $0.start.row <= range.end.row })
+            where other.start.column <= range.end.column && range.start.column <= other.end.column {
+                issues.append(ValidationIssue(
+                    severity: .error, code: "XLSX_OVERLAPPING_MERGES", location: sheetLoc, elementName: sheet.name,
+                    message: "Merged ranges \(range) and \(other) overlap on worksheet '\(sheet.name)'."
+                ))
+            }
+        }
+    }
+
     private static func validateMergedRangesAndTables(
         on sheet: Worksheet,
         sheetLoc: DocumentLocation,
         seenTableNames: inout Set<String>,
         into issues: inout [ValidationIssue]
     ) {
-        for idxA in sheet.mergedRanges.indices {
-            let a = sheet.mergedRanges[idxA]
-            for idxB in (idxA + 1)..<sheet.mergedRanges.count {
-                let b = sheet.mergedRanges[idxB]
-                let rowsOverlap = a.start.row <= b.end.row && b.start.row <= a.end.row
-                let colsOverlap = a.start.column <= b.end.column && b.start.column <= a.end.column
-                if rowsOverlap && colsOverlap {
-                    issues.append(ValidationIssue(
-                        severity: .error,
-                        code: "XLSX_OVERLAPPING_MERGES",
-                        location: sheetLoc,
-                        elementName: sheet.name,
-                        message: "Merged ranges \(a) and \(b) overlap on worksheet '\(sheet.name)'."
-                    ))
-                }
-            }
-        }
+        validateMerges(on: sheet, sheetLoc: sheetLoc, into: &issues)
         for idxA in sheet.tables.indices {
             let a = sheet.tables[idxA].range.normalized
             for idxB in (idxA + 1)..<sheet.tables.count {
@@ -238,7 +236,7 @@ extension Workbook {
     }
 
     /// Sizes that are still as in the source file are kept when saving.
-    private static func validateSheetSizes(
+    static func validateSheetSizes(
         on sheet: Worksheet,
         original: Worksheet?,
         sheetLoc: DocumentLocation,

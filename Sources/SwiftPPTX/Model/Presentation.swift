@@ -211,7 +211,7 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         self.sections = sections
         self.properties = properties
         self.defaultLanguage = defaultLanguage
-        self.variant = variant
+        self.variant = variant.baseFormat == .presentation ? variant : .pptx
         self.preservedStore = nil
         if usesCustomLayout {
             self.slides = slides.map(resolvedSlide)
@@ -226,7 +226,8 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         self.sections = try container.decode([Section].self, forKey: .sections)
         self.properties = try container.decode(DocumentProperties.self, forKey: .properties)
         self.defaultLanguage = try container.decode(String.self, forKey: .defaultLanguage)
-        self.variant = try container.decodeIfPresent(OfficePackageVariant.self, forKey: .variant) ?? .pptx
+        let variant = try container.decodeIfPresent(OfficePackageVariant.self, forKey: .variant) ?? .pptx
+        self.variant = variant.baseFormat == .presentation ? variant : .pptx
         self.preservedStore = nil
     }
 
