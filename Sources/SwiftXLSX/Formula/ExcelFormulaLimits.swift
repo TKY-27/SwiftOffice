@@ -42,7 +42,10 @@ enum ExcelFormulaLimits {
             return nil
         }
         switch formula {
-        case .omitted, .string, .boolean, .cell, .columnRange, .rowRange, .named, .structuredReference: return nil
+        case .omitted, .string, .boolean, .cell, .columnRange, .rowRange, .structuredReference: return nil
+        case .named(let sheet, let name):
+            guard sheet == nil, !names.contains(name.uppercased()), isRowOrColumn(name) else { return nil }
+            return "Excel reads \(name) as a row or column, not as a name."
         case .number(let value): return problem(with: value)
         case .error(let error):
             return error.savedValue == error.rawValue ? nil : "Excel does not accept \(error.rawValue) in a formula."
@@ -83,6 +86,13 @@ enum ExcelFormulaLimits {
             }
         }
         return nil
+    }
+
+    /// `r`, `c`, `rc` and `r1c1`.
+    private static func isRowOrColumn(_ name: String) -> Bool {
+        var rest = Substring(name.lowercased())
+        for letter in ["r", "c"] where rest.hasPrefix(letter) { rest = rest.dropFirst().drop { $0.isASCII && $0.isNumber } }
+        return rest.isEmpty
     }
 
     private static func problem(with number: Double) -> String? {

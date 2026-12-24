@@ -14,7 +14,7 @@ struct ExcelFormulaLimitsTests {
         "RANK(1,{1,2})",
         "GETPIVOTDATA(A1,A2,A3,A4,A5)", "SORTBY(A1:A3,B1:B3,1,C1:C3)", "LET(A1,1,A1)", "LAMBDA(A1,1)",
         "LET(rate,LAMBDA(x,x+1),ABS(rate,2))",
-        "[1]Sheet!A1", "'[1]My sheet'!A1", "SUM([2]!Sales)", "[Book1.xlsx]Sheet1!A1",
+        "ISREF(c)", "ISREF(rc)", "ISREF(r1c1)", "[1]Sheet!A1", "'[1]My sheet'!A1", "SUM([2]!Sales)", "[Book1.xlsx]Sheet1!A1",
         "ISFORMULA(1)", "1E+308", "1E-310", "{1,1E+308}", "1+#SPILL!", "#CALC!", "IF(1,ABS(1,2))", "SHEETS(A1 |)"
     ]
     private static let accepted = [
@@ -26,7 +26,8 @@ struct ExcelFormulaLimitsTests {
         "1E-309", "{#CALC!}",
         "#GETTING_DATA", "NOSUCHFUNCTION(1,2,3)", "ROW(NOSUCHFUNCTION(1))", "SUMIFS(A1:A2,A1:A2,1,B1:B2,2)", "server|topic!item",
         "cmd|' /C calc'!A0", "[1]!Sales[Net]", "[0]!Name",
-        "LET(rate,LAMBDA(x,x+1),rate(2))", "LAMBDA(rate,rate(2))(LAMBDA(x,x+1))",
+        "LET(c,1,c)",
+        "ISREF(cc)", "ISREF(r2)", "ISREF(g100000000)", "LET(rate,LAMBDA(x,x+1),rate(2))", "LAMBDA(rate,rate(2))(LAMBDA(x,x+1))",
         "SORTBY(A1:A3,B1:B3,1,C1:C3,1)", "GETPIVOTDATA(A1,A2,A3)", "LAMBDA(a,[b],a)(1)"
     ]
 
