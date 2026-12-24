@@ -126,8 +126,10 @@ struct PackageSerializer {
     var mediaByInputHash: [String: CachedMedia] = [:]
     var mediaPartByNormalizedKey: [String: CachedMedia] = [:]
     var binaryMediaPartByHash: [String: String] = [:]
+    /// What the slides, layouts and masters of the source play the media parts as.
+    var preservedMediaKinds: [String: MediaKind] = [:]
     var preservedMediaPaths: [String] = []
-    var preservedMediaPathByHash: [String: String] = [:]
+    var preservedMediaPathsByHash: [String: [String]] = [:]
     var didHashPreservedMedia = false
 
     var nextImageIndex = 1
@@ -789,12 +791,13 @@ extension PackageSerializer {
 
     mutating func buildPresentationDocument(
         slideMasterRelIds: [String],
+        masterIDs: [String],
         notesMasterRelId: String?,
         handoutMasterRelId: String?,
         slideRelIds: [String]
     ) throws(OfficeError) -> SwiftOfficeCore.XMLDocument {
         var children: [SwiftOfficeCore.XMLElement] = []
-        let sldMasterEntries = try masterEntries(slideMasterRelIds)
+        let sldMasterEntries = try masterEntries(slideMasterRelIds, keeping: masterIDs)
         children.append(SwiftOfficeCore.XMLElement("p:sldMasterIdLst", [], elements: sldMasterEntries))
 
         if let notesMasterRelId {

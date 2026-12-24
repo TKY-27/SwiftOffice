@@ -586,10 +586,11 @@ extension PackageSerializer {
 
 extension PackageSerializer {
     // PowerPoint shares a single unsigned ID space across the presentation and every master's layouts.
-    mutating func masterEntries(_ relIDs: [String]) throws(OfficeError) -> [SwiftOfficeCore.XMLElement] {
+    // `kept` are the IDs that the masters have in the presentation part of the source, which stays as it is.
+    mutating func masterEntries(_ relIDs: [String], keeping kept: [String]) throws(OfficeError) -> [SwiftOfficeCore.XMLElement] {
         let presentationPath = "/ppt/presentation.xml"
         let relationships = package.relationships(for: presentationPath)
-        var used: Set<UInt32> = []
+        var used = Set(kept.compactMap { UInt32($0) })
         var next: UInt32 = 2_147_483_648
         func allocate(_ preferred: String? = nil) -> String {
             if let preferred, let id = UInt32(preferred), id >= 2_147_483_648, used.insert(id).inserted {
@@ -599,8 +600,9 @@ extension PackageSerializer {
             return String(next)
         }
         var entries: [SwiftOfficeCore.XMLElement] = []
-        for relID in relIDs {
-            entries.append(SwiftOfficeCore.XMLElement("p:sldMasterId", [("id", allocate()), ("r:id", relID)]))
+        for (index, relID) in relIDs.enumerated() {
+            let id = index < kept.count ? kept[index] : allocate()
+            entries.append(SwiftOfficeCore.XMLElement("p:sldMasterId", [("id", id), ("r:id", relID)]))
             guard let rel = relationships.first(where: { $0.id == relID }) else { continue }
             let path = OPCPackage.resolveTarget(rel.target, relativeTo: presentationPath)
             guard var doc = try package.xmlPart(path, limits: options.limits),

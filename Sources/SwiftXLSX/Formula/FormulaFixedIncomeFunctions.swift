@@ -18,7 +18,7 @@ enum FixedIncomeDayCount {
 
     static func daysInMonth(year: Int, month: Int) -> Int {
         switch month {
-        case 2: return isLeapYear(year) ? 29 : 28
+        case 2: return year == 1900 || isLeapYear(year) ? 29 : 28
         case 4, 6, 9, 11: return 30
         default: return 31
         }
@@ -582,11 +582,8 @@ extension FormulaEvaluationEngine {
             )
         }
 
-        // [MS-OI29500] §2.1.874(a): calc_method applies only after the first coupon.
-        let accrualStart = !calcMethodFromIssue && settlement > firstInterest ? max(issue, firstInterest) : issue
-
-        // Excel counts back from the coupon before firstInterest. Settlement can be
-        // earlier than this anchor, giving a negative fraction of the reference period.
+        // FALSE skips completed coupons, but keeps the issue stub and measures settlement
+        // from one period before firstInterest. This can give a negative fraction.
         let referenceStart = try quasiDate(-1)
         let denominator: Double = switch basis {
         case 1: Double(firstInterest - referenceStart)
@@ -594,24 +591,33 @@ extension FormulaEvaluationEngine {
         default: 360 / Double(frequency)
         }
         guard denominator > 0 else { throw .num }
-        var k = settlement > firstInterest ? 0 : -1
-        var end = k == 0 ? firstInterest : referenceStart
-        let start = max(accrualStart, end)
+        var k = -1, end = referenceStart
+        if calcMethodFromIssue && settlement > firstInterest {
+            let date = try FixedIncomeDayCount.civilFromSerial(settlement, uses1904: uses1904)
+            k = ((date.year - fi.year) * 12 + date.month - fi.month) / stepMonths
+            guard k <= 2400 else { throw .num }
+            end = try quasiDate(k)
+            if end >= settlement {
+                k -= 1
+                end = try quasiDate(k)
+            }
+        }
+        let start = max(issue, end)
         let days: Int = switch basis {
         case 0: try FixedIncomeDayCount.days360NASD(startSerial: start, endSerial: settlement, uses1904: uses1904)
         case 4: try FixedIncomeDayCount.days360(startSerial: start, endSerial: settlement, european: true, uses1904: uses1904)
         default: settlement - start
         }
         var totalPeriods = Double(days) / denominator
-        while end > accrualStart {
+        while end > issue {
             k -= 1
             guard k >= -2400 else { throw .num }
             let previous = try quasiDate(k)
-            if previous >= accrualStart {
-                totalPeriods += 1
+            if previous >= issue {
+                if calcMethodFromIssue { totalPeriods += 1 }
             } else {
                 totalPeriods += try FixedIncomeDayCount.quasiPeriodFraction(
-                    periodStart: previous, periodEnd: end, accrualStart: accrualStart, accrualEnd: end,
+                    periodStart: previous, periodEnd: end, accrualStart: issue, accrualEnd: end,
                     frequency: frequency, basis: basis, uses1904: uses1904
                 )
             }

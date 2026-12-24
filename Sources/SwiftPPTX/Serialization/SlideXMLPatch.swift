@@ -61,7 +61,22 @@ extension SwiftOfficeCore.XMLElement {
                 continue
             } else {
                 copyUnmodeled(until: following[position + 1], before: node)
-                output.append(.element(node))
+                // The source can have the element with content that no projection mentions. There is room for one only.
+                let isSingle = Self.propertyOrder[node.localName] != nil || ["pPr", "rPr", "endParaRPr"].contains(node.localName)
+                func isSame(_ child: XMLChild) -> Bool {
+                    if case .element(let element) = child { element.localName == node.localName } else { false }
+                }
+                if isSingle, let index = output.firstIndex(where: isSame), case .element(var kept) = output[index] {
+                    kept.applyChanges(from: Self(node.name), to: node)
+                    output[index] = .element(kept)
+                } else if isSingle, let index = (next..<children.count).first(where: { !modeled.contains($0) && isSame(children[$0]) }),
+                          case .element(var kept) = children[index] {
+                    kept.applyChanges(from: Self(node.name), to: node)
+                    output.append(.element(kept))
+                    modeled.insert(index)
+                } else {
+                    output.append(.element(node))
+                }
             }
         }
         copyUnmodeled(until: children.count)

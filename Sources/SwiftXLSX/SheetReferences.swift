@@ -334,7 +334,7 @@ extension SheetRenames {
                 updated = edit.name
             case ("tableColumn", "name"), ("cacheField", "name"):
                 guard let edit, let column = edit.columns[SpreadsheetXML.unescape(value).lowercased()] else { continue }
-                updated = SpreadsheetXML.escape(column).replacingOccurrences(of: "\n", with: "_x000a_")
+                updated = SpreadsheetXML.escapeAttribute(column)
             case ("worksheetSource", "name"), ("rangeSet", "name"):
                 guard node.attribute(localName: "id") == nil else { continue }
                 updated = formula(value, nil)
@@ -486,7 +486,7 @@ extension SpreadsheetSource {
             for drawing in sheet.drawings {
                 if let path = drawing.chartPath, let xml = drawing.chartXML { charts[path] = xml }
             }
-            guard let path = sheet.sourcePath, let raw = package.partData(path),
+            guard let path = path(of: sheet), let raw = package.partData(path),
                   raw.range(of: Data("extLst".utf8)) != nil else { continue }
             let root = try? SpreadsheetXML.streamPart(package, path, limits, element: "row", in: ["worksheet", "sheetData"]) { _ in }
             if var ext = root?.firstChild(localName: "extLst") {

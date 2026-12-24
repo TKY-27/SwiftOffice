@@ -59,7 +59,7 @@ enum WordConformance {
     static func declareIgnorableExtensions(on root: inout SwiftOfficeCore.XMLElement) -> Bool {
         // A part made of extension markup, such as `commentsExtended.xml`, must not ignore itself.
         guard root.prefix.map({ !attributeExtensionPrefixes.contains($0) && !$0.hasPrefix("w16") }) ?? true else { return false }
-        let ignorableIndex = root.attributes.firstIndex { $0.name == "mc:Ignorable" }
+        let ignorableIndex = root.attributes.firstIndex { $0.hasLocalName("Ignorable") }
         var tokens = ignorableIndex.map {
             root.attributes[$0].value.split(whereSeparator: \.isWhitespace).map(String.init)
         } ?? []

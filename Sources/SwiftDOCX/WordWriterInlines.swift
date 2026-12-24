@@ -98,6 +98,16 @@ extension WordWriter {
         pageTextWidth: Double,
         comments: inout WordCommentSpanTracker
     ) throws(OfficeError) -> [SwiftOfficeCore.XMLElement] {
+        wrapInContentControls(try serializePieces(blocks, part: part, pageTextWidth: pageTextWidth, comments: &comments))
+    }
+
+    /// The elements of blocks, before they are put into their content controls.
+    mutating func serializePieces(
+        _ blocks: [WordBlock],
+        part: String,
+        pageTextWidth: Double,
+        comments: inout WordCommentSpanTracker
+    ) throws(OfficeError) -> [ControlledElements] {
         var pieces: [ControlledElements] = []
         numbering.beginSequence()
         var openSplit: WordSplitParagraph?
@@ -132,6 +142,8 @@ extension WordWriter {
                     elements, in: paragraph.contentControl, isCopy: source?.origin.isCopy ?? false
                 ))
             case .table(let table):
+                // Word cannot open a table without a cell.
+                guard table.source.value != nil || !table.rows.allSatisfy(\.isUnwritable) else { continue }
                 numbering.beginSequence()
                 let source = table.source.value
                 let elements: [SwiftOfficeCore.XMLElement]
@@ -154,7 +166,7 @@ extension WordWriter {
                 pieces.append(ControlledElements([emitPreservedElement(node, intoPart: part)]))
             }
         }
-        return wrapInContentControls(pieces)
+        return pieces
     }
 
     private mutating func allocateSDTID(_ preferred: Int, isOwn: Bool) -> Int {
@@ -220,7 +232,8 @@ extension WordWriter {
             ]))
         case .dropDownList(let options):
             prChildren.append(SwiftOfficeCore.XMLElement("w:dropDownList", elements: options.map {
-                SwiftOfficeCore.XMLElement("w:listItem", [("w:displayText", $0), ("w:value", $0)])
+                // Word 16.112 refuses the whole document when an item has no text.
+                SwiftOfficeCore.XMLElement("w:listItem", [("w:displayText", $0.isEmpty ? " " : $0), ("w:value", $0)])
             }))
         case .date(let fmt):
             let dateChildren = fmt.map { [SwiftOfficeCore.XMLElement("w:dateFormat", [("w:val", $0)])] } ?? []
@@ -309,9 +322,18 @@ extension WordWriter {
         let merged = WordPropertyPreservation.mergedParagraphProperties(
             current: current, baseline: baseline, paragraph: paragraph
         )
-        guard let importToken = document.importToken else { return WordPropertyPreservation.withoutRevisions(merged) }
+        if let token = document.importToken, paragraph.source.value?.token === token { return merged }
+        // The headers and footers of a section in a content control stay behind in the other document.
+        // `w:cnfStyle` without `w:val` comes from a Strict document. Word works it out again.
+        let taken = merged.filter { $0.localName != "cnfStyle" || $0.attribute(localName: "val") != nil }.map { property in
+            var copy = property
+            if property.localName == "sectPr" {
+                copy.children = property.elementChildren.filter { !$0.localName.hasSuffix("erReference") }.map { .element($0) }
+            }
+            return copy
+        }
         // Tracked changes that come along from another document must not repeat IDs of this one.
-        return paragraph.source.value?.token === importToken ? merged : merged.map { withNewIdentifiers($0) }
+        return document.importToken == nil ? WordPropertyPreservation.withoutRevisions(taken) : taken.map { withNewIdentifiers($0) }
     }
 
     private mutating func styleID(of paragraph: WordParagraph, sourceID: String?) -> String? {
@@ -575,7 +597,7 @@ extension WordWriter {
                 inDeletion: rev.type == .deletion,
                 comments: &comments
             )
-            children.append(SwiftOfficeCore.XMLElement(tag, attrs, elements: inner))
+            children += trackedChange(tag, attrs, around: inner)
         case .shape(let shape):
             let elements = verbatim(shape.source.value, of: shape, blocks: [], part: part, comments: &comments)
             var edited = elements == nil ? try patchedSource(of: shape, part: part) : nil
@@ -596,6 +618,44 @@ extension WordWriter {
                 children.append(remapped)
             }
         }
+    }
+
+    /// A tracked change cannot hold a link, so the link holds the change. Deleted text has element names of its own.
+    private mutating func trackedChange(
+        _ tag: String, _ attributes: [(String, String)], around content: [SwiftOfficeCore.XMLElement]
+    ) -> [SwiftOfficeCore.XMLElement] {
+        func deleted(_ element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+            guard element.prefix == "w", element.localName != "txbxContent" else { return element }
+            var copy = element
+            if element.name == "w:t" { copy.name = "w:delText" }
+            if element.name == "w:instrText" { copy.name = "w:delInstrText" }
+            copy.children = element.children.map { if case .element(let child) = $0 { .element(deleted(child)) } else { $0 } }
+            return copy
+        }
+        var result: [SwiftOfficeCore.XMLElement] = []
+        var isFirst = true
+        func change(_ elements: [SwiftOfficeCore.XMLElement]) -> SwiftOfficeCore.XMLElement {
+            var attributes = attributes
+            if !isFirst {
+                attributes[0].1 = String(revisionID)
+                revisionID += 1
+            }
+            isFirst = false
+            return SwiftOfficeCore.XMLElement(tag, attributes, elements: tag == "w:del" ? elements.map(deleted) : elements)
+        }
+        var open: [SwiftOfficeCore.XMLElement] = []
+        for element in content {
+            guard element.localName == "hyperlink" else {
+                open.append(element)
+                continue
+            }
+            if !open.isEmpty { result.append(change(open)) }
+            open = []
+            var link = element
+            link.children = [.element(change(element.elementChildren))]
+            result.append(link)
+        }
+        return open.isEmpty && !result.isEmpty ? result : result + [change(open)]
     }
 
     private mutating func emitMathElement(
@@ -619,10 +679,13 @@ extension WordWriter {
     ) -> SwiftOfficeCore.XMLElement {
         // The identifiers of a copy, or of content from another document, may be in use here.
         let isAtHome = node.origin.value.map { !$0.isCopy && $0.token === document.importToken } ?? true
-        let xml = isAtHome ? node.xml : withNewIdentifiers(node.xml)
+        var xml = isAtHome ? node.xml : withNewIdentifiers(node.xml)
         guard !node.relationships.isEmpty else { return xml }
+        // A rebuilt document, or another one, has none of the parts that the element shows.
+        let missing = node.relationships.filter { !$0.isExternal && !package.hasPart($0.target) }
+        if !missing.isEmpty { xml = Self.removingReferences(to: Set(missing.map(\.oldId)), from: xml, parentScope: [:]) }
         var idMap: [String: String] = [:]
-        for rel in node.relationships {
+        for rel in node.relationships where rel.isExternal || package.hasPart(rel.target) {
             let key = WordRelationshipKey(part: part, sourceID: rel.oldId, type: rel.type, target: rel.target)
             if let known = preservedRelationshipIDs[key] {
                 if known != rel.oldId { idMap[rel.oldId] = known }
@@ -641,6 +704,27 @@ extension WordWriter {
         }
         guard !idMap.isEmpty else { return xml }
         return Self.remapRelationshipAttributes(in: xml, using: idMap, parentScope: [:])
+    }
+
+    /// Removes headers, footers, pictures and objects whose relationship is gone. Word cannot open a file that names it.
+    private static func removingReferences(
+        to missing: Set<String>, from element: SwiftOfficeCore.XMLElement, parentScope: [String: String]
+    ) -> SwiftOfficeCore.XMLElement {
+        let owners: Set<String> = ["headerReference", "footerReference", "drawing", "pict", "object", "altChunk", "subDoc"]
+        func names(_ element: SwiftOfficeCore.XMLElement, _ parentScope: [String: String]) -> Bool {
+            let scope = MarkupCompatibility.collectNamespaces(on: element, inheriting: parentScope)
+            return element.attributes.contains {
+                missing.contains($0.value) && WordXML.isRelationshipAttribute($0, inScopeNamespaces: scope)
+            } || element.elementChildren.contains { names($0, scope) }
+        }
+        var copy = element
+        let scope = MarkupCompatibility.collectNamespaces(on: copy, inheriting: parentScope)
+        copy.children = copy.children.compactMap { child in
+            guard case .element(let inner) = child else { return child }
+            if owners.contains(inner.localName) { return names(inner, scope) ? nil : child }
+            return .element(removingReferences(to: missing, from: inner, parentScope: scope))
+        }
+        return copy
     }
 
     /// Remaps only attributes in the OPC relationships (`r:*`) or Office (`o:relid`) namespaces,

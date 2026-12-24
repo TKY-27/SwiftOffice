@@ -222,11 +222,12 @@ struct SpreadsheetStyles {
         throw OfficeError.invalidCell("Invalid text rotation \(angle)")
     }
 
-    private static func cellFormats(_ root: SwiftOfficeCore.XMLElement) -> [SwiftOfficeCore.XMLElement] {
-        guard let group = root.firstChild(localName: "cellXfs") else { return [] }
-        guard group.firstChild(localName: "AlternateContent") != nil else { return group.children(localName: "xf") }
+    /// The entries of a table such as `cellXfs` in the order that indices count, which includes the selected branches.
+    private static func entries(_ table: String, _ name: String, in root: SwiftOfficeCore.XMLElement?) -> [SwiftOfficeCore.XMLElement] {
+        guard let root, let group = root.firstChild(localName: table) else { return [] }
+        guard group.firstChild(localName: "AlternateContent") != nil else { return group.children(localName: name) }
         return MarkupCompatibility.unwrap(group, inScopeNamespaces: MarkupCompatibility.collectNamespaces(on: root))
-            .first?.children(localName: "xf") ?? []
+            .first?.children(localName: name) ?? []
     }
 
     static func read(_ root: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette) -> [CellStyle] {
@@ -238,10 +239,10 @@ struct SpreadsheetStyles {
             }
         }
         let indexed = resolvedIndexedPalette(root)
-        let fonts = root.firstChild(localName: "fonts")?.children(localName: "font") ?? []
-        let fills = root.firstChild(localName: "fills")?.children(localName: "fill") ?? []
-        let borders = root.firstChild(localName: "borders")?.children(localName: "border") ?? []
-        let xfs = Self.cellFormats(root)
+        let fonts = entries("fonts", "font", in: root)
+        let fills = entries("fills", "fill", in: root)
+        let borders = entries("borders", "border", in: root)
+        let xfs = entries("cellXfs", "xf", in: root)
         guard !xfs.isEmpty else { return [CellStyle()] }
         return xfs.enumerated().map { idx, xf in
             var style = CellStyle()
@@ -293,7 +294,7 @@ struct SpreadsheetStyles {
     }
 
     static func readDXFs(_ root: SwiftOfficeCore.XMLElement?, home: SpreadsheetImport) -> [CellStyle] {
-        let dxfNodes = root?.firstChild(localName: "dxfs")?.children(localName: "dxf") ?? []
+        let dxfNodes = root.map { entries("dxfs", "dxf", in: $0) } ?? []
         return dxfNodes.enumerated().map { style(ofDXF: $1, index: $0, home: home) }
     }
 
@@ -465,12 +466,12 @@ struct SpreadsheetStyles {
     init(_ existing: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette, home: SpreadsheetImport? = nil) {
         self.home = home
         root = existing ?? SwiftOfficeCore.XMLElement("styleSheet", [("xmlns", SpreadsheetXML.namespace)])
-        fonts = root.firstChild(localName: "fonts")?.children(localName: "font") ?? []
-        fills = root.firstChild(localName: "fills")?.children(localName: "fill") ?? []
-        borders = root.firstChild(localName: "borders")?.children(localName: "border") ?? []
+        fonts = Self.entries("fonts", "font", in: root)
+        fills = Self.entries("fills", "fill", in: root)
+        borders = Self.entries("borders", "border", in: root)
         formats = root.firstChild(localName: "numFmts")?.children(localName: "numFmt") ?? []
-        xfs = Self.cellFormats(root)
-        dxfs = root.firstChild(localName: "dxfs")?.children(localName: "dxf") ?? []
+        xfs = Self.entries("cellXfs", "xf", in: root)
+        dxfs = Self.entries("dxfs", "dxf", in: root)
 
         if fonts.isEmpty { fonts = [Self.defaultFont] }
         if fills.isEmpty {
@@ -527,7 +528,7 @@ struct SpreadsheetStyles {
     }
 
     private static let defaultFont = SwiftOfficeCore.XMLElement("font", elements: [
-        SwiftOfficeCore.XMLElement("name", [("val", "Calibri")]), SwiftOfficeCore.XMLElement("sz", [("val", "11")])
+        SwiftOfficeCore.XMLElement("sz", [("val", "11")]), SwiftOfficeCore.XMLElement("name", [("val", "Calibri")])
     ])
     private static let emptyBorder = SwiftOfficeCore.XMLElement("border", elements: [
         SwiftOfficeCore.XMLElement("left"), SwiftOfficeCore.XMLElement("right"),
@@ -621,13 +622,13 @@ struct SpreadsheetStyles {
         var fontChildren: [SwiftOfficeCore.XMLElement] = []
         if style.isBold { fontChildren.append(SwiftOfficeCore.XMLElement("b")) }
         if style.isItalic { fontChildren.append(SwiftOfficeCore.XMLElement("i")) }
-        if style.isUnderlined { fontChildren.append(SwiftOfficeCore.XMLElement("u")) }
         if style.isStrikethrough { fontChildren.append(SwiftOfficeCore.XMLElement("strike")) }
-        if let color = style.fontColor {
-            fontChildren.append(SwiftOfficeCore.XMLElement("color", [("rgb", try Self.argb(color))]))
-        }
+        if style.isUnderlined { fontChildren.append(SwiftOfficeCore.XMLElement("u")) }
         if let size = style.fontSize {
             fontChildren.append(SwiftOfficeCore.XMLElement("sz", [("val", String(size))]))
+        }
+        if let color = style.fontColor {
+            fontChildren.append(SwiftOfficeCore.XMLElement("color", [("rgb", try Self.argb(color))]))
         }
         if let name = style.fontName {
             fontChildren.append(SwiftOfficeCore.XMLElement("name", [("val", name)]))
@@ -690,10 +691,16 @@ struct SpreadsheetStyles {
         if result[attribute: "xmlns"] == nil { result[attribute: "xmlns"] = SpreadsheetXML.namespace }
         let order = SpreadsheetSchemaOrder.styleSheet
         func add(_ key: String, _ nodes: [SwiftOfficeCore.XMLElement], preserve: Bool = false) {
-            if !nodes.isEmpty, !preserve || result.firstChild(localName: key) == nil {
-                let group = SwiftOfficeCore.XMLElement(key, [("count", String(nodes.count))], elements: nodes)
-                result.replaceOrderedChild(key, with: group, order: order)
+            let source = result.firstChild(localName: key)
+            guard !nodes.isEmpty, !preserve || source == nil else { return }
+            var group = SwiftOfficeCore.XMLElement(key, [("count", String(nodes.count))], elements: nodes)
+            // The selected branch determines indices, but the vendor branches must survive an edit.
+            if let source, source.firstChild(localName: "AlternateContent") != nil, let name = nodes.first?.localName {
+                group = source
+                for node in nodes.dropFirst(Self.entries(key, name, in: root).count) { group.append(node) }
+                group[attribute: "count"] = String(nodes.count)
             }
+            result.replaceOrderedChild(key, with: group, order: order)
         }
         add("numFmts", formats)
         add("fonts", fonts)
@@ -702,20 +709,11 @@ struct SpreadsheetStyles {
         var normal = Self.baseXF
         normal[attribute: "xfId"] = nil
         add("cellStyleXfs", [normal], preserve: true)
-        // The selected branch determines indices, but the vendor branches must survive an edit.
-        if var group = root.firstChild(localName: "cellXfs"), group.firstChild(localName: "AlternateContent") != nil {
-            for xf in xfs.dropFirst(Self.cellFormats(root).count) { group.append(xf) }
-            group[attribute: "count"] = String(xfs.count)
-            result.replaceOrderedChild("cellXfs", with: group, order: order)
-        } else {
-            add("cellXfs", xfs)
-        }
+        add("cellXfs", xfs)
         add("cellStyles", [
             SwiftOfficeCore.XMLElement("cellStyle", [("name", "Normal"), ("xfId", "0"), ("builtinId", "0")])
         ], preserve: true)
-        if !dxfs.isEmpty {
-            add("dxfs", dxfs)
-        }
+        add("dxfs", dxfs)
         return SwiftOfficeCore.XMLDocument(root: result)
     }
 }
@@ -775,9 +773,18 @@ extension SpreadsheetStyles {
         return id
     }
 
+    private func isSameEntry(_ id: String?, _ source: SwiftOfficeCore.XMLElement?, in table: [SwiftOfficeCore.XMLElement]) -> Bool {
+        let index = id.flatMap(Int.init) ?? 0
+        return source == nil || table.indices.contains(index) && table[index] == source
+    }
+
     mutating func resolveProvenanceXF(for style: CellStyle, provenance prov: StyleProvenance) throws -> Int {
         let snap = style.snapshot
+        // A cell can come from another workbook, where the same numbers mean other entries.
         let sameTable = xfs.indices.contains(prov.xfIndex) && xfs[prov.xfIndex] == prov.xfElement
+            && isSameEntry(prov.xfElement[attribute: "fontId"], prov.fontElement, in: fonts)
+            && isSameEntry(prov.xfElement[attribute: "fillId"], prov.fillElement, in: fills)
+            && isSameEntry(prov.xfElement[attribute: "borderId"], prov.borderElement, in: borders)
         if snap == prov.baseline && sameTable {
             return prov.xfIndex
         }
@@ -785,6 +792,7 @@ extension SpreadsheetStyles {
             throw OfficeError.invalidWorkbook("Too many cell formats")
         }
         var xf = prov.xfElement
+        if !sameTable, xf[attribute: "xfId"] != nil { xf[attribute: "xfId"] = "0" }
         if snap.font == prov.baseline.font {
             if !sameTable, let fElem = prov.fontElement {
                 xf[attribute: "fontId"] = String(internFont(fElem))
@@ -880,6 +888,11 @@ extension SpreadsheetStyles {
             let colNode = try style.fontColor.map { SwiftOfficeCore.XMLElement("color", [("rgb", try argb($0))]) }
             font.replaceOrderedChild("color", with: colNode, order: order)
         }
+        // Other programs write the properties in an order of their own.
+        let ranks = font.children.map { child in
+            if case .element(let element) = child { order[element.localName] ?? Int.max } else { Int.max }
+        }
+        font.children = ranks.indices.sorted { (ranks[$0], $0) < (ranks[$1], $1) }.map { font.children[$0] }
         return font
     }
 

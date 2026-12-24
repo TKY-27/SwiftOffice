@@ -167,11 +167,25 @@ package struct OPCPackage: Sendable, Equatable {
         }
     }
 
+    private struct RelIDState: Sendable {
+        var used: Set<String>
+        var nextNum: Int
+    }
+
     var partRecords: [String: PartRecord]
 
     package var defaultContentTypes: [String: String]
     package var overrideContentTypes: PartDictionary<String>
-    package var relationshipsByPart: PartDictionary<[OPCRelationship]>
+    private var relationshipEntries: PartDictionary<[OPCRelationship]>
+    private var relIDStateByKey: [String: RelIDState] = [:]
+
+    package var relationshipsByPart: PartDictionary<[OPCRelationship]> {
+        get { relationshipEntries }
+        _modify {
+            relIDStateByKey.removeAll(keepingCapacity: false)
+            yield &relationshipEntries
+        }
+    }
     /// Set while a reader opens the file.
     package private(set) weak var meter: ReadMeter?
 
@@ -210,7 +224,7 @@ package struct OPCPackage: Sendable, Equatable {
             "xml": "application/xml"
         ]
         self.overrideContentTypes = [:]
-        self.relationshipsByPart = [:]
+        self.relationshipEntries = [:]
     }
 
     package init(data: Data, limits: SecurityLimits = .standard) throws(OfficeError) {
@@ -268,7 +282,7 @@ package struct OPCPackage: Sendable, Equatable {
         self.partRecords = parsedRecords
         self.defaultContentTypes = parsedDefaults
         self.overrideContentTypes = Self.alignToPartCasing(parsedOverrides, records: parsedRecords)
-        self.relationshipsByPart = Self.alignToPartCasing(parsedRelationships, records: parsedRecords)
+        self.relationshipEntries = Self.alignToPartCasing(parsedRelationships, records: parsedRecords)
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
@@ -288,6 +302,9 @@ extension OPCPackage {
     package static func normalizePartPath(_ path: String) -> String {
         if path.isEmpty || path == "/" || path == "\\" {
             return "/"
+        }
+        if isAlreadyNormalized(path) {
+            return path
         }
         let rawSegments = path.split { $0 == "/" || $0 == "\\" }
         var resolved: [Substring] = []
@@ -309,6 +326,32 @@ extension OPCPackage {
             return "/"
         }
         return "/" + resolved.joined(separator: "/")
+    }
+
+    private static func isAlreadyNormalized(_ path: String) -> Bool {
+        var copy = path
+        return copy.withUTF8 { buf in
+            let count = buf.count
+            guard count >= 2, buf[0] == 0x2F, buf[count - 1] != 0x2F else { return false }
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b == 0x5C { return false } // '\'
+                if b == 0x2F {
+                    let next = i + 1
+                    if next >= count || buf[next] == 0x2F { return false }
+                    if buf[next] == 0x2E {
+                        let afterDot = next + 1
+                        if afterDot == count || buf[afterDot] == 0x2F { return false }
+                        if buf[afterDot] == 0x2E && (afterDot + 1 == count || buf[afterDot + 1] == 0x2F) {
+                            return false
+                        }
+                    }
+                }
+                i += 1
+            }
+            return true
+        }
     }
 
     package static func hasURIScheme(_ target: String) -> Bool {
@@ -425,9 +468,13 @@ extension OPCPackage {
 
     package mutating func removePart(_ path: String) {
         let norm = Self.normalizePartPath(path)
-        partRecords.removeValue(forKey: Self.canonicalKey(norm))
+        let canon = Self.canonicalKey(norm)
+        partRecords.removeValue(forKey: canon)
         overrideContentTypes.removeValue(forKey: norm)
-        if norm != "/" { relationshipsByPart.removeValue(forKey: norm) }
+        if norm != "/" {
+            relationshipEntries.removeValue(forKey: norm)
+            relIDStateByKey.removeValue(forKey: canon)
+        }
     }
 
     package func entryPayload(for path: String) -> ZIPEntryPayload? {
@@ -547,27 +594,40 @@ extension OPCPackage {
         preferredId: String? = nil
     ) -> String {
         let normSource = Self.normalizePartPath(sourcePart)
-        let key = partRecords[Self.canonicalKey(normSource)]?.originalPath ?? normSource
+        let canon = Self.canonicalKey(normSource)
+        let key = partRecords[canon]?.originalPath ?? normSource
 
-        let chosenId = Self.freeRelationshipID(in: relationshipsByPart[key] ?? [], preferred: preferredId)
+        // Remove state before mutating its Set so it stays uniquely referenced (no CoW copy).
+        var state: RelIDState
+        if let cached = relIDStateByKey.removeValue(forKey: canon) {
+            state = cached
+        } else {
+            let list = relationshipEntries[key] ?? []
+            var used = Set<String>(minimumCapacity: list.count + 4)
+            for rel in list { used.insert(rel.id) }
+            state = RelIDState(used: used, nextNum: 1)
+        }
+        let chosenId: String
+        if let preferredId, !preferredId.isEmpty, !state.used.contains(preferredId) {
+            chosenId = preferredId
+        } else {
+            var num = state.nextNum
+            while state.used.contains("rId\(num)") {
+                num += 1
+            }
+            chosenId = "rId\(num)"
+            state.nextNum = num + 1
+        }
+        state.used.insert(chosenId)
+        relIDStateByKey[canon] = state
+
         let relationship = OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal)
-        // In place, because copying the list for each of thousands of links takes minutes.
-        if relationshipsByPart[key]?.append(relationship) == nil { relationshipsByPart[key] = [relationship] }
+        // Mutate in place via PartDictionary._modify without holding a separate reference to the array.
+        if relationshipEntries[key]?.append(relationship) == nil { relationshipEntries[key] = [relationship] }
         return chosenId
     }
 
-    private static func freeRelationshipID(in list: [OPCRelationship], preferred: String?) -> String {
-        if let preferred, !preferred.isEmpty, !list.contains(where: { $0.id == preferred }) { return preferred }
-        // Usual while a document is written: they count up without a gap.
-        let next = "rId\(list.count + 1)"
-        if list.last.map({ $0.id == "rId\(list.count)" }) ?? true, !list.contains(where: { $0.id == next }) { return next }
-        let used = Set(list.map(\.id))
-        var number = 1
-        while used.contains("rId\(number)") { number += 1 }
-        return "rId\(number)"
-    }
-
     package func relationships(for sourcePart: String) -> [OPCRelationship] {
-        relationshipsByPart[Self.normalizePartPath(sourcePart)] ?? []
+        relationshipEntries[Self.normalizePartPath(sourcePart)] ?? []
     }
 }

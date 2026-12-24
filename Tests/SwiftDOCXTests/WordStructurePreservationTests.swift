@@ -9,8 +9,25 @@ struct WordStructurePreservationTests {
 
     static let main = "/word/document.xml"
 
+    /// `w:sym` names a font and a place in it. The letter was missing in the text and on the pages.
+    @Test func lettersOfTheFontSymbolAreText() throws {
+        let symbols = ["F073", "006D", "F0B3", "F0F0"].map { "<w:sym w:font=\"Symbol\" w:char=\"\($0)\"/>" }.joined()
+        let document = try Self.open("<w:p><w:r><w:t>a</w:t>\(symbols)<w:sym w:font=\"Wingdings\" w:char=\"F0FC\"/></w:r></w:p>")
+        #expect(document.plainText() == "aσμ≥✓")
+        #expect(try document.export(.svg).contains(Data("σ".utf8)))
+    }
+
     static func open(_ body: String) throws -> WordDocument {
-        try WordDocument(data: WordFixtures.package(document: WordFixtures.wrap(body)))
+        var package = try OPCPackage(data: WordFixtures.package(document: WordFixtures.wrap(body)))
+        // Word refuses a reference to a comment that the file does not have.
+        let ids = Set(body.matches(of: /<w:commentReference w:id="(\d+)"/).map { String($0.1) }).sorted()
+        if !ids.isEmpty {
+            let comments = ids.map { "<w:comment w:id=\"\($0)\" w:author=\"A\"><w:p>\(text("Comment"))</w:p></w:comment>" }
+            let xml = "<w:comments xmlns:w=\"\(WordFixtures.w)\">\(comments.joined())</w:comments>"
+            package.setBinaryPart("/word/comments.xml", contentType: WordContentTypes.comments, data: Data(xml.utf8))
+            package.addRelationship(from: main, type: WordRelationshipTypes.comments, target: "comments.xml")
+        }
+        return try WordDocument(data: package.serialize())
     }
 
     static func body(_ document: WordDocument) throws -> [Element] {
