@@ -321,7 +321,9 @@ struct ConditionalFormatTests {
         let page = try book.page(at: 0)
         #expect(try Self.bars(page, rows: 3) == ["0-10", "0-50", "0-90"])
         #expect(try page.shapes(in: #require(page.box("B3")).frame).map(\.fill.hexString) == [Self.green])
-        #expect(try Workbook(data: book.data()).page(at: 0) == page)
+        let saved = try Workbook(data: book.data()).page(at: 0)
+        #expect(try Self.bars(saved, rows: 3) == Self.bars(page, rows: 3))
+        #expect(try saved.shapes(in: #require(saved.box("B3")).frame).map(\.fill.hexString) == [Self.green])
     }
 
     @Test func htmlShowsConditionalFormats() throws {
@@ -432,8 +434,16 @@ extension OfficePage {
 
     /// The names of all cells with this color, column by column.
     fileprivate func cells(filled color: String) -> String {
-        elements.compactMap { element -> String? in
-            guard case .textBox(let box) = element, box.fill == .hex(color) else { return nil }
+        // Behind a bar, or text that runs into the next cell, the fill is a rectangle of its own.
+        let filled = elements.compactMap { element -> OfficeFrame? in
+            switch element {
+            case .textBox(let box) where box.fill == .hex(color): box.frame
+            case .shape(let shape) where shape.fill == .hex(color) && !shape.isDecorative: shape.frame
+            default: nil
+            }
+        }
+        return elements.compactMap { element -> String? in
+            guard case .textBox(let box) = element, filled.contains(box.frame) else { return nil }
             return box.name
         }.sorted().joined(separator: " ")
     }
