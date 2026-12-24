@@ -246,7 +246,7 @@ struct WordTextWrappingTests {
         let picture = WordInline.image(WordImage(image: ImageAsset(data: WordFixtures.png), width: 40, height: 39))
         let object = Self.shape(width: 400, height: 30, x: 0, y: 20, wrap: .topAndBottom)
         func after(_ content: [WordInline]) throws -> Double {
-            let blocks: [WordBlock] = [.paragraph(WordParagraph(content: content, spacingAfter: 0)), .paragraph("After")]
+            let blocks: [WordBlock] = [.paragraph(WordParagraph(content: content, spacingAfter: 0, lineSpacing: 1)), .paragraph("After")]
             return try #require(try Self.pages(blocks)[0].first { $0.text == "After" }).top
         }
         #expect(try after([object, picture]) == 20 + 30 + 39, "there are only 20 points above the object")

@@ -13,18 +13,25 @@ struct WordFlow {
     var depth = 0
     var resolvedStyles = WordResolvedStyleSheet()
     var numberingMap = WordNumberingMap()
-    var footnotesByID: [Int: WordNote] = [:]
+    /// `nil` without footnotes, and in cells, whose references count for the row of the table.
+    var notes: WordPageNotes?
+    /// Columns of the first page that the section above has filled.
+    var takenColumns = 0
     var noteNumbers = WordNoteNumbers()
     var defaultCellTextDirection: WordTextDirection?
     var fieldContext = WordFieldRenderContext()
     /// Distance between lines of the document grid, where the section has one.
     var linePitch: Double?
+    /// Word ignores page and column breaks in tables.
+    var isInCell = false
     /// Whether this is a header or footer, but not a cell in one.
     var isMargin = false
     /// The page this column stands on; `nil` in cells and notes, where objects are placed relative to the text.
     var pageSetup: WordPageSetup?
-    /// Where the text of a page starts, from its top.
-    var bodyTop = 0.0
+    /// Where the text of a header or footer starts, from the top of the page.
+    var marginTop = 0.0
+    /// Text areas of the section's pages; see `WordPageBody.index(ofPage:)`.
+    var bodies: [WordPageBody] = []
     /// What headers and footers keep free, from the top of the page: on the first page, the second and the third, which repeat.
     var marginAreas: [[WordWrapArea]] = []
     /// By column, what text goes around. Areas are known from an earlier run where objects reach above their paragraph.
@@ -47,17 +54,41 @@ struct WordFlow {
     var completedElementCount = 0
     var current = WordColumn()
     var currentFootnoteSet: Set<Int> = []
+    /// Where the rows of a footnote end, which pages may break between; `nil` in other text.
+    var rowEnds: [WordRowEnd]?
+    var rowTop: Double?
     var spacing = 0.0
-    /// Space before the next paragraph also applies at the top of the column: the story starts here, or
-    /// a hard break does. After an automatic break Word drops it.
+    /// The page whose columns end early, so that they are about equally high.
+    var balancedPage: (index: Int, height: Double)?
+    /// Space before the next paragraph also applies at the top of the column: the story starts here, or the paragraph
+    /// asks for a new page itself. After other breaks Word drops it.
     var keepsSpacingAtTop = true
-    /// Style and contextual spacing of the paragraph directly above.
-    var paragraphAbove: (style: String, isContextual: Bool)?
+    /// Space after the text of the section before, if this one starts below it on the same page.
+    var spacingAbove: Double?
+    /// What the distance to the next paragraph depends on in the one directly above.
+    var paragraphAbove: (style: String, isContextual: Bool, isAfterAutomatic: Bool, list: Int?)?
+    /// Whether the paragraph that is being laid out shares its borders with the ones directly above and below.
+    var isJoinedAbove = false
+    var isJoinedBelow = false
     var recordedHeadings: [WordRecordedHeading] = []
+    /// The column of the first row of the last table.
+    var firstTableColumn: Int?
+
+    /// Nothing stands above, so that the next column has no more room than this one.
+    var isAtTop: Bool { current.height == 0 && spacingAbove == nil }
 
     var activeColumnMaxHeight: Double {
-        let page = completed.count / max(1, fieldContext.columnsPerPage)
-        return page < leadingPageHeights.count ? leadingPageHeights[page] : height
+        height(ofPage: completed.count / max(1, fieldContext.columnsPerPage))
+    }
+
+    func height(ofPage page: Int) -> Double {
+        if page < leadingPageHeights.count { return leadingPageHeights[page] }
+        return bodies.isEmpty ? height : bodies[WordPageBody.index(ofPage: page)].height
+    }
+
+    /// The most that anything can be high here, however little room is left.
+    var fullHeight: Double {
+        bodies.isEmpty ? height : bodies[WordPageBody.index(ofPage: completed.count / max(1, fieldContext.columnsPerPage))].height
     }
 
     /// Each level needs some 40 KB of stack, and threads often have only 512 KB. The content of deeper tables follows
@@ -71,23 +102,37 @@ struct WordFlow {
         guard depth < SecurityLimits.standard.maxXMLDepth else { throw OfficeError.sceneTooComplex }
         var frames = WordPendingFrames()
         var idx = 0
+        var chain: WordKeptChain?
+        // A line in a later column can need room for its note in the first one.
+        var starts = WordPageStarts()
         while true {
             // Cells, notes and text boxes keep framed paragraphs in the text, as LibreOffice does.
             if pageSetup != nil { idx = try takeFrames(from: blocks, at: idx, into: &frames) }
             guard idx < blocks.count else { break }
+            remember(&starts, index: idx, frames: frames, chain: chain)
+            let keepsWithNext = self.keepsWithNext(blocks[idx])
+            if keepsWithNext, chain == nil {
+                chain = WordKeptChain(start: isAtTop ? [] : [self], index: idx, frames: frames)
+            }
+            let columnAbove = completed.count
+            firstTableColumn = nil
+            (isJoinedAbove, isJoinedBelow) = (isJoinedBelow, sharesBorders(blocks, idx))
+            var column: Int?
             defer { idx += 1 }
             switch blocks[idx] {
+            case .pageBreak where isInCell: break
             case .pageBreak:
+                chain = nil
                 try place(&frames)
                 try advanceToNextPage()
             case .preserved(let node):
                 if !node.plainText.isEmpty {
-                    let nextBlock = (idx + 1 < blocks.count) ? blocks[idx + 1] : nil
-                    try compose(WordParagraph(node.plainText), with: &frames, nextBlock: nextBlock)
+                    column = try compose(WordParagraph(node.plainText), with: &frames)
                 }
             case .paragraph(let paragraph):
-                let nextBlock = (idx + 1 < blocks.count) ? blocks[idx + 1] : nil
-                try compose(paragraph, with: &frames, nextBlock: nextBlock)
+                column = try compose(paragraph, with: &frames)
+            case .table(let table) where try takeTable(table, into: &frames):
+                break
             case .table(let table):
                 try place(&frames)
                 if depth < Self.maxTableNesting {
@@ -96,31 +141,80 @@ struct WordFlow {
                     try compose(table.rows.flatMap(\.cells).flatMap(\.blocks))
                 }
                 paragraphAbove = nil
+                column = firstTableColumn
             }
+            if beginPageAgain(from: &starts, index: &idx, frames: &frames, chain: &chain) { continue }
+            if let kept = chain, kept.index < idx, let column, column > columnAbove {
+                if let start = kept.start.first, start.completed.count == columnAbove, !startsPage(blocks[idx]) {
+                    // The paragraphs above belong to what did not fit, so all of them go to the next column.
+                    (self, frames, idx) = (start, kept.frames, kept.index - 1)
+                    try nextColumn()
+                    chain = nil
+                    continue
+                }
+                chain = WordKeptChain(start: [], index: idx, frames: frames)
+            }
+            if !keepsWithNext { chain = nil }
         }
         try place(&frames)
     }
 
+    private func keepsWithNext(_ block: WordBlock) -> Bool {
+        guard case .paragraph(let paragraph) = block else { return false }
+        return paragraph.keepsWithNext
+            ?? WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph).inherited(\.keepsWithNext) ?? false
+    }
+
+    /// Whether one box is around a paragraph and the block below it.
+    private func sharesBorders(_ blocks: [WordBlock], _ index: Int) -> Bool {
+        guard index + 1 < blocks.count, case .paragraph(let upper) = blocks[index], case .paragraph(let lower) = blocks[index + 1],
+              let box = box(of: upper) else { return false }
+        return box == self.box(of: lower)
+    }
+
+    private func box(of paragraph: WordParagraph) -> WordParagraphBox? {
+        WordParagraphBox(paragraph, cascade: WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph))
+    }
+
+    private func startsPage(_ block: WordBlock) -> Bool {
+        guard case .paragraph(let paragraph) = block else { return false }
+        if [.pageBreak, .columnBreak].contains(paragraph.content.first) { return true }
+        return paragraph.startsNewPage
+            ?? WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph).inherited(\.startsNewPage) ?? false
+    }
+
     /// Lays out a cell's blocks, including the space after the last paragraph, which Word keeps in cells.
     mutating func composeCell(_ blocks: [WordBlock]) throws {
-        try compose(blocks)
-        current.height += spacing
+        var blocks = blocks[...]
+        // A cell has to end with a paragraph. Behind a table, Word gives an empty one no height.
+        if case .paragraph(let last) = blocks.last, last.content.isEmpty, last.list == nil, case .table = blocks.dropLast().last {
+            blocks.removeLast()
+        }
+        try compose(Array(blocks))
+        if paragraphAbove?.isAfterAutomatic != true { current.height += spacing }
         spacing = 0
         // A cell is as high as the objects in it that text goes around.
         current.height = max(current.height, objectBottom)
     }
 
+    /// Goes on in the next column that has room above the footnotes.
     mutating func nextColumn() throws {
+        repeat { try endColumn() } while notesFillPage
+    }
+
+    mutating func endColumn() throws {
         let maxCols = SecurityLimits.standard.maxSlideCount * max(1, fieldContext.columnsPerPage)
         guard completed.count + 1 < maxCols else {
             throw OfficeError.sceneTooComplex
         }
+        if (completed.count + 1) % max(1, fieldContext.columnsPerPage) == 0 { closeNotes() }
         completedElementCount += current.elements.count + current.backgroundElements.count
         completed.append(current)
         current = WordColumn()
         currentFootnoteSet.removeAll(keepingCapacity: true)
         spacing = 0
         keepsSpacingAtTop = false
+        spacingAbove = nil
     }
 
     mutating func advanceToNextPage() throws {
@@ -128,52 +222,13 @@ struct WordFlow {
         repeat {
             try nextColumn()
         } while colsPerPage > 1 && (completed.count % colsPerPage != 0)
-        keepsSpacingAtTop = true
     }
 
-    var currentPageFootnoteIDs: [Int] {
-        guard depth == 0, !footnotesByID.isEmpty else { return [] }
-        let colsPerPage = max(1, fieldContext.columnsPerPage)
-        let pageStart = (completed.count / colsPerPage) * colsPerPage
-        var ids: [Int] = []
-        var seen = Set<Int>()
-        if pageStart < completed.count {
-            for col in completed[pageStart..<completed.count] {
-                for id in col.footnoteIDs where seen.insert(id).inserted {
-                    ids.append(id)
-                }
-            }
-        }
-        for id in current.footnoteIDs where seen.insert(id).inserted {
-            ids.append(id)
-        }
-        return ids
-    }
-
-    var reservedFootnoteHeight: Double {
-        footnoteHeight(for: currentPageFootnoteIDs)
-    }
-
-    func footnoteHeight(for noteIDs: [Int]) -> Double {
-        guard depth == 0, !footnotesByID.isEmpty, !noteIDs.isEmpty else { return 0 }
-        let noteWidth = fullPageTextWidth > 0 ? fullPageTextWidth : width
-        var est = 10.0
-        for id in noteIDs {
-            if let note = footnotesByID[id] {
-                let chars = max(20, WordPlainText.blocks(note.blocks).count)
-                let lines = max(1, Int(ceil(Double(chars) / max(15.0, noteWidth / 5.5))))
-                est += Double(lines) * 12.5 + 3.0
-            }
-        }
-        return min(activeColumnMaxHeight * 0.45, est)
-    }
-
-    func effectiveColumnLimit(adding extraFootnoteIDs: [Int]) -> Double {
-        var combined = currentPageFootnoteIDs
-        for id in extraFootnoteIDs where !combined.contains(id) {
-            combined.append(id)
-        }
-        return max(16, activeColumnMaxHeight - footnoteHeight(for: combined))
+    /// Where text has to end in this column if it also refers to the notes `ids`; see `noteLimit(adding:floor:)`.
+    func effectiveColumnLimit(adding ids: [Int], floor: Double? = nil) -> Double {
+        let page = completed.count / max(1, fieldContext.columnsPerPage)
+        let end = balancedPage.flatMap { $0.index == page ? $0.height : nil } ?? .infinity
+        return max(16, min(end, activeColumnMaxHeight, noteLimit(adding: ids, floor: floor)))
     }
 
     mutating func placeDirectly(_ column: WordColumn) throws {
@@ -181,16 +236,26 @@ struct WordFlow {
             current.footnoteIDs.append(fnID)
         }
         let yOffset = current.height + spacing
+        try addNotes(column.footnoteIDs, bottom: yOffset + (column.referenceEnd ?? column.height))
+        if rowEnds != nil { rowTop = rowTop ?? yOffset }
         current.backgroundElements += column.backgroundTranslated(x: 0, y: yOffset)
         current.elements += column.translated(x: 0, y: yOffset)
         current.pageElements += column.pageElements
         current.pageBackgroundElements += column.pageBackgroundElements
         current.height += column.height + spacing
+        current.leading = column.leading
         spacing = 0
         let totalNodes = current.elements.count + current.backgroundElements.count + completedElementCount
         guard totalNodes <= SecurityLimits.standard.maxXMLNodeCount else {
             throw OfficeError.sceneTooComplex
         }
+    }
+
+    /// A page may break below what has been placed.
+    mutating func endRow() {
+        guard rowEnds != nil, let top = rowTop else { return }
+        rowEnds?.append(WordRowEnd(current, index: completed.count, top: top))
+        rowTop = nil
     }
 
     /// The list level's definition and marker text; counts the paragraph.
@@ -210,19 +275,22 @@ struct WordFlow {
     private func placeMarker(
         _ text: String,
         level: WordNumberingLevel?,
+        format mark: WordRunFormat,
         cascade: WordTextCascade,
         tabStops: [WordTabStop],
         metrics: WordParagraphMetrics
     ) -> (marker: WordListMarker, textStart: Double)? {
         guard !text.isEmpty else { return nil }
-        var format = WordRunFormat()
+        // The number looks like the mark at the end of the paragraph, unless the list says otherwise.
+        var format = mark
+        format.isUnderlined = false
         if let own = level?.markerStyle {
-            format.isBold = own.isBold
-            format.isItalic = own.isItalic
-            format.color = own.color
-            format.fontSize = own.fontSize
+            format.isBold = own.isBold ?? format.isBold
+            format.isItalic = own.isItalic ?? format.isItalic
+            format.color = own.color ?? format.color
+            format.fontSize = own.fontSize ?? format.fontSize
             // Symbol fonts are already mapped to Unicode glyphs.
-            if level?.kind == .numbered { format.fontName = own.fontName }
+            if level?.kind == .numbered { format.fontName = own.fontName ?? format.fontName }
         }
         let style = cascade.appearance(of: format).style
         var typesetter = WordTypesetter([TextRun(text, style: style)])
@@ -281,10 +349,49 @@ struct WordFlow {
 
 // MARK: - WordFlow Paragraph and Inline Composition
 
+/// The lines around a paragraph. Neighbours with the same ones share a box.
+struct WordParagraphBox: Equatable {
+    let borders: WordBorders
+    private let left: Double
+    private let right: Double
+
+    init?(_ paragraph: WordParagraph, cascade: WordTextCascade) {
+        guard let borders = paragraph.borders ?? cascade.inherited(\.borders) else { return nil }
+        let metrics = WordParagraphMetrics(paragraph, cascade: cascade, listLevel: nil)
+        (self.borders, left, right) = (borders, metrics.indentLeft, metrics.indentRight)
+    }
+
+    /// Room between the text and the other side of a line above or below it.
+    static func height(of border: WordBorder?) -> Double {
+        let thickness = WordBorder.thickness(border)
+        return thickness > 0 ? max(0, border?.space ?? 0) + thickness : 0
+    }
+}
+
+extension WordBorder {
+    /// What the whole border takes. The file gives the width of a single line, and gaps are as wide as the lines.
+    static func thickness(_ border: WordBorder?) -> Double {
+        guard let border, border.style != .none, border.width > 0 else { return 0 }
+        return switch border.style {
+        case .double: border.width * 3
+        case .triple: border.width * 5
+        default: border.width
+        }
+    }
+}
+
+/// Paragraphs that have to stand in one column with the block below them.
+struct WordKeptChain {
+    /// The layout above the first of them; empty if that stands at the top of a column and cannot go anywhere.
+    let start: [WordFlow]
+    let index: Int
+    let frames: WordPendingFrames
+}
+
 /// A paragraph that is ready for its lines.
 private struct WordParagraphStart {
     var state: WordParagraphLayoutState
-    let rules: WordParagraphBreakRules
+    var rules: WordParagraphBreakRules
     let headingLevel: Int?
     let spacingAfter: Double
 }
@@ -293,28 +400,36 @@ extension WordFlow {
     /// Boxes in the paragraph call this again, so whatever takes much stack is in functions that have returned by then.
     /// Returns the column of the first line.
     @discardableResult
-    mutating func compose(_ paragraph: WordParagraph, nextBlock: WordBlock? = nil) throws -> Int {
+    mutating func compose(_ paragraph: WordParagraph) throws -> Int {
         let inlines = flattenForRendering(paragraph.content)
         let objects = inlines.compactMap(WordFloatingObject.init)
         let isAnchor = objects.contains(where: \.movesText)
         try startColumn(for: paragraph, isAnchor: isAnchor)
         let before = !objects.isEmpty || currentWrapAreas.contains { $0.bottom > current.height } ? [self] : []
-        var start = start(paragraph, inlines: inlines, nextBlock: nextBlock)
+        // At its top too, a column can have no room left below the objects of other paragraphs. The paragraph takes its own ones
+        // along, which helps where notes take room from them.
+        let isCovered = wrapAreas[completed.count]?.isEmpty == false || (isAnchor && notes?.rows.isEmpty == false)
+        let coveredColumn = isCovered ? completed.count : nil
+        var start = start(paragraph, inlines: inlines)
+        start.rules.coveredColumn = coveredColumn
         let firstColumn = try layoutParagraphInlines(inlines, paragraph: paragraph, rules: start.rules, state: &start.state)
-        if let before = before.first, firstColumn > before.completed.count, before.current.height > 0, !start.state.startsWithBreak {
+        if let before = before.first, firstColumn > before.completed.count,
+           !before.isAtTop || coveredColumn != nil, !start.state.startsWithBreak {
             // The paragraph moved to the next column, where it has no space before and other objects stand beside its lines.
             self = before
             try nextColumn()
-            return try compose(paragraph, nextBlock: nextBlock)
+            return try compose(paragraph)
         }
         if isAnchor {
             anchorColumns[anchorCount] = firstColumn
             anchorCount += 1
         }
         let title = paragraph.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let headingLevel = start.headingLevel, depth == 0, !title.isEmpty {
+        if let headingLevel = start.headingLevel, depth == 0, !title.isEmpty, paragraph.isTOCEntry.value != true {
             recordedHeadings.append(WordRecordedHeading(
-                level: headingLevel, title: title, bookmark: paragraph.bookmarks.first, columnIndex: firstColumn
+                level: headingLevel, title: title, bookmarks: paragraph.bookmarks, columnIndex: firstColumn,
+                isRead: paragraph.source.value.map { $0.original.content == paragraph.content && $0.original.style == paragraph.style }
+                    ?? false
             ))
         }
         spacing = start.spacingAfter
@@ -324,41 +439,53 @@ extension WordFlow {
     /// Goes to the next page or column where the paragraph asks for it.
     private mutating func startColumn(for paragraph: WordParagraph, isAnchor: Bool) throws {
         let cascade = WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph)
-        if paragraph.startsNewPage ?? cascade.inherited(\.startsNewPage) ?? false, current.height > 0 {
+        if paragraph.startsNewPage ?? cascade.inherited(\.startsNewPage) ?? false, !isAtTop {
             try advanceToNextPage()
+            keepsSpacingAtTop = true
         }
-        if isAnchor, current.height > 0, pushedAnchors.contains(anchorCount) { try nextColumn() }
+        if isAnchor, !isAtTop, pushedAnchors.contains(anchorCount) { try nextColumn() }
     }
 
-    private mutating func start(_ paragraph: WordParagraph, inlines: [WordInline], nextBlock: WordBlock?) -> WordParagraphStart {
+    private mutating func start(_ paragraph: WordParagraph, inlines: [WordInline]) -> WordParagraphStart {
         let cascade = WordTextCascade(sheet: resolvedStyles, table: tableStyle, paragraph: paragraph)
         let headingLevel = Self.headingLevel(for: paragraph.style, chain: cascade.paragraph)
-        let keepsWithNext = paragraph.keepsWithNext ?? cascade.inherited(\.keepsWithNext) ?? false
         let keepsLinesTogether = paragraph.keepsLinesTogether ?? cascade.inherited(\.keepsLinesTogether) ?? false
         let isRTL = paragraph.isRightToLeft ?? cascade.inherited(\.isRightToLeftParagraph) ?? false
         let (markerText, listLevel) = marker(for: paragraph.list)
-        let metrics = WordParagraphMetrics(paragraph, cascade: cascade, listLevel: listLevel)
+        let metrics = WordParagraphMetrics(paragraph, cascade: cascade, listLevel: listLevel, linePitch: linePitch)
         let defaultStyle = cascade.appearance().style
-        let usableWidth = max(12, width - max(0, min(width * 0.6, metrics.indentRight)))
-        let indent = min(usableWidth - 1, max(0, metrics.indentLeft))
+        let usableWidth = max(12, width - min(width * 0.6, metrics.indentRight))
+        let indent = min(usableWidth - 1, metrics.indentLeft)
         let tabStops = cascade.tabStops(for: paragraph)
-        let placed = placeMarker(markerText, level: listLevel, cascade: cascade, tabStops: tabStops, metrics: metrics)
-        let firstIndent = min(usableWidth - 1, max(0, placed?.textStart ?? indent + metrics.firstLineIndent))
+        let placed = placeMarker(
+            markerText, level: listLevel, format: paragraph.mark.value?.value ?? WordRunFormat(), cascade: cascade,
+            tabStops: tabStops, metrics: metrics
+        )
+        let firstIndent = min(usableWidth - 1, placed?.textStart ?? indent + metrics.firstLineIndent)
 
-        let lead = applySpacingBefore(metrics, style: cascade.paragraph.last?.styleID ?? String(describing: paragraph.style))
+        let lead = applySpacingBefore(
+            metrics, style: cascade.paragraph.last?.styleID ?? String(describing: paragraph.style), list: paragraph.list?.numberingID
+        )
         var state = WordParagraphLayoutState(
-            usableWidth: usableWidth, fullColumnWidth: width, maxColumnHeight: activeColumnMaxHeight,
+            usableWidth: usableWidth, fullColumnWidth: width, maxColumnHeight: fullHeight,
             firstIndent: firstIndent, indent: indent, pointSize: defaultStyle.fontSize ?? 11,
             effectiveAlignment: paragraph.alignment ?? cascade.inherited(\.alignment),
-            effectiveRTL: isRTL, cascade: cascade, defaultStyle: defaultStyle, metrics: metrics,
+            effectiveRTL: isRTL, cascade: cascade, defaultStyle: defaultStyle,
+            emptyHeight: OfficeTextFont.lineHeight(of: paragraph.mark.value.map { cascade.appearance(of: $0.value).style } ?? defaultStyle),
+            metrics: metrics,
             linePitch: linePitch, tabStops: tabStops, marker: placed?.marker
         )
         startLines(of: &state, with: inlines[...], lead: lead)
-        let edges = (left: max(0, min(indent, indent + metrics.firstLineIndent)), right: usableWidth)
+        let edges = (left: min(indent, indent + metrics.firstLineIndent), right: usableWidth)
+        let isJoinedAbove = isJoinedAbove && current.height > 0
+        var borders = paragraph.borders ?? cascade.inherited(\.borders)
+        if isJoinedAbove { borders?.top = nil }
+        if isJoinedBelow { borders?.bottom = nil }
+        state.borderRoom = (WordParagraphBox.height(of: borders?.top), WordParagraphBox.height(of: borders?.bottom))
         let rules = WordParagraphBreakRules(
-            keepsLinesTogether: keepsLinesTogether, widowControl: metrics.widowControl, keepsWithNext: keepsWithNext && nextBlock != nil,
+            keepsLinesTogether: keepsLinesTogether, widowControl: metrics.widowControl,
             shading: cascade.shading(for: paragraph),
-            borders: paragraph.borders ?? cascade.inherited(\.borders),
+            borders: borders, gapAbove: isJoinedAbove ? spacing : 0,
             left: isRTL ? width - edges.right : edges.left, right: isRTL ? width - edges.left : edges.right
         )
         return WordParagraphStart(state: state, rules: rules, headingLevel: headingLevel, spacingAfter: metrics.spacingAfter)
@@ -377,17 +504,22 @@ extension WordFlow {
 
     /// Resolves the gap to the paragraph above. By default Word keeps the larger of the two distances. Returns what the
     /// space before the paragraph adds to the space after the one above.
-    private mutating func applySpacingBefore(_ metrics: WordParagraphMetrics, style: String) -> Double {
+    private mutating func applySpacingBefore(_ metrics: WordParagraphMetrics, style: String, list: Int?) -> Double {
         let isSameStyle = paragraphAbove?.style == style
-        let before = metrics.contextualSpacing && isSameStyle ? 0 : metrics.spacingBefore
+        let isSameList = list != nil && list == paragraphAbove?.list
+        let isFirst = completed.isEmpty && isAtTop
+        let leavesOut = (metrics.contextualSpacing && isSameStyle) || (metrics.isBeforeAutomatic && (isSameList || isFirst))
+        let before = leavesOut ? 0 : metrics.spacingBefore
+        if current.height > 0, isSameList, paragraphAbove?.isAfterAutomatic == true { spacing = 0 }
+        if let above = spacingAbove, current.height == 0 { spacing = above }
         if current.height > 0, isSameStyle, paragraphAbove?.isContextual == true { spacing = 0 }
         let after = spacing
-        if current.height > 0 {
+        if current.height > 0 || spacingAbove != nil {
             spacing = resolvedStyles.layout.addsParagraphSpacing ? spacing + before : max(spacing, before)
-        } else if keepsSpacingAtTop {
-            spacing = before
+        } else {
+            spacing = keepsSpacingAtTop ? before : 0
         }
-        paragraphAbove = (style, metrics.contextualSpacing)
+        paragraphAbove = (style, metrics.contextualSpacing, metrics.isAfterAutomatic, list)
         return spacing - after
     }
 
@@ -415,6 +547,7 @@ extension WordFlow {
         for (index, inline) in flattened.enumerated() {
             let ownLevels = levels?[index] ?? []
             switch inline {
+            case .columnBreak where isInCell, .pageBreak where isInCell: break
             case .columnBreak:
                 state.flushRuns()
                 if state.hasContent { state.endLine() }
@@ -440,12 +573,13 @@ extension WordFlow {
 
         state.flushRuns()
         let endsWithBreak = paragraph.content.last == .pageBreak || paragraph.content.last == .columnBreak
-        if state.hasContent || (state.lineColumns.isEmpty && !endsWithBreak) {
+        // Behind a line break at the end, the paragraph has one more line.
+        if state.hasContent || flattened.last == .lineBreak || (state.lineColumns.isEmpty && !endsWithBreak) {
             // `w:jc="distribute"` stretches the last line too.
             let jc = paragraph.source.value?.firstChild("pPr")?.firstChild(localName: "jc")
             state.endLine(justified: jc?.attribute(localName: "val") == "distribute")
         }
-        note(try emitParagraphLines(state.takeLines(), rules: rules))
+        note(try emitParagraphLines(state.takeLines(isEnd: true), rules: rules))
         return firstColumn ?? completed.count
     }
 }
@@ -489,6 +623,8 @@ extension WordFlow {
         case .preserved(let node):
             if !node.plainText.isEmpty {
                 state.append(TextRun(node.plainText, style: state.defaultStyle), levels: levels)
+            } else {
+                reserveRoom(for: node, state: &state)
             }
         case .shape, .pageBreak, .columnBreak, .field, .commentReference, .revision:
             break
@@ -666,16 +802,32 @@ extension WordFlow {
         state.line.ascentHeight = max(state.line.ascentHeight, baseH + rtHeight)
     }
 
+    /// A drawing in the line that cannot be shown, such as SmartArt, leaves its room empty.
+    private func reserveRoom(for node: WordPreservedElement, state: inout WordParagraphLayoutState) {
+        guard let extent = node.xml.firstDescendant(localName: "inline")?.firstChild(localName: "extent"),
+              let width = extent.attribute(localName: "cx").flatMap(Double.init).map({ $0 / WordXML.emuPerPoint }),
+              let height = extent.attribute(localName: "cy").flatMap(Double.init).map({ $0 / WordXML.emuPerPoint }),
+              (1...1_584).contains(width), (1...1_584).contains(height) else { return }
+        state.flushRuns()
+        placeInline(width: width, height: height, state: &state) {
+            .shape(AutoShape(.rectangle, frame: $0, fill: .none, stroke: nil))
+        }
+    }
+
     /// Puts a drawing into the line, or into the next one if it does not fit behind the text. Larger ones shrink.
+    /// A lowered one reaches as far down as the text, others stand on the baseline.
     func placeInline(
-        width: Double, height: Double, state: inout WordParagraphLayoutState, _ element: (OfficeFrame) throws -> PageElement?
+        width: Double, height: Double, isLowered: Bool = false, state: inout WordParagraphLayoutState,
+        _ element: (OfficeFrame) throws -> PageElement?
     ) rethrows {
         if state.line.advance > 0 && state.line.advance + width > state.line.right - state.line.left {
             state.finishLine()
         }
         let factor = min(1, (state.line.right - state.line.left) / width, state.maxColumnHeight / height)
         let frame = OfficeFrame.pt(x: state.line.advance, y: 0, width: width * factor, height: height * factor)
-        if let element = try element(frame) { state.line.append(element, frame: frame) }
+        guard let element = try element(frame) else { return }
+        if !isLowered { state.line.drawings.insert(state.line.elements.count) }
+        state.line.append(element, frame: frame)
     }
 
     private func appendImageInline(_ image: WordImage, state: inout WordParagraphLayoutState) {
@@ -830,13 +982,9 @@ extension WordFlow {
     ) throws -> Int? {
         guard !lines.isEmpty else { return nil }
         let total = lines.reduce(0.0) { $0 + $1.height }
-        // Room for the first line of the paragraph below.
-        let companion = rules.keepsWithNext ? 28.0 : 0
-        if current.height > 0, (rules.keepsLinesTogether && lines.count > 1) || rules.keepsWithNext {
+        if !isAtTop, rules.keepsLinesTogether, lines.count > 1 {
             let available = effectiveColumnLimit(adding: lines.flatMap(\.footnoteIDs))
-            if current.height + spacing + total + companion > available, total + companion <= available {
-                try nextColumn()
-            }
+            if current.height + spacing + total > available, total <= available { try nextColumn() }
         }
 
         var firstColumn: Int?
@@ -850,14 +998,19 @@ extension WordFlow {
                 if index == 0, count == 1 { count = 0 }
             }
             if count <= 0 {
-                if current.height > 0 {
+                if !isAtTop || rules.coveredColumn == completed.count {
                     try nextColumn()
                     continue
                 }
                 count = max(1, fitting)
             }
             firstColumn = firstColumn ?? completed.count
-            try placeDirectly(rules.decorate(lines[index..<(index + count)]))
+            // The lines of a footnote are rows of their own, unless there is a box around them.
+            let step = rowEnds != nil && rules.borders == nil ? 1 : count
+            for start in stride(from: index, to: index + count, by: step) {
+                try placeDirectly(rules.decorate(lines[start..<(start + step)], gapAbove: start == 0 ? rules.gapAbove : 0))
+                endRow()
+            }
             index += count
             if index < lines.count { try nextColumn() }
         }
@@ -867,15 +1020,18 @@ extension WordFlow {
     private func lineCountThatFits(_ lines: ArraySlice<WordColumn>) -> Int {
         var bottom = current.height + spacing
         var footnotes: [Int] = []
-        var limit = effectiveColumnLimit(adding: footnotes)
+        var limit = effectiveColumnLimit(adding: [])
         var count = 0
         for line in lines {
+            bottom += line.height
+            // What a line spacing above 1 adds below the last line may stand in the margin.
+            let end = bottom - line.leading
+            guard end <= limit + 0.01 else { break }
             if !line.footnoteIDs.isEmpty {
                 footnotes += line.footnoteIDs
-                limit = effectiveColumnLimit(adding: footnotes)
+                guard end <= effectiveColumnLimit(adding: footnotes) + 0.01 else { break }
+                limit = effectiveColumnLimit(adding: footnotes, floor: end)
             }
-            bottom += line.height
-            guard bottom <= limit + 0.01 else { break }
             count += 1
         }
         return count
@@ -886,14 +1042,17 @@ extension WordFlow {
 struct WordParagraphBreakRules {
     let keepsLinesTogether: Bool
     let widowControl: Bool
-    let keepsWithNext: Bool
     let shading: OfficeColor?
     let borders: WordBorders?
+    /// Distance from the paragraph above if one box is around both.
+    var gapAbove = 0.0
+    /// The column that the paragraph starts in, if objects stand there and it may leave them.
+    var coveredColumn: Int?
     let left: Double
     let right: Double
 
     /// Stacks `lines` into one column with the paragraph's shading and borders.
-    func decorate(_ lines: ArraySlice<WordColumn>) -> WordColumn {
+    func decorate(_ lines: ArraySlice<WordColumn>, gapAbove: Double = 0) -> WordColumn {
         var column = WordColumn(height: lines.reduce(0.0) { $0 + $1.height })
         // Side borders stand outside the text, at the distance they ask for; shading reaches up to them.
         func outset(_ border: WordBorder?) -> Double {
@@ -917,10 +1076,12 @@ struct WordParagraphBreakRules {
             column.pageBackgroundElements += line.pageBackgroundElements
             for id in line.footnoteIDs where !column.footnoteIDs.contains(id) { column.footnoteIDs.append(id) }
             y += line.height
+            if !line.footnoteIDs.isEmpty { column.referenceEnd = y - line.leading }
         }
+        column.leading = lines.last?.leading ?? 0
         if let borders {
             WordFlow.appendBorderShapesStatic(
-                borders, rect: WordBorderRect(x: boxLeft, y: 0, w: boxWidth, h: boxHeight), into: &column.elements
+                borders, rect: WordBorderRect(x: boxLeft, y: -gapAbove, w: boxWidth, h: boxHeight + gapAbove), into: &column.elements
             )
         }
         return column

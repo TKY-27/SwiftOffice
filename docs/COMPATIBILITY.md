@@ -99,7 +99,7 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Page layout is close to Word and PowerPoint, not identical. Install or register the document's fonts for the best match.
 - Arabic, Hebrew, Thai and Devanagari text is shaped and put in order. Khmer, Burmese and most other Indic scripts lack the reordering they need. See [Rendering](Rendering.md#right-to-left-text--complex-scripts).
 - Thai, Lao, Khmer and Burmese lines break between words on Apple platforms. On Linux and Windows they can break inside a word.
-- Text in Word files flows around pictures, shapes, charts, paragraph frames and drop caps (`w:framePr`). It does not flow around positioned tables (`w:tblpPr`): they stand in the text. Frames in table cells, notes and text boxes stand in the text too.
+- Text in Word files flows around pictures, shapes, charts, positioned tables (`w:tblpPr`), paragraph frames and drop caps (`w:framePr`). Tables and frames inside table cells, notes and text boxes stand in the text.
 - Word pages show VML shapes (`w:pict`), previews of embedded objects, and groups and canvases of DrawingML. Gradients take the color in their middle. Shadows, arcs, polylines, linked text boxes and shapes whose outline needs formulas are left out; if such a shape has text, the text stands in a plain box. WordArt is neither bent nor stretched. Of text boxes inside more than three others, only the text is shown.
 - Excel pages show shapes, lines, groups and text boxes above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not shown.
 - More than 100 preset shapes are drawn with their own geometry.
@@ -124,6 +124,7 @@ XML with a `DOCTYPE` is rejected in Office files. OpenDocument files may contain
 
 ## How this was checked
 
+- The pages of 261 real Word files were compared with Word 16.112 for Mac on the same computer, up to 150 paragraphs in each. 247 have as many pages as in Word, and so have 68 of the 80 with two or more. Of 6,075 paragraphs, 93 % are on the same page, 61 % within 1 point of the same height and 67 % within 3 points. One difference moves everything below it, so distances say more: of the 4,546 steps from one paragraph down to the next on a page in Word, 89 % are right within 1.3 points. A step counts as wrong too if the two paragraphs are on different pages here or do not go down. Fonts that Word keeps for itself were available for this. Without them, 246 files have as many pages, and 59 % of the paragraphs are within 1 point.
 - Saved files are validated against the official ECMA-376 and OpenDocument schemas as part of the Linux checks.
 - In December 2026, about 6,200 real files from the Apache POI, LibreOffice, Open XML SDK, ClosedXML, python-docx and python-pptx projects were opened, converted, validated and exported to PDF, again before every larger change. The scripts and files are not part of this repository.
 - Real files were opened and saved without changes, and every element, attribute and text that disappeared was reviewed.
