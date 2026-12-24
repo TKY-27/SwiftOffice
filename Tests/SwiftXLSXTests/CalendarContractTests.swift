@@ -29,10 +29,20 @@ import Testing
         #expect(try FixedIncomeDayCount.days360NASD(startSerial: 44985, endSerial: 45351, uses1904: false) == 360)
         #expect(try FixedIncomeDayCount.days360NASD(startSerial: 44957, endSerial: 45016, uses1904: false) == 60)
         #expect(try FixedIncomeDayCount.yearFrac(startSerial: 44957, endSerial: 45016, basis: 4, uses1904: false) == 60.0 / 360)
+        // A 31st at the end counts as the 30th only if the start is the 30th or 31st. 31 January to 30 March, 15 to 31 January.
+        for (start, end, days) in [(44957, 45015, 60), (44941, 44957, 16), (44941, 44941, 0)] {
+            #expect(try FixedIncomeDayCount.days360NASD(startSerial: start, endSerial: end, uses1904: false) == days)
+            let fraction = try FixedIncomeDayCount.yearFrac(startSerial: start, endSerial: end, basis: 0, uses1904: false)
+            #expect(fraction == Double(days) / 360)
+        }
     }
 
     @Test func actualActualDenominator() throws {
-        let cases = [(44927, 44985, 365.0), (45292, 45352, 366.0), (44986, 45351, 366.0), (44562, 45658, 1461.0 / 4)]
+        let cases = [
+            (44927, 44985, 365.0), (45292, 45352, 366.0), (44986, 45351, 366.0), (44562, 45658, 1461.0 / 4),
+            // Up to a year that starts after 29 February 2024, and one that ends after it.
+            (45352, 45716, 365.0), (45078, 45366, 366.0)
+        ]
         for (start, end, denominator) in cases {
             let value = try FixedIncomeDayCount.yearFrac(startSerial: start, endSerial: end, basis: 1, uses1904: false)
             #expect(value == Double(end - start) / denominator)
@@ -54,6 +64,10 @@ import Testing
             settlement: 0, maturity: 91, frequency: 4, basis: 1, uses1904: true
         )
         #expect(first.pcdSerial == 0 && first.daysBS == 0)
+        let yearly = try FixedIncomeDayCount.couponSchedule(
+            settlement: 45352, maturity: 46023, frequency: 1, basis: 1, uses1904: false
+        )
+        #expect([yearly.count, yearly.pcdSerial, yearly.ncdSerial] == [2, 45292, 45658])
         let longest = try FixedIncomeDayCount.couponSchedule(
             settlement: 45292, maturity: 264437, frequency: 4, basis: 1, uses1904: false
         )
