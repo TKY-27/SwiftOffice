@@ -77,9 +77,18 @@ func open(_ saved: Data, _ what: String) -> OfficeDocument {
 func checkText(of saved: OfficeDocument, equals document: OfficeDocument) {
     let old = document.plainText(options: .everything).filter { !$0.isWhitespace }
     let new = saved.plainText(options: .everything).filter { !$0.isWhitespace }
-    guard old != new else { return }
+    // Formulas without a saved result are calculated for this, and some give another result each time.
+    guard old != new, !isVolatile(document) else { return }
     let from = max(0, zip(old, new).prefix { $0 == $1 }.count - 20)
     fatalError("ORACLE: text of saved file differs: \(old.dropFirst(from).prefix(60)) became \(new.dropFirst(from).prefix(60))")
+}
+
+func isVolatile(_ document: OfficeDocument) -> Bool {
+    guard case .spreadsheet(let workbook) = document else { return false }
+    let names = ["RAND", "NOW", "TODAY"]
+    return workbook.sheets.contains { sheet in
+        sheet.cells.values.contains { cell in names.contains { cell.formula?.uppercased().contains($0) == true } }
+    }
 }
 
 /// An edit makes the writers patch or generate what an unchanged document keeps byte for byte.

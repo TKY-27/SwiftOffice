@@ -56,8 +56,10 @@ private func mutated(_ data: Data, _ random: inout Random) -> Data? {
     if data.starts(with: [0x50, 0x4B]) { return mutatedZIP(data, &random) }
     if CFBContainer.hasCFBSignature(data) { return mutatedCompoundFile(data, &random) }
     if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return mutatedPNG(data, &random) }
-    let head = data.prefix(64).drop { $0 <= 0x20 || $0 == 0xEF || $0 == 0xBB || $0 == 0xBF }
-    if head.first == UInt8(ascii: "<"), random.below(5) > 0 { return mutatedXML([UInt8](data), &random) }
+    // A byte order mark can come first, and the description of an encrypted file has eight bytes there.
+    if let start = data.prefix(16).firstIndex(of: UInt8(ascii: "<")), random.below(5) > 0 {
+        return mutatedXML([UInt8](data[start...]), &random).map { data[..<start] + $0 }
+    }
     return rawMutated(data)
 }
 
@@ -83,6 +85,9 @@ private func mutatedZIP(_ data: Data, _ random: inout Random) -> Data? {
     case 1:
         entry.path = archive.entries[random.below(archive.entries.count)].path
         archive.entries[index].payload = entry.payload
+    case 2:
+        // The password that the target tries. Few rounds, because each one costs time.
+        return try? OOXMLCrypto.encrypt(data, password: "fuzz", spinCount: 10)
     default:
         guard let part = try? entry.decodedData(limits: limits), let changed = mutated(part, &random) else { return nil }
         // Stored, so that libFuzzer sees the content and raw changes can reach it.
