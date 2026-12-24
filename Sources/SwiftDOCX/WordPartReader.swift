@@ -229,6 +229,7 @@ struct WordPartReader {
             let math = makeMath(from: element)
             blocks.append(.paragraph(WordParagraph(content: [.math(math)])))
         case "commentRangeStart":
+            try package.meter?.countCommentLinks(activeComments.count)
             if let id = element.attribute(localName: "id").flatMap(Int.init),
                !activeComments.contains(id) {
                 activeComments.append(id)
@@ -470,6 +471,7 @@ struct WordPartReader {
             segments.append(WordParagraphSegment(childEnd: index + 1, unitEnd: unitCount))
         }
         activeComments = state.activeComments
+        try package.meter?.countCommentLinks(initialComments.count + activeComments.count)
 
         if !state.fieldStack.isEmpty,
            let outer = state.fieldStack.first,
@@ -502,7 +504,8 @@ struct WordPartReader {
             return false
         }
         if !hasTextRun {
-            paragraph.commentIDs = initialComments + activeComments.filter { !initialComments.contains($0) }
+            let known = Set(initialComments)
+            paragraph.commentIDs = initialComments + activeComments.filter { !known.contains($0) }
             paragraph.readComments = WordReadComments.origin(of: paragraph.commentIDs, readBy: token)
         }
         return paragraph

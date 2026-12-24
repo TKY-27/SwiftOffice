@@ -401,7 +401,53 @@ extension PackageInspector {
 
     private struct IndexedObject {
         var element: XMLElement
-        var inheritedNamespaces: [String: String]
+        var scope: NamespaceScope
+    }
+
+    /// Declarations of one element and what surrounds it. Copying whole tables for every `Id` would take gigabytes.
+    private final class NamespaceScope {
+        private let outer: NamespaceScope?
+        private let own: [String: String]
+
+        init(_ own: [String: String], in outer: NamespaceScope? = nil) {
+            self.own = own
+            self.outer = outer
+        }
+
+        var bindings: [String: String] { (outer?.bindings ?? [:]).merging(own) { $1 } }
+    }
+
+    /// What all signatures of a file may cost together. They can name the same part, object or certificate any number
+    /// of times. The caps are far above what Office writes.
+    private struct SignatureWork {
+        static let maxSignatures = 64
+        static let maxCertificates = 16
+        static let maxCertificateSize = 65_536
+        static let maxTransforms = 4
+        static let maxManifestDepth = 8
+        /// Parsing and writing XML takes much longer than hashing it.
+        static let canonicalizationCost: Int64 = 32
+
+        /// Relationship parts are only known to the archive.
+        let entries: [String: ZIPEntry]
+        /// 64 bits also where `Int` has 32.
+        private var remaining: Int64
+
+        init(archive: ZIPArchive?, limits: SecurityLimits) {
+            entries = Dictionary((archive?.entries ?? []).map { (Self.key($0.path), $0) }) { first, _ in first }
+            // Each signature of a file hashes all of it once.
+            let (total, isHuge) = Int64(limits.maxTotalUncompressedSize).multipliedReportingOverflow(by: 4)
+            remaining = isHuge ? Int64.max : total
+        }
+
+        static func key(_ path: String) -> String { OPCPackage.canonicalKey(OPCPackage.normalizePartPath(path)) }
+
+        mutating func spend(_ size: Int, cost: Int64 = 1) throws(OfficeError) {
+            remaining -= Int64(size) * cost
+            guard remaining >= 0 else {
+                throw .limitExceeded("Checking the signatures takes more work than maxTotalUncompressedSize allows")
+            }
+        }
     }
 
     private static func verifySignatures(
@@ -411,9 +457,14 @@ extension PackageInspector {
         limits: SecurityLimits
     ) throws(OfficeError) -> SignatureVerificationOutcome {
         var outcome = SignatureVerificationOutcome()
+        guard !sigParts.isEmpty else { return outcome }
+        guard sigParts.count <= SignatureWork.maxSignatures else {
+            throw .limitExceeded("The file has more than \(SignatureWork.maxSignatures) signatures")
+        }
+        var work = SignatureWork(archive: rawArchive, limits: limits)
         for sigPart in sigParts {
             var detail = SignatureInspectionDetail(partPath: sigPart)
-            guard let sigData = try loadPart(sigPart, from: package, rawArchive: rawArchive, limits: limits),
+            guard let sigData = try loadPart(sigPart, from: package, work: work, limits: limits),
                   let sigRoot = try? XMLCanonicalizer.parseForCanonicalization(sigData, limits: limits) else {
                 outcome.failedSignatures += 1
                 outcome.failedDigests += 1
@@ -423,7 +474,7 @@ extension PackageInspector {
             try verifySingleSignatureDocument(
                 root: sigRoot,
                 in: package,
-                rawArchive: rawArchive,
+                work: &work,
                 limits: limits,
                 detail: &detail,
                 outcome: &outcome
@@ -436,7 +487,7 @@ extension PackageInspector {
     private static func verifySingleSignatureDocument(
         root: XMLElement,
         in package: OPCPackage,
-        rawArchive: ZIPArchive?,
+        work: inout SignatureWork,
         limits: SecurityLimits,
         detail: inout SignatureInspectionDetail,
         outcome: inout SignatureVerificationOutcome
@@ -460,7 +511,7 @@ extension PackageInspector {
 
         var objectsByID: [String: IndexedObject] = [:]
         var hasDuplicateID = false
-        indexElementsWithID(in: sigElement, inheritedNS: sigNS, into: &objectsByID, hasDuplicateID: &hasDuplicateID)
+        indexElementsWithID(in: sigElement, scope: NamespaceScope(sigNS), into: &objectsByID, hasDuplicateID: &hasDuplicateID)
         if hasDuplicateID {
             outcome.failedSignatures += 1
             outcome.failedDigests += 1
@@ -488,7 +539,7 @@ extension PackageInspector {
                     ref,
                     objectsByID: objectsByID,
                     in: package,
-                    rawArchive: rawArchive,
+                    work: &work,
                     limits: limits,
                     visitedFragments: &visitedFragments,
                     coverage: &coverage,
@@ -595,13 +646,14 @@ extension PackageInspector {
         _ ref: XMLElement,
         objectsByID: [String: IndexedObject],
         in package: OPCPackage,
-        rawArchive: ZIPArchive?,
+        work: inout SignatureWork,
         limits: SecurityLimits,
         visitedFragments: inout Set<String>,
         coverage: inout SignatureCoverage,
         authenticatedObjects: inout [XMLElement],
         verifiedCount: inout Int,
-        failedCount: inout Int
+        failedCount: inout Int,
+        manifestDepth: Int = 0
     ) throws(OfficeError) {
         guard let uri = ref.attribute(localName: "URI"), !uri.isEmpty,
               let digestMethod = ref.firstChild(localName: "DigestMethod")?.attribute(localName: "Algorithm"),
@@ -618,13 +670,18 @@ extension PackageInspector {
 
         if uri.hasPrefix("#") {
             let fragment = String(uri.dropFirst())
-            guard visitedFragments.insert(fragment).inserted,
+            guard manifestDepth < SignatureWork.maxManifestDepth,
+                  visitedFragments.insert(fragment).inserted,
                   let targetObj = objectsByID[fragment],
                   let transformed = applyFragmentTransforms(
                       targetObj: targetObj,
                       transformsElem: ref.firstChild(localName: "Transforms")
-                  ),
-                  computeDigest(transformed, algorithm: digestMethod) == expectedBytes else {
+                  ) else {
+                failedCount += 1
+                return
+            }
+            try work.spend(transformed.count, cost: SignatureWork.canonicalizationCost)
+            guard computeDigest(transformed, algorithm: digestMethod) == expectedBytes else {
                 failedCount += 1
                 return
             }
@@ -638,13 +695,14 @@ extension PackageInspector {
                     mRef,
                     objectsByID: objectsByID,
                     in: package,
-                    rawArchive: rawArchive,
+                    work: &work,
                     limits: limits,
                     visitedFragments: &visitedFragments,
                     coverage: &coverage,
                     authenticatedObjects: &authenticatedObjects,
                     verifiedCount: &verifiedCount,
-                    failedCount: &failedCount
+                    failedCount: &failedCount,
+                    manifestDepth: manifestDepth + 1
                 )
             }
             return
@@ -657,7 +715,7 @@ extension PackageInspector {
             digestAlgorithm: digestMethod,
             expectedDigest: expectedBytes,
             in: package,
-            rawArchive: rawArchive,
+            work: &work,
             limits: limits
         ) {
             coverage.add(verifiedPart.path, transforms: transforms, namesContentType: verifiedPart.namesContentType)
@@ -685,7 +743,7 @@ extension PackageInspector {
         }
         return XMLCanonicalizer.canonicalize(
             targetObj.element,
-            inheritedNamespaces: targetObj.inheritedNamespaces,
+            inheritedNamespaces: targetObj.scope.bindings,
             exclusive: exclusive,
             inclusivePrefixes: incPrefixes
         )
@@ -697,7 +755,7 @@ extension PackageInspector {
         digestAlgorithm: String,
         expectedDigest: [UInt8],
         in package: OPCPackage,
-        rawArchive: ZIPArchive?,
+        work: inout SignatureWork,
         limits: SecurityLimits
     ) throws(OfficeError) -> (path: String, namesContentType: Bool)? {
         let splitURI = uri.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
@@ -705,9 +763,9 @@ extension PackageInspector {
         let decodedPath = rawPath.removingPercentEncoding ?? rawPath
         let normPath = OPCPackage.normalizePartPath(decodedPath)
 
+        let isRelsPart = normPath == "/_rels/.rels" || normPath.lowercased().hasSuffix(".rels")
         let namedType = splitURI.count == 2 ? parseContentTypeQuery(String(splitURI[1])) : nil
         if let expectedCT = namedType {
-            let isRelsPart = normPath == "/_rels/.rels" || normPath.lowercased().hasSuffix(".rels")
             let actualCT = isRelsPart
                 ? "application/vnd.openxmlformats-package.relationships+xml"
                 : package.contentType(forPart: normPath)
@@ -719,13 +777,20 @@ extension PackageInspector {
         guard var payload = try loadPart(
             decodedPath,
             from: package,
-            rawArchive: rawArchive,
+            work: work,
             limits: limits
         ) else {
             return nil
         }
 
-        for tr in transformsElem?.children(localName: "Transform") ?? [] {
+        try work.spend(payload.count)
+        let transforms = transformsElem?.children(localName: "Transform") ?? []
+        guard transforms.count <= SignatureWork.maxTransforms else { return nil }
+        // It keeps the chosen relationships and drops everything else: all text of a document, or what another one chose.
+        let relationshipTransforms = transforms.count { $0.attribute(localName: "Algorithm") == XMLCanonicalizer.relationshipTransformURI }
+        guard relationshipTransforms == 0 || relationshipTransforms == 1 && isRelsPart else { return nil }
+        for tr in transforms {
+            try work.spend(payload.count, cost: SignatureWork.canonicalizationCost)
             let alg = tr.attribute(localName: "Algorithm") ?? ""
             if alg == XMLCanonicalizer.relationshipTransformURI {
                 guard let relC14n = try? XMLCanonicalizer.applyRelationshipTransform(
@@ -767,21 +832,22 @@ extension PackageInspector {
 
     private static func indexElementsWithID(
         in element: XMLElement,
-        inheritedNS: [String: String],
+        scope: NamespaceScope,
         into map: inout [String: IndexedObject],
         hasDuplicateID: inout Bool
     ) {
-        var scope = inheritedNS
-        XMLCanonicalizer.collectNamespaceBindings(on: element, into: &scope)
+        var own: [String: String] = [:]
+        XMLCanonicalizer.collectNamespaceBindings(on: element, into: &own)
+        let inner = own.isEmpty ? scope : NamespaceScope(own, in: scope)
         if let idVal = element.attribute(localName: "Id") ?? element.attribute(localName: "id"),
            !idVal.isEmpty {
             if map[idVal] != nil {
                 hasDuplicateID = true
             }
-            map[idVal] = IndexedObject(element: element, inheritedNamespaces: inheritedNS)
+            map[idVal] = IndexedObject(element: element, scope: scope)
         }
         for child in element.elementChildren {
-            indexElementsWithID(in: child, inheritedNS: scope, into: &map, hasDuplicateID: &hasDuplicateID)
+            indexElementsWithID(in: child, scope: inner, into: &map, hasDuplicateID: &hasDuplicateID)
         }
     }
 
@@ -835,12 +901,13 @@ extension PackageInspector {
         guard let keyInfo = sigElement.firstChild(localName: "KeyInfo") else { return evaluation }
         var certTexts: [String] = []
         collectX509CertTexts(in: keyInfo, into: &certTexts)
-        guard !certTexts.isEmpty else { return evaluation }
+        guard !certTexts.isEmpty, certTexts.count <= SignatureWork.maxCertificates else { return evaluation }
         var derCerts: [[UInt8]] = []
         for text in certTexts {
             let clean = text.filter { !$0.isWhitespace }
             guard !clean.isEmpty,
-                  let der = Data(base64Encoded: clean, options: .ignoreUnknownCharacters) else {
+                  let der = Data(base64Encoded: clean, options: .ignoreUnknownCharacters),
+                  der.count <= SignatureWork.maxCertificateSize else {
                 return evaluation
             }
             derCerts.append(Array(der))
@@ -884,7 +951,7 @@ extension PackageInspector {
 
         init?(_ signedObjects: [XMLElement]) {
             guard let property = signedObjects.lazy.compactMap(Self.find).first else { return nil }
-            for reference in property.children(localName: "Cert") {
+            for reference in property.children(localName: "Cert").prefix(SignatureWork.maxCertificates) {
                 guard let digest = reference.firstChild(localName: "CertDigest"),
                       let algorithm = digest.firstChild(localName: "DigestMethod")?.attribute(localName: "Algorithm"),
                       let text = digest.firstChild(localName: "DigestValue")?.textContent,
@@ -956,21 +1023,13 @@ extension PackageInspector {
     private static func loadPart(
         _ path: String,
         from package: OPCPackage,
-        rawArchive: ZIPArchive?,
+        work: SignatureWork,
         limits: SecurityLimits
     ) throws(OfficeError) -> Data? {
         if let direct = try package.partData(path, limits: limits) { return direct }
         let alt = path.hasPrefix("/") ? String(path.dropFirst()) : "/\(path)"
         if let fromPackage = try package.partData(alt, limits: limits) { return fromPackage }
-        if let rawArchive {
-            let target = trimSlash(OPCPackage.normalizePartPath(path))
-            if let entry = rawArchive.entries.first(where: {
-                trimSlash(OPCPackage.normalizePartPath($0.path)).caseInsensitiveCompare(target) == .orderedSame
-            }) {
-                return try entry.decodedData(limits: limits)
-            }
-        }
-        return nil
+        return try work.entries[SignatureWork.key(path)]?.decodedData(limits: limits)
     }
 
     static func computeDigest(_ data: Data, algorithm: String) -> [UInt8]? {

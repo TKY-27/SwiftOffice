@@ -1,6 +1,9 @@
 import Foundation
 
 package enum XMLTreeParser {
+    /// Readers look at the declarations in effect for each element. Office and LibreOffice write fewer than 50.
+    package static let maxNamespaces = 256
+
     enum SourceEncoding {
         case utf8
         case utf16LE
@@ -203,10 +206,13 @@ extension XMLTreeParser {
         var pendingTextProtected: Bool = false
         var hasElementChild: Bool = false
         var hasNonWhitespaceTextChild: Bool = false
+        /// Namespace declarations in effect here.
+        let namespaceCount: Int
 
-        init(name: String, attributes: [XMLAttribute], inheritedPreserveSpace: Bool) {
+        init(name: String, attributes: [XMLAttribute], namespaceCount: Int, inheritedPreserveSpace: Bool) {
             self.name = name
             self.attributes = attributes
+            self.namespaceCount = namespaceCount
             var preserve = inheritedPreserveSpace
             var explicitDefault = false
             for attr in attributes where attr.name == "xml:space" {
