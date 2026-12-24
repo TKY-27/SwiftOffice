@@ -115,6 +115,16 @@ struct WordFidelityTests {
         #expect(reopened.footnotes.first?.plainText == "Note: Verified")
     }
 
+    /// Text copied from Word has a vertical tab where a line ends.
+    @Test(arguments: ["\n", "\r\n", "\u{B}", "\u{C}", "\u{2028}", "\u{85}"])
+    func lineEndsInReplacementsBecomeBreaks(lineEnd: String) throws {
+        var document = try WordDocument(data: WordDocument(blocks: [.paragraph("Dear {{NAME}}")]).data())
+        document.replaceText(["{{NAME}}": "A\(lineEnd)B"])
+        let package = try OPCPackage(data: document.data())
+        let xml = String(decoding: try #require(package.partData("/word/document.xml")), as: UTF8.self)
+        #expect(xml.contains("<w:br/>") && xml.contains("B</w:t>"))
+    }
+
     @Test func paragraphWithOwnTextAndAlternateContentTextboxReplacesBoth() throws {
         var pkg = OPCPackage()
         let mainPath = "/word/document.xml"

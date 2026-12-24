@@ -241,7 +241,8 @@ struct WordSubstitution: Sendable {
         var copy = value
         return copy.withUTF8 { buf in
             for b in buf {
-                if b == 0x09 || b == 0x0A || b == 0x0D { return true }
+                // Tab, line feed, vertical tab, form feed and carriage return.
+                if (0x09...0x0D).contains(b) { return true }
                 if b >= 0xC2 {
                     return value.contains(where: { $0.isNewline || $0 == "\t" })
                 }
