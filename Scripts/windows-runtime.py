@@ -16,11 +16,9 @@ API_SET = re.compile(r"(api|ext)-ms-win-.*\.dll")
 
 folder = Path(sys.argv[1])
 system = Path(os.environ["SystemRoot"], "System32")
-swift_core = shutil.which("swiftCore.dll")
-if not swift_core:
-    sys.exit("The Swift runtime is not on PATH")
-# The toolchain has copies of some DLLs. Prefer the ones made for programs.
-search = [Path(swift_core).parent, *map(Path, filter(None, os.environ["PATH"].split(os.pathsep)))]
+search = [Path(place) for place in os.environ["PATH"].split(os.pathsep) if place]
+# The toolchain has copies of some DLLs. Prefer the folder of the runtime that is made for programs.
+search.sort(key=lambda place: not (place / "swiftCore.dll").is_file())
 
 visual_cpp = set()
 waiting = [path for path in folder.iterdir() if path.suffix.lower() in (".exe", ".dll")]
