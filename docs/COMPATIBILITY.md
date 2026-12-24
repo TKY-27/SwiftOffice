@@ -40,7 +40,7 @@ Parts that SwiftOffice does not model, such as custom XML and macros in files yo
 
 | Format | What is read | What is not |
 |---|---|---|
-| `.xls` and `.xlsb` | Values, formulas, names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
+| `.xls` and `.xlsb` | Values, formulas (`.xls` from Excel 97 on), names, links, number formats, cell styles and cell notes with authors | Charts, pictures, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
 | `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
 | `.ppt` | Slide text, tables, headers, footers, notes and embedded JPEG, PNG, WMF and EMF pictures at their slide anchors | PICT images, picture fills, editable embedded objects, comments, drawn shapes and design |
 | `.odt` | Text, paragraph styles and formatting, tables, lists, text boxes, displayed index entries, notes, comments, headers and footers | Revision history, interactive forms, editable embedded objects and separate layouts for multiple master pages |
@@ -57,11 +57,13 @@ LibreOffice can refuse a DOCX containing comment references in notes, headers or
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
+Errors keep their type. LibreOffice writes them in the language of the user, such as `#WERT!`, and they are read in 16 languages. An error that is not known becomes `#VALUE!`. Number formats keep digits, currencies, words, colors and conditions in both directions. Dates and times are written and read in one format each, and fractions as plain numbers.
+
 ## Conversion warnings
 
 Call `document.conversionIssues(to: .odt)` before converting. This runs the writer and discards the bytes. A warning identifies a kind of loss and its section, sheet, slide or package part when known. The command `swiftoffice convert` prints the same warnings to standard error. Warnings alone leave the exit status at zero. If writing fails, the query returns the error `CONVERSION_FAILED` with the reason, and `convertData` throws it.
 
-When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
+When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. `IMPORT_SHEET_RENAMED` names a sheet whose name Excel does not allow, for example because it is longer than 31 characters. It gets a shorter one, and formulas, names and links follow. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
 
 The table above describes **reading**. When writing OpenDocument, the following limits apply.
 

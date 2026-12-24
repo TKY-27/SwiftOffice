@@ -223,6 +223,7 @@ struct ExcelFormulaLimitsTests {
         )]
         func totals(_ book: Workbook) throws -> [String?] {
             let table = try #require(try OPCPackage(data: book.data()).xmlPart("/xl/tables/table1.xml")).root
+            #expect(table[attribute: "name"] == "Sales" && table[attribute: "displayName"] == "Sales")
             return table.firstChild(localName: "tableColumns")?.elementChildren.map { column in
                 let formula = column.firstChild(localName: "totalsRowFormula")?.textContent ?? ""
                 return column[attribute: "totalsRowLabel"] ?? column[attribute: "totalsRowFunction"].map { $0 + " " + formula }

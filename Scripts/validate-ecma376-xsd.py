@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -398,6 +399,9 @@ def main() -> int:
                             elif n in ("content.xml", "styles.xml", "meta.xml", "settings.xml"):
                                 rng_target = doc_rng
                             if rng_target is not None:
+                                # An "extended" OpenDocument file may have attributes of other namespaces, and has to be valid
+                                # without them. LibreOffice marks errors in cells with this one.
+                                raw_part = re.sub(rb' calcext:value-type="error"', b"", raw_part)
                                 r_err = validate_rng_part(raw_part, rng_target, rng_cache, xmllint)
                                 if r_err:
                                     errs.append(f"{pkg}:{n} ({rng_target.name}): {r_err}")
