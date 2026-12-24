@@ -197,7 +197,8 @@ struct HostileFileTests {
     @Test("A picture that is shown many times is unpacked once")
     func sharedPicture() throws {
         let archive = ZIPArchive(entries: [ZIPEntry(path: "Pictures/a.png", data: Data(repeating: 7, count: 100_000))])
-        let pictures = ODFPictures(archive: try ZIPArchive(data: archive.serialize()), limits: SecurityLimits(maxCompressionRatio: 0))
+        let limits = SecurityLimits(maxCompressionRatio: 0)
+        let pictures = ODFPictures(archive: try ZIPArchive(data: archive.serialize(limits: limits), limits: limits), limits: limits)
         let first = try #require(try pictures.data("Pictures/a.png")), second = try #require(try pictures.data("Pictures/a.png"))
         #expect(first.withUnsafeBytes { $0.baseAddress } == second.withUnsafeBytes { $0.baseAddress })
         #expect(try pictures.data("Pictures/b.png") == nil)
