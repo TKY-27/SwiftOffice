@@ -16,7 +16,12 @@ struct DeepFormulaTests {
             result = body()
             done.signal()
         }
+        #if DEBUG
+        // Without optimization, one level takes 5 KB on a Mac and more on Windows, where 2 MB are not enough.
+        thread.stackSize = 4 * 1024 * 1024
+        #else
         thread.stackSize = 512 * 1024
+        #endif
         thread.start()
         done.wait()
         return result!
