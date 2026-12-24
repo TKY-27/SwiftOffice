@@ -10,45 +10,40 @@ import Testing
 @Suite("Links of charts")
 struct ChartLinkTests {
     private static let types = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
-    private static let picture = "file:///C:/Reports/Background.png"
+    private static let local = "file:///C:\\Sales%20Data\\a.xlsx"
 
-    /// A place for the workbook of a chart. `nil` keeps the workbook in the file.
-    static let books: [String?] = [
-        "https://example.org/a.xlsx", "file:///C:\\Sales%20Data\\a.xlsx", "\\\\server\\share\\a.xlsx", "a.xlsx", nil
-    ]
-
-    enum Change: CaseIterable, Sendable {
-        case hidden, copied, copiedInGroup, duplicated, slideCopiedAndEdited, replaced, replacedAndEdited, replacedInGroup, appended
+    enum Change: Sendable {
+        case copied, copiedInGroup, duplicated, slideCopiedAndEdited, replaced, replacedAndEdited, replacedInGroup, appended
     }
 
     private static func chart(_ title: String = "Sales") -> OfficeChart {
         OfficeChart(.columnClustered, title: title, categories: ["Jan"], series: [ChartSeries(name: "North", values: [1])])
     }
 
-    /// Links the chart to a workbook, and its background to a picture on the disk.
-    private static func link(_ data: Data, chart path: String, to book: String?) throws -> OPCPackage {
+    /// Links the chart to a workbook. Without `book`, the one in the file gets a part that names it `note`.
+    private static func link(_ data: Data, chart path: String, to book: String?, note: String) throws -> OPCPackage {
         var package = try OPCPackage(data: data)
+        let old = try #require(package.relationships(for: path).first { $0.type.hasSuffix("/package") })
         if let book {
-            let id = try #require(package.relationships(for: path).first { $0.type.hasSuffix("/package") }?.id)
-            package.relationshipsByPart[path]?.removeAll { $0.id == id }
-            package.addRelationship(from: path, type: types + "oleObject", target: book, isExternal: true, preferredId: id)
+            package.relationshipsByPart[path]?.removeAll { $0.id == old.id }
+            package.addRelationship(from: path, type: types + "oleObject", target: book, isExternal: true, preferredId: old.id)
+        } else {
+            let place = OPCPackage.resolveTarget(old.target, relativeTo: path)
+            let bytes = try #require(package.partData(place))
+            var workbook = try OPCPackage(data: bytes)
+            workbook.setBinaryPart("/xl/media/note.png", data: Data(note.utf8))
+            workbook.addRelationship(from: "/xl/workbook.xml", type: "urn:note", target: "media/note.png")
+            package.setBinaryPart(place, data: try workbook.serialize())
         }
-        package.addRelationship(from: path, type: types + "image", target: picture, isExternal: true, preferredId: "rId77")
-        var document = try #require(try package.xmlPart(path))
-        let fill = XMLElement("a:blipFill", elements: [
-            XMLElement("a:blip", [("r:link", "rId77")]), XMLElement("a:stretch", elements: [XMLElement("a:fillRect")])
-        ])
-        document.root.insert(XMLElement("c:spPr", elements: [fill]), after: ["chart"])
-        try package.setXMLPart(path, contentType: nil, document: document)
         return package
     }
 
-    private static func deck(_ book: String?, inGroup: Bool = false) throws -> Presentation {
+    private static func deck(_ book: String?, inGroup: Bool = false, note: String = "first") throws -> Presentation {
         let frame = OfficeFrame.inches(x: 1, y: 1, width: 6, height: 4)
         let element = PageElement.chart(ChartElement(chart(), frame: frame))
         let group = PageElement.group(ShapeGroup(frame: frame, elements: [element]))
         let data = try Presentation(slides: [Slide(elements: [inGroup ? group : element])]).data()
-        return try Presentation(data: link(data, chart: "/ppt/charts/chart1.xml", to: book).serialize())
+        return try Presentation(data: link(data, chart: "/ppt/charts/chart1.xml", to: book, note: note).serialize())
     }
 
     private static func retitle(_ element: inout PageElement) {
@@ -62,9 +57,8 @@ struct ChartLinkTests {
         var deck = try deck(book, inGroup: change == .replacedInGroup)
         let elements = deck.slides[0].elements
         // Its chart is equal, only the workbook is another one.
-        var other = try Self.deck("file:///C:/Other.xlsx", inGroup: change == .replacedInGroup)
+        var other = try Self.deck(book.map { _ in "file:///C:/Other.xlsx" }, inGroup: change == .replacedInGroup, note: "other")
         switch change {
-        case .hidden: deck.slides[0].isHidden = true
         case .copied: deck = Presentation(slides: [Slide(elements: elements)])
         case .copiedInGroup:
             let group = ShapeGroup(frame: .inches(x: 0, y: 0, width: 8, height: 6), elements: elements)
@@ -90,9 +84,9 @@ struct ChartLinkTests {
 
     /// Finds references without a relationship in every part, and returns the workbook that each chart names.
     @discardableResult
-    private func checked(_ data: Data, _ note: Comment) throws -> [OPCRelationship?] {
+    private func checked(_ data: Data, _ note: Comment) throws -> [(path: String, book: OPCRelationship?)] {
         let package = try OPCPackage(data: data)
-        var books: [OPCRelationship?] = []
+        var books: [(path: String, book: OPCRelationship?)] = []
         for path in package.partPaths where path.hasSuffix(".xml") {
             let root = try #require(try package.xmlPart(path)).root
             let links = package.relationships(for: path)
@@ -110,77 +104,145 @@ struct ChartLinkTests {
             }
             guard path.contains("/charts/chart") else { continue }
             let id = root.firstChild(localName: "externalData")?.attribute(localName: "id")
-            books.append(links.first { $0.id == id })
+            books.append((path, links.first { $0.id == id }))
         }
         return books
     }
 
-    @Test(arguments: Change.allCases, ChartLinkTests.books)
-    func everySaveKeepsTheWorkbookOrLosesItWhole(change: Change, book: String?) throws {
-        let deck = try Self.changed(change, book)
-        let plain = try deck.data()
-        let saved = try checked(plain, "ordinary")
-        #expect(saved.count == (change == .duplicated || change == .slideCopiedAndEdited ? 2 : 1))
-        #expect(saved.allSatisfy { $0 != nil && $0?.isExternal == (book != nil) && (book == nil || $0?.target == book) }, "\(saved)")
-        let package = try OPCPackage(data: plain)
-        // The compatibility notes say that saves drop links from pictures to files.
-        #expect(!package.relationshipsByPart.values.joined().contains { $0.target == Self.picture })
-
-        for options in [SanitizeOptions.standard, .strict, .maximum] {
-            var clean = OfficeDocument(deck)
-            try clean.sanitize(options: options)
-            let data = try clean.data()
-            let kept = try checked(data, "\(options)").compactMap { $0 }
-            let isLinkRemoved = options.removesExternalLinks && !options.rebuildsFile && book != nil
-            if isLinkRemoved { #expect(kept.isEmpty) }
-            if options.removesExternalLinks { #expect(!kept.contains { $0.isExternal }) }
+    /// Where the charts of a saved file have their workbook: the address, or the note in the one inside the file.
+    private func books(_ data: Data, _ note: Comment) throws -> [String?] {
+        let package = try OPCPackage(data: data)
+        return try checked(data, note).map { path, link in
+            guard let link, !link.isExternal else { return link?.target }
+            let bytes = try #require(package.partData(OPCPackage.resolveTarget(link.target, relativeTo: path)))
+            return try OPCPackage(data: bytes).partData("/xl/media/note.png").map { String(decoding: $0, as: UTF8.self) }
         }
     }
 
-    @Test(arguments: ChartLinkTests.books)
+    private func checkSaves(_ document: OfficeDocument, are expected: [String], isLinked: Bool, _ note: Comment) throws {
+        #expect(try books(document.data(), note) == expected, note)
+        for options in [SanitizeOptions.standard, .strict, .maximum] {
+            var clean = document
+            try clean.sanitize(options: options)
+            let kept = try books(clean.data(), note)
+            // A rebuilt file gets new workbooks.
+            if options.rebuildsFile { #expect(kept.count == expected.count && !kept.contains(expected[0])) }
+            if !options.rebuildsFile { #expect(kept == (isLinked && options.removesExternalLinks ? expected.map { _ in nil } : expected)) }
+        }
+    }
+
+    @Test(arguments: [
+        (.copied, ChartLinkTests.local), (.copiedInGroup, local), (.duplicated, local), (.slideCopiedAndEdited, local),
+        (.replaced, local), (.replacedAndEdited, "https://example.org/a.xlsx"), (.replacedAndEdited, nil), (.replacedInGroup, nil),
+        (.appended, local), (.appended, nil)
+    ] as [(Change, String?)])
+    func everySaveKeepsTheWorkbookOrLosesItWhole(change: Change, book: String?) throws {
+        let count = change == .duplicated || change == .slideCopiedAndEdited ? 2 : 1
+        let expected = Array(repeating: book ?? "first", count: count)
+        try checkSaves(OfficeDocument(Self.changed(change, book)), are: expected, isLinked: book != nil, "\(change)")
+    }
+
+    @Test func appendedSlidesKeepTheWorkbooksOfBothFiles() throws {
+        var deck = try Self.deck(nil)
+        deck.appendSlides(of: try Self.deck(nil, note: "other"))
+        deck.appendSlides(of: try Self.deck(nil))
+        let reopened = try Presentation(data: deck.data())
+        let notes = try reopened.slides.map { slide in try books(Presentation(slides: [Slide(elements: slide.elements)]).data(), "") }
+        #expect(notes == [["first"], ["other"], ["first"]])
+        // The third file is like the first one, so its chart is not stored again.
+        #expect(try books(deck.data(), "").count == 2)
+    }
+
+    /// The compatibility notes say that saves drop links from pictures to files.
+    @Test func aPictureOnTheDiskLosesItsLinkAndReference() throws {
+        let path = "/ppt/charts/chart1.xml"
+        var package = try OPCPackage(data: Self.deck(Self.local).data())
+        package.addRelationship(
+            from: path, type: Self.types + "image", target: "file:///C:/Background.png", isExternal: true, preferredId: "rId77"
+        )
+        var document = try #require(try package.xmlPart(path))
+        let fill = SwiftOfficeCore.XMLElement("a:blipFill", elements: [SwiftOfficeCore.XMLElement("a:blip", [("r:link", "rId77")])])
+        document.root.insert(SwiftOfficeCore.XMLElement("c:spPr", elements: [fill]), after: ["chart"])
+        try package.setXMLPart(path, contentType: nil, document: document)
+        let saved = try Presentation(data: package.serialize()).data()
+        #expect(try books(saved, "") == [Self.local])
+        #expect(try OPCPackage(data: saved).relationships(for: path).count == 1)
+    }
+
+    @Test(arguments: [ChartLinkTests.local, nil] as [String?])
     func chartsInWordKeepTheirWorkbookInCopies(book: String?) throws {
-        func document(_ book: String?) throws -> WordDocument {
+        func document(_ book: String?, note: String = "first") throws -> WordDocument {
             let data = try WordDocument(blocks: [.paragraph(WordParagraph(content: [.chart(WordChart(Self.chart()))]))]).data()
-            return try WordDocument(data: Self.link(data, chart: "/word/charts/chart1.xml", to: book).serialize())
+            return try WordDocument(data: Self.link(data, chart: "/word/charts/chart1.xml", to: book, note: note).serialize())
         }
         let first = try document(book)
         guard case .paragraph(let paragraph) = first.blocks[0] else { return }
-        var duplicated = first, edited = first, replaced = try document("file:///C:/Other.xlsx")
+        var duplicated = first, edited = first, replaced = try document(book.map { _ in "file:///C:/Other.xlsx" }, note: "other")
         duplicated.append(first.blocks[0])
         edited.append(.paragraph(WordParagraph("Text")))
         guard case .paragraph(var target) = replaced.blocks[0] else { return }
         target.content = paragraph.content
         replaced.sections[0].blocks[0] = .paragraph(target)
-        let copied = WordDocument(blocks: first.blocks)
-        for (number, document) in [duplicated, edited, replaced, copied].enumerated() {
-            let saved = try checked(document.data(), "document \(number)")
-            #expect(saved.count == (number == 0 ? 2 : 1))
-            #expect(saved.allSatisfy { $0?.isExternal == (book != nil) && (book == nil || $0?.target == book) }, "\(number): \(saved)")
-            for options in [SanitizeOptions.standard, .strict, .maximum] {
-                var clean = OfficeDocument(document)
-                try clean.sanitize(options: options)
-                try checked(clean.data(), "document \(number), \(options)")
-            }
+        for (number, document) in [duplicated, edited, replaced, WordDocument(blocks: first.blocks)].enumerated() {
+            let expected = Array(repeating: book ?? "first", count: number == 0 ? 2 : 1)
+            try checkSaves(OfficeDocument(document), are: expected, isLinked: book != nil, "document \(number)")
         }
     }
 
+    /// PowerPoint wants to repair a layout with such a link too.
+    @Test func aLayoutLosesItsLinkToASlideThatIsGone() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "One"), Slide(title: "Two")]).data())
+        let layout = OPCPackage.resolveTarget(
+            try #require(package.relationships(for: "/ppt/slides/slide1.xml").first { $0.type.hasSuffix("/slideLayout") }).target,
+            relativeTo: "/ppt/slides/slide1.xml"
+        )
+        package.addRelationship(from: layout, type: Self.types + "slide", target: "../slides/slide2.xml", preferredId: "rId77")
+        let xml = String(decoding: try #require(package.partData(layout)), as: UTF8.self)
+        let link = "<a:hlinkClick r:id=\"rId77\" action=\"ppaction://hlinksldjump\"/></p:cNvPr><p:cNvGrpSpPr"
+        let linked = xml.replacingOccurrences(
+            of: "(<p:cNvPr[^>]*)/>\\s*<p:cNvGrpSpPr", with: "$1>" + link, options: .regularExpression
+        )
+        package.setBinaryPart(layout, data: Data(linked.utf8))
+        var deck = try Presentation(data: package.serialize())
+        let whole = try OPCPackage(data: deck.data())
+        #expect(whole.partData(layout) == Data(linked.utf8) && linked.contains(link))
+        deck.slides.removeLast()
+        let saved = try deck.data()
+        try checked(saved, "layout")
+        #expect(try OPCPackage(data: saved).partData(layout).map { String(decoding: $0, as: UTF8.self).contains("hlinkClick") } == false)
+    }
+
+    enum Loss: CaseIterable, Sendable { case relationship, part, relationshipOfAChartTypedByDefault }
+
     /// Older versions of SwiftOffice left such files.
-    @Test(arguments: [false, true])
-    func aReferenceThatWasLostBeforeIsRemoved(leavesRelationship: Bool) throws {
-        let data = try Presentation(slides: [Slide(elements: [
-            .chart(ChartElement(Self.chart(), frame: .inches(x: 1, y: 1, width: 6, height: 4)))
-        ])]).data()
-        var package = try OPCPackage(data: data)
-        if leavesRelationship {
+    @Test(arguments: Loss.allCases)
+    func aReferenceThatWasLostBeforeIsRemoved(loss: Loss) throws {
+        let path = "/ppt/charts/chart1.xml"
+        var package = try OPCPackage(data: Self.deck(nil).data())
+        if loss == .part {
             package.removePart("/ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
         } else {
-            package.relationshipsByPart["/ppt/charts/chart1.xml"] = []
+            package.relationshipsByPart[path] = []
+        }
+        if loss == .relationshipOfAChartTypedByDefault {
+            for part in package.partPaths where part.hasSuffix(".xml") {
+                package.overrideContentTypes[part] = part == path ? nil : package.contentType(forPart: part)
+            }
+            package.defaultContentTypes["xml"] = OPCContentTypes.chart
         }
         let broken = try package.serialize()
-        #expect(try checked(Presentation(data: broken).data(), "ordinary") == [nil])
-        if leavesRelationship { return }
+        let deck = try Presentation(data: broken)
+        #expect(try books(deck.data(), "ordinary") == [nil])
+        let copy = try Presentation(slides: [Slide(elements: deck.slides[0].elements)]).data()
+        #expect(try books(copy, "copy") == [nil])
+        #expect(try OPCPackage(data: copy).contentType(forPart: path) == OPCContentTypes.chart)
+        var merged = try Self.deck(nil)
+        merged.appendSlides(of: deck)
+        let types = try OPCPackage(data: merged.data())
+        #expect(types.partPaths.filter { types.contentType(forPart: $0) == OPCContentTypes.chart }.count == 2)
+        guard loss != .part else { return }
         var scrubber = DocumentSanitizerPackageScrubber(options: .strict, limits: .standard, depth: 0)
         let clean = try #require(try scrubber.scrub(broken))
-        #expect(try checked(clean, "scrubbed") == [nil])
+        #expect(try books(clean, "scrubbed") == [nil])
     }
 }

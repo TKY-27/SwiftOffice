@@ -278,6 +278,10 @@ extension PackageReader {
             let norm = OPCPackage.normalizePartPath(partPath)
             if keptNormalizedPaths.contains(norm) { contentTypesByPart[norm] = ct }
         }
+        // The default of another file, where the part may go, can be another type.
+        if let type = package.defaultContentTypes["xml"], type != "application/xml" {
+            for path in keptNormalizedPaths where path.hasSuffix(".xml") && contentTypesByPart[path] == nil { contentTypesByPart[path] = type }
+        }
 
         let preservedRootRels = rootRels.filter { rel in
             !isRelType(rel.type, matching: OPCRelationshipTypes.officeDocument, suffix: "/officeDocument")

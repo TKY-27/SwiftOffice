@@ -274,6 +274,14 @@ extension PreservedPackageMerger {
         let pass3 = candidatePaths.filter { $0.hasPrefix("/ppt/slideLayouts/") }
 
         var partRemap: [String: String] = [:]
+        // Masters and layouts point to each other, so one comparison answers for the whole family.
+        var sameParts: Set<String> = []
+        func hasSamePart(_ path: String) -> Bool {
+            if sameParts.contains(path) { return true }
+            guard let parts = baseStore.partsMatching(path, of: otherStore, from: path) else { return false }
+            sameParts.formUnion(parts.filter { $0.key == $0.value }.keys)
+            return true
+        }
         let singletonSupportParts: Set<String> = ["/ppt/presProps.xml", "/ppt/viewProps.xml", "/ppt/tableStyles.xml"]
 
         for norm in pass1 + pass2 + pass3 {
@@ -281,12 +289,10 @@ extension PreservedPackageMerger {
                 partRemap[norm] = norm
                 continue
             }
-            guard let otherBytes = otherStore.partData(norm) else { continue }
+            guard otherStore.hasPart(norm) else { continue }
             if reservedPaths.insert(OPCPackage.canonicalKey(norm)).inserted {
                 partRemap[norm] = norm
-            } else if otherStore.contentTypesByPart[norm] != ModernComments.contentType, canReuseIdenticalPart(
-                at: norm, otherBytes: otherBytes, otherStore: otherStore, baseStore: baseStore, partRemap: partRemap
-            ) {
+            } else if otherStore.contentTypesByPart[norm] != ModernComments.contentType, hasSamePart(norm) {
                 partRemap[norm] = norm
             } else {
                 let allocated = allocateUniquePartPath(for: norm, generation: gen, reserved: &reservedPaths)
@@ -568,35 +574,6 @@ extension PreservedPackageMerger {
         if rel == "_rels/.rels" || rel == "ppt/presentation.xml" { return false }
         if rel.hasPrefix("docProps/") || rel.hasPrefix("ppt/printerSettings/") { return false }
         if rel.hasPrefix("ppt/slides/") || rel.hasPrefix("ppt/notesSlides/") { return false }
-        return true
-    }
-
-    private static func canReuseIdenticalPart(
-        at norm: String,
-        otherBytes: Data,
-        otherStore: PreservedPackageStore,
-        baseStore: PreservedPackageStore,
-        partRemap: [String: String]
-    ) -> Bool {
-        guard baseStore.partData(norm) == otherBytes else { return false }
-        func sameRelationships(_ path: String) -> Bool {
-            let incoming = otherStore.preservedRelationshipsByPart[path] ?? []
-            let existing = baseStore.preservedRelationshipsByPart[path] ?? []
-            guard Set(incoming) == Set(existing) else { return false }
-            return incoming.allSatisfy { rel in
-                if rel.isExternal { return true }
-                let target = OPCPackage.resolveTarget(rel.target, relativeTo: path)
-                return (partRemap[target] ?? target) == target
-            }
-        }
-        guard sameRelationships(norm) else { return false }
-        // Masters and layouts point to each other. Decide whether to copy the whole family before remapping either side.
-        if norm.hasPrefix("/ppt/slideMasters/") {
-            for rel in otherStore.preservedRelationshipsByPart[norm] ?? [] where !rel.isExternal && rel.type.hasSuffix("/slideLayout") {
-                let path = OPCPackage.resolveTarget(rel.target, relativeTo: norm)
-                if otherStore.partData(path) != baseStore.partData(path) || !sameRelationships(path) { return false }
-            }
-        }
         return true
     }
 

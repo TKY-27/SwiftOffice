@@ -28,31 +28,14 @@ extension PackageSerializer {
         return uses
     }
 
-    /// Whether this package has the part of the source with everything behind it, and not another one with its name.
-    /// Two files can have the same chart with different workbooks.
+    /// Whether the part of the source is in this package, and not another one with its name.
     private func isAtHome(_ source: ChartSource) -> Bool {
         guard let store = presentation.preservedStore, package.hasPart(source.path) else { return false }
-        var pending = [(source.path, source.originalPath)]
-        var seen: Set<String> = []
-        while let (here, there) = pending.popLast() {
-            guard seen.insert(there).inserted else { continue }
-            guard store.entryPayload(for: here) == source.package.entryPayload(for: there)
-                || store.partData(here) == source.package.partData(there) else { return false }
-            let own = store.preservedRelationshipsByPart[OPCPackage.normalizePartPath(here)] ?? []
-            let read = source.package.relationships(for: there)
-            guard own.count == read.count else { return false }
-            for (own, read) in zip(own, read) {
-                guard own.id == read.id, own.type == read.type, own.isExternal == read.isExternal else { return false }
-                if own.isExternal {
-                    guard own.target == read.target else { return false }
-                } else {
-                    pending.append((
-                        OPCPackage.resolveTarget(own.target, relativeTo: here), OPCPackage.resolveTarget(read.target, relativeTo: there)
-                    ))
-                }
-            }
-        }
-        return true
+        let read = PreservedPackageStore(
+            sourcePackage: source.package,
+            preservedRelationshipsByPart: .init(uniqueKeysWithValues: source.package.relationshipsByPart.map { ($0.key, $0.value) })
+        )
+        return store.partsMatching(source.originalPath, of: read, from: source.path) != nil
     }
 
     /// The part for a chart, with its workbook. An opened chart keeps everything that did not change.
@@ -87,6 +70,34 @@ extension PackageSerializer {
         )
         try package.setXMLPart(path, contentType: OPCContentTypes.chart, document: document)
         return path
+    }
+}
+
+extension PreservedPackageStore {
+    /// The parts of `other` from `path` on, if this store has the same at `place`, and `nil` otherwise. Two files can have
+    /// an equal chart with different workbooks, so everything that the relationships reach counts.
+    func partsMatching(_ path: String, of other: Self, from place: String) -> [String: String]? {
+        var pending = [(place, path)]
+        var seen: [String: String] = [:]
+        while let (here, there) = pending.popLast() {
+            guard seen[there] == nil else { continue }
+            seen[there] = here
+            guard entryPayload(for: here) == other.entryPayload(for: there) || partData(here) == other.partData(there) else { return nil }
+            let own = preservedRelationshipsByPart[OPCPackage.normalizePartPath(here)] ?? []
+            let read = other.preservedRelationshipsByPart[OPCPackage.normalizePartPath(there)] ?? []
+            guard own.count == read.count else { return nil }
+            for (own, read) in zip(own, read) {
+                guard own.id == read.id, own.type == read.type, own.isExternal == read.isExternal else { return nil }
+                if own.isExternal {
+                    guard own.target == read.target else { return nil }
+                } else {
+                    pending.append((
+                        OPCPackage.resolveTarget(own.target, relativeTo: here), OPCPackage.resolveTarget(read.target, relativeTo: there)
+                    ))
+                }
+            }
+        }
+        return seen
     }
 }
 

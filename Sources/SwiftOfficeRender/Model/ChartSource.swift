@@ -138,8 +138,9 @@ extension OPCPackage {
         while let current = queue.popLast() {
             guard let data = try source.package.partData(current, limits: limits), let target = paths[current] else { continue }
             let ending = URL(fileURLWithPath: current).pathExtension.lowercased()
-            setBinaryPart(target, contentType: source.package.overrideContentTypes[current], data: data)
             if defaultContentTypes[ending] == nil { defaultContentTypes[ending] = source.package.defaultContentTypes[ending] }
+            let type = source.package.contentType(forPart: current)
+            setBinaryPart(target, contentType: type == contentType(forPart: target) ? nil : type, data: data)
             var relationships: [OPCRelationship] = []
             for var relationship in source.package.relationships(for: current) {
                 if !relationship.isExternal {
