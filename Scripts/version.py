@@ -4,6 +4,7 @@
 version.py            check that all files agree and print the version
 version.py 1.0.0      write the version into all files
 version.py --notes    print the changelog section of the version
+version.py --python   print the version as Python packages spell it
 """
 import pathlib
 import re
@@ -56,13 +57,16 @@ def main() -> None:
     arguments = sys.argv[1:]
     if len(arguments) == 1 and SEMVER.fullmatch(arguments[0]):
         write(arguments[0])
-    elif arguments not in ([], ["--notes"]):
+    elif arguments not in ([], ["--notes"], ["--python"]):
         sys.exit(__doc__)
     version = read("Sources/SwiftOfficeCore/SwiftOfficeVersion.swift")
     for name, (_, spelling) in FILES.items():
         if read(name) != spelling(version):
             sys.exit(f"{name} says {read(name)}, expected {spelling(version)}")
-    print(notes(version) if arguments == ["--notes"] else version)
+    if arguments == ["--notes"]:
+        print(notes(version))
+    else:
+        print(python_spelling(version) if arguments == ["--python"] else version)
 
 
 if __name__ == "__main__":

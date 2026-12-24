@@ -95,7 +95,15 @@ Run `swiftoffice --help` for all commands and `swiftoffice <command> --help` for
 
 ## Use it from C, Python or Node.js
 
-The Python wheels and the npm package of a release contain the native library for macOS 14 or later and for Linux with glibc 2.35 or later, on arm64 and x86-64. For other systems, or from a checkout, build it with `swift build -c release --product SwiftOfficeC` and set `SWIFTOFFICE_LIB_PATH` to its path.
+A release has an archive with the command-line tool and the C library, a Python wheel and an npm package for these systems. You do not need to install Swift.
+
+| System | Processor | Also needed |
+|---|---|---|
+| macOS 14 or later | arm64, x86-64 | |
+| Linux with glibc 2.35 or later, such as Ubuntu 22.04 | arm64, x86-64 | zlib, libgcc and libstdc++ |
+| Windows, checked on Windows Server 2022 | x86-64 | [Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+For other systems, or from a checkout, build the library with `swift build -c release --product SwiftOfficeC` and set `SWIFTOFFICE_LIB_PATH` to its path.
 
 | Language | Package | Notes |
 |---|---|---|

@@ -45,62 +45,6 @@ extension Worksheet {
         )
     }
 
-    func buildConditionalFormattingElements(styles: inout SpreadsheetStyles) throws -> [SwiftOfficeCore.XMLElement] {
-        guard !conditionalFormats.isEmpty else { return [] }
-        var elements: [SwiftOfficeCore.XMLElement] = []
-        for (idx, rule) in conditionalFormats.enumerated() where !rule.ranges.isEmpty {
-            let sqref = SpreadsheetXML.formatSqref(rule.ranges)
-            guard !sqref.isEmpty else { continue }
-            let xmlType: String = switch rule.type {
-            case .blanks: "containsBlanks"
-            case .notBlanks: "notContainsBlanks"
-            default: rule.type.rawValue
-            }
-            var attrs: [(String, String)] = [
-                ("type", xmlType),
-                ("priority", String(max(1, rule.priority > 0 ? rule.priority : (idx + 1))))
-            ]
-            if let ruleStyle = rule.style {
-                let dxfId = try styles.dxfID(for: ruleStyle)
-                attrs.append(("dxfId", String(dxfId)))
-            }
-            if let op = rule.textOperator ?? rule.operator?.rawValue { attrs.append(("operator", op)) }
-            if let txt = rule.text, !txt.isEmpty { attrs.append(("text", txt)) }
-            if let rank = rule.rank { attrs.append(("rank", String(rank))) }
-            if rule.isPercent { attrs.append(("percent", "1")) }
-            if rule.type == .aboveAverage {
-                if rule.isBottom { attrs.append(("aboveAverage", "0")) }
-            } else if rule.isBottom {
-                attrs.append(("bottom", "1"))
-            }
-
-            var ruleChildren: [SwiftOfficeCore.XMLElement] = []
-            for f in rule.formulas where !f.isEmpty {
-                let clean = f.hasPrefix("=") ? String(f.dropFirst()) : f
-                ruleChildren.append(
-                    SwiftOfficeCore.XMLElement("formula", text: ExcelNameNormalizer.qualifyFormulaForXML(clean))
-                )
-            }
-            if ruleChildren.isEmpty, let formula = rule.standardFormula {
-                ruleChildren.append(SwiftOfficeCore.XMLElement("formula", text: formula))
-            }
-            if rule.type == .colorScale && rule.colorScaleColors.count >= 2 {
-                let cfvos = rule.usedColorScaleStops.map { stop in
-                    SwiftOfficeCore.XMLElement("cfvo", [("type", stop.kind.rawValue)] + (stop.value.map { [("val", $0)] } ?? []))
-                }
-                var colors: [SwiftOfficeCore.XMLElement] = []
-                for hex in rule.colorScaleColors.prefix(3) {
-                    colors.append(SwiftOfficeCore.XMLElement("color", [("rgb", try SpreadsheetStyles.argb(hex))]))
-                }
-                ruleChildren.append(SwiftOfficeCore.XMLElement("colorScale", elements: cfvos + colors))
-            }
-
-            let cfRule = SwiftOfficeCore.XMLElement("cfRule", attrs, elements: ruleChildren)
-            elements.append(SwiftOfficeCore.XMLElement("conditionalFormatting", [("sqref", sqref)], elements: [cfRule]))
-        }
-        return elements
-    }
-
     func buildCommentsXML() -> SwiftOfficeCore.XMLDocument {
         var authorList: [String] = []
         var authorMap: [String: Int] = [:]
@@ -458,5 +402,62 @@ extension Worksheet {
                 ])
             ])
         ])
+    }
+}
+
+extension ConditionalFormatRule {
+    var xmlType: String {
+        switch type {
+        case .blanks: "containsBlanks"
+        case .notBlanks: "notContainsBlanks"
+        default: type.rawValue
+        }
+    }
+
+    /// Without the type and the number of the style. Each attribute stands only where the type has a use for it.
+    func xmlAttributes(isExtended: Bool) -> [(String, String)] {
+        var attrs: [(String, String)] = [("priority", String(max(1, priority)))]
+        if stopsIfTrue { attrs.append(("stopIfTrue", "1")) }
+        let details = details?.attributes ?? [:]
+        switch type {
+        case .cellIs: if let name = self.operator?.rawValue { attrs.append(("operator", name)) }
+        case .containsText, .notContainsText, .beginsWith, .endsWith:
+            // Only the main part has operators for text.
+            if !isExtended { attrs.append(("operator", type == .notContainsText ? "notContains" : type.rawValue)) }
+            if let text, !text.isEmpty { attrs.append(("text", text)) }
+        case .top10:
+            if let rank { attrs.append(("rank", String(rank))) }
+            if isPercent { attrs.append(("percent", "1")) }
+            if isBottom { attrs.append(("bottom", "1")) }
+        case .aboveAverage:
+            if isBottom { attrs.append(("aboveAverage", "0")) }
+            for name in ["stdDev", "equalAverage"] { if let value = details[name] { attrs.append((name, value)) } }
+        case .timePeriod: attrs.append(("timePeriod", details["timePeriod"] ?? "today"))
+        default: break
+        }
+        return attrs
+    }
+
+    var xmlFormulas: [String] {
+        let own = formulas.filter { !$0.isEmpty }.map {
+            ExcelNameNormalizer.qualifyFormulaForXML($0.hasPrefix("=") ? String($0.dropFirst()) : $0)
+        }
+        return own.isEmpty ? standardFormula.map { [$0] } ?? [] : own
+    }
+
+    /// In the extension, all elements have its prefix, and the values are elements.
+    func colorScaleElement(isExtended: Bool) throws -> SwiftOfficeCore.XMLElement {
+        let prefix = isExtended ? "x14:" : ""
+        let cfvos = usedColorScaleStops.map { stop -> SwiftOfficeCore.XMLElement in
+            let value = isExtended ? nil : stop.value
+            let formula = isExtended ? stop.value.map { SwiftOfficeCore.XMLElement("xm:f", text: $0) } : nil
+            return SwiftOfficeCore.XMLElement(
+                prefix + "cfvo", [("type", stop.kind.rawValue)] + (value.map { [("val", $0)] } ?? []), elements: formula.map { [$0] } ?? []
+            )
+        }
+        let colors = try colorScaleColors.prefix(3).map {
+            SwiftOfficeCore.XMLElement(prefix + "color", [("rgb", try SpreadsheetStyles.argb($0))])
+        }
+        return SwiftOfficeCore.XMLElement(prefix + "colorScale", elements: cfvos + colors)
     }
 }

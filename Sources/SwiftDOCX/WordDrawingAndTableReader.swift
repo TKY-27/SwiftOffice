@@ -672,9 +672,10 @@ enum WordXML {
     }
 
     static func isOn(_ element: SwiftOfficeCore.XMLElement, attribute: String = "val") -> Bool {
-        guard let value = element.attribute(localName: attribute) else { return attribute == "val" }
-        return !["0", "false", "off"].contains(value.lowercased())
+        element.attribute(localName: attribute).map(isOn) ?? (attribute == "val")
     }
+
+    static func isOn(_ value: String) -> Bool { !["0", "false", "off"].contains(value.lowercased()) }
 
     static func hexColor(_ value: String) -> String? {
         OfficeColor.rgbDigits(value)?.uppercased()

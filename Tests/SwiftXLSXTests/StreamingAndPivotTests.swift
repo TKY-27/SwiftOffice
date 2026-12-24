@@ -189,10 +189,8 @@ struct StreamingAndPivotTests {
         var combined = Data()
         for c in chunks { combined.append(c) }
 
-        // Verify ZIP64 Local File Header versionNeeded == 45 (0x2D) on streamed sink entry
-        #expect(combined.count > 30)
-        let versionNeeded = UInt16(combined[4]) | (UInt16(combined[5]) << 8)
-        #expect(versionNeeded == 45)
+        // Excel refuses ZIP64 here. A header for version 2.0 with flag 3 says that the sizes follow the data.
+        #expect(Array(combined[4..<8]) == [20, 0, 0x08, 0x08])
 
         // Inspect raw sheet1.xml to verify OOXML prefix qualification
         let pkg = try OPCPackage(data: combined)

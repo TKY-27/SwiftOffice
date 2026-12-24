@@ -27,6 +27,16 @@ extension CellStyle {
             ? Self.gradient(special, palette: palette) : Self.pattern(special, palette: palette)
     }
 
+    /// The fill of a conditional format. `nil` for a solid one, which has its color in `bgColor`.
+    static func conditionalFill(_ node: SwiftOfficeCore.XMLElement, palette: [String]) -> OfficeFillStyle? {
+        guard node.localName == "patternFill" else { return gradient(node, palette: palette) }
+        switch node[attribute: "patternType"] {
+        case "none": return OfficeFillStyle.none
+        case nil, "solid": return nil
+        default: return pattern(node, palette: palette)
+        }
+    }
+
     /// shortcut: a pattern is painted in the even colour it gives from a distance; draw its lines when prints are magnified.
     private static func pattern(_ node: SwiftOfficeCore.XMLElement, palette: [String]) -> OfficeFillStyle {
         let ink: Double = switch node[attribute: "patternType"] {

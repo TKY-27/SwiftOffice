@@ -24,6 +24,12 @@ struct WordOpaque<Value: Sendable>: Sendable, Hashable {
     func hash(into hasher: inout Hasher) {}
 }
 
+/// A value on the heap, for structures that the layout keeps on the stack.
+final class WordBoxed<Value: Sendable>: Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
 /// How far the content of a `w:p` reaches after its first `childEnd` children. Counted in units: one per
 /// Unicode scalar of run text, one per other inline.
 struct WordParagraphSegment: Sendable {
