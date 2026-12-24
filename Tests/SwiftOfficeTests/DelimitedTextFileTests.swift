@@ -147,11 +147,13 @@ struct DelimitedTextFileTests {
         #expect(sheet["B1"]?.value == .number(3))
     }
 
+    #if !os(WASI) // The library opens no files there, so nothing has a name.
     @Test func fileNamesThatAreNotSheetNamesStillSave() throws {
         let sheet = try open(Data("1".utf8), as: "report [final].csv")
         #expect(sheet.name == "report _final_")
         _ = try Workbook(sheets: [sheet]).data()
     }
+    #endif
 
     @Test func lineBreaksInsideCellsAreQuoted() throws {
         let sheet = Worksheet(name: "S", rows: [["a\r\nb", "c"]])

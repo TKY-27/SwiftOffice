@@ -819,10 +819,13 @@ extension FormulaEvaluationEngine {
         return max(position, stackStart) - min(position, stackStart) > stackLimit
     }
 
+    #if os(WASI)
+    /// No other thread can go on with more stack. docs/COMPATIBILITY.md asks for 1 MB.
+    static let defaultStackLimit: UInt = 640 * 1024
+    #else
     /// Threads other than the main one often have only 512 KB in total.
     static let defaultStackLimit: UInt = 256 * 1024
 
-    #if !os(WASI)
     static let largeStackLimit: UInt = 12 * 1024 * 1024
 
     /// For the rare workbook with a formula that needs more than `defaultStackLimit`. The caller waits.

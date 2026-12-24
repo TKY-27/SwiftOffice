@@ -485,7 +485,7 @@ extension DrawingMLChartReader {
         var indexed: [(Int, String)] = []
         var maxIdx = -1
         for (fallbackIdx, pt) in ptEls.enumerated() {
-            let idx = pt.attribute(localName: "idx").flatMap(Int.init) ?? fallbackIdx
+            let idx = pt.attribute(localName: "idx").flatMap(Int64.init).map(Int.init(clamping:)) ?? fallbackIdx
             if idx < 0 || idx >= maxAllowedPoints { continue }
             let val = pt.firstChild(localName: "v")?.textContent ?? ""
             indexed.append((idx, val))
