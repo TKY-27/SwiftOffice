@@ -410,7 +410,7 @@ struct BIFF8WorkbookImporter {
         guard let uniqueCount = Int(exactly: try segReader.readRawUInt32LE()), uniqueCount >= 0 else {
             throw .damaged("Invalid SST entry count in BIFF8 workbook")
         }
-        guard uniqueCount <= max(65_536, limits.maxXMLNodeCount * 4) else {
+        guard uniqueCount <= 65_536 || uniqueCount / 4 <= limits.maxXMLNodeCount else {
             throw .limitExceeded("BIFF8 SST entry count exceeds configured security limit")
         }
         let totalBytes = segments.reduce(0) { $0 + $1.count }

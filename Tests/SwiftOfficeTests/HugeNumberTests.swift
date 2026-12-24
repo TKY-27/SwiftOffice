@@ -134,7 +134,7 @@ struct HugeNumberTests {
         #expect(try document.pages().count == 2)
     }
 
-    @Test func formulas() {
+    @Test func formulas() throws {
         let sheet = Worksheet(name: "S", rows: [[1, 2]])
         let book = Workbook(sheets: [sheet])
         for number in ["2147483647", "4.6E18", "-4.6E18"] {
@@ -142,6 +142,8 @@ struct HugeNumberTests {
                 #expect(book.evaluate(formula) == .error(.ref) || book.evaluate(formula) == .error(.num), "\(formula)")
             }
         }
+        #expect(try book.evaluate("INDIRECT(\"R[9223372036854775807]C1\",FALSE)", at: CellAddress("B2")) == .error(.ref))
+        #expect(book.evaluate("BESSELJ(4E9,100000)") == .error(.num))
         for number in ["2147483647", "1E12"] {
             #expect(book.evaluate("LEN(TEXT(\(number),\"yyyy-mm-dd\"))") != .blank)
         }

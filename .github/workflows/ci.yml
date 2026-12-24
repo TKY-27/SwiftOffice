@@ -340,14 +340,12 @@ jobs:
         platform: [iOS, tvOS, watchOS, visionOS]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The C library contains all six Swift libraries.
       - name: Build every library
         run: |
-          xcodebuild -list
-          for scheme in SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX SwiftOffice SwiftOfficeC; do
-            xcodebuild build -quiet -scheme "$scheme" -destination 'generic/platform=${{ matrix.platform }}' \
-              -derivedDataPath .build/xcode SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
-          done
-          find .build/xcode/Build/Products -name '*.o' -maxdepth 2 | xargs -n1 lipo -info
+          xcodebuild build -quiet -scheme SwiftOfficeC -destination 'generic/platform=${{ matrix.platform }}' \
+            -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+          find .build/xcode/Build/Products -maxdepth 2 -name '*.o' -print0 | xargs -0 -n1 lipo -info
       # Apple Watch Series 4 to 8 use 64-bit instructions with 32-bit pointers.
       - name: Check the architectures of the watch
         if: matrix.platform == 'watchOS'

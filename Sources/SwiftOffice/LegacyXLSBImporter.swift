@@ -203,10 +203,9 @@ struct XLSBWorkbookImporter {
         guard let data = try package.partData("/xl/sharedStrings.bin", limits: limits) else { return [] }
         var stream = XLSBStreamReader(data)
         var strings: [String] = []
-        let maxCount = max(65_536, limits.maxXMLNodeCount * 4)
         while let rec = try stream.nextRecord() {
             guard rec.recordID == 0x0013, rec.payload.count >= 5 else { continue }
-            guard strings.count < maxCount else {
+            guard strings.count < 65_536 || strings.count / 4 < limits.maxXMLNodeCount else {
                 throw .limitExceeded("[MS-XLSB] sharedStrings count exceeds security limit")
             }
             var reader = BinaryCursor(rec.payload)

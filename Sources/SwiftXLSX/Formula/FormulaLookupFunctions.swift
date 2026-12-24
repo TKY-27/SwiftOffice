@@ -852,8 +852,7 @@ extension FormulaEvaluationEngine {
             if part.isEmpty { return base }
             if part.hasPrefix("[") && part.hasSuffix("]") {
                 guard let delta = Int(part.dropFirst().dropLast()) else { return nil }
-                let v = base + delta
-                return (1...maxVal).contains(v) ? v : nil
+                return (1 - base...maxVal - base).contains(delta) ? base + delta : nil
             }
             guard let absVal = Int(part), (1...maxVal).contains(absVal) else { return nil }
             return absVal
