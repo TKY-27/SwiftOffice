@@ -15,9 +15,8 @@ package struct PartDictionary<Value: Sendable>: Sendable, Sequence, ExpressibleB
         get { entries[OPCPackage.canonicalKey(path)]?.value }
         _modify {
             let key = OPCPackage.canonicalKey(path)
-            // Taken out while it changes, so that arrays are not copied.
-            let old = entries.removeValue(forKey: key)
-            var value = old?.value
+            // Taken out while it changes, so that arrays are not copied; drop the tuple before yielding.
+            var value = entries.removeValue(forKey: key)?.value
             defer { if let value { entries[key] = (path, value) } }
             yield &value
         }

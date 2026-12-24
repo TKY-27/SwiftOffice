@@ -18,26 +18,6 @@ package enum XMLWriter {
         return String(decoding: out, as: UTF8.self)
     }
 
-    package static func writeElement(_ element: XMLElement, into out: inout [UInt8]) throws(OfficeError) {
-        try writeElementIterative(element, into: &out)
-    }
-
-    package static func appendEscapedText(
-        _ text: String,
-        part: String = "xml",
-        into out: inout [UInt8]
-    ) throws(OfficeError) {
-        try appendEscapedUTF8(text, isAttribute: false, part: part, contextLabel: "text content", into: &out)
-    }
-
-    package static func appendEscapedAttribute(
-        _ text: String,
-        part: String = "xml",
-        into out: inout [UInt8]
-    ) throws(OfficeError) {
-        try appendEscapedUTF8(text, isAttribute: true, part: part, contextLabel: "attribute", into: &out)
-    }
-
     package static func containsInvalidXMLCharacters(_ text: String) -> Unicode.Scalar? {
         for scalar in text.unicodeScalars where !isValidXMLScalar(scalar.value) {
             return scalar

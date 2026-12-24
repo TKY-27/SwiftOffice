@@ -301,8 +301,9 @@ extension ZIPArchive {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    /// Zero-allocation ASCII case-insensitive substring match against a lowercase ASCII literal.
-    static func asciiContainsLower(_ haystack: String, needle: StaticString) -> Bool {
+    /// Zero-allocation ASCII case-insensitive substring (or suffix when `atEnd` is true) match
+    /// against a lowercase ASCII literal.
+    static func asciiContainsLower(_ haystack: String, needle: StaticString, atEnd: Bool = false) -> Bool {
         let needleLen = needle.utf8CodeUnitCount
         guard needleLen > 0 else { return true }
         var copy = haystack
@@ -311,7 +312,7 @@ extension ZIPArchive {
             let nPtr = needle.utf8Start
             let first = nPtr[0]
             let lastStart = hBuf.count - needleLen
-            var i = 0
+            var i = atEnd ? lastStart : 0
             while i <= lastStart {
                 let b = hBuf[i]
                 let lb = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
@@ -328,37 +329,6 @@ extension ZIPArchive {
                 i += 1
             }
             return false
-        }
-    }
-
-    static func asciiHasSuffixLower(_ haystack: String, suffix: StaticString) -> Bool {
-        let suffixLen = suffix.utf8CodeUnitCount
-        var copy = haystack
-        return copy.withUTF8 { hBuf in
-            guard hBuf.count >= suffixLen else { return false }
-            let start = hBuf.count - suffixLen
-            let sPtr = suffix.utf8Start
-            for j in 0..<suffixLen {
-                let b = hBuf[start + j]
-                let lb = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
-                if lb != sPtr[j] { return false }
-            }
-            return true
-        }
-    }
-
-    static func asciiHasPrefixLower(_ haystack: String, prefix: StaticString) -> Bool {
-        let prefixLen = prefix.utf8CodeUnitCount
-        var copy = haystack
-        return copy.withUTF8 { hBuf in
-            guard hBuf.count >= prefixLen else { return false }
-            let pPtr = prefix.utf8Start
-            for j in 0..<prefixLen {
-                let b = hBuf[j]
-                let lb = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
-                if lb != pPtr[j] { return false }
-            }
-            return true
         }
     }
 

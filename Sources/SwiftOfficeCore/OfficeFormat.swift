@@ -152,11 +152,10 @@ extension OPCPackage {
     package func containsMacroPayloadPartsOrRelationships() -> Bool {
         for record in partRecords.values {
             let path = record.originalPath
+            // Every originalPath in partRecords is normalized with a leading '/'.
             if ZIPArchive.asciiContainsLower(path, needle: "vbaproject")
-                || ZIPArchive.asciiHasSuffixLower(path, suffix: "/vbadata.xml")
-                || ZIPArchive.asciiEqualsIgnoreCase(path, "vbadata.xml")
-                || ZIPArchive.asciiContainsLower(path, needle: "/macrosheets/")
-                || ZIPArchive.asciiHasPrefixLower(path, prefix: "macrosheets/") {
+                || ZIPArchive.asciiContainsLower(path, needle: "/vbadata.xml", atEnd: true)
+                || ZIPArchive.asciiContainsLower(path, needle: "/macrosheets/") {
                 return true
             }
         }

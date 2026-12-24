@@ -144,10 +144,7 @@ package struct OPCPackage: Sendable, Equatable {
                     compress: slice.method == ZIPArchive.methodDeflate
                 )
                 let decoded = try entry.decodedData(limits: effectiveLimits)
-                // Avoid pinning multi-megabyte streamed XML parts in RAM for the package's lifetime.
-                if decoded.count <= 262_144 {
-                    cache?.set(decoded)
-                }
+                cache?.set(decoded)
                 return decoded
             }
         }
@@ -170,7 +167,7 @@ package struct OPCPackage: Sendable, Equatable {
         }
     }
 
-    struct RelIDState: Sendable {
+    private struct RelIDState: Sendable {
         var used: Set<String>
         var nextNum: Int
     }
@@ -179,15 +176,16 @@ package struct OPCPackage: Sendable, Equatable {
 
     package var defaultContentTypes: [String: String]
     package var overrideContentTypes: PartDictionary<String>
+    private var relationshipEntries: PartDictionary<[OPCRelationship]>
+    private var relIDStateByKey: [String: RelIDState] = [:]
+
     package var relationshipsByPart: PartDictionary<[OPCRelationship]> {
-        didSet {
-            if !suppressIndexInvalidation {
-                relIDStateByKey.removeAll(keepingCapacity: false)
-            }
+        get { relationshipEntries }
+        _modify {
+            relIDStateByKey.removeAll(keepingCapacity: false)
+            yield &relationshipEntries
         }
     }
-    var relIDStateByKey: [String: RelIDState] = [:]
-    var suppressIndexInvalidation = false
     /// Set while a reader opens the file.
     package private(set) weak var meter: ReadMeter?
 
@@ -226,7 +224,7 @@ package struct OPCPackage: Sendable, Equatable {
             "xml": "application/xml"
         ]
         self.overrideContentTypes = [:]
-        self.relationshipsByPart = [:]
+        self.relationshipEntries = [:]
     }
 
     package init(data: Data, limits: SecurityLimits = .standard) throws(OfficeError) {
@@ -284,7 +282,7 @@ package struct OPCPackage: Sendable, Equatable {
         self.partRecords = parsedRecords
         self.defaultContentTypes = parsedDefaults
         self.overrideContentTypes = Self.alignToPartCasing(parsedOverrides, records: parsedRecords)
-        self.relationshipsByPart = Self.alignToPartCasing(parsedRelationships, records: parsedRecords)
+        self.relationshipEntries = Self.alignToPartCasing(parsedRelationships, records: parsedRecords)
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
@@ -474,10 +472,8 @@ extension OPCPackage {
         partRecords.removeValue(forKey: canon)
         overrideContentTypes.removeValue(forKey: norm)
         if norm != "/" {
-            suppressIndexInvalidation = true
-            relationshipsByPart.removeValue(forKey: norm)
+            relationshipEntries.removeValue(forKey: norm)
             relIDStateByKey.removeValue(forKey: canon)
-            suppressIndexInvalidation = false
         }
     }
 
@@ -560,17 +556,6 @@ extension OPCPackage {
         _ body: (XMLElement) throws(OfficeError) -> Void
     ) throws(OfficeError) -> XMLDocument? {
         guard let data = try partData(path, limits: limits) else { return nil }
-        return try xmlPart(data: data, path: path, limits: limits, streaming: element, in: parent, body)
-    }
-
-    package func xmlPart(
-        data: Data,
-        path: String,
-        limits: SecurityLimits,
-        streaming element: String,
-        in parent: [String],
-        _ body: (XMLElement) throws(OfficeError) -> Void
-    ) throws(OfficeError) -> XMLDocument {
         let norm = Self.normalizePartPath(path)
         try meter?.countRead(of: Self.canonicalKey(norm), size: data.count)
         return try XMLTreeParser.parse(
@@ -612,36 +597,12 @@ extension OPCPackage {
         let canon = Self.canonicalKey(normSource)
         let key = partRecords[canon]?.originalPath ?? normSource
 
-        let existing = relationshipsByPart[key] ?? []
-        let chosenId = allocateRelationshipID(forCanon: canon, existing: existing, preferredId: preferredId)
-        let relationship = OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal)
-        // In place, because copying the list for each of thousands of links takes minutes.
-        suppressIndexInvalidation = true
-        if relationshipsByPart[key]?.append(relationship) == nil { relationshipsByPart[key] = [relationship] }
-        suppressIndexInvalidation = false
-        return chosenId
-    }
-
-    private mutating func allocateRelationshipID(
-        forCanon canon: String,
-        existing list: [OPCRelationship],
-        preferredId: String?
-    ) -> String {
-        if list.count < 8 && relIDStateByKey[canon] == nil {
-            if let preferredId, !preferredId.isEmpty, !list.contains(where: { $0.id == preferredId }) {
-                return preferredId
-            }
-            var num = 1
-            while true {
-                let candidate = "rId\(num)"
-                if !list.contains(where: { $0.id == candidate }) { return candidate }
-                num += 1
-            }
-        }
+        // Remove state before mutating its Set so it stays uniquely referenced (no CoW copy).
         var state: RelIDState
-        if let cached = relIDStateByKey[canon] {
+        if let cached = relIDStateByKey.removeValue(forKey: canon) {
             state = cached
         } else {
+            let list = relationshipEntries[key] ?? []
             var used = Set<String>(minimumCapacity: list.count + 4)
             for rel in list { used.insert(rel.id) }
             state = RelIDState(used: used, nextNum: 1)
@@ -659,10 +620,14 @@ extension OPCPackage {
         }
         state.used.insert(chosenId)
         relIDStateByKey[canon] = state
+
+        let relationship = OPCRelationship(id: chosenId, type: type, target: target, isExternal: isExternal)
+        // Mutate in place via PartDictionary._modify without holding a separate reference to the array.
+        if relationshipEntries[key]?.append(relationship) == nil { relationshipEntries[key] = [relationship] }
         return chosenId
     }
 
     package func relationships(for sourcePart: String) -> [OPCRelationship] {
-        relationshipsByPart[Self.normalizePartPath(sourcePart)] ?? []
+        relationshipEntries[Self.normalizePartPath(sourcePart)] ?? []
     }
 }
