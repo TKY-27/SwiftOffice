@@ -385,7 +385,7 @@ struct WordNumberingBuilder {
             path = resolved
             if let existing = try package.xmlPart(resolved, limits: limits)?.root {
                 root = existing
-                nextAbstractID = WordXML.nextNumber(after: existing.children(localName: "abstractNum").compactMap {
+                nextAbstractID = nextNumber(after: existing.children(localName: "abstractNum").compactMap {
                     $0.attribute(localName: "abstractNumId").flatMap(Int.init)
                 })
                 for numEl in existing.children(localName: "num") {
@@ -396,7 +396,7 @@ struct WordNumberingBuilder {
                     }
                 }
                 let cleanupID = existing.firstChild(localName: "numIdMacAtCleanup")?.intValue
-                nextNumID = WordXML.nextNumber(after: existingNumIDs.union(cleanupID.map { [$0] } ?? []))
+                nextNumID = nextNumber(after: existingNumIDs.union(cleanupID.map { [$0] } ?? []))
             }
         } else {
             path = nil

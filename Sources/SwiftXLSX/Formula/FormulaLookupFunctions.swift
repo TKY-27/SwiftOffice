@@ -768,7 +768,8 @@ extension FormulaEvaluationEngine {
         let norm = area.rawRange.normalized
         let h = (arguments.count >= 4 && arguments[3] != .omitted) ? try argInt(arguments, 3, context: context) : norm.rowCount
         let w = (arguments.count >= 5 && arguments[4] != .omitted) ? try argInt(arguments, 4, context: context) : norm.columnCount
-        if h == 0 || w == 0 { throw .ref }
+        // Larger numbers leave the sheet, and their sum could leave `Int`.
+        guard h != 0, w != 0, [dRows, dCols, h, w].allSatisfy({ abs($0) <= CellAddress.maxRow }) else { throw .ref }
         let startRow = norm.start.row + dRows + (h < 0 ? (h + 1) : 0), endRow = startRow + abs(h) - 1
         let startCol = norm.start.column + dCols + (w < 0 ? (w + 1) : 0), endCol = startCol + abs(w) - 1
         guard startRow >= 1 && endRow <= CellAddress.maxRow && startCol >= 1 && endCol <= CellAddress.maxColumn else {

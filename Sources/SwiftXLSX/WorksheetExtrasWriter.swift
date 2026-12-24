@@ -139,7 +139,7 @@ extension Worksheet {
     }
 
     func buildCommentsVML() -> String {
-        var maxUsedID = 1024
+        var usedIDs = [1024]
         for frag in preservedNonNoteVMLFragments {
             var cursor = frag.startIndex
             while let r = frag.range(of: "_x0000_s", range: cursor..<frag.endIndex) {
@@ -147,17 +147,16 @@ extension Worksheet {
                 while end < frag.endIndex, frag[end].isASCII && frag[end].isNumber {
                     end = frag.index(after: end)
                 }
-                if let parsed = Int(frag[r.upperBound..<end]), parsed > maxUsedID {
-                    maxUsedID = parsed
-                }
+                if let parsed = Int(frag[r.upperBound..<end]) { usedIDs.append(parsed) }
                 cursor = end
             }
         }
         let preservedBlock = preservedNonNoteVMLFragments.joined()
         var shapes = preservedBlock
+        let firstID = nextNumber(after: usedIDs)
         let zBase = preservedNonNoteVMLFragments.count
         for (idx, addr) in comments.keys.sorted().enumerated() {
-            let shapeID = maxUsedID + 1 + idx
+            let shapeID = firstID + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
             let anchorCol1 = min(CellAddress.maxColumn - 1, col0 + 1)

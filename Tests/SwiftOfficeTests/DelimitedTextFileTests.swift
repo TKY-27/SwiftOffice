@@ -5,6 +5,9 @@ import Testing
 @Suite("Opening and converting CSV files")
 struct DelimitedTextFileTests {
     private func open(_ data: Data, as name: String = "data.csv") throws -> Worksheet {
+        #if os(WASI) // The library opens no files there.
+        return try Worksheet(csv: data, options: name.hasSuffix("tsv") ? .tsv : .csv)
+        #else
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -14,6 +17,7 @@ struct DelimitedTextFileTests {
             throw OfficeError.damaged("expected a spreadsheet")
         }
         return book.sheets[0]
+        #endif
     }
 
     @Test func rejectsDataOutsideGrid() throws {

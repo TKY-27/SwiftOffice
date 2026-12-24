@@ -85,6 +85,7 @@ struct DynamicFormulaTests {
         #expect(Self.numbers(book, ["A1", "A2", "A3"]) == [1, 2, 3])
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     private static func streamed(_ book: Workbook) throws -> Workbook {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -115,6 +116,7 @@ struct DynamicFormulaTests {
         #expect(Self.numbers(book, ["E1", "E2", "G20", "G21"]) == [2, nil, 10, 20])
         #expect(book.validate().issues.isEmpty)
     }
+    #endif
 
     /// A workbook with these names besides the public ones, as Excel writes them.
     private static func withNames(_ names: String, sheets: [Worksheet]) throws -> Workbook {

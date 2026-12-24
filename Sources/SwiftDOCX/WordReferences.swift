@@ -140,7 +140,7 @@ private struct WordReferenceResolver {
             }
         }
         if needsNumber.contains(true) { taken.formUnion(mentioned()) }
-        var next = WordXML.nextNumber(after: taken)
+        var next = nextNumber(after: taken)
         for index in items.indices {
             let old = items[index][keyPath: id]
             if needsNumber[index] {

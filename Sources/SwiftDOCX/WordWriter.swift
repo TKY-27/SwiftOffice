@@ -476,7 +476,7 @@ extension WordWriter {
         var used = (drawing: 1, bookmark: 1, revision: 1, controls: Set<Int>())
         // The numbers are the next free ones.
         func highest(_ next: Int, _ element: SwiftOfficeCore.XMLElement) -> Int {
-            element.attribute(localName: "id").flatMap(Int.init).map { WordXML.nextNumber(after: [next - 1, $0]) } ?? next
+            element.attribute(localName: "id").flatMap(Int.init).map { nextNumber(after: [next - 1, $0]) } ?? next
         }
         func walkXML(_ el: SwiftOfficeCore.XMLElement) {
             switch el.localName {
@@ -497,7 +497,7 @@ extension WordWriter {
                 case .math(let math):
                     if let p = math.preservedElement { walkXML(p.xml) }
                 case .revision(let rev):
-                    used.revision = WordXML.nextNumber(after: [used.revision - 1, rev.id])
+                    used.revision = nextNumber(after: [used.revision - 1, rev.id])
                     walkInlines(rev.content)
                 case .shape(let shape):
                     walkBlocks(shape.textBlocks)

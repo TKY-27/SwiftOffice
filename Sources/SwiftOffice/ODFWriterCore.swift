@@ -472,8 +472,8 @@ enum ODFZIPPacker {
         guard readU32(zip, at: base) == 0x0403_4B50,
               (readU16(zip, at: base + 6) & 0x0008) == 0,
               readU16(zip, at: base + 8) == 0,
-              Int(readU32(zip, at: base + 18)) == mimeLength,
-              Int(readU32(zip, at: base + 22)) == mimeLength,
+              readU32(zip, at: base + 18) == mimeLength,
+              readU32(zip, at: base + 22) == mimeLength,
               Int(readU16(zip, at: base + 26)) == 8,
               Int(readU16(zip, at: base + 28)) == 0 else {
             return false
@@ -485,12 +485,12 @@ enum ODFZIPPacker {
         let base = archiveData.startIndex
         let foundEOCD = try findEOCDOffset(in: archiveData)
         let entryCount = Int(readU16(archiveData, at: base + foundEOCD + 10))
-        var cursor = Int(readU32(archiveData, at: base + foundEOCD + 16))
+        var cursor = Int(clamping: readU32(archiveData, at: base + foundEOCD + 16))
         var results: [PreparedSlice] = []
         results.reserveCapacity(entryCount)
 
         for _ in 0 ..< entryCount {
-            guard cursor + 46 <= foundEOCD, readU32(archiveData, at: base + cursor) == 0x0201_4B50 else {
+            guard cursor <= foundEOCD - 46, readU32(archiveData, at: base + cursor) == 0x0201_4B50 else {
                 throw .damaged("Corrupted Central Directory in intermediate ODF ZIP")
             }
             let slice = try readOnePreparedSlice(archiveData, cdCursor: cursor, eocd: foundEOCD, nextCursor: &cursor)
@@ -522,21 +522,21 @@ enum ODFZIPPacker {
         let base = archiveData.startIndex
         let method = readU16(archiveData, at: base + cdCursor + 10)
         let crc = readU32(archiveData, at: base + cdCursor + 16)
-        let compSize = Int(readU32(archiveData, at: base + cdCursor + 20))
+        let compSize = Int(clamping: readU32(archiveData, at: base + cdCursor + 20))
         let uncompSize = readU32(archiveData, at: base + cdCursor + 24)
         let nameLen = Int(readU16(archiveData, at: base + cdCursor + 28))
         let extraLen = Int(readU16(archiveData, at: base + cdCursor + 30))
         let commentLen = Int(readU16(archiveData, at: base + cdCursor + 32))
-        let localOffset = Int(readU32(archiveData, at: base + cdCursor + 42))
+        let localOffset = Int(clamping: readU32(archiveData, at: base + cdCursor + 42))
 
-        guard cdCursor + 46 + nameLen + extraLen + commentLen <= eocd, localOffset + 30 <= eocd else {
+        guard cdCursor + 46 + nameLen + extraLen + commentLen <= eocd, localOffset <= eocd - 30 else {
             throw .damaged("Truncated entry header in intermediate ODF ZIP")
         }
         let pathBytes = Array(archiveData[(base + cdCursor + 46) ..< (base + cdCursor + 46 + nameLen)])
         let localNameLen = Int(readU16(archiveData, at: base + localOffset + 26))
         let localExtraLen = Int(readU16(archiveData, at: base + localOffset + 28))
         let dataStart = localOffset + 30 + localNameLen + localExtraLen
-        guard dataStart >= 0, compSize >= 0, dataStart + compSize <= eocd else {
+        guard compSize <= eocd - dataStart else {
             throw .damaged("Truncated compressed payload in intermediate ODF ZIP")
         }
         nextCursor = cdCursor + 46 + nameLen + extraLen + commentLen

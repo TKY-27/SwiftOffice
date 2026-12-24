@@ -176,13 +176,13 @@ struct XLSBWorkbookImporter {
             } else if rec.recordID == 0x009D, rec.payload.count >= 26 {
                 var reader = BinaryCursor(rec.payload)
                 try reader.skip(8)
-                let count = Int(try reader.readUInt32LE())
+                let count = Int(min(32_767, try reader.readUInt32LE()))
                 let delta = try reader.readFloat64LE()
                 try reader.skip(4)
                 let flags = try reader.readUInt16LE()
                 header.precisionAsShown = flags & 0x08 == 0
                 if flags & 0x04 != 0 {
-                    header.iteration = .init(maxIterations: min(32_767, count), maxChange: delta.isFinite ? delta : 0.001)
+                    header.iteration = .init(maxIterations: count, maxChange: delta.isFinite ? delta : 0.001)
                 }
             } else if rec.recordID == 0x009C, rec.payload.count >= 12 {
                 var reader = BinaryCursor(rec.payload)

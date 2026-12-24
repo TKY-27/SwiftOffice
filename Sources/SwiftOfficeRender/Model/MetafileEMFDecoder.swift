@@ -113,7 +113,7 @@ extension MetafileBinary {
     ) -> DIBHeaderInfo? {
         guard bmiLength >= 12, bmiStart >= 0, bitsStart >= 0,
               bmiStart + bmiLength <= bytes.count, bitsStart + bitsLength <= bytes.count else { return nil }
-        let headerSize = Int(u32(bytes, bmiStart))
+        let headerSize = Int(clamping: u32(bytes, bmiStart))
         guard headerSize >= 12, headerSize <= bmiLength else { return nil }
 
         let (dibW, dibH, topDown, bpp): (Int, Int, Bool, Int)
@@ -130,7 +130,7 @@ extension MetafileBinary {
             (dibW, topDown, dibH) = (Int(clamping: rawW), rawH < 0, Int(clamping: rawH < 0 ? -rawH : rawH))
             bpp = Int(u16(bytes, bmiStart + 14))
             compression = u32(bytes, bmiStart + 16)
-            clrUsed = Int(u32(bytes, bmiStart + 32))
+            clrUsed = Int(clamping: u32(bytes, bmiStart + 32))
         }
         guard compression == 0 || (compression == 3 && (bpp == 16 || bpp == 32)),
               bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32 else { return nil }
@@ -258,7 +258,7 @@ struct EMFEngine {
             recordCount += 1
             if recordCount > maxRecords { throw .limitExceeded("EMF record count exceeds security limit") }
             let recType = u32(bytes, offset)
-            let recSize = Int(u32(bytes, offset + 4))
+            let recSize = Int(clamping: u32(bytes, offset + 4))
             guard recSize >= 8, (recSize % 4) == 0 else { throw .unsupportedPicture("Malformed EMF record size") }
             let (recEnd, ov) = offset.addingReportingOverflow(recSize)
             guard !ov, recEnd <= bytes.count else { throw .unsupportedPicture("Truncated EMF record") }
@@ -558,7 +558,7 @@ extension EMFEngine {
 
     private mutating func parsePolyPoints(start: Int, end: Int, is16Bit: Bool, kind: PolyKind) {
         guard end - start >= 28 else { return }
-        let count = Int(u32(bytes, start + 24))
+        let count = Int(clamping: u32(bytes, start + 24))
         let stride = is16Bit ? 4 : 8
         guard count > 0, MetafileBinary.checkArrayBounds(offset: start + 28, count: count, stride: stride, end: end) else { return }
         var pts = [(Double, Double)]()
@@ -655,7 +655,7 @@ extension EMFEngine {
 
     private mutating func parsePolyPoly(start: Int, end: Int, is16Bit: Bool, closed: Bool) {
         guard end - start >= 32 else { return }
-        let (nPolys, totalPts) = (Int(u32(bytes, start + 24)), Int(u32(bytes, start + 28)))
+        let (nPolys, totalPts) = (Int(clamping: u32(bytes, start + 24)), Int(clamping: u32(bytes, start + 28)))
         guard nPolys > 0, MetafileBinary.checkArrayBounds(offset: start + 32, count: nPolys, stride: 4, end: end) else { return }
         let (ptsOffset, ptStride) = (start + 32 + nPolys * 4, is16Bit ? 4 : 8)
         guard MetafileBinary.checkArrayBounds(offset: ptsOffset, count: totalPts, stride: ptStride, end: end) else { return }
@@ -663,8 +663,8 @@ extension EMFEngine {
         var subpaths = [[MetafileSegment]]()
         var ptCursor = 0
         for pIdx in 0..<nPolys {
-            let cnt = Int(u32(bytes, start + 32 + pIdx * 4))
-            guard cnt >= 0, ptCursor + cnt <= totalPts else { return }
+            let cnt = Int(clamping: u32(bytes, start + 32 + pIdx * 4))
+            guard cnt <= totalPts - ptCursor else { return }
             defer { ptCursor += cnt }
             guard cnt >= 2 else { continue }
             var segs = [MetafileSegment]()
@@ -691,7 +691,7 @@ extension EMFEngine {
     private mutating func parseExtCreatePen(start: Int, end: Int) {
         guard end - start >= 52 else { return }
         let (ih, penStyle, penWidth) = (u32(bytes, start + 8), u32(bytes, start + 28), Double(u32(bytes, start + 32)))
-        let (brushStyle, colorRaw, numEntries) = (u32(bytes, start + 36), u32(bytes, start + 40), Int(u32(bytes, start + 48)))
+        let (brushStyle, colorRaw, numEntries) = (u32(bytes, start + 36), u32(bytes, start + 40), Int(clamping: u32(bytes, start + 48)))
         if brushStyle == 1 {
             storeObject(ih, .pen(.nullPen))
             return
@@ -726,7 +726,7 @@ extension EMFEngine {
     private mutating func parseExtTextOut(start: Int, end: Int, isWide: Bool) {
         guard end - start >= 76 else { return }
         let (refX, refY) = (Double(i32W(bytes, start + 36)), Double(i32W(bytes, start + 40)))
-        let (nChars, offString, fOptions) = (Int(u32(bytes, start + 44)), Int(u32(bytes, start + 48)), u32(bytes, start + 52))
+        let (nChars, offString, fOptions) = (Int(clamping: u32(bytes, start + 44)), Int(clamping: u32(bytes, start + 48)), u32(bytes, start + 52))
         guard nChars > 0, (fOptions & 0x0010) == 0 else { return }
         let (strStart, ov) = start.addingReportingOverflow(offString)
         guard !ov, strStart >= start, strStart <= end else { return }
@@ -760,7 +760,7 @@ extension EMFEngine {
         nChars: Int,
         options: UInt32
     ) -> GDIState.TextAdvance? {
-        let offDx = Int(u32(bytes, recordStart + 72))
+        let offDx = Int(clamping: u32(bytes, recordStart + 72))
         guard offDx > 0 else { return nil }
         let (dxStart, overflow) = recordStart.addingReportingOverflow(offDx)
         guard !overflow else { return nil }
@@ -790,8 +790,8 @@ extension EMFEngine {
             x: Int(clamping: i32W(bytes, start + 32)), y: Int(clamping: i32W(bytes, start + 36)),
             w: Int(clamping: i32W(bytes, start + 40)), h: Int(clamping: i32W(bytes, start + 44))
         )
-        let (offBmi, cbBmi) = (Int(u32(bytes, start + 48)), Int(u32(bytes, start + 52)))
-        let (offBits, cbBits) = (Int(u32(bytes, start + 56)), Int(u32(bytes, start + 60)))
+        let (offBmi, cbBmi) = (Int(clamping: u32(bytes, start + 48)), Int(clamping: u32(bytes, start + 52)))
+        let (offBits, cbBits) = (Int(clamping: u32(bytes, start + 56)), Int(clamping: u32(bytes, start + 60)))
         let (cxDest, cyDest) = (i32W(bytes, start + 72), i32W(bytes, start + 76))
         guard MetafileBinary.checkSlice(base: start, relOffset: offBmi, length: cbBmi, end: end),
               MetafileBinary.checkSlice(base: start, relOffset: offBits, length: cbBits, end: end),
@@ -809,7 +809,7 @@ extension EMFEngine {
         let rop = u32(bytes, start + 40)
         let (xSrc, ySrc) = (Int(clamping: i32W(bytes, start + 44)), Int(clamping: i32W(bytes, start + 48)))
         let (offBmi, cbBmi, offBits, cbBits) = (
-            Int(u32(bytes, start + 84)), Int(u32(bytes, start + 88)), Int(u32(bytes, start + 92)), Int(u32(bytes, start + 96))
+            Int(clamping: u32(bytes, start + 84)), Int(clamping: u32(bytes, start + 88)), Int(clamping: u32(bytes, start + 92)), Int(clamping: u32(bytes, start + 96))
         )
         if MetafileBinary.checkSlice(base: start, relOffset: offBmi, length: cbBmi, end: end),
            MetafileBinary.checkSlice(base: start, relOffset: offBits, length: cbBits, end: end) {

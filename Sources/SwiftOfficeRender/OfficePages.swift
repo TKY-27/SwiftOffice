@@ -195,12 +195,17 @@ extension OfficeExportFormat {
         try OfficeError.accessingFile("Cannot create the folder '\(directory.path)'") {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        #if os(WASI)
+        let overwriting: Data.WritingOptions = [] // Foundation has no atomic writes there.
+        #else
+        let overwriting: Data.WritingOptions = .atomic
+        #endif
         return try (0..<count).map { index in
             let name = prefix + String(format: "-%04d", index + 1) + "." + format.fileExtension
             let url = directory.appendingPathComponent(name)
             let content = try data(index)
             try OfficeError.accessingFile("Cannot write '\(url.path)'") {
-                try content.write(to: url, options: replacing ? .atomic : .withoutOverwriting)
+                try content.write(to: url, options: replacing ? overwriting : .withoutOverwriting)
             }
             return url
         }

@@ -1,4 +1,6 @@
+#if canImport(Dispatch)
 import Dispatch
+#endif
 import Foundation
 import Testing
 @testable import SwiftXLSX
@@ -10,6 +12,9 @@ private func run(_ text: String, _ count: Int) -> String { String(repeating: tex
 struct DeepFormulaTests {
     /// Runs on a thread as small as those that servers use for their work.
     private static func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T {
+        #if os(WASI)
+        return body() // There are no threads.
+        #else
         nonisolated(unsafe) var result: T?
         let done = DispatchSemaphore(value: 0)
         let thread = Thread {
@@ -24,6 +29,7 @@ struct DeepFormulaTests {
         thread.start()
         done.wait()
         return result!
+        #endif
     }
 
     private static func calculated(_ formula: String) -> CellValue? {

@@ -236,7 +236,7 @@ extension CFFTable {
         items.reserveCapacity(count)
         for idx in 1...count {
             let next = readOffset(in: raw, at: offTableStart + idx * offSize, size: offSize)
-            guard next >= prev, dataBase + next <= raw.count else { return nil }
+            guard next >= prev, next <= raw.count - dataBase else { return nil }
             items.append(ByteRange(start: dataBase + prev, length: next - prev))
             prev = next
         }
@@ -309,7 +309,8 @@ extension CFFTable {
 
     /// Font programs are untrusted: reals and arithmetic can leave the range of `Int`, or not be numbers at all.
     static func integer(_ value: Double) -> Int {
-        clampedInt(value, min: Int(Int32.min), max: Int(Int32.max))
+        // Beyond the end of any font, and the sum of two still fits a 32-bit `Int`.
+        clampedInt(value, min: Int(Int32.min / 2), max: Int(Int32.max / 2))
     }
 
     private static func finiteReal(_ text: String) -> Double {

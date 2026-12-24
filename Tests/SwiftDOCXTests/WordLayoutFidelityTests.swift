@@ -1,4 +1,6 @@
+#if canImport(Dispatch)
 import Dispatch
+#endif
 import Foundation
 import Testing
 @testable import SwiftDOCX
@@ -589,6 +591,7 @@ struct WordLayoutFidelityTests {
         #expect(MemoryLayout<WordFlow>.size <= 1_500)
     }
 
+    #if !os(WASI) // There are no threads.
     @Test("Tables nested to the limit of the reader are drawn on a thread with a small stack")
     func deeplyNestedTables() {
         nonisolated(unsafe) var drawn = false
@@ -611,6 +614,7 @@ struct WordLayoutFidelityTests {
         done.wait()
         #expect(drawn)
     }
+    #endif
 
     #if canImport(Darwin)
     @Test("Scripts without spaces break between words", arguments: [

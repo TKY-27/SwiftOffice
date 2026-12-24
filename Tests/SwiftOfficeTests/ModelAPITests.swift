@@ -5,6 +5,7 @@ import Testing
 /// Opening and saving through the models themselves, and writes that must not lose data.
 @Suite("Model API")
 struct ModelAPITests {
+    #if !os(WASI) // The library opens and saves no files there.
     private func withFolder(_ body: (URL) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -34,6 +35,7 @@ struct ModelAPITests {
         // A password for a file that has none is not an error.
         #expect(try Workbook(data: book.data(), password: "p").sheets.count == 1)
     }
+    #endif
 
     @Test func anEmptyPasswordNeverSavesAnUnprotectedFile() throws {
         let word = WordDocument(blocks: [.paragraph("x")])
@@ -64,6 +66,7 @@ struct ModelAPITests {
         #expect(book.sheets.map(\.name) == ["A", "C"])
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func aStreamedFileAppearsOnlyWhenItIsComplete() throws {
         try withFolder { folder in
             let url = folder.appendingPathComponent("s.xlsx")
@@ -83,4 +86,5 @@ struct ModelAPITests {
             #expect(try names() == ["s.xlsx"])
         }
     }
+    #endif
 }

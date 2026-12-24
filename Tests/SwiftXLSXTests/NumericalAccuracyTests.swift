@@ -299,6 +299,7 @@ struct NumericalAccuracyTests {
 
     // MARK: - Stack-safe dependency evaluation
 
+    #if !os(WASI) // There are no threads.
     @Test func deepDownwardChainEvaluatesOnSmallThreadStack() {
         final class ResultBox: @unchecked Sendable {
             var top: CellValue?
@@ -323,6 +324,7 @@ struct NumericalAccuracyTests {
         #expect(box.top == .number(Double(depth)))
         #expect(box.bottom == .number(1))
     }
+    #endif
 
     @Test func cyclesAndConditionalBackEdgesKeepDynamicSemantics() {
         var sheet = Worksheet(name: "Cyc")

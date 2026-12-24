@@ -8,6 +8,14 @@ struct StreamingAndPivotTests {
 
     // MARK: - 1. Custom Package with Non-Standard Workbook Path, <rPh> Furigana, Row `s` Inheritance & Shared Formulas
 
+    private static func reader(_ file: URL, limits: SecurityLimits = .standard) throws -> StreamingXLSXReader {
+        #if os(WASI) // The library opens no files there.
+        try StreamingXLSXReader(data: Data(contentsOf: file), limits: limits)
+        #else
+        try StreamingXLSXReader(url: file, limits: limits)
+        #endif
+    }
+
     @Test func streamingReaderCustomRootFuriganaRowStyleSharedFormulaAndPrefixStripping() throws {
         let archiveData = try Self.makeCustomStreamingFixtureArchive()
 
@@ -17,7 +25,7 @@ struct StreamingAndPivotTests {
         defer { try? FileManager.default.removeItem(at: tempURL) }
         try archiveData.write(to: tempURL)
 
-        let urlReader = try StreamingXLSXReader(url: tempURL)
+        let urlReader = try Self.reader(tempURL)
         #expect(urlReader.sheetNames == ["TokyoSheet"])
 
         var rows: [StreamingRow] = []
@@ -45,7 +53,7 @@ struct StreamingAndPivotTests {
         // Verify SecurityLimits rejection on overly restrictive maxEntryCount
         let tinyLimits = SecurityLimits(maxArchiveSize: 1024 * 1024, maxEntryCount: 2)
         #expect(throws: OfficeError.self) {
-            _ = try StreamingXLSXReader(url: tempURL, limits: tinyLimits)
+            _ = try Self.reader(tempURL, limits: tinyLimits)
         }
     }
 
@@ -214,6 +222,7 @@ struct StreamingAndPivotTests {
 
     // MARK: - 3. Unretained Temporary Reader Lifetime & >150 KB Multi-Chunk 64 KB Compaction Round-Trip
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func streamingReaderUnretainedTemporaryLifetimeAndOpenRowStreamAlias() async throws {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwiftXLSX_TempLifetime_\(UUID().uuidString).xlsx")
@@ -248,6 +257,7 @@ struct StreamingAndPivotTests {
         }
         #expect(syncCount == 60)
     }
+    #endif
 
     @Test func streamingMultiChunk64KBBoundaryRoundTripAndWorksheetVisibility() throws {
         let tempURL = FileManager.default.temporaryDirectory
@@ -269,7 +279,7 @@ struct StreamingAndPivotTests {
         veryHiddenSheet.visibility = .veryHidden
 
         let wb = Workbook(sheets: [sstSheet, hiddenSheet, veryHiddenSheet])
-        try wb.write(to: tempURL)
+        try wb.data().write(to: tempURL)
 
         // Verify raw XML sizes exceed 150 KB (guaranteed multi-chunk 64 KB compactions)
         let rawArchive = try Data(contentsOf: tempURL)
@@ -280,7 +290,7 @@ struct StreamingAndPivotTests {
         #expect(wsBytes.count > 160_000)
 
         // Stream all 2,600 rows via unretained file-backed StreamingXLSXReader
-        let stream = try StreamingXLSXReader(url: tempURL).rows(ofSheetAt: 0)
+        let stream = try Self.reader(tempURL).rows(ofSheetAt: 0)
         var seenRows = 0
         while let row = try stream.nextRow() {
             seenRows += 1
@@ -296,7 +306,7 @@ struct StreamingAndPivotTests {
         #expect(seenRows == rowTotal)
 
         // Verify value-type Worksheet visibility round-trip
-        let reopened = try Workbook(contentsOf: tempURL)
+        let reopened = try Workbook(data: rawArchive)
         #expect(reopened.sheets[0].visibility == .visible)
         #expect(reopened.sheets[0].isHidden == false)
         #expect(reopened.sheets[1].visibility == .hidden)

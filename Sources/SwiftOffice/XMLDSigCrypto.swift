@@ -339,7 +339,7 @@ enum ASN1DER {
             guard acc >= 128 else { return nil }
             length = acc
         }
-        guard length >= 0 && cursor + length <= end else { return nil }
+        guard length >= 0 && length <= end - cursor else { return nil }
         let nodeEnd = cursor + length
         let slice = bytes[cursor ..< nodeEnd]
         let raw = bytes[nodeStart ..< nodeEnd]

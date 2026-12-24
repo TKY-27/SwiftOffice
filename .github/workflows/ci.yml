@@ -307,23 +307,65 @@ jobs:
           }
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
-  wasi-check:
-    name: WebAssembly (Swift 6.0.3)
+  webassembly:
+    name: WebAssembly (Swift 6.4.4)
     runs-on: ubuntu-24.04
-    # The official image pins the exact compiler the SwiftWasm 6.0.3 SDK requires
-    # (swift-actions/setup-swift still runs on the deprecated Node 20 runtime).
+    # A Swift SDK works only with the compiler of the same version.
     container:
-      image: swift:6.0.3-noble
+      image: swift:6.4.4-noble
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the WebAssembly SDK
+      - name: Install the WebAssembly SDK and Wasmtime
         run: |
-          swift --version
           swift sdk install \
-            https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0.3-RELEASE/swift-wasm-6.0.3-RELEASE-wasm32-unknown-wasi.artifactbundle.zip \
-            --checksum 31d3585b06dd92de390bacc18527801480163188cd7473f492956b5e213a8618
-      - name: Build all modules for wasm32-unknown-wasi
-        run: swift build --swift-sdk 6.0.3-RELEASE-wasm32-unknown-wasi --target SwiftOffice
+            https://download.swift.org/swift-6.4.4-release/wasm-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_wasm.artifactbundle.tar.gz \
+            --checksum 01e9c7af493f398d545050d5279901fff0fd9f3d0bd2fb345fd5ea862063a734
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl python3 xz-utils
+          curl -sSfLo /tmp/wasmtime.tar.xz \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
+          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
+          tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
+      - name: Build
+        run: swift build --build-tests --swift-sdk swift-6.4.4-RELEASE_wasm
+      # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
+      - name: Test
+        run: python3 Scripts/test-wasm.py "$(swift build --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
+
+  apple-devices:
+    name: Apple devices (${{ matrix.platform }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [iOS, tvOS, watchOS, visionOS]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build every library
+        run: |
+          xcodebuild -list
+          for scheme in SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX SwiftOffice SwiftOfficeC; do
+            xcodebuild build -quiet -scheme "$scheme" -destination 'generic/platform=${{ matrix.platform }}' \
+              -derivedDataPath .build/xcode SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+          done
+          find .build/xcode/Build/Products -name '*.o' -maxdepth 2 | xargs -n1 lipo -info
+      # Apple Watch Series 4 to 8 use 64-bit instructions with 32-bit pointers.
+      - name: Check the architectures of the watch
+        if: matrix.platform == 'watchOS'
+        run: lipo .build/xcode/Build/Products/Debug-watchos/SwiftOffice.o -verify_arch arm64_32 arm64
+
+  ios-simulator:
+    name: iOS simulator
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test
+        run: |
+          device="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for name in sorted(runtimes) if ".iOS-" in name for d in runtimes[name] if "iPhone" in d["name"]))
+          ')"
+          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath .build/xcode
 
   supply-chain-audit:
     name: Dependencies and SBOM

@@ -432,7 +432,7 @@ extension WordDocument {
         if !canContinue && !canFillCol {
             if let explicitStart = section.pageNumberStart {
                 // A file may ask for any number, and the pages after it count on.
-                state.displayPage = min(max(explicitStart, 0), Int(Int32.max))
+                state.displayPage = min(max(explicitStart, 0), Int(Int32.max) / 2)
             } else if secIdx > 0 {
                 if section.breakType == .evenPage && state.displayPage % 2 != 0 {
                     state.displayPage += 1

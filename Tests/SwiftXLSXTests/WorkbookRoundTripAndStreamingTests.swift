@@ -298,7 +298,7 @@ private extension WorkbookRoundTripAndStreamingTests {
         }
         let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        try data.write(to: dirURL.appendingPathComponent(name), options: .atomic)
+        try data.write(to: dirURL.appendingPathComponent(name))
     }
 
     static func make64KBStraddleArchive() throws -> Data {

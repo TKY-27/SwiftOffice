@@ -435,6 +435,9 @@ struct CrossModuleSmokeTests {
         #expect(res["C8"]?.value == .number(480))
         #expect(res["J2"]?.value == .number(10))
 
+        var word = OfficeDocument(WordDocument(blocks: [.paragraph("CLI check 明石市")]))
+        word.properties.author = "Classified Author"
+        #if !os(WASI) // The library opens and saves no files there.
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("swiftoffice-e2e-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -445,8 +448,6 @@ struct CrossModuleSmokeTests {
         let outOdt = tmpDir.appendingPathComponent("out.odt")
         let sanDocx = tmpDir.appendingPathComponent("san.docx")
 
-        var word = OfficeDocument(WordDocument(blocks: [.paragraph("CLI check 明石市")]))
-        word.properties.author = "Classified Author"
         try word.write(to: srcDocx)
 
         #expect(try CLIIntegrationTests.captureCLI(["encrypt", srcDocx.path, "-o", encDocx.path, "--password", "CliPass!2026"]).code == 0)
@@ -455,6 +456,7 @@ struct CrossModuleSmokeTests {
         #expect(try CLIIntegrationTests.captureCLI(["sanitize", outOdt.path, "-o", sanDocx.path, "--profile", "maximum"]).code == 0)
         #expect(try CLIIntegrationTests.captureCLI(["diff", srcDocx.path, sanDocx.path]).code == 0)
         #expect(try CLIIntegrationTests.captureCLI(["inspect", encDocx.path]).code == 0)
+        #endif
 
         let pngConv = try word.convertData(to: "png")
         #expect(pngConv.starts(with: [0x89, 0x50, 0x4E, 0x47]))
