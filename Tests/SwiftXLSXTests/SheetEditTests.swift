@@ -38,6 +38,24 @@ import Testing
         }
     }
 
+    @Test func anEmptyImportedPivotCanOccupyASingleCell() throws {
+        var book = try pivotBook()
+        book.sheets[1].cells.removeAll()
+        var package = try OPCPackage(data: book.data())
+        var doc = try #require(try package.xmlPart(definition))
+        doc.root.children.removeAll {
+            if case .element(let node) = $0 { return node.localName == "dataFields" }
+            return false
+        }
+        doc.root.mapElements { if $0.localName == "location" { $0[attribute: "ref"] = "A1" } }
+        try package.setXMLPart(definition, contentType: nil, document: doc)
+        var opened = try Workbook(data: package.serialize())
+        try opened.refreshPivotTables()
+        #expect(try OPCPackage(data: opened.data()).partData(definition) == package.partData(definition))
+        opened.sheets[0]["C2"] = 11
+        #expect(throws: OfficeError.self) { try opened.refreshPivotTables() }
+    }
+
     @Test func hiddenAxisItemsFollowTheirValuesWhenTheCacheChanges() throws {
         var package = try OPCPackage(data: pivotBook().data())
         let xml = String(decoding: try #require(package.partData(definition)), as: UTF8.self)

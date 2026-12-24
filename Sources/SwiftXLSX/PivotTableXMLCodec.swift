@@ -593,7 +593,7 @@ struct ImportedPivot: Sendable {
     var model: PivotTable
     let path: String
     let cachePath: String
-    let resultRange: CellRange?
+    let resultRange: CellRange
     let recordCount: Int?
     /// Whether a refresh made the saved parts outdated.
     var isStale = false
@@ -653,6 +653,7 @@ enum PivotXMLPackageReader {
                     model.namedSource = cacheInfo.namedSource
                     let ref = pivotDoc.root.firstChild(localName: "location")?[attribute: "ref"]
                     let range = ref.flatMap { try? CellRange($0) }
+                        ?? CellRange(uncheckedStart: model.targetOrigin, end: model.targetOrigin)
                     results.append(ImportedPivot(
                         model: model, path: pivotPath, cachePath: cachePath, resultRange: range,
                         recordCount: cacheDoc.root[attribute: "recordCount"].flatMap(Int.init)
