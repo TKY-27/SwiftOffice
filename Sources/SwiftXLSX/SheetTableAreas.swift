@@ -26,7 +26,7 @@ extension Workbook {
     }
 
     private func pivotAreas(of sheet: Worksheet, styles: TableStyleSheet) -> [TableStyleArea] {
-        guard let source, let path = sheet.sourcePath else { return [] }
+        guard let source, let path = source.path(of: sheet) else { return [] }
         return source.package.relationships(for: path).filter { !$0.isExternal && $0.type.hasSuffix("/pivotTable") }
             .compactMap { relationship in
                 guard let part = try? SpreadsheetXML.path(relationship, from: path),

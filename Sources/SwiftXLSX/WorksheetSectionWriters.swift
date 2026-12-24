@@ -313,7 +313,7 @@ extension Worksheet {
         nextDrawingID: inout Int
     ) throws {
         let drawingsModified = drawings.contains(where: \.isAuthored)
-            || (original.map { $0.drawings != drawings } ?? !drawings.isEmpty)
+            || (original.map { $0.drawings != drawings } ?? !(drawings.isEmpty && preservedDrawingAnchors.isEmpty))
         guard drawingsModified else { return }
 
         let wsOrder = SpreadsheetSchemaOrder.worksheet
@@ -344,6 +344,10 @@ extension Worksheet {
         while package.hasPart("/xl/drawings/drawing\(nextDrawingID).xml") { nextDrawingID += 1 }
         let drawingPart = "/xl/drawings/drawing\(nextDrawingID).xml"
         nextDrawingID += 1
+        package.relationshipsByPart[drawingPart] = nil
+        try relatePreserved(
+            preservedDrawingAnchors.flatMap(\.relationships), to: drawingPart, isCopy: original == nil, package: &package, limits: limits
+        )
         let drawingDoc = try writeDrawingPart(
             drawingPart: drawingPart,
             package: &package,
@@ -373,6 +377,7 @@ extension Worksheet {
         normPart: String,
         root: inout SwiftOfficeCore.XMLElement,
         original: Worksheet?,
+        limits: SecurityLimits,
         package: inout OPCPackage,
         nextCommentsID: inout Int
     ) throws {
@@ -419,16 +424,7 @@ extension Worksheet {
             defaultExtensionType: ("vml", vmlMime),
             data: Data(buildCommentsVML().utf8)
         )
-        for vRel in preservedVMLRelationships {
-            let relTarget = vRel.target(from: vmlPart)
-            _ = package.addRelationship(
-                from: vmlPart,
-                type: vRel.type,
-                target: relTarget,
-                isExternal: vRel.isExternal,
-                preferredId: vRel.oldId
-            )
-        }
+        try relatePreserved(preservedVMLRelationships, to: vmlPart, isCopy: original == nil, package: &package, limits: limits)
         let vmlRid = package.addRelationship(
             from: part,
             type: OPCNamespaces.relationships + "/vmlDrawing",

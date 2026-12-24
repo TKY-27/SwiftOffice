@@ -220,9 +220,7 @@ extension Worksheet {
             }
             return SwiftOfficeCore.XMLDocument(root: root)
         }
-        for preserved in preservedDrawingAnchors {
-            anchorNodes.append(Self.remapPreservedAnchor(preserved, drawingPart: drawingPart, package: &package))
-        }
+        anchorNodes += preservedDrawingAnchors.map(\.element)
         let wsDr = SwiftOfficeCore.XMLElement(
             "xdr:wsDr",
             [
@@ -247,39 +245,24 @@ extension Worksheet {
         return ids
     }
 
-    private static func remapPreservedAnchor(
-        _ preserved: PreservedDrawingAnchor,
-        drawingPart: String,
-        package: inout OPCPackage
-    ) -> SwiftOfficeCore.XMLElement {
-        guard !preserved.relationships.isEmpty else { return preserved.element }
-        var idMap: [String: String] = [:]
-        for rel in preserved.relationships {
-            let target = rel.target(from: drawingPart)
-            let newId = package.addRelationship(
-                from: drawingPart,
-                type: rel.type,
-                target: target,
-                isExternal: rel.isExternal
+    /// Relates `part` to the parts that preserved content uses, under the same names, so that the content stays as it is.
+    /// A copy of a sheet gets copies of them: Excel refuses a workbook in which two sheets share a SmartArt.
+    func relatePreserved(
+        _ relationships: [PreservedPartRelationship], to part: String, isCopy: Bool, package: inout OPCPackage, limits: SecurityLimits
+    ) throws {
+        let source = home?.package ?? package
+        var copies: [String: String] = [:]
+        var written = Set<String>()
+        for var link in relationships where written.insert(link.oldId).inserted {
+            if isCopy, let old = link.part, !link.type.hasSuffix("/hyperlink") {
+                guard source.hasPart(old) else { continue }
+                let isShared = link.type.hasSuffix("/image") && package.partData(old) == source.partData(old)
+                if !isShared { link.part = try package.copyPart(old, of: source, copies: &copies, limits: limits) }
+            }
+            _ = package.addRelationship(
+                from: part, type: link.type, target: link.target(from: part), isExternal: link.isExternal, preferredId: link.oldId
             )
-            idMap[rel.oldId] = newId
         }
-        func rewrite(_ el: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
-            var copy = el
-            for idx in copy.attributes.indices where copy.attributes[idx].name.hasPrefix("r:") {
-                if let mapped = idMap[copy.attributes[idx].value] {
-                    copy.attributes[idx].value = mapped
-                }
-            }
-            copy.children = copy.children.map { child in
-                if case .element(let childEl) = child {
-                    return .element(rewrite(childEl))
-                }
-                return child
-            }
-            return copy
-        }
-        return rewrite(preserved.element)
     }
 
     private static func buildAnchorMarker(
