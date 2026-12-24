@@ -36,12 +36,14 @@ extension FormulaEvaluationEngine {
             return try liftUnaryString(arguments, context: context) { .number(Double(textUnit.count($0))) }
         case "LOWER":
             return try liftUnaryString(arguments, context: context) { text in
+                guard text.contains("Σ") else { return .text(text.lowercased()) }
                 let finalSigma = text.replacingOccurrences(of: #"Σ(?!\p{L})"#, with: "ς", options: .regularExpression)
                 return .text(finalSigma.lowercased())
             }
         case "UPPER":
-            return try liftUnaryString(arguments, context: context) {
-                .text($0.components(separatedBy: "ß").map { $0.uppercased() }.joined(separator: "ß"))
+            return try liftUnaryString(arguments, context: context) { text in
+                guard text.contains("ß") else { return .text(text.uppercased()) }
+                return .text(text.components(separatedBy: "ß").map { $0.uppercased() }.joined(separator: "ß"))
             }
         case "PROPER":
             return try liftUnaryString(arguments, context: context) { .text(Self.toProperCase($0)) }

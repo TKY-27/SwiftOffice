@@ -475,16 +475,17 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> Double {
         let f = Double(frequency), c = 100.0 * rate / f, e = schedule.daysInPeriod
         guard e > 0.0 else { throw .num }
-        let w = (e - schedule.daysBS) / e, accrued = c * (schedule.daysBS / e)
+        let accrued = c * (schedule.daysBS / e)
 
         if schedule.count == 1 {
-            let denom = 1.0 + w * (yld / f)
+            let denom = 1.0 + (e - schedule.daysBS) / e * (yld / f)
             guard denom > 0.0 else { throw .num }
             let res = (redemption + c) / denom - accrued
             guard res.isFinite else { throw .num }
             return res
         }
 
+        let w = schedule.daysNC / e
         let g = 1.0 + yld / f
         guard g > 0.0 else { throw .num }
         var pv = redemption / pow(g, Double(schedule.count - 1) + w)
@@ -501,7 +502,7 @@ extension FormulaEvaluationEngine {
         let f = Double(frequency)
         // For a single coupon YIELD uses the full coupon span, including a leap day.
         let e = schedule.count == 1 ? schedule.daysBS + schedule.daysNC : schedule.daysInPeriod
-        let dsc = e - schedule.daysBS
+        let dsc = schedule.daysNC
         guard e > 0.0, dsc > 0.0 else { throw .num }
 
         if schedule.count == 1 {

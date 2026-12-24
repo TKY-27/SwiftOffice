@@ -172,3 +172,21 @@ extension FormulaOracleTests {
         #expect(book.sheets[0]["D1"]?.value == .number(1))
     }
 }
+
+extension FormulaOracleTests {
+    @Test func neighboringExcelBoundaries() {
+        let book = Workbook(sheets: [Worksheet(name: "S")])
+        // [MS-OI29500] 2.1.1075(d). The issue date must precede settlement.
+        #expect(book.evaluate("YIELDMAT(39522,39755,39522,0.0625,100,1)") == .error(.num))
+        #expect(book.evaluate("SMALL({3,1,2},1.5)") == .number(2))
+        #expect(book.evaluate("MROUND(7.05,0.1)").doubleValue.map { abs($0 - 7.1) < 1e-12 } == true)
+        for name in ["SIN", "COS", "TAN", "SEC", "CSC", "COT"] {
+            #expect(book.evaluate("\(name)(-134217728)") == .error(.num))
+            #expect(book.evaluate("\(name)(134217727)").doubleValue != nil)
+        }
+        #expect(book.evaluate("NETWORKDAYS.INTL(1,5,\"1111111\")") == .number(0))
+        #expect(book.evaluate("WORKDAY.INTL(1,5,\"1111111\")") == .error(.value))
+        #expect(book.evaluate("VALUE(\"-2 1/4\")") == .number(-2.25))
+        #expect(book.evaluate("VALUE(\"1 1/0\")") == .error(.value))
+    }
+}

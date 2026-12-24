@@ -61,7 +61,7 @@ extension FormulaEvaluationEngine {
                 throw .num
             }
             if isYield {
-                guard fifth > 0.0 else { throw .num }
+                guard fifth > 0.0, issue < settlement else { throw .num }
             } else {
                 guard fifth >= 0.0 else { throw .num }
             }

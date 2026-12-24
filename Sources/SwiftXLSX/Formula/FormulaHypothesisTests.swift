@@ -156,7 +156,8 @@ extension FormulaEvaluationEngine {
         let coefficient: Double
         if degressive {
             let life = 1 / rate
-            // Excel also applies the first coefficient to fractional lives below three years.
+            // Excel accepts a life of 2.5 years despite the documented exclusion of (2, 3).
+            guard life >= 2, !(life > 4 && life < 5) else { throw .num }
             coefficient = life <= 4 ? 1.5 : life <= 6 ? 2 : 2.5
         } else {
             coefficient = 1

@@ -326,6 +326,7 @@ extension FormulaEvaluationEngine {
         case "MOD":
             return try liftBinaryNumber(arguments, context: context) { n, d throws(ExcelError) in
                 guard d != 0.0 else { throw .div0 }
+                // shortcut: the recorded quotient exceeds 1e14, refine the cutoff with boundary measurements.
                 guard abs(n / d) < 1e14 else { throw .num }
                 let remainder = n.truncatingRemainder(dividingBy: d)
                 return remainder != 0 && remainder.sign != d.sign ? remainder + d : remainder
