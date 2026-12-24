@@ -33,16 +33,17 @@ extension SwiftOfficeCore.XMLElement {
     }
 
     mutating func preserveRootAttributes(_ source: [SwiftOfficeCore.XMLAttribute]) {
-        for attr in source where self[attribute: attr.name] == nil {
+        // Office 2007 writes `ve:Ignorable`, which is the same attribute.
+        let own = attributes.first { $0.hasLocalName("Ignorable") }
+        for attr in source where self[attribute: attr.name] == nil && !(own != nil && attr.hasLocalName("Ignorable")) {
             attributes.append(attr)
         }
-        if let existing = source.first(where: { $0.name == "mc:Ignorable" })?.value,
-           let generated = self[attribute: "mc:Ignorable"], existing != generated {
-            var prefixes = existing.split(whereSeparator: \.isWhitespace)
-            for token in generated.split(whereSeparator: \.isWhitespace) where !prefixes.contains(token) {
+        if let own, let other = source.first(where: { $0.hasLocalName("Ignorable") })?.value, other != own.value {
+            var prefixes = other.split(whereSeparator: \.isWhitespace)
+            for token in own.value.split(whereSeparator: \.isWhitespace) where !prefixes.contains(token) {
                 prefixes.append(token)
             }
-            self[attribute: "mc:Ignorable"] = prefixes.joined(separator: " ")
+            self[attribute: own.name] = prefixes.joined(separator: " ")
         }
     }
 
@@ -52,7 +53,7 @@ extension SwiftOfficeCore.XMLElement {
         if let prefix, unbound(prefix) { return prefix }
         for attr in attributes where !attr.isNamespaceDeclaration {
             if let prefix = attr.prefix, unbound(prefix) { return prefix }
-            if attr.name == "mc:Ignorable" || (localName == "Choice" && attr.name == "Requires") {
+            if attr.hasLocalName("Ignorable") || (localName == "Choice" && attr.name == "Requires") {
                 for token in attr.value.split(whereSeparator: \.isWhitespace) where unbound(String(token)) {
                     return String(token)
                 }

@@ -86,8 +86,8 @@ extension PackageSerializer {
             ("Slides", originals.count, presentation.slides.count), ("Notes", before.notes, after.notes),
             ("HiddenSlides", before.hiddenSlides, after.hiddenSlides), ("MMClips", before.mediaClips, after.mediaClips)
         ] where old != new {
-            guard let value = root.firstChild(localName: name).flatMap({ Int($0.textContent) }) else { continue }
-            OPCPackage.upsertElementChild(name, value: String(max(0, Int64(clamping: value) &+ Int64(new - old))), in: &root)
+            guard let value = root.firstChild(localName: name).flatMap({ Int32($0.textContent) }) else { continue }
+            OPCPackage.upsertElementChild(name, value: String(max(0, Int64(value) + Int64(new - old))), in: &root)
         }
         if store.originalSlideSize != presentation.slideSize, root.firstChild(localName: "PresentationFormat") != nil {
             OPCPackage.upsertElementChild("PresentationFormat", value: formatName, in: &root)
@@ -121,11 +121,10 @@ extension PackageSerializer {
             return
         }
         let countNodes = counts.elementChildren, nameNodes = names.elementChildren
-        // A count beyond the list gives a start beyond it, which the next line refuses.
-        let start = stride(from: 1, to: last, by: 2).reduce(0) {
-            $0 + min(max(Int(countNodes[$1].textContent) ?? 0, 0), nameNodes.count)
+        let start = stride(from: 1, to: last, by: 2).reduce(0) { total, index in
+            total + min(max(0, Int(countNodes[index].textContent) ?? 0), nameNodes.count)
         }
-        guard nameNodes.indices.contains(start + max(0, originals.count - 1)) || originals.isEmpty else { return }
+        guard start + originals.count <= nameNodes.count else { return }
         let updated = zip(presentation.slides, sources).map { slide, source -> SwiftOfficeCore.XMLElement in
             if let source, originals[source].title.isExactly(slide.title) { return nameNodes[start + source] }
             let title = (slide.title ?? "").replacingOccurrences(of: "\n", with: " ")

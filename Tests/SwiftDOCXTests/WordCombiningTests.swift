@@ -269,6 +269,59 @@ struct WordCombiningTests {
         #expect(owners == [["4", nil], ["1", "0A000001"], ["2", "0A000002"], ["3", "0A000003"]])
     }
 
+    @Test func textThatIsCopiedWithItsCommentsBringsCopiesOfThem() throws {
+        // Comment 2 answers comment 1.
+        var document = try Fixture.commented()
+        let paragraphs = document.sections[0].blocks
+        paragraphs.forEach { document.append($0) }
+        document.append(paragraphs[1])
+        #expect(document.validate().errors.isEmpty)
+        let package = try OPCPackage(data: document.data())
+        let body = try #require(package.xmlPart(Fixture.main)?.root)
+        func ids(_ name: String) -> [String] {
+            var found: [String] = []
+            func visit(_ element: SwiftOfficeCore.XMLElement) {
+                if element.localName == name { found.append(element.attribute(localName: "id") ?? "") }
+                element.elementChildren.forEach(visit)
+            }
+            visit(body)
+            return found
+        }
+        for name in ["commentReference", "commentRangeStart", "commentRangeEnd"] {
+            #expect(ids(name) == ["1", "2", "3", "4", "5", "6", "7"], "\(name)")
+        }
+        let comments = try #require(package.xmlPart("/word/comments.xml")?.root).elementChildren
+        #expect(comments.map(\.textContent) == ["Parent", "Reply", "Done", "Parent", "Reply", "Done", "Reply"])
+        let marks = comments.map { $0.elementChildren.last?.attribute(localName: "paraId") }
+        #expect(Set(marks).count == 7 && !marks.contains(nil))
+        let extended = try Fixture.entries(package, "commentsExtended")
+        #expect(extended.map(\.first) == marks)
+        // The last reply came without the comment that it answers.
+        #expect(extended.map { $0[1] } == [nil, marks[0], nil, nil, marks[3], nil, nil])
+        let durable = try #require(package.xmlPart("/word/commentsIds.xml")?.root).elementChildren
+        #expect(durable.map { $0.attribute(localName: "paraId") }.contains(marks[3]))
+        let numbers = durable.map { $0.attribute(localName: "durableId") }
+        #expect(Set(numbers).count == durable.count)
+        let extensible = try Fixture.entries(package, "commentsExtensible").map(\.first)
+        #expect(Set(extensible).count == extensible.count && Set(extensible).isSubset(of: Set(numbers)))
+        #expect(try WordDocument(data: package.serialize()).comments.count == 7)
+    }
+
+    @Test func aFurtherReferenceToACommentGetsACopyAndOneToAMissingCommentGoes() throws {
+        let comment = WordComment(id: 1, author: "A", text: "Note")
+        let marked = WordParagraph(content: [.text(WordRun("a", commentIDs: [1])), .commentReference(1), .commentReference(7)])
+        let deleted = WordInlineRevision(type: .deletion, author: "A", content: [.commentReference(1)])
+        let last = WordParagraph(content: [.text(WordRun("b", commentIDs: [1])), .commentReference(1), .revision(deleted)])
+        let document = WordDocument(blocks: [.paragraph(marked), .paragraph(last)], comments: [comment])
+        #expect(document.validate().issues.map(\.code) == ["DOCX_UNRESOLVED_COMMENT"])
+        let read = try WordDocument(data: document.data())
+        #expect(read.comments.map(\.plainText) == ["Note", "Note", "Note"] && Set(read.comments.map(\.id)).count == 3)
+        let marks = read.paragraphs.compactMap { paragraph -> [Int]? in
+            if case .text(let run)? = paragraph.content.first { run.commentIDs } else { nil }
+        }
+        #expect(marks == [[1], [read.comments[1].id]])
+    }
+
     @Test func commentsFromJSONKeepTheirReplies() throws {
         var document = try Fixture.commented()
         let before = try Fixture.entries(OPCPackage(data: document.data()), "commentsExtended")

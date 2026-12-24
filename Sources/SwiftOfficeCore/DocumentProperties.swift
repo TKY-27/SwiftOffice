@@ -231,8 +231,11 @@ extension OPCPackage {
 
     /// Strict files write `extendedProperties` for `extended-properties`.
     package static func documentPropertyRelationship(_ suffix: String, in rootRels: [OPCRelationship]) -> OPCRelationship? {
-        rootRels.first {
+        // A save would replace the document if its own part were taken for the properties.
+        let main = rootRels.first { $0.type.hasSuffix("/officeDocument") }.map { resolveTarget($0.target, relativeTo: "/") }
+        return rootRels.first {
             !$0.isExternal && !hasURIScheme($0.target) && transitionalAddress($0.type).hasSuffix(suffix)
+                && resolveTarget($0.target, relativeTo: "/") != main
         }
     }
 

@@ -4,6 +4,13 @@ import SwiftOfficeCore
 @testable import SwiftOfficeRender
 @testable import SwiftPPTX
 
+#if os(WASI)
+/// A time limit there always waits until it is over, because one thread runs both.
+private let stopsEndlessLoops = ConditionTrait.enabled(if: true)
+#else
+private let stopsEndlessLoops = TimeLimitTrait.timeLimit(.minutes(15))
+#endif
+
 @Suite("Retain-GID TrueType subsetting, composite point matching, glyph cache, and TA_UPDATECP")
 struct FontSubsettingAndMetafileTests {
     private static let alias = "SyntheticCompositeTTF"
@@ -52,6 +59,15 @@ struct FontSubsettingAndMetafileTests {
             #expect(subset[kept[gid]] == full[original[gid]], "retained glyph \(gid) is byte-identical")
         }
         #expect(subset.count < full.count)
+    }
+
+    @Test("Compound glyphs that consist of each other take little time and memory", stopsEndlessLoops)
+    func nestedCompoundGlyphsAreBounded() throws {
+        let data = SyntheticSFNTBuilder.makeNestedTrueTypeFont(familyName: "Nested", postScriptName: "Nested")
+        let face = try #require(SFNTFontFace.parseFaces(from: data).first)
+        let segments = try #require(face.outlineSegments(for: 1))
+        #expect(!segments.isEmpty)
+        #expect(segments.count < 100_000)
     }
 
     @Test func componentWalkerFollowsMoreComponentsAndArgumentSizes() {

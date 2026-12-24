@@ -192,7 +192,8 @@ package enum OpenDocumentCodec: Sendable {
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Workbook {
         let pkg = try ODFPackageLoader.load(from: archive, limits: limits)
-        return try ODSContentReader(limits: limits, catalog: pkg.catalog).read(pkg: pkg)
+        var reader = ODSContentReader(limits: limits, catalog: pkg.catalog)
+        return try reader.read(pkg: pkg)
     }
 
     /// Reads an `.odp` OpenDocument Presentation archive into a `Presentation`.

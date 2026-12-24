@@ -41,6 +41,8 @@ package struct KinsokuLaidOutLine: Sendable {
 package enum KinsokuTextLayout {
     package static let bulletHangingPoints = 18.0
     package static let levelStepPoints = 27.0
+    /// Invisible, but a line may end behind it, with a hyphen then.
+    package static let softHyphen: Character = "\u{00AD}"
 
     package struct IndexedGrapheme {
         var character: Character
@@ -50,6 +52,8 @@ package enum KinsokuTextLayout {
         var isWhitespace: Bool
         var isCJKOrFullwidth: Bool
         var isLatinWordChar: Bool
+        /// Width of the hyphen that a soft hyphen turns into at the end of a line.
+        var hyphenPoints = 0.0
     }
 
     package struct BreakToken {
@@ -120,7 +124,7 @@ package enum KinsokuTextLayout {
                     w += next.advancePoints
                     mf = max(mf, next.fontSize)
                     i += 1
-                    if next.character == "-" { break }
+                    if next.character == "-" || next.character == softHyphen { break }
                 }
                 base.append(BreakToken(graphemes: group, widthPoints: w, maxFontSize: mf, isAllWhitespace: false))
             } else {
@@ -411,13 +415,15 @@ extension KinsokuTextLayout {
                 before: segRuns[..<rIdx].last { !$0.plainText.isEmpty }?.plainText.last,
                 after: segRuns[(rIdx + 1)...].first { !$0.plainText.isEmpty }?.plainText.first
             )
+            let hyphen = text.contains(softHyphen) ? measure(run.style, "-", rSize, TextContext()).reduce(0, +) : 0
             for (ch, adv) in zip(text, measure(run.style, text, rSize, context)) where ch != "\n" && ch != "\r" {
                 let isSpace = ch == " " || ch == "\t" || ch == "\u{00A0}"
                 let isCJK = HeuristicTextMeasurer.isCJKOrFullwidthCharacter(ch)
                 let isWord = !isSpace && !isCJK && HeuristicTextMeasurer.isLatinWordCharacter(ch)
                 segGraphemes.append(IndexedGrapheme(
                     character: ch, runIndex: rIdx, fontSize: rSize, advancePoints: adv,
-                    isWhitespace: isSpace, isCJKOrFullwidth: isCJK, isLatinWordChar: isWord
+                    isWhitespace: isSpace, isCJKOrFullwidth: isCJK, isLatinWordChar: isWord,
+                    hyphenPoints: ch == softHyphen ? hyphen : 0
                 ))
             }
         }
@@ -453,6 +459,14 @@ extension KinsokuTextLayout {
         var segLines: [KinsokuLaidOutLine] = []
 
         func flushSegLine(isLast: Bool) {
+            if !isLast, let token = lineTokens.indices.last, let end = lineTokens[token].graphemes.indices.last {
+                let width = lineTokens[token].graphemes[end].hyphenPoints
+                if width > 0 {
+                    lineTokens[token].graphemes[end].character = "-"
+                    lineTokens[token].graphemes[end].advancePoints = width
+                    lineWidth += width
+                }
+            }
             let trailW = trailingWhitespaceWidth(of: lineTokens)
             let visibleW = max(0.0, lineWidth - trailW)
             let spans = buildSpans(from: lineTokens, runs: segRuns)
@@ -481,7 +495,9 @@ extension KinsokuTextLayout {
         for token in tokens {
             // Spaces are dropped where a line wraps, not where the text starts with them.
             if lineTokens.isEmpty && token.isAllWhitespace && !segLines.isEmpty { continue }
-            if breakLimit.isFinite && !lineTokens.isEmpty && (lineWidth + token.nonWhitespaceWidth > breakLimit) {
+            // shortcut: a word also needs the room of its hyphen where the rest of it would be narrower than that.
+            let needed = token.nonWhitespaceWidth + (token.graphemes.last?.hyphenPoints ?? 0)
+            if breakLimit.isFinite && !lineTokens.isEmpty && (lineWidth + needed > breakLimit) {
                 flushSegLine(isLast: false)
                 if token.isAllWhitespace { continue }
             }
@@ -530,7 +546,7 @@ extension KinsokuTextLayout {
         var curWidth = 0.0
         var curSize = flat[0].fontSize
 
-        for g in flat {
+        for g in flat where g.character != softHyphen {
             if g.runIndex != curIdx {
                 let run = runs[curIdx]
                 spans.append(KinsokuStyledSpan(
@@ -871,7 +887,7 @@ extension HeuristicTextMeasurer {
             return (0x61...0x7A).contains(ascii | 0x20) || (0x30...0x39).contains(ascii) || [0x2D, 0x5F, 0x27].contains(ascii)
         }
         guard let first = ch.unicodeScalars.first else { return false }
-        if ch == "\u{2019}" { return true }
+        if ch == "\u{2019}" || ch == KinsokuTextLayout.softHyphen { return true }
         return first.properties.isAlphabetic || first.properties.numericType != nil
     }
 

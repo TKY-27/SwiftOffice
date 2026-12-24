@@ -402,9 +402,9 @@ struct SignatureCoverageTests {
     func repeatedWork() throws {
         let limits = SecurityLimits(maxTotalUncompressedSize: 1_000_000)
         #expect(try inspect(references: reference("/word/styles.xml"), limits: limits).failedSignatureDigests == 1)
-        #expect(throws: OfficeError.self) {
-            try inspect(references: String(repeating: reference("/word/styles.xml"), count: 2_000), limits: limits)
-        }
+        #expect {
+            try inspect(references: String(repeating: reference("/word/styles.xml"), count: 5_000), limits: limits)
+        } throws: { String(describing: $0).contains("Checking the signatures") }
         // Each transform would write the part again.
         let transform = "<Transform Algorithm=\"\(XMLCanonicalizer.c14n10URI)\"></Transform>"
         let transforms = "<Transforms>\(String(repeating: transform, count: 5))</Transforms>"

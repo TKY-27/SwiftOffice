@@ -29,6 +29,13 @@ public struct WordReference: Sendable, Hashable, Codable, ExpressibleByIntegerLi
         self.token.value = token
     }
 
+    /// The same mark for another note.
+    func renumbered(_ id: Int) -> WordReference {
+        var copy = self
+        copy.id = id
+        return copy
+    }
+
     public init(from decoder: any Decoder) throws {
         self.init(try decoder.singleValueContainer().decode(Int.self))
     }
@@ -49,6 +56,12 @@ extension WordInline {
 struct WordNumberedOrigin: Sendable {
     let token: WordImportToken
     let id: Int
+}
+
+/// The comment that a copy repeats. Comments that were copied together, such as replies, have the same `round`.
+struct WordCopiedComment: Sendable {
+    let id: Int
+    let round: Int
 }
 
 /// The numbers in `commentIDs` that came from a file, which the caller may have added to since.
@@ -93,10 +106,29 @@ private struct WordReferenceResolver {
     private var seen: [Key: Int] = [:]
     /// Numbers of notes that were copied, until a reference to them is found.
     private var unreached: [Kind: Set<Int>] = [:]
+    /// Numbers of notes and comments that have their reference.
+    private var referenced: [Kind: Set<Int>] = [:]
+    /// How many references to a comment the text has. Marks behind one of them belong to the next, if there is one.
+    private var totals: [Key: Int] = [:]
+    /// Numbers of copies of a comment whose marks came before the reference.
+    private var planned: [Key: [Int: Int]] = [:]
+    /// Further notes and comments: the number of the one that each repeats, and its own.
+    private(set) var copies: [Kind: [(of: Int, number: Int)]] = [:]
+    private var used: [Kind: Set<Int>] = [:]
+    private var sizes: [Kind: [Int: Int]] = [:]
+    /// How much text copies of notes may add. A file could refer to one long note thousands of times.
+    private var budget = 10_000_000
     private(set) var isChanged = false
     /// Whether text refers to a note that did not come along.
     private(set) var hasStray = false
-    var hasUnreached: Bool { unreached.values.contains { !$0.isEmpty } }
+    /// Whether a copied note or comment, or a note that the caller made, has no reference.
+    var hasUnreached: Bool {
+        func isAlone(_ note: WordNote, _ kind: Kind) -> Bool {
+            note.origin.value == nil && referenced[kind]?.contains(note.id) != true
+        }
+        return unreached.values.contains { !$0.isEmpty } || footnotes.contains { isAlone($0, .footnote) }
+            || endnotes.contains { isAlone($0, .endnote) }
+    }
     private(set) var footnotes: [WordNote] = []
     private(set) var endnotes: [WordNote] = []
     private(set) var comments: [WordComment] = []
@@ -110,6 +142,11 @@ private struct WordReferenceResolver {
         endnotes = numbered(document.endnotes, kind: .endnote, origin: \.origin.value, id: \.id)
         // Marks of removed comments may still be in the source, so their numbers stay unused.
         comments = numbered(document.comments, kind: .comment, origin: \.origin.value, id: \.id, reserved: document.importedCommentIDs)
+        guard !comments.isEmpty else { return }
+        document.forEachInline { inline in
+            guard case .commentReference(let reference) = inline else { return }
+            totals[Key(kind: .comment, id: reference.id, token: reference.token.value.map(ObjectIdentifier.init)), default: 0] += 1
+        }
     }
 
     /// Notes from other files, and further copies of a note, get a new number if theirs is taken. So does every note
@@ -175,19 +212,96 @@ private struct WordReferenceResolver {
                 (hasStray, isChanged) = (true, true)
                 return nil
             }
-            // The note was deleted, or never there. Files often have marks of comments that they lack.
-            if keepsOrphans || (kind == .comment && !importedComments.contains(id)) { return id }
+            // The note was deleted, or never there. Files often have marks of comments that they lack, but Word 16.112
+            // refuses a reference to one.
+            if keepsOrphans || (!isReference && token != nil && !importedComments.contains(id)) { return id }
             isChanged = true
             return nil
         }
         let key = Key(kind: kind, id: id, token: token.map(ObjectIdentifier.init))
-        let number = own[min(seen[key, default: 0], own.count - 1)].number
+        let before = seen[key, default: 0]
+        var number = own[min(before, own.count - 1)].number
+        if kind == .comment, before >= own.count, isReference || before < totals[key] ?? 0 {
+            if let known = planned[key]?[before] ?? copy(kind, number) {
+                planned[key, default: [:]][before] = known
+                number = known
+            }
+        }
         if isReference {
-            seen[key, default: 0] += 1
+            seen[key] = before + 1
             unreached[kind]?.remove(number)
+            if !referenced[kind, default: []].insert(number).inserted, let copy = copy(kind, number) {
+                referenced[kind, default: []].insert(copy)
+                number = copy
+            }
         }
         if number != id { isChanged = true }
         return number
+    }
+
+    /// Word 16.112 refuses a document in which two references mean one note or comment, and makes a copy when text is
+    /// copied.
+    private mutating func copy(_ kind: Kind, _ number: Int) -> Int? {
+        if sizes[kind]?[number] == nil {
+            var size = 0
+            let blocks = switch kind {
+            case .footnote: footnotes.first { $0.id == number }?.blocks
+            case .endnote: endnotes.first { $0.id == number }?.blocks
+            case .comment: comments.first { $0.id == number }?.blocks
+            }
+            blocks?.forEachParagraph { paragraph, _ in
+                size += 100 + paragraph.content.count + paragraph.plainText.utf8.count
+            }
+            sizes[kind, default: [:]][number] = size
+        }
+        budget -= sizes[kind]?[number] ?? 0
+        guard budget >= 0 else { return nil }
+        if used[kind] == nil {
+            used[kind] = mentioned().union(importedComments).union((footnotes + endnotes).map(\.id)).union(comments.map(\.id))
+        }
+        let last = copies[kind]?.last?.number
+        var next = last.map { $0 + 1 } ?? WordXML.nextNumber(after: used[kind] ?? [])
+        while used[kind]?.insert(next).inserted == false { next += 1 }
+        copies[kind, default: []].append((of: number, number: next))
+        return next
+    }
+
+    /// `items` with the copies that references need. Their text has no bookmarks and comments: each may stand once.
+    func adding<Item>(
+        _ kind: Kind, to items: [Item], id: WritableKeyPath<Item, Int>, blocks: WritableKeyPath<Item, [WordBlock]>,
+        finish: (_ copy: inout Item, _ original: Item, _ round: Int) -> Void
+    ) -> [Item] {
+        guard let copies = copies[kind] else { return items }
+        let known = Dictionary(items.map { ($0[keyPath: id], $0) }, uniquingKeysWith: { first, _ in first })
+        var rounds: [Int: Int] = [:]
+        return items + copies.compactMap { entry in
+            guard let original = known[entry.of] else { return nil }
+            var copy = original
+            copy[keyPath: id] = entry.number
+            copy[keyPath: blocks].updateEachParagraph { paragraph in
+                paragraph.bookmarks = []
+                paragraph.commentIDs = []
+                paragraph.content = Self.withoutComments(paragraph.content)
+            }
+            rounds[entry.of, default: 0] += 1
+            finish(&copy, original, rounds[entry.of] ?? 1)
+            return copy
+        }
+    }
+
+    private static func withoutComments(_ content: [WordInline]) -> [WordInline] {
+        content.compactMap { inline in
+            switch inline {
+            case .commentReference: return nil
+            case .text(var run):
+                run.commentIDs = []
+                return .text(run)
+            case .revision(var revision):
+                revision.content = withoutComments(revision.content)
+                return .revision(revision)
+            default: return inline
+            }
+        }
     }
 
     private mutating func resolved(_ ids: [Int], _ read: WordReadComments?) -> [Int] {
@@ -211,10 +325,10 @@ private struct WordReferenceResolver {
             switch inline {
             case .footnoteReference(let reference):
                 let number = number(.footnote, reference.id, readBy: reference.token.value)
-                return number == reference.id ? inline : number.map(WordInline.footnoteReference)
+                return number == reference.id ? inline : number.map { .footnoteReference(reference.renumbered($0)) }
             case .endnoteReference(let reference):
                 let number = number(.endnote, reference.id, readBy: reference.token.value)
-                return number == reference.id ? inline : number.map(WordInline.endnoteReference)
+                return number == reference.id ? inline : number.map { .endnoteReference(reference.renumbered($0)) }
             case .commentReference(let reference):
                 let number = number(.comment, reference.id, readBy: reference.token.value)
                 return number == reference.id ? inline : number.map(WordInline.commentReference)
@@ -243,24 +357,30 @@ extension WordInline {
 extension WordDocument {
     fileprivate var mentionedNumbers: Set<Int> {
         var numbers: Set<Int> = []
+        forEachInline(paragraph: { numbers.formUnion($0.commentIDs) }, { inline in
+            switch inline {
+            case .footnoteReference(let reference), .endnoteReference(let reference), .commentReference(let reference):
+                numbers.insert(reference.id)
+            case .text(let run): numbers.formUnion(run.commentIDs)
+            default: break
+            }
+        })
+        return numbers
+    }
+
+    /// Visits all text, also that of tracked changes and unedited headers.
+    fileprivate func forEachInline(paragraph visit: (WordParagraph) -> Void = { _ in }, _ body: (WordInline) -> Void) {
         func add(_ content: [WordInline]) {
             for inline in content {
-                switch inline {
-                case .footnoteReference(let reference), .endnoteReference(let reference), .commentReference(let reference):
-                    numbers.insert(reference.id)
-                case .text(let run): numbers.formUnion(run.commentIDs)
-                case .revision(let revision): add(revision.content)
-                default: break
-                }
+                if case .revision(let revision) = inline { add(revision.content) } else { body(inline) }
             }
         }
         for blocks in sections.flatMap(\.stories) + (footnotes + endnotes).map(\.blocks) + comments.map(\.blocks) {
             blocks.forEachParagraph { paragraph, _ in
-                numbers.formUnion(paragraph.commentIDs)
+                visit(paragraph)
                 add(paragraph.content)
             }
         }
-        return numbers
     }
 
     /// The document as it is saved and shown: every reference means its own note or comment. Notes from other files
@@ -283,6 +403,15 @@ extension WordDocument {
         for index in result.footnotes.indices { result.footnotes[index].id = resolver.footnotes[index].id }
         for index in result.endnotes.indices { result.endnotes[index].id = resolver.endnotes[index].id }
         for index in result.comments.indices { result.comments[index].id = resolver.comments[index].id }
+        for (kind, notes) in [(WordReferenceResolver.Kind.footnote, \WordDocument.footnotes), (.endnote, \.endnotes)] {
+            result[keyPath: notes] = resolver.adding(kind, to: result[keyPath: notes], id: \.id, blocks: \.blocks) { copy, _, _ in
+                copy.origin.value = nil
+            }
+        }
+        result.comments = resolver.adding(.comment, to: result.comments, id: \.id, blocks: \.blocks) { copy, original, round in
+            copy.origin.value = nil
+            copy.copied.value = WordCopiedComment(id: original.id, round: round)
+        }
         return (result, hasStray, hasUnreached)
     }
 

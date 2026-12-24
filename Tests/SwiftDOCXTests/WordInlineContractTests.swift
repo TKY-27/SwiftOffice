@@ -105,6 +105,12 @@ import SwiftOfficeCore
         }
     }
 
+    @Test("XML has no vertical tab or form feed, so they become line breaks", arguments: ["\u{B}", "\u{C}"])
+    func lineBreakCharacters(_ character: String) throws {
+        let document = WordDocument(blocks: [.paragraph(WordParagraph("A" + character + "B"))])
+        #expect(try WordDocument(data: document.data()).plainText() == "A\nB")
+    }
+
     @Test func movingImportedContentToAnotherDocument() throws {
         let xml = WordFixtures.wrap("""
         <w:p><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Text</w:t></w:r>

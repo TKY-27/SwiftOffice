@@ -71,10 +71,11 @@ public final class OfficeFontRegistry: @unchecked Sendable {
         return true
     }
 
-    /// Returns `true` for zero-width characters and unconsumed variation selectors that should never render `.notdef` tofu.
+    /// Returns `true` for zero-width characters and unconsumed variation selectors that should never render `.notdef` tofu, and
+    /// for soft hyphens: where a line ends with one, line breaking puts a real hyphen.
     package static func isZeroWidthIgnorable(_ scalar: UInt32) -> Bool {
         switch scalar {
-        case 0x200B...0x200D, 0x2060, 0xFEFF, 0xFE00...0xFE0F, 0xE0100...0xE01EF:
+        case 0x00AD, 0x200B...0x200D, 0x2060, 0xFEFF, 0xFE00...0xFE0F, 0xE0100...0xE01EF:
             return true
         default:
             return BidirectionalText.isControl(scalar)

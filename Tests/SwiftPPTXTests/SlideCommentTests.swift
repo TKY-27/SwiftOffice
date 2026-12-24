@@ -316,6 +316,13 @@ struct SlideCommentTests {
         #expect(try OPCPackage(data: deck.data()).partPaths.allSatisfy { !$0.contains("omment") && !$0.contains("authors") })
     }
 
+    @Test("A thread stays even if the file does not name its content type")
+    func threadWithoutContentType() throws {
+        var package = try OPCPackage(data: Self.threadedDeck(text: "one", author: "Ann"))
+        package.overrideContentTypes["/ppt/comments/modernComment_100_1.xml"] = nil
+        #expect(try threads(in: Presentation(data: package.serialize()).data()) == ["Ann: one"])
+    }
+
     @Test(arguments: [true, false])
     func copiesKeepIndependentThreads(byValue: Bool) throws {
         var deck = try Presentation(data: Self.threadedDeck(text: "one", author: "Ann"))
