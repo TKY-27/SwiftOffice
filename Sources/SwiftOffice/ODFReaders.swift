@@ -526,6 +526,7 @@ struct ODSContentReader {
             definedNames: definedNames,
             properties: pkg.properties
         )
+        book.renameSheetsForExcel(report: report)
         book.importIssues = report.issues
         book.precisionAsShown = precisionAsShown
         book.iteration = iteration
@@ -618,11 +619,9 @@ struct ODSContentReader {
         guard let count = Int(trimmed), count >= 1 else {
             throw .limitExceeded("Invalid or overflowing ODS \(attributeName) '\(trimmed)'")
         }
-        let (next, ov) = cursor.addingReportingOverflow(count)
-        guard !ov, count <= maxAllowed else {
-            throw .limitExceeded("ODS \(attributeName) (\(count)) exceeds grid limit (\(maxAllowed))")
-        }
-        return (count, next)
+        // Empty cells often reach beyond the grid of Excel. Callers refuse it only for cells with content.
+        let limited = min(count, maxAllowed + 1)
+        return (limited, min(cursor, maxAllowed + 1) + limited)
     }
 
     private func parseColumn(
@@ -863,7 +862,8 @@ struct ODSContentReader {
         }
         let hasFormula = formula != nil
         // An error that someone typed is a formula in OpenDocument: `of:=#N/A`.
-        if let text = formula, Self.error(text) != nil { formula = nil }
+        let typedError = formula.flatMap { ODFCellErrors.error($0.uppercased()) }
+        if typedError != nil { formula = nil }
 
         var link: String?
         let lines = ODFXML.paragraphs(in: elem).map {
@@ -871,7 +871,9 @@ struct ODSContentReader {
         }
         let display = lines.joined(separator: "\n")
         let valType = ODFXML.attr(elem, "office:value-type", local: "value-type")?.lowercased() ?? ""
-        let value = decodeCellValue(elem: elem, valueType: valType, displayText: display, hasFormula: hasFormula)
+        let value = typedError.map(CellValue.error)
+            ?? decodeCellValue(elem: elem, valueType: valType, displayText: display, hasFormula: hasFormula)
+        link = link.map(OpenFormulaConverter.toExcelLink)
 
         var numberFormat = res.numberFormat
         if case .date(let date) = value, numberFormat == nil {
@@ -929,7 +931,8 @@ struct ODSContentReader {
     private func decodeCellValue(elem: XMLElement, valueType: String, displayText: String, hasFormula: Bool) -> CellValue {
         // OpenDocument has no type for errors. LibreOffice adds one of its own, and otherwise only a formula has them.
         let kind = elem.attributes.first { $0.name.hasSuffix(":value-type") && !$0.name.hasPrefix("office:") }?.value
-        if kind.map({ $0 == "error" }) ?? hasFormula, let error = Self.error(displayText) { return .error(error) }
+        if kind == "error" { return .error(ODFCellErrors.marked(displayText)) }
+        if kind == nil, hasFormula, let error = ODFCellErrors.error(displayText) { return .error(error) }
         switch valueType {
         case "float", "percentage", "currency":
             if let numStr = ODFXML.attr(elem, "office:value", local: "value"),
@@ -984,11 +987,5 @@ struct ODSContentReader {
         }
         guard rest.isEmpty && seconds.isFinite else { return nil }
         return (negative ? -seconds : seconds) / 86_400
-    }
-
-    /// `#GETTING_DATA` and the like can be text that someone wrote.
-    private static func error(_ text: String) -> ExcelError? {
-        let known: Set<ExcelError> = [.null, .div0, .value, .ref, .name, .num, .na, .spill, .calc]
-        return ExcelError(rawValue: text).flatMap { known.contains($0) ? $0 : nil }
     }
 }
