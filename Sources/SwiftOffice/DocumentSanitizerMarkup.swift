@@ -330,7 +330,7 @@ struct SanitizerMarkup {
 
     /// Elements that are invalid or meaningless once the relationship they name is gone.
     private static let relationshipCarriers: Set<String> = [
-        "OLEObject", "oleObject", "videoFile", "audioFile", "quickTimeFile", "externalData", "htmlPubPr", "picture"
+        "OLEObject", "oleObject", "videoFile", "audioFile", "quickTimeFile", "externalData", "htmlPubPr", "picture", "picAttrSrcUrl"
     ]
 
     private mutating func linkVerdict(for child: inout CoreXMLElement, in parent: CoreXMLElement, scope: [String: String]) -> Verdict {

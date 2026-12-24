@@ -650,9 +650,13 @@ private extension SwiftOfficeCore.XMLElement {
     func removingFormatNumbers() -> Self {
         var result = self
         for attribute in attributes where attribute.localName.lowercased().hasSuffix("dxfid") { result[attribute: attribute.name] = nil }
-        result.children = children.map { child in
+        result.children = children.compactMap { child in
             guard case .element(let element) = child else { return child }
-            return .element(element.removingFormatNumbers())
+            // Filtering or sorting by a color means nothing without the format that has it.
+            let needsFormat = ["colorFilter", "sortCondition"].contains(element.localName) && element[attribute: "dxfId"] != nil
+            let rest = element.removingFormatNumbers()
+            let isEmptied = ["filterColumn", "sortState"].contains(element.localName) && rest.elementChildren.isEmpty
+            return needsFormat || isEmptied ? nil : .element(rest)
         }
         return result
     }

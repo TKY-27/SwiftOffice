@@ -77,6 +77,9 @@ struct OfficeRepairTests {
         package.parts["/xl/styles.xml"] = Data(xml.utf8)
         let table = try Self.text(package, "/xl/tables/table1.xml")
             .replacingOccurrences(of: #"name="Amount""#, with: #"name="Amount" dataDxfId="0""#)
+            .replacing(/<autoFilter ref="A1:B2"\/>/) { _ in
+                #"<autoFilter ref="A1:B2"><filterColumn colId="0"><colorFilter dxfId="0"/></filterColumn></autoFilter>"#
+            }
         package.parts["/xl/tables/table1.xml"] = Data(table.utf8)
         return try Workbook(data: package.serialize())
     }
@@ -87,6 +90,7 @@ struct OfficeRepairTests {
         let package = try OPCPackage(data: clean.data())
         #expect(!(try Self.text(package, "/xl/styles.xml")).contains(#"xfId="1""#))
         #expect(!(try Self.text(package, "/xl/tables/table1.xml")).contains("dataDxfId"))
+        #expect(!(try Self.text(package, "/xl/tables/table1.xml")).contains("filterColumn"))
         guard case .spreadsheet(let book) = clean else { throw OfficeError.invalidArgument("no workbook") }
         #expect(book.sheets[0]["A1"]?.style.fontName == "Georgia")
     }
@@ -436,6 +440,23 @@ struct OfficeRepairTests {
         let saved = try OPCPackage(data: show.data())
         #expect(saved.relationships(for: path).isEmpty)
         #expect(!(try Self.text(saved, path)).contains("externalData"))
+    }
+
+    @Test("New notes use the paragraph properties of the old ones instead of adding their own")
+    func notesProperties() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(title: "T", notes: "Old")]).data())
+        let path = "/ppt/notesSlides/notesSlide1.xml"
+        let xml = try Self.text(package, path)
+        let text = try #require(xml.range(of: "Old"))
+        let start = try #require(xml.range(of: "<a:p>", options: .backwards, range: xml.startIndex..<text.lowerBound))
+        let end = try #require(xml.range(of: "</a:p>", range: text.upperBound..<xml.endIndex))
+        let paragraph = "<a:p><a:pPr eaLnBrk=\"1\"/><a:r><a:rPr lang=\"en-US\"/><a:t>Old</a:t></a:r></a:p>"
+        package.parts[path] = Data(xml.replacingCharacters(in: start.lowerBound..<end.upperBound, with: paragraph).utf8)
+        var show = try Presentation(data: package.serialize())
+        show.slides[0].notes = "New"
+        let saved = try Self.text(OPCPackage(data: show.data()), path)
+        #expect(saved.contains("New") && saved.contains("eaLnBrk"))
+        #expect(try Self.names(of: "p", in: saved).allSatisfy { $0.filter { $0 == "pPr" }.count <= 1 })
     }
 
     @Test("A new layout does not get the number of a slide master of the file")

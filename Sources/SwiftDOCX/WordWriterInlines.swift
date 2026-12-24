@@ -313,7 +313,8 @@ extension WordWriter {
         )
         if let token = document.importToken, paragraph.source.value?.token === token { return merged }
         // The headers and footers of a section in a content control stay behind in the other document.
-        let taken = merged.map { property in
+        // `w:cnfStyle` without `w:val` comes from a Strict document. Word works it out again.
+        let taken = merged.filter { $0.localName != "cnfStyle" || $0.attribute(localName: "val") != nil }.map { property in
             var copy = property
             if property.localName == "sectPr" {
                 copy.children = property.elementChildren.filter { !$0.localName.hasSuffix("erReference") }.map { .element($0) }

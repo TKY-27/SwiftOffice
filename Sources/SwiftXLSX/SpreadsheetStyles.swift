@@ -860,6 +860,11 @@ extension SpreadsheetStyles {
             let colNode = try style.fontColor.map { SwiftOfficeCore.XMLElement("color", [("rgb", try argb($0))]) }
             font.replaceOrderedChild("color", with: colNode, order: order)
         }
+        // Other programs write the properties in an order of their own.
+        let ranks = font.children.map { child in
+            if case .element(let element) = child { order[element.localName] ?? Int.max } else { Int.max }
+        }
+        font.children = ranks.indices.sorted { (ranks[$0], $0) < (ranks[$1], $1) }.map { font.children[$0] }
         return font
     }
 
