@@ -219,6 +219,8 @@ extension FormulaEvaluationEngine {
 
     private static func studentTQuantileTwoTail(prob2T: Double, deg: Double) throws(ExcelError) -> Double {
         if prob2T == 1.0 { return 0.0 }
+        // The Cauchy quantile stays representable long after the squared tail probability underflows.
+        if deg == 1 && prob2T <= 0.5 { return 1 / Foundation.tan((Double.pi / 2) * prob2T) }
         if prob2T <= 0.5 {
             let uVal = try SpecialMath.inverseIncompleteBeta(p: prob2T, a: 0.5 * deg, b: 0.5)
             guard uVal > 0.0 else { throw .num }
@@ -608,13 +610,12 @@ extension FormulaEvaluationEngine {
             }
             if (xOpt == nil) != (pOpt == nil) { throw .na }
             if let xv = xOpt, let pv = pOpt {
-                guard pv >= 0.0 && pv <= 1.0 else { throw .num }
                 numericCount += 1; totalProb += pv
                 if xv >= lower && xv <= upper { matchProb += pv }
             }
         }
-        guard numericCount > 0, abs(totalProb - 1.0) <= 1.0e-7 else { throw .num }
-        return .scalar(.number(upper < lower ? 0.0 : min(1.0, max(0.0, matchProb))))
+        guard numericCount > 0, SpreadsheetFormat.canonical15DigitBits(totalProb) == Double(1).bitPattern else { throw .num }
+        return .scalar(.number(upper < lower ? 0.0 : matchProb))
     }
 
     private mutating func evalFrequency(

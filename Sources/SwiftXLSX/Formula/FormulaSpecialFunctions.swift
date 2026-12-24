@@ -356,7 +356,7 @@ extension FormulaEvaluationEngine {
     }
 
     private static let siPrefixes: [(String, Double)] = [
-        ("da", 1e1), ("Y", 1e24), ("Z", 1e21), ("E", 1e18), ("P", 1e15), ("T", 1e12), ("G", 1e9),
+        ("da", 1e1), ("e", 1e1), ("Y", 1e24), ("Z", 1e21), ("E", 1e18), ("P", 1e15), ("T", 1e12), ("G", 1e9),
         ("M", 1e6), ("k", 1e3), ("h", 1e2), ("d", 1e-1), ("c", 1e-2), ("m", 1e-3), ("u", 1e-6),
         ("µ", 1e-6), ("n", 1e-9), ("p", 1e-12), ("f", 1e-15), ("a", 1e-18), ("z", 1e-21), ("y", 1e-24)
     ]
@@ -392,6 +392,7 @@ extension FormulaEvaluationEngine {
         "ly": .init(.distance, 9.4607304725808e15),
         "parsec": .init(.distance, 3.08567758149137e16, si: true),
         "pc": .init(.distance, 3.08567758149137e16, si: true),
+        "Pica": .init(.distance, 0.0254 / 72.0),
         "Picapt": .init(.distance, 0.0254 / 72.0),
         "pica": .init(.distance, 0.0254 / 6.0),
         "survey_mi": .init(.distance, 1609.3472186944373),
@@ -425,7 +426,7 @@ extension FormulaEvaluationEngine {
         "hh": .init(.energy, 2_684_519.5376961728),
         "Wh": .init(.energy, 3_600.0, si: true),
         "wh": .init(.energy, 3_600.0, si: true),
-        "flb": .init(.energy, 0.0421401100938048),
+        "flb": .init(.energy, 1.3558179483314004),
         "BTU": .init(.energy, 1_055.05585262, si: true),
         "btu": .init(.energy, 1_055.05585262, si: true),
         "W": .init(.power, 1.0, si: true),
@@ -455,6 +456,9 @@ extension FormulaEvaluationEngine {
         "ft3": .init(.volume, 28.316846592),
         "yd3": .init(.volume, 764.554857984),
         "mi3": .init(.volume, 4.16818182544058e12),
+        "GRT": .init(.volume, 2_831.6846592),
+        "regton": .init(.volume, 2_831.6846592),
+        "MTON": .init(.volume, 1_132.67386368),
         "barrel": .init(.volume, 158.987294928),
         "bushel": .init(.volume, 35.23907016688),
         "m2": .init(.area, 1.0),
@@ -489,6 +493,13 @@ extension FormulaEvaluationEngine {
         default: break
         }
         if let exact = baseUnits[code] { return (exact.category, exact.toBase, nil) }
+        if code.hasSuffix("2") || code.hasSuffix("3") {
+            let base = String(code.dropLast())
+            if ["ang", "ly", "Nmi", "Pica", "Picapt"].contains(base), let length = baseUnits[base]?.toBase {
+                let square = length * length
+                return code.hasSuffix("2") ? (.area, square, nil) : (.volume, square * length * 1_000, nil)
+            }
+        }
         for (pfx, mult) in binaryPrefixes where code.hasPrefix(pfx) {
             if let unit = baseUnits[String(code.dropFirst(pfx.count))], unit.bin {
                 return (unit.category, unit.toBase * mult, nil)

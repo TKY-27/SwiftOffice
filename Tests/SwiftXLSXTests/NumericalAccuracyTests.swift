@@ -45,6 +45,17 @@ struct NumericalAccuracyTests {
         }
     }
 
+    @Test func tinyPivotsAndUpperTailsKeepTheirScale() throws {
+        // One degree of freedom is the square of a standard normal. This checks the tail independently.
+        let values = evaluate(["MDETERM({1E-16})*1E16", "MDETERM({1E-15,2E-15;3E-15,4E-15})*1E30",
+                               "CHISQ.INV.RT(1E-300,1)", "MINVERSE({1,2;2,4})"])
+        expectNumber(values[0], 1, relTol: 1e-14, "single pivot")
+        expectNumber(values[1], -2, relTol: 1e-14, "scaled determinant")
+        let quantile = try #require(values[2]?.doubleValue)
+        #expect(abs(Foundation.erfc(sqrt(quantile / 2)) / 1e-300 - 1) < 1e-11)
+        #expect(values[3] == .error(.num))
+    }
+
     // MARK: - BESSELI (scipy.special.iv oracle values)
 
     @Test func besselIUsesSeriesUntilHankelExpansionConverges() {

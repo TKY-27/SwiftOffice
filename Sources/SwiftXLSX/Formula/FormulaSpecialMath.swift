@@ -210,9 +210,32 @@ enum SpecialMath: Sendable {
         return prob < 0.5 ? -uVal : uVal
     }
 
+    /// log(1+x) - x near the mean, where subtraction loses the significant digits.
+    private static func log1pMinusX(_ x: Double) -> Double {
+        if abs(x) > 0.01 { return Foundation.log1p(x) - x }
+        var term = -x * x / 2, sum = term
+        for n in 3...10 {
+            term *= -x * Double(n - 1) / Double(n)
+            sum += term
+        }
+        return sum
+    }
+
+    /// Temme's uniform expansion (DLMF 8.12). Near x = a the series needs order sqrt(a) terms.
+    private static func largeGammaTail(shape: Double, val: Double, upper: Bool) -> Double {
+        let delta = (val - shape) / shape
+        let eta = (delta < 0 ? -1.0 : 1.0) * Foundation.sqrt(-2 * log1pMinusX(delta))
+        let z = eta * Foundation.sqrt(shape)
+        let c0 = abs(delta) < 1e-5 ? -1.0 / 3 + delta / 12 : 1 / delta - 1 / eta
+        let correction = stdNormalPDF(z) * (c0 - 1 / (540 * shape)) / Foundation.sqrt(shape)
+        let sign = upper ? 1.0 : -1.0
+        return min(1, max(0, 0.5 * Foundation.erfc(sign * z / sqrtTwo) + sign * correction))
+    }
+
     static func incompleteGammaP(a shape: Double, x val: Double) throws(ExcelError) -> Double {
         guard shape.isFinite, val.isFinite, shape > 0.0, val >= 0.0 else { throw .num }
         if val == 0.0 { return 0.0 }
+        if shape >= 100_000 { return largeGammaTail(shape: shape, val: val, upper: false) }
         if val < shape + 1.0 { return try gammaSeriesP(shape: shape, val: val) }
         return min(1.0, max(0.0, 1.0 - (try gammaContinuedFractionQ(shape: shape, val: val))))
     }
@@ -220,6 +243,7 @@ enum SpecialMath: Sendable {
     static func incompleteGammaQ(a shape: Double, x val: Double) throws(ExcelError) -> Double {
         guard shape.isFinite, val.isFinite, shape > 0.0, val >= 0.0 else { throw .num }
         if val == 0.0 { return 1.0 }
+        if shape >= 100_000 { return largeGammaTail(shape: shape, val: val, upper: true) }
         if val < shape + 1.0 { return min(1.0, max(0.0, 1.0 - (try gammaSeriesP(shape: shape, val: val)))) }
         // For small odd chi-square degrees of freedom the half-integer recurrence avoids
         // cancellation in log-gamma near decimal rounding boundaries.
@@ -240,7 +264,7 @@ enum SpecialMath: Sendable {
         let lgShape = try logGamma(shape)
         let logPref = -val + shape * Foundation.log(val) - lgShape
         var term = 1.0 / shape, sum = term
-        for step in 1...1000 {
+        for step in 1...3000 {
             term *= val / (shape + Double(step))
             sum += term
             if abs(term) <= abs(sum) * 1.0e-16 { break }
@@ -302,6 +326,11 @@ enum SpecialMath: Sendable {
     }
 
     private static func initialGammaGuess(prob: Double, comp: Double, shape: Double, lgShape: Double) throws(ExcelError) -> Double {
+        // For a very small upper tail, start near the exponential asymptote instead of the central approximation.
+        let negLogQ = -Foundation.log(comp)
+        if negLogQ > max(32, 4 * shape) {
+            return negLogQ + (shape - 1) * Foundation.log(negLogQ) - lgShape
+        }
         if shape >= 1.0 {
             let zVal = prob <= 0.5 ? (try inverseStdNormal(p: prob)) : -(try inverseStdNormal(p: comp))
             let nineA = 9.0 * shape
@@ -316,7 +345,6 @@ enum SpecialMath: Sendable {
                 if guess > 0.0 && guess < shape + 0.5 { return guess }
             }
         }
-        let negLogQ = -Foundation.log(max(comp, tinyVal))
         return max(1.0e-12, negLogQ + (shape - 1.0) * Foundation.log(max(1.0, negLogQ)) - lgShape)
     }
 
@@ -330,29 +358,40 @@ enum SpecialMath: Sendable {
               alpha > 0.0, beta > 0.0, val >= 0.0, val <= 1.0 else { throw .num }
         if val == 0.0 { return 0.0 }
         if val == 1.0 { return 1.0 }
-        let logBeta = (try logGamma(alpha)) + (try logGamma(beta)) - (try logGamma(alpha + beta))
-        let logBt = alpha * Foundation.log(val) + beta * Foundation.log1p(-val) - logBeta
+        if val == 0.5 && alpha == beta { return 0.5 }
+        let logBt: Double
+        if min(alpha, beta) >= 100 {
+            // Combine the Stirling terms before subtraction and cancel the two linear terms analytically.
+            let sum = alpha + beta, mean = alpha / sum, delta = val - mean
+            func correction(_ x: Double) -> Double { (1 / 12.0 - 1 / (360 * x * x)) / x }
+            let scale = 0.5 * Foundation.log(mean * beta) - Foundation.log(sqrtTwoPi)
+            let deviance = alpha * log1pMinusX(delta / mean) + beta * log1pMinusX(-delta / (beta / sum))
+            logBt = scale + deviance + correction(sum) - correction(alpha) - correction(beta)
+        } else {
+            let logBeta = (try logGamma(alpha)) + (try logGamma(beta)) - (try logGamma(alpha + beta))
+            logBt = alpha * Foundation.log(val) + beta * Foundation.log1p(-val) - logBeta
+        }
         let threshold = (alpha + 1.0) / (alpha + beta + 2.0)
         if val < threshold {
-            let cfVal = betaContinuedFraction(val: val, alpha: alpha, beta: beta)
+            let cfVal = try betaContinuedFraction(val: val, alpha: alpha, beta: beta)
             guard cfVal > 0.0 else { return 0.0 }
             let logRes = logBt + Foundation.log(cfVal) - Foundation.log(alpha)
             return logRes < -745.0 ? 0.0 : min(1.0, max(0.0, Foundation.exp(logRes)))
         }
-        let cfVal = betaContinuedFraction(val: 1.0 - val, alpha: beta, beta: alpha)
+        let cfVal = try betaContinuedFraction(val: 1.0 - val, alpha: beta, beta: alpha)
         guard cfVal > 0.0 else { return 1.0 }
         let logRes = logBt + Foundation.log(cfVal) - Foundation.log(beta)
         let tail = logRes < -745.0 ? 0.0 : Foundation.exp(logRes)
         return min(1.0, max(0.0, 1.0 - tail))
     }
 
-    private static func betaContinuedFraction(val: Double, alpha: Double, beta: Double) -> Double {
+    private static func betaContinuedFraction(val: Double, alpha: Double, beta: Double) throws(ExcelError) -> Double {
         let qab = alpha + beta, qap = alpha + 1.0, qam = alpha - 1.0
         var cVal = 1.0, dVal = 1.0 - qab * val / qap
         if abs(dVal) < tinyVal { dVal = tinyVal }
         dVal = 1.0 / dVal
         var hVal = dVal
-        for step in 1...500 {
+        for step in 1...10_000 {
             let mVal = Double(step), twoM = 2.0 * mVal
             let evenTerm = mVal * (beta - mVal) * val / ((qam + twoM) * (alpha + twoM))
             dVal = 1.0 + evenTerm * dVal
@@ -370,9 +409,9 @@ enum SpecialMath: Sendable {
             dVal = 1.0 / dVal
             let delta = dVal * cVal
             hVal *= delta
-            if abs(delta - 1.0) <= 1.0e-16 { break }
+            if abs(delta - 1.0) <= 2 * Double.ulpOfOne { return hVal }
         }
-        return hVal
+        throw .num
     }
 
     static func inverseIncompleteBeta(p prob: Double, a alpha: Double, b beta: Double) throws(ExcelError) -> Double {
@@ -380,7 +419,7 @@ enum SpecialMath: Sendable {
               prob >= 0.0, prob <= 1.0, alpha > 0.0, beta > 0.0 else { throw .num }
         if prob == 0.0 { return 0.0 }
         if prob == 1.0 { return 1.0 }
-        if alpha == 1.0 && beta == 1.0 { return prob }
+        if alpha == beta && (alpha == 1 || prob == 0.5) { return prob }
         if beta == 1.0 { return Foundation.pow(prob, 1.0 / alpha) }
         if alpha == 1.0 { return -Foundation.expm1(Foundation.log1p(-prob) / beta) }
 
@@ -448,6 +487,7 @@ enum SpecialMath: Sendable {
         guard abs(delta) < maxStep else { return bisect }
         let halleyTerm: Double = 0.5 * delta * slopeRatio
         let cand: Double = abs(halleyTerm) < 0.5 ? curX - delta / (1.0 - halleyTerm) : curX - delta
+        if cand == curX { return curX }
         return (cand.isFinite && cand > low && cand < high) ? cand : bisect
     }
 
