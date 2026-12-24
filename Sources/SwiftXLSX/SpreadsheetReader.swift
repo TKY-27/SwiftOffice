@@ -8,7 +8,7 @@ struct DefinedNameKey: Hashable, Sendable {
 
 struct SpreadsheetSource: Sendable {
     let home: SpreadsheetImport
-    let package: OPCPackage
+    var package: OPCPackage { home.package }
     let workbookPath: String
     let stylePath: String?
     let sharedStringsPath: String?
@@ -27,6 +27,17 @@ struct SpreadsheetSource: Sendable {
     /// Every `<sheet>` tab in original order, so chartsheets, dialogsheets and macrosheets keep their position.
     var tabs: [WorkbookTab] = []
     @OnHeap var appearance = WorkbookAppearance()
+}
+
+extension SpreadsheetSource {
+    /// The part that `sheet` was read from. `nil` for a sheet of another file, which can have a part of the same name.
+    func path(of sheet: Worksheet) -> String? {
+        sheet.home === home ? sheet.sourcePath : nil
+    }
+
+    func original(of sheet: Worksheet) -> Worksheet? {
+        path(of: sheet).flatMap { originals[$0] }
+    }
 }
 
 /// One `<sheet>` entry of `xl/workbook.xml`. Non-worksheet tabs keep their element (name, sheetId, r:id,
@@ -636,7 +647,6 @@ extension Workbook {
         }
         source = SpreadsheetSource(
             home: resources.home,
-            package: package,
             workbookPath: path,
             stylePath: resources.stylePath,
             sharedStringsPath: resources.sharedStringsPath,
@@ -716,6 +726,7 @@ extension Workbook {
             sheet.printLayout.columnWidthUnit = resources.appearance.columnWidthUnit
             sheet.visibility = node[attribute: "state"].flatMap(WorksheetVisibility.init) ?? .visible
             sheet.sourcePath = sheetPath
+            sheet.home = resources.home
             originals[sheetPath] = sheet
             if let drawID = sheetRoot.firstChild(localName: "drawing")?.attribute(localName: "id") {
                 drawingIDs[loadedSheets.count] = drawID
@@ -746,7 +757,9 @@ extension Workbook {
         let styleRoot = try stylePath.map { try SpreadsheetXML.part(package, $0, limits).withDefaultNamespace() }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
         let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
-        let home = SpreadsheetImport(theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot))
+        let home = SpreadsheetImport(
+            package: package, theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot)
+        )
         let dxfStyles = SpreadsheetStyles.readDXFs(styleRoot, home: home)
 
         let sharedStringsPath = try target("sharedStrings")

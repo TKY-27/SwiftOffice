@@ -104,8 +104,8 @@ extension Worksheet {
             let shapeID = maxUsedID + 1 + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
-            let anchorCol1 = min(CellAddress.maxColumn - 1, col0 + 1)
-            let anchorCol2 = min(CellAddress.maxColumn - 1, col0 + 3)
+            // Excel refuses a box that reaches beyond the last row.
+            let boxRow = min(row0, CellAddress.maxRow - 5), boxColumn = min(col0 + 1, CellAddress.maxColumn - 3)
             shapes += """
             <v:shape id="_x0000_s\(shapeID)" type="#_x0000_t202" \
             style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;\
@@ -114,7 +114,7 @@ extension Worksheet {
             <v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/>\
             <v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/></v:textbox>\
             <x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/>\
-            <x:Anchor>\(anchorCol1), 15, \(row0), 2, \(anchorCol2), 15, \(row0 + 4), 4</x:Anchor>\
+            <x:Anchor>\(boxColumn), 15, \(boxRow), 2, \(boxColumn + 2), 15, \(boxRow + 4), 4</x:Anchor>\
             <x:AutoFill>False</x:AutoFill><x:Row>\(row0)</x:Row><x:Column>\(col0)</x:Column></x:ClientData></v:shape>
             """
         }
@@ -220,9 +220,7 @@ extension Worksheet {
             }
             return SwiftOfficeCore.XMLDocument(root: root)
         }
-        for preserved in preservedDrawingAnchors {
-            anchorNodes.append(Self.remapPreservedAnchor(preserved, drawingPart: drawingPart, package: &package))
-        }
+        anchorNodes += preservedDrawingAnchors.map(\.element)
         let wsDr = SwiftOfficeCore.XMLElement(
             "xdr:wsDr",
             [
@@ -247,39 +245,24 @@ extension Worksheet {
         return ids
     }
 
-    private static func remapPreservedAnchor(
-        _ preserved: PreservedDrawingAnchor,
-        drawingPart: String,
-        package: inout OPCPackage
-    ) -> SwiftOfficeCore.XMLElement {
-        guard !preserved.relationships.isEmpty else { return preserved.element }
-        var idMap: [String: String] = [:]
-        for rel in preserved.relationships {
-            let target = rel.target(from: drawingPart)
-            let newId = package.addRelationship(
-                from: drawingPart,
-                type: rel.type,
-                target: target,
-                isExternal: rel.isExternal
+    /// Relates `part` to the parts that preserved content uses, under the same names, so that the content stays as it is.
+    /// A copy of a sheet gets copies of them: Excel refuses a workbook in which two sheets share a SmartArt.
+    func relatePreserved(
+        _ relationships: [PreservedPartRelationship], to part: String, isCopy: Bool, package: inout OPCPackage, limits: SecurityLimits
+    ) throws {
+        let source = home?.package ?? package
+        var copies: [String: String] = [:]
+        var written = Set<String>()
+        for var link in relationships where written.insert(link.oldId).inserted {
+            if isCopy, let old = link.part, !link.type.hasSuffix("/hyperlink") {
+                guard source.hasPart(old) else { continue }
+                let isShared = link.type.hasSuffix("/image") && package.partData(old) == source.partData(old)
+                if !isShared { link.part = try package.copyPart(old, of: source, copies: &copies, limits: limits) }
+            }
+            _ = package.addRelationship(
+                from: part, type: link.type, target: link.target(from: part), isExternal: link.isExternal, preferredId: link.oldId
             )
-            idMap[rel.oldId] = newId
         }
-        func rewrite(_ el: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
-            var copy = el
-            for idx in copy.attributes.indices where copy.attributes[idx].name.hasPrefix("r:") {
-                if let mapped = idMap[copy.attributes[idx].value] {
-                    copy.attributes[idx].value = mapped
-                }
-            }
-            copy.children = copy.children.map { child in
-                if case .element(let childEl) = child {
-                    return .element(rewrite(childEl))
-                }
-                return child
-            }
-            return copy
-        }
-        return rewrite(preserved.element)
     }
 
     private static func buildAnchorMarker(

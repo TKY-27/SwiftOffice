@@ -51,7 +51,7 @@ extension Workbook {
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
             if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
-            if let source, !sheet.hasSameConditionalFormats(as: sheet.sourcePath.flatMap { source.originals[$0] }),
+            if let source, !sheet.hasSameConditionalFormats(as: source.original(of: sheet)),
                sheet.losesConditionalFormatExtensions(in: source.home) {
                 issues.append(ValidationIssue(
                     severity: .warning, code: "XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST", location: sheetLoc,
@@ -82,7 +82,7 @@ extension Workbook {
                 into: &issues
             )
             Self.validateSheetSizes(
-                on: sheet, original: sheet.sourcePath.flatMap { source?.originals[$0] }, sheetLoc: sheetLoc, into: &issues
+                on: sheet, original: source?.original(of: sheet), sheetLoc: sheetLoc, into: &issues
             )
             Self.validateSheetDrawings(
                 on: sheet,
@@ -117,7 +117,7 @@ extension Workbook {
 
     // An unchanged imported tab name retains its original ST_Xstring spelling in workbook.xml.
     func sheetNameLength(_ sheet: Worksheet) -> Int {
-        if let path = sheet.sourcePath, source?.originals[path]?.name == sheet.name {
+        if source?.original(of: sheet)?.name == sheet.name {
             return SpreadsheetXML.unescape(sheet.name).utf16.count
         }
         return sheet.name.utf16.count

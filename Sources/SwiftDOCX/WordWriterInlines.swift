@@ -98,6 +98,16 @@ extension WordWriter {
         pageTextWidth: Double,
         comments: inout WordCommentSpanTracker
     ) throws(OfficeError) -> [SwiftOfficeCore.XMLElement] {
+        wrapInContentControls(try serializePieces(blocks, part: part, pageTextWidth: pageTextWidth, comments: &comments))
+    }
+
+    /// The elements of blocks, before they are put into their content controls.
+    mutating func serializePieces(
+        _ blocks: [WordBlock],
+        part: String,
+        pageTextWidth: Double,
+        comments: inout WordCommentSpanTracker
+    ) throws(OfficeError) -> [ControlledElements] {
         var pieces: [ControlledElements] = []
         numbering.beginSequence()
         var openSplit: WordSplitParagraph?
@@ -156,7 +166,7 @@ extension WordWriter {
                 pieces.append(ControlledElements([emitPreservedElement(node, intoPart: part)]))
             }
         }
-        return wrapInContentControls(pieces)
+        return pieces
     }
 
     private mutating func allocateSDTID(_ preferred: Int, isOwn: Bool) -> Int {

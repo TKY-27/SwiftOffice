@@ -179,14 +179,20 @@ extension Workbook {
     }
 
     /// Copies of a sheet come from the same part, which only one of them can keep: the sheet that still has the name, or the
-    /// first one. The others are written like new sheets.
+    /// first one. The others, and sheets of other files, are written like new sheets.
     private mutating func keepSourceWithOriginals() {
+        for index in sheets.indices where source?.path(of: sheets[index]) == nil { sheets[index].sourcePath = nil }
         guard let source else { return }
         let owners = Dictionary(grouping: sheets.indices.filter { sheets[$0].sourcePath != nil }) { sheets[$0].sourcePath ?? "" }
         for (path, copies) in owners where copies.count > 1 {
             let name = source.originals[path].map { source.renames.name($0.name) }
             let original = copies.first { sheets[$0].name == name } ?? copies[0]
             for index in copies where index != original { sheets[index].sourcePath = nil }
+        }
+        for index in sheets.indices where sheets[index].sourcePath == nil {
+            sheets[index].preservedDrawingAnchors.removeAll(where: \.belongsToControl)
+            // The parts of this file are in the package that is written, where names of sheets are up to date.
+            if sheets[index].home === source.home { sheets[index].home = nil }
         }
     }
 
@@ -812,7 +818,7 @@ extension Workbook {
         }
         let stagePrefixes: [[String]] = [
             ["/xl/drawings/", "/xl/comments", "/xl/tables/"],
-            ["/xl/charts/"],
+            ["/xl/charts/", "/xl/diagrams/"],
             ["/xl/media/"]
         ]
         for prefixes in stagePrefixes {

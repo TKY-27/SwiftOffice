@@ -260,39 +260,45 @@ struct WordWriter {
         var bodyComments = Self.buildCommentTracker(for: allSections.flatMap(\.blocks))
 
         var body: [SwiftOfficeCore.XMLElement] = []
+        var pieces: [ControlledElements] = []
         for (secIdx, section) in allSections.enumerated() {
             let isLastSection = secIdx == allSections.count - 1
-            var secElements = try serializeBlocks(
+            var sectionPieces = try serializePieces(
                 section.blocks,
                 part: mainPath,
                 pageTextWidth: section.pageSetup.textWidth,
                 comments: &bodyComments
             )
-            if secIdx == allSections.count - 1 { Self.append(bodyComments.takeAwaitedEnds(), to: &secElements) }
             let sectPr = try sectionProperties(for: section, explicitBreakType: section.breakType)
+            guard !isLastSection else {
+                // What a content control holds can belong to several sections.
+                body = wrapInContentControls(pieces + sectionPieces)
+                Self.append(bodyComments.takeAwaitedEnds(), to: &body)
+                if body.isEmpty { body.append(SwiftOfficeCore.XMLElement("w:p")) }
+                body.append(sectPr)
+                break
+            }
 
-            if !isLastSection, let carrier = section.source.value?.breakParagraph, story?.allowsVerbatim == true {
+            let source = section.source.value
+            let isInSameControl = sectionPieces.last.map {
+                $0.controls.isEmpty == (source?.breakControl == nil)
+                    && $0.controls.last?.source.value === source?.breakControl?.source.value
+            }
+            if let carrier = source?.breakParagraph, story?.allowsVerbatim == true {
                 var paragraph = carrier
                 Self.attachSectPr(sectPr, toParagraph: &paragraph)
-                body += secElements
-                body.append(paragraph)
-            } else if isLastSection {
-                body += secElements
-                if body.isEmpty {
-                    body.append(SwiftOfficeCore.XMLElement("w:p"))
-                }
-                body.append(sectPr)
-            } else if let lastIdx = secElements.indices.last,
-                      secElements[lastIdx].localName == "p",
-                      secElements[lastIdx].firstChild(localName: "pPr")?.firstChild(localName: "sectPr") == nil {
-                Self.attachSectPr(sectPr, toParagraph: &secElements[lastIdx])
-                body += secElements
+                sectionPieces.append(ControlledElements([paragraph], in: source?.breakControl))
+            } else if isInSameControl == true, let piece = sectionPieces.indices.last,
+                      let last = sectionPieces[piece].elements.indices.last,
+                      sectionPieces[piece].elements[last].localName == "p",
+                      sectionPieces[piece].elements[last].firstChild(localName: "pPr")?.firstChild(localName: "sectPr") == nil {
+                Self.attachSectPr(sectPr, toParagraph: &sectionPieces[piece].elements[last])
             } else {
-                body += secElements
-                body.append(SwiftOfficeCore.XMLElement("w:p", elements: [
+                sectionPieces.append(ControlledElements([SwiftOfficeCore.XMLElement("w:p", elements: [
                     SwiftOfficeCore.XMLElement("w:pPr", elements: [sectPr])
-                ]))
+                ])]))
             }
+            pieces += sectionPieces
         }
 
         finishStory(&body)

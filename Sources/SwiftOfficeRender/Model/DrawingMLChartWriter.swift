@@ -60,7 +60,7 @@ package enum DrawingMLChartWriter {
         let formatCode = chart.numberFormat.isEmpty ? "General" : chart.numberFormat
 
         var chartChildren: [SwiftOfficeCore.XMLElement] = []
-        if let title = chart.title {
+        if let title = chart.title, !title.isEmpty {
             chartChildren.append(buildChartTitle(title, defaultLanguage: defaultLanguage, fontSizeHundredths: 1400))
             chartChildren.append(SwiftOfficeCore.XMLElement("c:autoTitleDeleted", [("val", "0")]))
         } else {

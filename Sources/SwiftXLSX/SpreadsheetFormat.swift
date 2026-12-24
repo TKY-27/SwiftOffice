@@ -426,7 +426,7 @@ extension SpreadsheetFormat {
         format(cell, epoch1904: epoch1904).text
     }
 
-    package static func format(_ cell: Cell, epoch1904: Bool) -> FormattedDisplay {
+    package static func format(_ cell: Cell, epoch1904: Bool, fillWidth: Int? = nil) -> FormattedDisplay {
         if case .blank = cell.value {
             if let f = cell.formula { return FormattedDisplay(text: "=" + f, colorHex: nil) }
             return FormattedDisplay(text: "", colorHex: nil)
@@ -448,7 +448,7 @@ extension SpreadsheetFormat {
         case .date(let d): val = .number(serial(d, epoch1904: epoch1904))
         case .error(let e): val = .error(e)
         }
-        return formatValue(val, formatCode: code, epoch1904: epoch1904)
+        return formatValue(val, formatCode: code, epoch1904: epoch1904, fillWidth: fillWidth)
     }
 
     static func general(_ value: Double) -> String {

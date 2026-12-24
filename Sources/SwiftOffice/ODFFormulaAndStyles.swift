@@ -397,7 +397,9 @@ package enum OpenFormulaConverter {
                       FormulaCalls.isNext(["(", ","], in: chars, from: end), chars[end] == "(" || calls.isInCall {
                 let word = String(chars[idx..<end])
                 if chars[end] == "(" {
-                    out += (calls.isName(word) ? word : ODFFunctionNames.openFormulaName(word)) + "("
+                    // `SKEW.P` is `SKEWP` in OpenDocument, which can be a name of `LET` here.
+                    let name = ODFFunctionNames.openFormulaName(word)
+                    out += (calls.isName(word) ? word : calls.isName(name) ? "COM.MICROSOFT." + word.uppercased() : name) + "("
                     calls.begin(word.uppercased())
                     idx = end + 1
                     continue

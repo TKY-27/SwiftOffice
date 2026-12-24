@@ -80,7 +80,8 @@ struct DOCBinaryImporter {
         }
         let wIdent = try BinaryCursor.uint16LE(wordStream, at: 0x0000)
         guard wIdent == 0xA5EC else {
-            throw .damaged("Unsupported Word FIB identifier (expected 0xA5EC)")
+            guard wIdent == 0xA5DC || wIdent == 0xA699 else { throw .damaged("The WordDocument stream has no Word header") }
+            throw .wrongFileType("Word 6.0 and Word 95 files cannot be opened. Word can save them as .docx")
         }
         let fibLid = try BinaryCursor.uint16LE(wordStream, at: 0x0006)
         let fibFlags = try BinaryCursor.uint16LE(wordStream, at: 0x000A)
@@ -347,15 +348,18 @@ struct DOCBinaryImporter {
         var idx = 0
         var cp = range.lowerBound
         var run: Int?
+        var character = LegacyWordFormatting.Character()
         while idx < chars.count {
-            let scalar = chars[idx]
+            var scalar = chars[idx]
             let fc = extracted.offsets[cp]
             let next = formatting.characters.index(at: fc)
             if run != next {
                 state.flushRunBuffer()
                 run = next
-                state.format = next.map { formatting.characters.entries[$0].value } ?? WordRunFormat()
+                character = next.map { formatting.characters.entries[$0].value } ?? .init()
+                state.format = character.format
             }
+            scalar = character.resolved(scalar)
             let currentCP = cp
             cp += scalar.utf16.count
             idx += 1
