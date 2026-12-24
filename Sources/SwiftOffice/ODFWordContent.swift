@@ -146,15 +146,11 @@ extension ODTContentWriter {
     ) -> [SwiftOfficeCore.XMLElement] {
         if para.contentControl != nil { registry.flattenControl() }
         var tag = "text:p"
-        var parent = "Standard"
         var attrs: [String: String] = [:]
-        if case .title = para.style {
-            parent = "Title"
-        } else if case .heading(let level) = para.style {
-            let clamped = max(1, min(6, level))
+        if case .heading(let level) = para.style {
+            let clamped = max(1, min(9, level))
             tag = "text:h"
             attrs["text:outline-level"] = "\(clamped)"
-            parent = "Heading_20_\(clamped)"
         }
 
         var result: [XMLElement] = []
@@ -163,11 +159,7 @@ extension ODTContentWriter {
         for (index, part) in parts.enumerated() {
             if index == 0, part.content.isEmpty, parts.count > 1, before == .auto { continue }
             if part.before != .auto { before = part.before }
-            if para.alignment != nil || before != .auto {
-                attrs["text:style-name"] = registry.internParagraphStyle(parent: parent, alignment: para.alignment, before: before)
-            } else if parent != "Standard" {
-                attrs["text:style-name"] = parent
-            }
+            attrs["text:style-name"] = registry.internParagraphStyle(para, before: before)
             var children: [XMLElement] = []
             if result.isEmpty {
                 for name in para.bookmarks where !name.isEmpty {

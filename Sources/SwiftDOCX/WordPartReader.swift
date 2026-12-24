@@ -549,17 +549,21 @@ struct WordPartReader {
             if let keepsLinesTogether = pPr.firstChild(localName: "keepLines") {
                 paragraph.keepsLinesTogether = WordXML.isOn(keepsLinesTogether)
             }
+            paragraph.hasWidowControl = pPr.firstChild(localName: "widowControl").map { WordXML.isOn($0) }
+            paragraph.hasContextualSpacing = pPr.firstChild(localName: "contextualSpacing").map { WordXML.isOn($0) }
             if let pbBefore = pPr.firstChild(localName: "pageBreakBefore") {
                 paragraph.startsNewPage = WordXML.isOn(pbBefore)
             }
             if let shd = pPr.firstChild(localName: "shd") {
                 paragraph.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+                paragraph.clearsShading = paragraph.shadingColor == nil && shd.attribute(localName: "fill") == "auto"
             }
             if let pBdr = pPr.firstChild(localName: "pBdr") {
                 paragraph.borders = Self.parseBordersStatic(pBdr, theme: theme)
             }
             if let tabs = pPr.firstChild(localName: "tabs") {
                 paragraph.tabStops = Self.parseTabStops(tabs)
+                paragraph.clearedTabStops = Self.parseClearedTabStops(tabs)
             }
             if let bidi = pPr.firstChild(localName: "bidi") {
                 paragraph.isRightToLeft = WordXML.isOn(bidi)

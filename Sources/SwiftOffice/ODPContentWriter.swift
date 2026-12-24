@@ -254,7 +254,7 @@ struct ODPContentWriter {
             case .justified, .distributed: .justified
             case nil: nil
             }
-            let style = alignment.map { registry.internParagraphStyle(parent: "Standard", alignment: $0, before: .auto) }
+            let style = alignment.map { registry.internParagraphStyle(WordParagraph(alignment: $0), before: .auto) }
             return XMLElement(odfName: "text:p", style.map { ["text:style-name": $0] } ?? [:], elements: nodes)
         }
     }

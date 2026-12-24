@@ -475,7 +475,7 @@ extension WordFlow {
         state.borderRoom = (WordParagraphBox.height(of: borders?.top), WordParagraphBox.height(of: borders?.bottom))
         let rules = WordParagraphBreakRules(
             keepsLinesTogether: keepsLinesTogether, widowControl: metrics.widowControl,
-            shading: paragraph.shadingColor ?? cascade.inherited(\.shadingColor),
+            shading: cascade.shading(for: paragraph),
             borders: borders, gapAbove: isJoinedAbove ? spacing : 0,
             left: isRTL ? width - edges.right : edges.left, right: isRTL ? width - edges.left : edges.right
         )

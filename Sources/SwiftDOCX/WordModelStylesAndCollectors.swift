@@ -123,6 +123,7 @@ struct WordResolvedStyle: Sendable, Hashable {
     var keepsLinesTogether: Bool?
     var startsNewPage: Bool?
     var shadingColor: OfficeColor?
+    var clearsShading = false
     var borders: WordBorders?
     var contextualSpacing: Bool?
     var widowControl: Bool?

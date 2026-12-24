@@ -344,6 +344,7 @@ struct WordStyleSheet {
         if let pb = pPr.firstChild(localName: "pageBreakBefore") { res.startsNewPage = WordXML.isOn(pb) }
         if let shd = pPr.firstChild(localName: "shd") {
             res.shadingColor = theme.resolveColor(shd, valAttribute: "fill", prefix: "fill")
+            res.clearsShading = res.shadingColor == nil && shd.attribute(localName: "fill") == "auto"
         }
         if let pBdr = pPr.firstChild(localName: "pBdr") {
             res.borders = WordPartReader.parseBordersStatic(pBdr, theme: theme)
