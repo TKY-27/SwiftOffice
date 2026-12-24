@@ -51,6 +51,11 @@ struct ChartTitleTests {
         let chart = try #require(try package.xmlPart(ChartWorkbookTests.chartPath)?.root.firstChild(localName: "chart"))
         #expect(chart.firstChild(localName: "title") == nil)
         #expect(chart.firstChild(localName: "autoTitleDeleted")?[attribute: "val"] == "1")
+        let made = DrawingMLChartWriter.buildChartDocument(
+            for: OfficeChart(.line, title: "", categories: ["a"], series: [ChartSeries(name: "s", values: [1])]), workbookRelId: nil
+        ).root.firstChild(localName: "chart")
+        #expect(made?.firstChild(localName: "title") == nil)
+        #expect(made?.firstChild(localName: "autoTitleDeleted")?[attribute: "val"] == "1")
     }
 
     private static let field = "<a:fld id=\"{1}\" type=\"datetime1\"><a:rPr b=\"1\"/><a:t>2024</a:t></a:fld>"
