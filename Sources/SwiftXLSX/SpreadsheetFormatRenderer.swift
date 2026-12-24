@@ -261,41 +261,9 @@ struct DecimalDigits: Sendable, Equatable {
             self.exponent = fast.exponent
             return
         }
-        let formatted = String(format: "%.14e", mag)
-        var parsedDigits: [Int] = []
-        parsedDigits.reserveCapacity(15)
-        var exp = 0
-        var copy = formatted
-        copy.withUTF8 { buf in
-            var i = 0
-            let count = buf.count
-            while i < count && buf[i] != 0x65 && buf[i] != 0x45 {
-                let b = buf[i]
-                if b >= 0x30 && b <= 0x39 { parsedDigits.append(Int(b - 0x30)) }
-                i += 1
-            }
-            if i < count {
-                i += 1
-                var neg = false
-                if i < count && (buf[i] == 0x2D || buf[i] == 0x2B) {
-                    neg = buf[i] == 0x2D
-                    i += 1
-                }
-                while i < count && buf[i] >= 0x30 && buf[i] <= 0x39 {
-                    exp = exp * 10 + Int(buf[i] - 0x30)
-                    i += 1
-                }
-                if neg { exp = -exp }
-            }
-        }
-        while parsedDigits.count > 1 && parsedDigits.last == 0 {
-            parsedDigits.removeLast()
-        }
-        if parsedDigits.isEmpty || (parsedDigits.count == 1 && parsedDigits[0] == 0) {
-            self.digits = [0]; self.exponent = 0
-        } else {
-            self.digits = parsedDigits; self.exponent = exp
-        }
+        let parsed = Self.parseShortDecimal(String(format: "%.14e", mag)) ?? ([0], 0)
+        self.digits = parsed.digits
+        self.exponent = parsed.exponent
     }
 
     private static func parseShortDecimal(_ text: String) -> (digits: [Int], exponent: Int)? {

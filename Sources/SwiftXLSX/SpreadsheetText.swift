@@ -97,7 +97,9 @@ extension Worksheet {
         while true {
             while end < bytes.count, bytes[end] != separator, bytes[end] != 10, bytes[end] != 13 { end += 1 }
             let address = try CellAddress(row: row, column: column)
-            let value = DelimitedTextCodec.convertUTF8Field(bytes, range: first..<end, options: options)
+            let value = DelimitedTextCodec.convertUTF8Field(
+                UnsafeBufferPointer(rebasing: bytes[first..<end]), options: options
+            )
             if value != .blank { cells[address] = Cell(value) }
             guard end < bytes.count else { break }
             if bytes[end] == separator {
@@ -131,46 +133,38 @@ extension Worksheet {
     }
 
     /// Large sparse sheets use address/value rows instead of materializing the entire grid.
-    func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
+    private func visitTextRows(epoch1904: Bool, _ emitRow: (Int, (Int) -> String) -> Void) {
         if let bounds = rectangularBounds {
-            if bounds.rows > 0 {
-                for row in 1...bounds.rows {
-                    body((1...bounds.columns).map {
-                        self[row, $0].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
-                    })
+            guard bounds.rows > 0 else { return }
+            for row in 1...bounds.rows {
+                emitRow(bounds.columns) { colIndex in
+                    // bounds.rows/columns are maxima over valid CellAddress keys, so row and colIndex + 1 are in range.
+                    let addr = CellAddress(uncheckedRow: row, column: colIndex + 1)
+                    return cells[addr].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
                 }
             }
         } else {
-            body(["Cell", "Value"])
+            emitRow(2) { $0 == 0 ? "Cell" : "Value" }
             for address in cells.keys.sorted() {
                 let text = cells[address].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
-                body([address.description, text])
+                emitRow(2) { $0 == 0 ? address.description : text }
             }
         }
     }
 
+    /// Large sparse sheets use address/value rows instead of materializing the entire grid.
+    func forEachTextRow(epoch1904: Bool, _ body: ([String]) -> Void) {
+        visitTextRows(epoch1904: epoch1904) { count, cellText in
+            body((0..<count).map(cellText))
+        }
+    }
+
     func appendPlainTextRows(epoch1904: Bool, into out: inout [UInt8]) {
-        if let bounds = rectangularBounds {
-            guard bounds.rows > 0 else { return }
-            for row in 1...bounds.rows {
-                out.append(0x0A)
-                for col in 1...bounds.columns {
-                    if col > 1 { out.append(0x09) }
-                    // bounds.rows/columns are maxima over valid CellAddress keys, so 1 <= row <= maxRow and 1 <= col <= maxColumn.
-                    if let cell = cells[CellAddress(uncheckedRow: row, column: col)] {
-                        out.append(contentsOf: SpreadsheetFormat.display(cell, epoch1904: epoch1904).utf8)
-                    }
-                }
-            }
-        } else {
-            out.append(contentsOf: "\nCell\tValue".utf8)
-            for address in cells.keys.sorted() {
-                out.append(0x0A)
-                out.append(contentsOf: address.description.utf8)
-                out.append(0x09)
-                if let cell = cells[address] {
-                    out.append(contentsOf: SpreadsheetFormat.display(cell, epoch1904: epoch1904).utf8)
-                }
+        visitTextRows(epoch1904: epoch1904) { count, cellText in
+            out.append(0x0A)
+            for col in 0..<count {
+                if col > 0 { out.append(0x09) }
+                out.append(contentsOf: cellText(col).utf8)
             }
         }
     }

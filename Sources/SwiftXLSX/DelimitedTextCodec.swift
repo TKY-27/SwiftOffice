@@ -252,89 +252,49 @@ enum DelimitedTextCodec {
 
     static func convertUTF8Field(
         _ bytes: UnsafeBufferPointer<UInt8>,
-        range: Range<Int>,
         options: DelimitedTextOptions
     ) -> CellValue {
-        // Guard bounds so every start + k read below (up to k = 4 when len >= 5) stays inside bytes.
-        guard range.lowerBound >= 0 && range.upperBound <= bytes.count else {
-            return options.infersTypes ? .blank : .text("")
-        }
-        let len = range.count
+        let len = bytes.count
         guard len > 0 else { return options.infersTypes ? .blank : .text("") }
-        let start = range.lowerBound
-        let b0 = bytes[start]
+        let b0 = bytes[0]
         if options.unescapesProtectedFormulas && b0 == 0x27 {
-            let raw = String(decoding: bytes[range], as: UTF8.self)
-            return convertField(raw, options: options)
+            let raw = String(decoding: bytes, as: UTF8.self)
+            return .text(stripFormulaEscapePrefix(raw) ?? raw)
         }
         guard options.infersTypes else {
-            return .text(String(decoding: bytes[range], as: UTF8.self))
+            return .text(String(decoding: bytes, as: UTF8.self))
         }
         if b0 == 0x23 { // '#'
-            let raw = String(decoding: bytes[range], as: UTF8.self)
+            let raw = String(decoding: bytes, as: UTF8.self)
             if knownErrors.contains(raw), let error = ExcelError(rawValue: raw) { return .error(error) }
             return .text(raw)
         }
+        // len == 4 guards bytes[1...3], len == 5 guards bytes[1...4], len >= 10 guards bytes[4].
         if len == 4 && (b0 == 0x54 || b0 == 0x74)
-            && (bytes[start + 1] | 0x20) == 0x72
-            && (bytes[start + 2] | 0x20) == 0x75
-            && (bytes[start + 3] | 0x20) == 0x65 {
+            && (bytes[1] | 0x20) == 0x72 && (bytes[2] | 0x20) == 0x75 && (bytes[3] | 0x20) == 0x65 {
             return .boolean(true)
         }
         if len == 5 && (b0 == 0x46 || b0 == 0x66)
-            && (bytes[start + 1] | 0x20) == 0x61
-            && (bytes[start + 2] | 0x20) == 0x6C
-            && (bytes[start + 3] | 0x20) == 0x73
-            && (bytes[start + 4] | 0x20) == 0x65 {
+            && (bytes[1] | 0x20) == 0x61 && (bytes[2] | 0x20) == 0x6C
+            && (bytes[3] | 0x20) == 0x73 && (bytes[4] | 0x20) == 0x65 {
             return .boolean(false)
         }
         if (b0 >= 0x30 && b0 <= 0x39) || b0 == 0x2B || b0 == 0x2D || b0 == 0x2E {
-            if let parsed = parseInferredNumberUTF8(bytes, range: range) {
+            if let parsed = parseInferredNumberUTF8(bytes) {
                 return .number(parsed)
             }
-            if b0 >= 0x30 && b0 <= 0x39 && len >= 10 && bytes[start + 4] == 0x2D {
-                let raw = String(decoding: bytes[range], as: UTF8.self)
+            if b0 >= 0x30 && b0 <= 0x39 && len >= 10 && bytes[4] == 0x2D {
+                let raw = String(decoding: bytes, as: UTF8.self)
                 if let parsedDate = StreamingDateCodec.parseISO8601Date(raw) { return .date(parsedDate) }
                 return .text(raw)
             }
         }
-        return .text(String(decoding: bytes[range], as: UTF8.self))
+        return .text(String(decoding: bytes, as: UTF8.self))
     }
 
     static func convertField(_ raw: String, options: DelimitedTextOptions) -> CellValue {
-        guard !raw.isEmpty else { return options.infersTypes ? .blank : .text("") }
-        if options.unescapesProtectedFormulas, let unescaped = stripFormulaEscapePrefix(raw) {
-            return .text(unescaped)
-        }
-        guard options.infersTypes else { return .text(raw) }
         var copy = raw
-        return copy.withUTF8 { buf in
-            let len = buf.count
-            guard len > 0 else { return .blank }
-            let b0 = buf[0]
-            if b0 == 0x23, knownErrors.contains(raw), let error = ExcelError(rawValue: raw) {
-                return .error(error)
-            }
-            if len == 4 && (b0 == 0x54 || b0 == 0x74)
-                && (buf[1] | 0x20) == 0x72 && (buf[2] | 0x20) == 0x75 && (buf[3] | 0x20) == 0x65 {
-                return .boolean(true)
-            }
-            if len == 5 && (b0 == 0x46 || b0 == 0x66)
-                && (buf[1] | 0x20) == 0x61 && (buf[2] | 0x20) == 0x6C
-                && (buf[3] | 0x20) == 0x73 && (buf[4] | 0x20) == 0x65 {
-                return .boolean(false)
-            }
-            if (b0 >= 0x30 && b0 <= 0x39) || b0 == 0x2B || b0 == 0x2D || b0 == 0x2E {
-                if let parsedNumber = parseInferredNumberUTF8(buf, range: 0..<len) {
-                    return .number(parsedNumber)
-                }
-                if b0 >= 0x30 && b0 <= 0x39 && len >= 10 && buf[4] == 0x2D,
-                   let parsedDate = StreamingDateCodec.parseISO8601Date(raw) {
-                    return .date(parsedDate)
-                }
-            }
-            return .text(raw)
-        }
+        return copy.withUTF8 { convertUTF8Field($0, options: options) }
     }
 
     private static func stripFormulaEscapePrefix(_ raw: String) -> String? {
@@ -345,18 +305,13 @@ enum DelimitedTextCodec {
 
     private static func parseInferredNumber(_ raw: String) -> Double? {
         var copy = raw
-        return copy.withUTF8 { parseInferredNumberUTF8($0, range: 0..<$0.count) }
+        return copy.withUTF8 { parseInferredNumberUTF8($0) }
     }
 
-    private static func parseInferredNumberUTF8(
-        _ utf8: UnsafeBufferPointer<UInt8>,
-        range: Range<Int>
-    ) -> Double? {
-        let start = range.lowerBound
-        let end = range.upperBound
-        // Bounds guard ensures every utf8[idx] in start..<end is a valid index into utf8.
-        guard start >= 0 && start < end && end <= utf8.count else { return nil }
-        var idx = start
+    private static func parseInferredNumberUTF8(_ utf8: UnsafeBufferPointer<UInt8>) -> Double? {
+        let end = utf8.count
+        guard end > 0 else { return nil }
+        var idx = 0
         let isNegative = utf8[idx] == 0x2D
         if isNegative || utf8[idx] == 0x2B { idx += 1 }
         guard idx < end else { return nil }
@@ -402,7 +357,7 @@ enum DelimitedTextCodec {
             guard idx > expStart else { return nil }
         }
         guard idx == end else { return nil }
-        let raw = String(decoding: utf8[range], as: UTF8.self)
+        let raw = String(decoding: utf8, as: UTF8.self)
         guard let val = Double(raw), val.isFinite else { return nil }
         if intDigits + fracDigits > 15 || !val.isNormal {
             var firstNonZero = -1
