@@ -236,9 +236,6 @@ extension OPCPackage {
         if let exact = overrideContentTypes[norm] {
             return exact
         }
-        if let key = Self.existingCaseInsensitiveKey(for: norm, in: overrideContentTypes) {
-            return overrideContentTypes[key]
-        }
 
         let fileName: Substring
         if let slash = norm.lastIndex(of: "/") {
@@ -253,13 +250,7 @@ extension OPCPackage {
         guard !ext.isEmpty else {
             return nil
         }
-        if let exactExt = defaultContentTypes[ext] {
-            return exactExt
-        }
-        for (defExt, mime) in defaultContentTypes where Self.stripLeadingDots(defExt).lowercased() == ext {
-            return mime
-        }
-        return nil
+        return defaultContentTypes[ext]
     }
 }
 

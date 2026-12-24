@@ -9,6 +9,18 @@ import Foundation
 /// workbook. A class, so that nonmutating lookups can record it.
 final class MissingInput {
     var wasNeeded = false
+    /// Cells and operations that the calculation may still use, or `nil` for no limit.
+    private(set) var remainingWork: Int?
+
+    init(workLimit: Int? = nil) {
+        remainingWork = workLimit
+    }
+
+    var isWorkUsedUp: Bool { remainingWork.map { $0 <= 0 } ?? false }
+
+    func spend(_ work: Int) {
+        if let remainingWork, remainingWork > 0 { self.remainingWork = remainingWork - work }
+    }
 
     func recordExternalWorkbook(_ qualifier: SheetQualifier?) {
         func isExternal(_ name: String) -> Bool {
@@ -59,8 +71,6 @@ struct FormulaEvaluationEngine {
     var columnCriteriaCache: [VectorSliceKey: ColumnCriteriaIndex] = [:]
     /// Formula cells keep the value they have, even if it is out of date.
     var usesSavedResults = false
-    /// How many cells formulas went through in ranges.
-    var scannedCells = 0
     /// Formula cells that are being calculated, outermost first.
     private var evaluatingCells: [CellCoordinate] = []
     /// Cells that turned out to depend on themselves.
@@ -69,13 +79,14 @@ struct FormulaEvaluationEngine {
     /// The circular cells of an iteration with their saved values.
     private var iteratedCells: [CellCoordinate: CellValue] = [:]
     var didMultiCellSpillInPass: Bool = false
-    let missingInput = MissingInput()
+    let missingInput: MissingInput
     var lambdaCallDepth: Int = 0
     private var stackStart: UInt?
     var stackLimit = Self.defaultStackLimit
     private(set) var ranOutOfStack = false
 
-    init(workbook: Workbook, options: FormulaEvaluationOptions, prepareForFullRecalc: Bool) {
+    init(workbook: Workbook, options: FormulaEvaluationOptions, prepareForFullRecalc: Bool, workLimit: Int? = nil) {
+        missingInput = MissingInput(workLimit: workLimit)
         self.workbook = workbook
         self.options = options
         indexSavedSpills(removingOrphans: prepareForFullRecalc)
@@ -266,7 +277,10 @@ struct FormulaEvaluationEngine {
 
     /// Prepares the range for being read. `isScanned` is false if an index can make that unnecessary.
     mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange, isScanned: Bool = true) {
-        if isScanned, range.start != range.end { scannedCells += range.rowCount * range.columnCount }
+        guard isScanned || !usesSavedResults else { return }
+        let (area, isHuge) = range.rowCount.multipliedReportingOverflow(by: range.columnCount)
+        let filled = workbook.sheets[sheetIndex].cells.count
+        missingInput.spend((isHuge ? filled : min(area, filled)) + spillRanges.count)
         guard !usesSavedResults else { return }
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
@@ -611,7 +625,7 @@ extension FormulaEvaluationEngine {
         visitStates[coord] = .visiting
         evaluatingCells.append(coord)
         defer { evaluatingCells.removeLast() }
-        guard let formulaStr = workbook.sheets[coord.sheetIndex].cells[coord.address]?.formula else {
+        guard !missingInput.isWorkUsedUp, let formulaStr = workbook.sheets[coord.sheetIndex].cells[coord.address]?.formula else {
             visitStates[coord] = .visited
             return true
         }
@@ -627,6 +641,10 @@ extension FormulaEvaluationEngine {
         let result = ctx.usesImplicitIntersection ? applyImplicitIntersection(on: raw, context: ctx) : raw
         let missedInput = missingInput.wasNeeded
         missingInput.wasNeeded = outerMissedInput
+        guard !missingInput.isWorkUsedUp else {
+            visitStates[coord] = .visited
+            return true
+        }
 
         if activeCycleNodes.contains(coord) || activeCycleNodes.count > cycleCountBefore {
             activeCycleNodes.remove(coord)
@@ -848,6 +866,9 @@ extension FormulaEvaluationEngine {
             missingInput.wasNeeded = true
             return .scalar(.error(.num))
         }
+        // An operation takes as long as reading several cells.
+        missingInput.spend(4)
+        guard !missingInput.isWorkUsedUp else { return .scalar(.error(.num)) }
         return evaluateNode(ast, context: context)
     }
 
@@ -975,6 +996,8 @@ extension FormulaEvaluationEngine {
             localBindings: bindings
         )
         callCtx.origin = closure.capturedOrigin
+        // Every call copies the names that the function knows, and looks up the functions in it.
+        missingInput.spend(400 + bindings.count)
         lambdaCallDepth += 1
         defer { lambdaCallDepth -= 1 }
         return evaluateAST(closure.body, context: callCtx)

@@ -53,6 +53,7 @@ struct C14NXMLParser {
         var name: String
         var attributes: [XMLAttribute]
         var children: [XMLChild] = []
+        var namespaceCount = 0
     }
 
     static func parse(_ data: Data, limits: SecurityLimits) throws(OfficeError) -> C14NDocument {
@@ -163,7 +164,11 @@ struct C14NXMLParser {
             } else if hasPrefix("<!") {
                 throw .limitExceeded("DTD declarations are not allowed in canonicalized XML")
             } else {
-                let (open, selfClosing) = try parseStartTag()
+                var (open, selfClosing) = try parseStartTag()
+                open.namespaceCount = (stack.last?.namespaceCount ?? 0) + open.attributes.count(where: \.isNamespaceDeclaration)
+                guard open.namespaceCount <= XMLTreeParser.maxNamespaces else {
+                    throw .limitExceeded("More than \(XMLTreeParser.maxNamespaces) XML namespaces are in effect in C14N input")
+                }
                 guard stack.count < limits.maxXMLDepth else {
                     throw .limitExceeded("C14N XML nesting exceeds maxXMLDepth (\(limits.maxXMLDepth))")
                 }

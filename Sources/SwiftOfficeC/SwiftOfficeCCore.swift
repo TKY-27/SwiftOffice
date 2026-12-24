@@ -484,7 +484,9 @@ func allocateCString(_ text: String) -> UnsafeMutablePointer<CChar>? {
 }
 
 func writeString(_ text: String, into outPtr: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
-    guard let allocated = allocateCString(text) else {
+    // Cells of old files can hold a NUL, which would end the C string and hide what follows.
+    let visible = text.utf8.contains(0) ? text.replacingOccurrences(of: "\0", with: "\u{FFFD}") : text
+    guard let allocated = allocateCString(visible) else {
         setLastError("Out of memory allocating UTF-8 string.")
         return StatusCode.system
     }

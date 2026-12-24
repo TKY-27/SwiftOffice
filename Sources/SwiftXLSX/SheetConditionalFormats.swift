@@ -90,8 +90,8 @@ final class ConditionalFormatEvaluator {
     struct Limits {
         /// How many cells all rules may be tested on.
         var tests = 50_000_000
-        /// How many cells the formulas of all rules may go through in ranges.
-        var scannedCells = 200_000_000
+        /// The work for the formulas of all rules, see `MissingInput.spend`.
+        var work = 500_000_000
         /// Cells of a sheet that the file does not store, but a rule paints.
         var emptyCells = 200_000
     }
@@ -99,8 +99,10 @@ final class ConditionalFormatEvaluator {
     private let book: Workbook
     private let palette: [String]
     private let limits: Limits
-    private lazy var engine = book.engineForSavedResults(now: SheetPrintClock.now)
+    private lazy var engine = book.engineForSavedResults(now: SheetPrintClock.now, workLimit: limits.work)
     private var tests = 0
+    /// The current rule has a formula that could not be calculated within the limit.
+    private var lacksWork = false
     /// Sheets with rules that had no effect, or not on all cells, because of a limit.
     private(set) var incompleteSheets: Set<Int> = []
 
@@ -111,18 +113,18 @@ final class ConditionalFormatEvaluator {
     /// `printed` can reach beyond the cells with content. Empty cells there are painted as well.
     func looks(ofSheetAt index: Int, printed: [CellRange] = []) -> [CellAddress: ConditionalLook] {
         guard !book.sheets[index].conditionalFormats.isEmpty else { return [:] }
-        let before = (tests: tests, scannedCells: engine.scannedCells, incompleteSheets: incompleteSheets)
+        let before = (tests: tests, work: engine.missingInput.remainingWork, incompleteSheets: incompleteSheets)
         let result = calculated(index, printed: printed)
         #if !os(WASI)
         guard engine.ranOutOfStack else { return result }
-        func restartEngine(scannedCells: Int, stackLimit: UInt) {
-            engine = book.engineForSavedResults(now: SheetPrintClock.now)
-            (engine.scannedCells, engine.stackLimit) = (scannedCells, stackLimit)
+        func restartEngine(work: Int?, stackLimit: UInt) {
+            engine = book.engineForSavedResults(now: SheetPrintClock.now, workLimit: work)
+            engine.stackLimit = stackLimit
         }
         // The second attempt counts instead of the first one.
         (tests, incompleteSheets) = (before.tests, before.incompleteSheets)
-        restartEngine(scannedCells: before.scannedCells, stackLimit: FormulaEvaluationEngine.largeStackLimit)
-        defer { restartEngine(scannedCells: engine.scannedCells, stackLimit: FormulaEvaluationEngine.defaultStackLimit) }
+        restartEngine(work: before.work, stackLimit: FormulaEvaluationEngine.largeStackLimit)
+        defer { restartEngine(work: engine.missingInput.remainingWork, stackLimit: FormulaEvaluationEngine.defaultStackLimit) }
         nonisolated(unsafe) let evaluator = self
         return FormulaEvaluationEngine.onLargeStack { evaluator.calculated(index, printed: printed) }
         #else
@@ -143,6 +145,8 @@ final class ConditionalFormatEvaluator {
                 continue
             }
             guard !addresses.isEmpty else { continue }
+            lacksWork = false
+            defer { if lacksWork { incompleteSheets.insert(index) } }
 
             func apply(to address: CellAddress, _ change: (inout ConditionalLook) -> Void) {
                 if looks[address] == nil, sheet.cells[address] == nil {
@@ -161,12 +165,13 @@ final class ConditionalFormatEvaluator {
             case .colorScale, .dataBar, .iconSet:
                 let numbers = numbers(of: sheet, at: addresses)
                 let scale = Scale(numbers.map(\.1).sorted(), sheet: index, origin: origin)
-                guard !numbers.isEmpty, let format = graphicFormat(of: rule, on: scale) else { continue }
+                guard !numbers.isEmpty, let format = graphicFormat(of: rule, on: scale), !lacksWork else { continue }
                 // The formula hides cells, but their numbers still count for the others.
                 var active: Set<CellAddress>?
                 if let formula = rule.details?.activeFormula {
                     active = Set(holding(ConditionalFormatRule.clean(formula), origin: origin, among: numbers.map(\.0), sheet: index))
                 }
+                guard !lacksWork else { continue }
                 for (address, number) in numbers where active?.contains(address) ?? true {
                     apply(to: address) { format(number, &$0) }
                 }
@@ -261,7 +266,6 @@ final class ConditionalFormatEvaluator {
         var context = EvaluationContext(sheetIndex: index, currentAddress: origin)
         (context.origin, context.functions) = (origin, parsed.functions)
         let expression = engine.withConstantsCalculated(parsed.ast, context: context)
-        let scannedBefore = engine.scannedCells
         var result: [CellAddress] = []
         for address in addresses {
             context = EvaluationContext(sheetIndex: index, currentAddress: address)
@@ -273,8 +277,8 @@ final class ConditionalFormatEvaluator {
             case .date: result.append(address)
             default: break
             }
-            if engine.scannedCells > limits.scannedCells, engine.scannedCells > scannedBefore {
-                incompleteSheets.insert(index)
+            guard !engine.missingInput.isWorkUsedUp else {
+                lacksWork = true
                 return []
             }
         }
@@ -321,6 +325,7 @@ final class ConditionalFormatEvaluator {
         var context = EvaluationContext(sheetIndex: scale.sheet, currentAddress: scale.origin)
         context.origin = scale.origin
         let value = engine.evaluateFormulaString(formula, context: context)
+        if engine.missingInput.isWorkUsedUp { lacksWork = true }
         return SheetLayout.numericValue(
             of: Cell(engine.singleScalar(from: value, context: context).toCellValue(treatBlankAsZero: true)),
             epoch1904: book.uses1904DateSystem

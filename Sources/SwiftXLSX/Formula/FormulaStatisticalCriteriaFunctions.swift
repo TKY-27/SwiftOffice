@@ -319,7 +319,7 @@ extension FormulaEvaluationEngine {
         return tg
     }
 
-    private mutating func evalIndexedSumIfCriterion(
+    private func evalIndexedSumIfCriterion(
         matcher: CriteriaMatcher,
         condIdx: ColumnCriteriaIndex,
         targetIdx: ColumnCriteriaIndex,
@@ -328,7 +328,7 @@ extension FormulaEvaluationEngine {
     ) -> ScalarValue {
         var sum = 0.0, count = 0
         if let cands = indexedCandidateRows(matcher: matcher, index: condIdx) {
-            scannedCells += cands.count
+            missingInput.spend(cands.count)
             for r in cands where r < scanRows && matcher.matches(condIdx.scalar(at: r)) {
                 let nv = targetIdx.number(at: r)
                 if !nv.isNaN {
@@ -338,7 +338,7 @@ extension FormulaEvaluationEngine {
                 }
             }
         } else {
-            scannedCells += scanRows
+            missingInput.spend(scanRows)
             for r in 0..<scanRows where matcher.matches(condIdx.scalar(at: r)) {
                 let nv = targetIdx.number(at: r)
                 if !nv.isNaN {
@@ -351,7 +351,7 @@ extension FormulaEvaluationEngine {
         return isAverage ? (count > 0 ? .number(sum / Double(count)) : .error(.div0)) : .number(sum)
     }
 
-    private mutating func evalGridSumIfCriterion(
+    private func evalGridSumIfCriterion(
         matcher: CriteriaMatcher,
         condGrid: CriteriaGrid,
         targetGrid: CriteriaGrid,
@@ -362,7 +362,7 @@ extension FormulaEvaluationEngine {
         var sum = 0.0, count = 0
         let condColSpan = gridUsedColSpan(condGrid)
         let scanCols = matcher.canMatchBlank ? max(condColSpan, gridUsedColSpan(targetGrid)) : condColSpan
-        scannedCells += scanRows * scanCols
+        missingInput.spend(scanRows * scanCols)
         for r in 0..<scanRows {
             for c in 0..<scanCols where matcher.matches(gridCell(condGrid, r: r, c: c)) {
                 switch gridCell(targetGrid, r: r, c: c) {
@@ -433,7 +433,7 @@ extension FormulaEvaluationEngine {
         return (outMat.count == 1 && outMat[0].count == 1) ? .scalar(outMat[0][0]) : .array(outMat)
     }
 
-    private mutating func countSingleCriterionMatches(
+    private func countSingleCriterionMatches(
         matcher: CriteriaMatcher,
         targetGrid: CriteriaGrid,
         colIdx: ColumnCriteriaIndex?,
@@ -446,10 +446,10 @@ extension FormulaEvaluationEngine {
             if usesSavedResults, let keys = matcher.exactLookupKeys, keys.count == 1 {
                 matchCount = cIdx.slice(of: cIdx.exactBuckets[keys[0]] ?? []).count
             } else if let cands = indexedCandidateRows(matcher: matcher, index: cIdx) {
-                scannedCells += cands.count
+                missingInput.spend(cands.count)
                 for r in cands where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }
             } else {
-                scannedCells += cIdx.length
+                missingInput.spend(cIdx.length)
                 for r in 0..<cIdx.length where matcher.matches(cIdx.scalar(at: r)) { matchCount += 1 }
             }
             if matcher.canMatchBlank && targetGrid.rows > usedRows {
@@ -457,16 +457,16 @@ extension FormulaEvaluationEngine {
             }
             return matchCount
         }
-        scannedCells += usedRows * usedCols
+        missingInput.spend(usedRows * usedCols)
         for r in 0..<usedRows {
             for c in 0..<usedCols where matcher.matches(gridCell(targetGrid, r: r, c: c)) {
                 matchCount += 1
             }
         }
         if matcher.canMatchBlank {
-            let usedCells = usedRows * usedCols
+            let scannedCells = usedRows * usedCols
             let totalCells = targetGrid.rows * targetGrid.cols
-            if totalCells > usedCells { matchCount += (totalCells - usedCells) }
+            if totalCells > scannedCells { matchCount += (totalCells - scannedCells) }
         }
         return matchCount
     }
@@ -532,7 +532,7 @@ extension FormulaEvaluationEngine {
         )
     }
 
-    private mutating func evaluateMultiCriteriaSetup(
+    private func evaluateMultiCriteriaSetup(
         _ setup: MultiCriteriaSetup,
         mode: MultiCriteriaMode
     ) throws(ExcelError) -> FormulaValue {
@@ -568,7 +568,7 @@ extension FormulaEvaluationEngine {
         return .array(resultMat)
     }
 
-    private mutating func evalBroadcastedCriteriaCell(
+    private func evalBroadcastedCriteriaCell(
         r: Int,
         c: Int,
         setup: MultiCriteriaSetup,
@@ -592,7 +592,7 @@ extension FormulaEvaluationEngine {
         }
     }
 
-    private mutating func evalSingleCriteriaTuple(
+    private func evalSingleCriteriaTuple(
         matchers: [CriteriaMatcher],
         setup: MultiCriteriaSetup,
         mode: MultiCriteriaMode
@@ -617,7 +617,7 @@ extension FormulaEvaluationEngine {
         return try acc.result(for: mode)
     }
 
-    private mutating func accumulateVerticalIndexedTuple(
+    private func accumulateVerticalIndexedTuple(
         matchers: [CriteriaMatcher],
         setup: MultiCriteriaSetup,
         anyRejectsBlank: Bool,
@@ -635,7 +635,7 @@ extension FormulaEvaluationEngine {
         }
 
         let rowsToCheck: [Int] = bestCandidates ?? Array(0..<setup.scanRows)
-        scannedCells += rowsToCheck.count * pairCount
+        missingInput.spend(rowsToCheck.count * pairCount)
         for r in rowsToCheck where indexedRowMatchesAll(row: r, matchers: matchers, indices: setup.critColIndices) {
             acc.matchCount += 1
             if setup.hasTargetRange, let tIdx = setup.targetColIdx {
@@ -665,14 +665,14 @@ extension FormulaEvaluationEngine {
         return true
     }
 
-    private mutating func accumulate2DGridTuple(
+    private func accumulate2DGridTuple(
         matchers: [CriteriaMatcher],
         setup: MultiCriteriaSetup,
         anyRejectsBlank: Bool,
         acc: inout CriteriaAccumulator
     ) throws(ExcelError) {
         let uses1904 = workbook.uses1904DateSystem
-        scannedCells += setup.scanRows * setup.scanCols
+        missingInput.spend(setup.scanRows * setup.scanCols)
         for r in 0..<setup.scanRows {
             for c in 0..<setup.scanCols
                 where gridCellMatchesAll(r: r, c: c, matchers: matchers, grids: setup.criteriaGrids) {
@@ -691,9 +691,9 @@ extension FormulaEvaluationEngine {
             }
         }
         if !anyRejectsBlank {
-            let usedCells = setup.scanRows * setup.scanCols
+            let scannedCells = setup.scanRows * setup.scanCols
             let totalCells = setup.rows * setup.cols
-            if totalCells > usedCells { acc.matchCount += (totalCells - usedCells) }
+            if totalCells > scannedCells { acc.matchCount += (totalCells - scannedCells) }
         }
     }
 

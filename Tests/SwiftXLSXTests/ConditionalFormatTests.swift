@@ -538,31 +538,46 @@ struct ConditionalFormatTests {
 
     // MARK: - Limits
 
-    @Test("Work beyond a limit is left out and reported", arguments: [
-        // Two rules for four cells: 1 for a range and 4 for its cells.
-        ("TRUE", ConditionalFormatEvaluator.Limits(tests: 10), true), ("TRUE", .init(tests: 9), false),
-        // The second, third and fourth cell go through two, three and four cells. A single cell is no range.
-        ("SUM($A$1:$A1)>0", .init(scannedCells: 9), true), ("SUM($A$1:$A1)>0", .init(scannedCells: 8), false),
-        // An index of four cells. All have the same number, so there are 1 + 2 + 3 + 4 candidates for each pair and for SUMIF.
-        ("COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)>0", .init(scannedCells: 24), true),
-        ("COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)>0", .init(scannedCells: 23), false),
-        ("SUMIF($A$1:$A1,$A1)>0", .init(scannedCells: 14), true), ("SUMIF($A$1:$A1,$A1)>0", .init(scannedCells: 13), false),
-        // Counting equal cells needs only the index.
-        ("COUNTIF($A$1:$A1,$A1)>0", .init(scannedCells: 4), true), ("COUNTIF($A$1:$A1,$A1)>0", .init(scannedCells: 3), false)
-    ] as [(String, ConditionalFormatEvaluator.Limits, Bool)])
-    func limits(formula: String, limits: ConditionalFormatEvaluator.Limits, isComplete: Bool) throws {
-        var sheet = Worksheet(name: "Data", rows: [[7], [7], [7], [7]])
-        let range = try CellRange("A1:A4")
+    private static func evaluator(
+        _ formula: String, rows: Int, limits: ConditionalFormatEvaluator.Limits
+    ) throws -> ConditionalFormatEvaluator {
+        // All cells have the same number, so an index gives them all as candidates.
+        var sheet = Worksheet(name: "Data", rows: Array(repeating: [7], count: rows))
+        let range = try CellRange("A1:A\(rows)")
         sheet.conditionalFormats = [
             ConditionalFormatRule(ranges: [range], type: .expression, formulas: [formula], style: CellStyle(backgroundColor: "00FF00")),
-            ConditionalFormatRule(ranges: [range], type: .notBlanks, priority: 2, style: CellStyle(isBold: true))
+            ConditionalFormatRule(ranges: [range], type: .top10, priority: 2, style: CellStyle(isBold: true))
         ]
-        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: limits)
-        let looks = evaluator.looks(ofSheetAt: 0)
-        #expect(evaluator.incompleteSheets.isEmpty == isComplete)
-        let isOnlyFirstRuleShown = limits.tests < 10
-        #expect(looks.values.filter { $0.fill != nil }.count == (isComplete || isOnlyFirstRuleShown ? 4 : 0))
-        #expect(looks.values.filter { $0.isBold == true }.count == (isOnlyFirstRuleShown ? 0 : 4), "a rule is shown everywhere or nowhere")
+        return ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: limits)
+    }
+
+    @Test func ruleBeyondTheNumberOfCellsIsLeftOut() throws {
+        // For each rule, 1 for its range and 4 for the cells.
+        for (tests, bold) in [(10, 4), (9, 0)] {
+            let evaluator = try Self.evaluator("TRUE", rows: 4, limits: .init(tests: tests))
+            let looks = evaluator.looks(ofSheetAt: 0).values
+            #expect(looks.filter { $0.fill != nil }.count == 4 && looks.filter { $0.isBold == true }.count == bold)
+            #expect(evaluator.incompleteSheets == (bold == 0 ? [0] : []))
+        }
+    }
+
+    /// 400 cells that each go through those above them read 80,200 cells. An index alone takes far less.
+    @Test("Formulas stop at the limit for their work, everywhere or nowhere", arguments: [
+        ("SUM($A$1:$A1)>0", true), ("SUMIF($A$1:$A1,$A1)>0", true), ("COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)>0", true),
+        ("COUNTIF($A$1:$A1,\">\"&($A1-1))>0", true), ("COUNTIF($A$1:$A1,$A1)>0", false)
+    ])
+    func workLimit(formula: String, isQuadratic: Bool) throws {
+        func shown(_ work: Int) throws -> Int {
+            let evaluator = try Self.evaluator(formula, rows: 400, limits: .init(work: work))
+            let looks = evaluator.looks(ofSheetAt: 0).values
+            let filled = looks.filter { $0.fill != nil }.count
+            #expect(evaluator.incompleteSheets == (filled == 0 ? [0] : []))
+            #expect(looks.filter { $0.isBold == true }.count == 400, "a rule without a formula needs no work")
+            return filled
+        }
+        #expect(try shown(80_000) == (isQuadratic ? 0 : 400))
+        #expect(try shown(400_000) == 400)
+        #expect(try shown(1_000) == 0)
     }
 
     @Test func overlappingRangesStopBeforeTheyAreListed() throws {
@@ -584,7 +599,7 @@ struct ConditionalFormatTests {
         sheet.conditionalFormats = [ConditionalFormatRule(
             ranges: [try CellRange("A1:A2")], type: .expression, formulas: [deep], style: CellStyle(backgroundColor: "00FF00")
         )]
-        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: .init(tests: 3, scannedCells: 2))
+        let evaluator = ConditionalFormatEvaluator(Workbook(sheets: [sheet]), palette: [], limits: .init(tests: 3))
         #expect(evaluator.looks(ofSheetAt: 0).count == 2 && evaluator.incompleteSheets.isEmpty)
     }
 

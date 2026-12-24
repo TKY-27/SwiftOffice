@@ -263,22 +263,24 @@ extension Workbook {
     }
 
     /// An engine for single formulas that takes the results of all cells as they are. `now` is what `NOW` gives.
-    func engineForSavedResults(now: Date) -> FormulaEvaluationEngine {
+    func engineForSavedResults(now: Date, workLimit: Int?) -> FormulaEvaluationEngine {
         let options = mergedFormulaOptions(FormulaEvaluationOptions { now })
-        var engine = FormulaEvaluationEngine(workbook: self, options: options, prepareForFullRecalc: false)
+        var engine = FormulaEvaluationEngine(workbook: self, options: options, prepareForFullRecalc: false, workLimit: workLimit)
         engine.usesSavedResults = true
         return engine
     }
 
     /// This workbook with results for the formulas that the file has none for, as openpyxl and other libraries write
     /// them. Saved results stay: the application that saved them may support more functions.
-    package func withMissingResults() -> Workbook {
+    ///
+    /// Nobody asked for this calculation, so it ends after an amount of work that a file from a stranger could exceed on
+    /// purpose. Results that are missing then stay missing.
+    package func withMissingResults(workLimit: Int = 200_000_000) -> Workbook {
         func isMissing(_ cell: Cell) -> Bool {
             cell.value == .blank && FormulaEvaluationEngine.isNonEmptyFormula(cell.formula)
         }
         guard sheets.contains(where: { $0.cells.values.contains(where: isMissing) }) else { return self }
-        var calculated = self
-        calculated.recalculate()
+        let calculated = Self.recalculated(self, options: mergedFormulaOptions(.init()), workLimit: workLimit)
         var result = self
         for index in sheets.indices {
             for (address, cell) in calculated.sheets[index].cells where sheets[index].cells[address].map(isMissing) ?? true {
@@ -296,20 +298,31 @@ extension Workbook {
     /// intersection. Imported fixed array formulas write only to their original range.
     public mutating func recalculate(options: FormulaEvaluationOptions = .init()) {
         let merged = mergedFormulaOptions(options)
-        let first = Self.recalculated(consume self, options: merged, stackLimit: FormulaEvaluationEngine.defaultStackLimit)
-        self = first.workbook
+        self = Self.recalculated(consume self, options: merged)
+    }
+
+    private static func recalculated(
+        _ workbook: consuming Workbook, options: FormulaEvaluationOptions, workLimit: Int? = nil
+    ) -> Workbook {
+        let first = recalculated(
+            workbook, options: options, stackLimit: FormulaEvaluationEngine.defaultStackLimit, workLimit: workLimit
+        )
         #if !os(WASI)
-        guard first.ranOutOfStack else { return }
-        self = FormulaEvaluationEngine.onLargeStack {
-            Self.recalculated(first.workbook, options: merged, stackLimit: FormulaEvaluationEngine.largeStackLimit).workbook
+        guard first.ranOutOfStack else { return first.workbook }
+        return FormulaEvaluationEngine.onLargeStack {
+            recalculated(
+                first.workbook, options: options, stackLimit: FormulaEvaluationEngine.largeStackLimit, workLimit: workLimit
+            ).workbook
         }
+        #else
+        return first.workbook
         #endif
     }
 
     private static func recalculated(
-        _ workbook: consuming Workbook, options: FormulaEvaluationOptions, stackLimit: UInt
+        _ workbook: consuming Workbook, options: FormulaEvaluationOptions, stackLimit: UInt, workLimit: Int?
     ) -> (workbook: Workbook, ranOutOfStack: Bool) {
-        var engine = FormulaEvaluationEngine(workbook: workbook, options: options, prepareForFullRecalc: true)
+        var engine = FormulaEvaluationEngine(workbook: workbook, options: options, prepareForFullRecalc: true, workLimit: workLimit)
         engine.stackLimit = stackLimit
         engine.recalculateAll()
         return (engine.workbook, engine.ranOutOfStack)
