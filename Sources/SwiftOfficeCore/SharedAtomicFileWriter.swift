@@ -91,8 +91,10 @@ package enum SharedAtomicFileWriter {
             try data.write(to: tempURL)
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
-            let msg = "Failed to write temporary file for '\(destinationURL.path)': \(error.localizedDescription)"
-            throw .fileAccess(msg)
+            guard FileManager.default.fileExists(atPath: dirURL.path) else {
+                throw .fileAccess("The folder '\(dirURL.path)' does not exist", code: .fileReadNoSuchFile)
+            }
+            throw .fileAccess("Cannot write '\(destinationURL.path)'", error)
         }
 
         let srcWide = windowsWidePath(for: tempURL)

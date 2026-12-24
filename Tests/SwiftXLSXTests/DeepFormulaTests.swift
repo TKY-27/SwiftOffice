@@ -21,11 +21,7 @@ struct DeepFormulaTests {
             result = body()
             done.signal()
         }
-        #if DEBUG
-        thread.stackSize = 2 * 1024 * 1024 // Frames are several times larger without optimization.
-        #else
         thread.stackSize = 512 * 1024
-        #endif
         thread.start()
         done.wait()
         return result!
