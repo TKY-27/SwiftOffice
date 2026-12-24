@@ -8,7 +8,12 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
                     ExpressibleByFloatLiteral, ExpressibleByBooleanLiteral {
     /// For a formula, the last cached or evaluated result, or `.blank` when not yet evaluated.
     public var value: CellValue {
-        didSet { if isSpilledValue, value != oldValue { isSpilledValue = false } }
+        didSet {
+            if value != oldValue {
+                isSpilledValue = false
+                richError = nil
+            }
+        }
     }
     /// True for a value that belongs to the formula of another cell, which filled several cells at once. Setting another
     /// value ends that.
@@ -37,6 +42,7 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
         var spillTargetRange: CellRange?
         var legacyArrayRange: CellRange?
         var lostLegacyFormula = false
+        var richError: RichError?
         var richTextSI: SwiftOfficeCore.XMLElement?
 
         init() {}
@@ -47,12 +53,13 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
             spillTargetRange = other.spillTargetRange
             legacyArrayRange = other.legacyArrayRange
             lostLegacyFormula = other.lostLegacyFormula
+            richError = other.richError
             richTextSI = other.richTextSI
         }
 
         var isEmpty: Bool {
             hyperlink == nil && phoneticText == nil && spillTargetRange == nil
-                && legacyArrayRange == nil && richTextSI == nil && !lostLegacyFormula
+                && legacyArrayRange == nil && richError == nil && richTextSI == nil && !lostLegacyFormula
         }
     }
 
@@ -94,6 +101,11 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
         get { extras?.lostLegacyFormula ?? false }
         set { updateExtras(clearing: !newValue) { $0.lostLegacyFormula = newValue } }
     }
+    var richError: RichError? {
+        get { extras?.richError }
+        set { updateExtras(clearing: newValue == nil) { $0.richError = newValue } }
+    }
+
     /// Original rich-text `<si>` element (`<r><rPr>...`) preserved across round-trips and `Workbook.replaceText`.
     package var richTextSI: SwiftOfficeCore.XMLElement? {
         get { extras?.richTextSI }
@@ -166,6 +178,7 @@ public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, Exp
             && spillTargetRange == original.spillTargetRange
             && legacyArrayRange == original.legacyArrayRange
             && richTextSI == original.richTextSI
+            && richError == original.richError
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {

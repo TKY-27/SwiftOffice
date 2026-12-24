@@ -255,7 +255,7 @@ struct SpillAndSecurityFunctionTests {
         #expect(try evalDouble("COUPDAYS(DATE(2026,2,15), DATE(2028,5,15), 2, 0)") == 180)
         #expect(try evalDouble("COUPDAYSNC(DATE(2026,2,15), DATE(2028,5,15), 2, 0)") == 90)
 
-        // 2. PRICE <-> YIELD round-trip across ALL 5 bases (0..4) for multi-period (N = 10) and short-end (N = 1)
+        // 2. Multi-period PRICE and YIELD are inverses. A single coupon can use different denominators.
         for basis in 0...4 {
             let multiPrice = try evalDouble(
                 "PRICE(DATE(2026,2,15), DATE(2030,11,15), 0.0575, 0.065, 100, 2, \(basis))"
@@ -272,7 +272,13 @@ struct SpillAndSecurityFunctionTests {
             let recoveredShortYield = try evalDouble(
                 "YIELD(DATE(2026,2,15), DATE(2026,5,15), 0.05, \(shortPrice), 100, 2, \(basis))"
             )
-            #expect(abs(recoveredShortYield - 0.045) < 1e-10)
+            // 92 days accrued, 89 left. Excel discounts PRICE on a nominal period but YIELD on all 181 days.
+            let expectedYield: Double = switch basis {
+            case 2: 0.04502792753033462
+            case 3: 0.044958623685494505
+            default: 0.045
+            }
+            #expect(abs(recoveredShortYield - expectedYield) < 1e-10)
         }
 
         // 3. DURATION & MDURATION exact relationship: MDURATION == DURATION / (1 + yld / freq)

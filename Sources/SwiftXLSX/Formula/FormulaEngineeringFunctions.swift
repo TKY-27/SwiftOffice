@@ -224,7 +224,8 @@ extension FormulaEvaluationEngine {
         case "IMSUB", "IMDIV":
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in
                 let c1 = try Self.parseComplex(try a.str(0)), c2 = try Self.parseComplex(try a.str(1))
-                let sfx = c1.im != 0 ? c1.suffix : c2.suffix
+                if let left = c1.suffix, let right = c2.suffix, left != right { throw .num }
+                let sfx = c1.suffix ?? c2.suffix ?? "i"
                 if name == "IMSUB" {
                     return .text(Self.formatComplex(re: c1.re - c2.re, im: c1.im - c2.im, suffix: sfx))
                 }
@@ -243,13 +244,13 @@ extension FormulaEvaluationEngine {
                 }
                 let theta = atan2(c.im, c.re), rp = pow(r, p)
                 guard rp.isFinite else { throw .num }
-                return .text(Self.formatComplex(re: rp * cos(p * theta), im: rp * sin(p * theta), suffix: c.suffix))
+                return .text(Self.formatComplex(re: rp * cos(p * theta), im: rp * sin(p * theta), suffix: c.suffix ?? "i"))
             }
         default:
             return try liftArgs(arguments, arity: 1...1, context: context) { a throws(ExcelError) in
                 if case .boolean = a.values[0] { throw .value }
                 let c = try Self.parseComplex(try a.str(0))
-                return try Self.evalUnaryComplex(name: name, re: c.re, im: c.im, suffix: c.suffix)
+                return try Self.evalUnaryComplex(name: name, re: c.re, im: c.im, suffix: c.suffix ?? "i")
             }
         }
     }
@@ -258,7 +259,7 @@ extension FormulaEvaluationEngine {
         isProd: Bool, arguments: [FormulaAST], context: EvaluationContext
     ) throws(ExcelError) -> FormulaValue {
         guard !arguments.isEmpty else { throw .value }
-        var accRe = isProd ? 1.0 : 0.0, accIm = 0.0, suffix: Character = "i"
+        var accRe = isProd ? 1.0 : 0.0, accIm = 0.0, suffix: Character?
         for arg in arguments {
             for row in valueToMatrix(evaluateAST(arg, context: context)) {
                 for cell in row {
@@ -269,7 +270,10 @@ extension FormulaEvaluationEngine {
                     case .failure(let e): throw e
                     }
                     let c = try Self.parseComplex(s)
-                    if c.im != 0 { suffix = c.suffix }
+                    if let unit = c.suffix {
+                        if let suffix, suffix != unit { throw .value }
+                        suffix = unit
+                    }
                     if isProd {
                         (accRe, accIm) = (accRe * c.re - accIm * c.im, accRe * c.im + accIm * c.re)
                     } else {
@@ -278,7 +282,7 @@ extension FormulaEvaluationEngine {
                 }
             }
         }
-        return .scalar(.text(Self.formatComplex(re: accRe, im: accIm, suffix: suffix)))
+        return .scalar(.text(Self.formatComplex(re: accRe, im: accIm, suffix: suffix ?? "i")))
     }
 
     private static func complexReciprocal(real: Double, imag: Double) throws(ExcelError) -> (Double, Double) {
@@ -360,10 +364,10 @@ extension FormulaEvaluationEngine {
         }
     }
 
-    static func parseComplex(_ raw: String) throws(ExcelError) -> (re: Double, im: Double, suffix: Character) {
+    static func parseComplex(_ raw: String) throws(ExcelError) -> (re: Double, im: Double, suffix: Character?) {
         let s = raw.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { throw .num }
-        if let pureReal = Double(s), pureReal.isFinite { return (pureReal, 0.0, "i") }
+        if let pureReal = Double(s), pureReal.isFinite { return (pureReal, 0.0, nil) }
         guard let last = s.last, last == "i" || last == "j" else { throw .num }
         let body = String(s.dropLast())
         if body.isEmpty || body == "+" { return (0.0, 1.0, last) }
