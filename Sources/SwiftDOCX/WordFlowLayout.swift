@@ -806,15 +806,19 @@ extension WordFlow {
     }
 
     /// Puts a drawing into the line, or into the next one if it does not fit behind the text. Larger ones shrink.
+    /// A lowered one reaches as far down as the text, others stand on the baseline.
     func placeInline(
-        width: Double, height: Double, state: inout WordParagraphLayoutState, _ element: (OfficeFrame) throws -> PageElement?
+        width: Double, height: Double, isLowered: Bool = false, state: inout WordParagraphLayoutState,
+        _ element: (OfficeFrame) throws -> PageElement?
     ) rethrows {
         if state.line.advance > 0 && state.line.advance + width > state.line.right - state.line.left {
             state.finishLine()
         }
         let factor = min(1, (state.line.right - state.line.left) / width, state.maxColumnHeight / height)
         let frame = OfficeFrame.pt(x: state.line.advance, y: 0, width: width * factor, height: height * factor)
-        if let element = try element(frame) { state.line.append(element, frame: frame) }
+        guard let element = try element(frame) else { return }
+        if !isLowered { state.line.drawings.insert(state.line.elements.count) }
+        state.line.append(element, frame: frame)
     }
 
     private func appendImageInline(_ image: WordImage, state: inout WordParagraphLayoutState) {

@@ -369,7 +369,7 @@ struct WordLine {
     var ascentHeight = 0.0
     var extraDescent = 0.0
     var hasMultiLayerItems = false
-    /// Drawings in the line, by their place among the elements, and the height of the tallest.
+    /// Drawings on the baseline, by their place among the elements, and the height of the tallest.
     var drawings: Set<Int> = []
     var drawingHeight = 0.0
 
@@ -393,8 +393,7 @@ struct WordLine {
     mutating func append(_ element: PageElement, frame: OfficeFrame, isText: Bool = false) {
         if isText {
             textHeight = max(textHeight, frame.height.points)
-        } else {
-            drawings.insert(elements.count)
+        } else if drawings.contains(elements.count) {
             drawingHeight = max(drawingHeight, frame.height.points)
         }
         elements.append(element)
