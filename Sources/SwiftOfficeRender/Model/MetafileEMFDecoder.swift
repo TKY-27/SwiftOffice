@@ -726,7 +726,8 @@ extension EMFEngine {
     private mutating func parseExtTextOut(start: Int, end: Int, isWide: Bool) {
         guard end - start >= 76 else { return }
         let (refX, refY) = (Double(i32W(bytes, start + 36)), Double(i32W(bytes, start + 40)))
-        let (nChars, offString, fOptions) = (Int(clamping: u32(bytes, start + 44)), Int(clamping: u32(bytes, start + 48)), u32(bytes, start + 52))
+        let (nChars, offString) = (Int(clamping: u32(bytes, start + 44)), Int(clamping: u32(bytes, start + 48)))
+        let fOptions = u32(bytes, start + 52)
         guard nChars > 0, (fOptions & 0x0010) == 0 else { return }
         let (strStart, ov) = start.addingReportingOverflow(offString)
         guard !ov, strStart >= start, strStart <= end else { return }
@@ -808,9 +809,8 @@ extension EMFEngine {
         let (cxDest, cyDest) = (i32W(bytes, start + 32), i32W(bytes, start + 36))
         let rop = u32(bytes, start + 40)
         let (xSrc, ySrc) = (Int(clamping: i32W(bytes, start + 44)), Int(clamping: i32W(bytes, start + 48)))
-        let (offBmi, cbBmi, offBits, cbBits) = (
-            Int(clamping: u32(bytes, start + 84)), Int(clamping: u32(bytes, start + 88)), Int(clamping: u32(bytes, start + 92)), Int(clamping: u32(bytes, start + 96))
-        )
+        let (offBmi, cbBmi) = (Int(clamping: u32(bytes, start + 84)), Int(clamping: u32(bytes, start + 88)))
+        let (offBits, cbBits) = (Int(clamping: u32(bytes, start + 92)), Int(clamping: u32(bytes, start + 96)))
         if MetafileBinary.checkSlice(base: start, relOffset: offBmi, length: cbBmi, end: end),
            MetafileBinary.checkSlice(base: start, relOffset: offBits, length: cbBits, end: end) {
             let crop = MetafileBinary.DIBCrop(

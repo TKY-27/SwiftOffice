@@ -603,7 +603,7 @@ extension OOXMLCrypto {
             guard rawKeyBits == 128 || rawKeyBits == 192 || rawKeyBits == 256 else {
                 throw .unsupportedEncryption("Unsupported Standard AES keySize (\(rawKeyBits))")
             }
-            return rawKeyBits
+            return Int(rawKeyBits)
         default:
             throw .unsupportedEncryption("Unsupported Standard AlgID: 0x\(String(algID, radix: 16))")
         }
