@@ -185,6 +185,16 @@ struct ExcelFormulaLimitsTests {
         #expect(reopened.sheets[0]["B1"]?.value == .error(.connect))
     }
 
+    @Test func stackedAggregationNamesAreQualifiedOnlyInFunctionSlots() {
+        let formula = "GROUPBY(A1:A3,B1:B3,HSTACK(SUM,AVERAGE))"
+        let saved = "_xlfn.GROUPBY(A1:A3,B1:B3,_xlfn.HSTACK(_xleta.SUM,_xleta.AVERAGE))"
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(formula) == saved)
+        #expect(ExcelNameNormalizer.stripXMLQualification(saved) == formula)
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML("HSTACK(SUM,AVERAGE)") == "_xlfn.HSTACK(SUM,AVERAGE)")
+        let bound = "LET(SUM,LAMBDA(x,MAX(x)),PIVOTBY(A1:A3,B1:B3,C1:C3,VSTACK(SUM,MIN)))"
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(bound).contains("_xlfn.VSTACK(_xlpm.SUM,_xleta.MIN)"))
+    }
+
     @Test func optionalLambdaAndShortFunctions() throws {
         let formula = "LAMBDA(a,[b],IF(ISOMITTED(b),0,b))(1)"
         let saved = "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),0,_xlpm.b))(1)"

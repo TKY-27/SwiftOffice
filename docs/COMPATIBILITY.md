@@ -99,8 +99,11 @@ Excel 16.112 for Mac calculated the following formulas with Japanese regional se
 | [Boundary cases](../Tests/SwiftOfficeTests/Fixtures/ExcelBoundaries.json) | 295/346 (85.3%) | 339/346 (98.0%) |
 | [Coupon periods, distributions, dates and other boundaries](../Tests/SwiftOfficeTests/Fixtures/ExcelIntervals.json) | 338/398 (84.9%) | 386/398 (97.0%) |
 | [Other boundaries and ordinary formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelCommon.json) | 396/400 (99.0%) | 400/400 (100%) |
+| [Grouping, lookups and sorting](../Tests/SwiftOfficeTests/Fixtures/ExcelGroups.json) | 133/358 (37.2%) | 209/358 (58.4%) |
 
-We wrote all four sets. The last set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+We wrote these sets. The fourth set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+
+The 149 remaining differences in the grouping set are Japanese labels for totals or generated headers. All 5,306 cells match after translating those labels. `GROUPBY` and `PIVOTBY` accept a vector of aggregations written directly with `HSTACK` or `VSTACK`. In this Excel version, automatic headers can hide field names even with several row levels. Use `field_headers=3` to show existing headers.
 
 The initial comparison counts the rich error in `SEQUENCE(0)` as `#CALC!`. The first two sets previously reached 1,645 and 340 matches. Three of those matches came from rejecting the English format name `General` on a Japanese installation. SwiftOffice now accepts it. Each fixture records the reason and both results for every remaining difference.
 
