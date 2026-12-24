@@ -62,7 +62,7 @@ func checkEdit(of document: OfficeDocument) {
     var document = document
     switch document {
     case .word(var word):
-        word.blocks.append(.paragraph(WordParagraph("Fuzz")))
+        word.append(.paragraph(WordParagraph("Fuzz")))
         document = .word(word)
     case .spreadsheet(var workbook):
         guard !workbook.sheets.isEmpty else { return }
@@ -160,8 +160,8 @@ func fuzzImage(_ data: Data) {
     if let image = try? JPEGCodec.decodeToRGBA(data, limits: limits) {
         check(image.rgba.count == image.width * image.height * 4, "\(image.rgba.count) bytes for \(image.width)x\(image.height)")
     }
-    let frame = OfficeFrame(x: .points(0), y: .points(0), width: .points(200), height: .points(100))
-    let page = OfficePage(size: OfficeSize(width: .points(200), height: .points(100)), elements: [.image(ImageElement(asset, frame: frame))])
+    let picture = Picture(asset, frame: .pt(x: 0, y: 0, width: 200, height: 100))
+    let page = OfficePage(size: .pt(width: 200, height: 100), elements: [.picture(picture)])
     _ = try? page.export(.pdf)
     _ = try? page.export(.svg)
     _ = try? page.softwarePNGData(scale: 1)
