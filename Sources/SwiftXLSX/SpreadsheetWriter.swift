@@ -191,9 +191,9 @@ extension Workbook {
         }
         for index in sheets.indices where sheets[index].sourcePath == nil {
             sheets[index].preservedDrawingAnchors.removeAll(where: \.belongsToControl)
+            // The parts of this file are in the package that is written, where names of sheets are up to date.
+            if sheets[index].home === source.home { sheets[index].home = nil }
         }
-        // The parts of this file are in the package that is written, where names of sheets are up to date.
-        for index in sheets.indices where sheets[index].home === source.home { sheets[index].home = nil }
     }
 
     private func serialize(_ package: inout OPCPackage, isReproducible: Bool, limits: SecurityLimits) throws -> Data {

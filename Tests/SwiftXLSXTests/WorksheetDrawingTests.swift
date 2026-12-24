@@ -102,6 +102,18 @@ struct WorksheetDrawingTests {
         #expect(saved.sheets[2].preservedDrawingAnchors.map(\.belongsToControl) == [false])
     }
 
+    /// Excel counts an escaped character of a sheet name as one.
+    @Test func longEscapedSheetNamesStaySavable() throws {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "Plan", rows: [[1]])]).data())
+        let path = "/xl/workbook.xml", name = "Twenty-five characters_x005F_x"
+        let xml = String(decoding: try #require(package.partData(path)), as: UTF8.self)
+        package.setBinaryPart(path, data: Data(xml.replacingOccurrences(of: "\"Plan\"", with: "\"\(name) more\"").utf8))
+        var book = try Workbook(data: package.serialize())
+        #expect(book.sheets[0].name.utf16.count > 31)
+        book.sheets[0]["A1"] = 2
+        #expect(try Workbook(data: book.data()).sheets[0]["A1"]?.value == 2)
+    }
+
     /// The other file has parts of the same names, but with other content.
     @Test func sheetOfAnotherFileBringsItsShapes() throws {
         let other = try Workbook(data: smartArt(text: "theirs").serialize())
