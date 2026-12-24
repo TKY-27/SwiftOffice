@@ -17,7 +17,8 @@ struct FormulaLimitTests {
     @Test("Arrays that are too large give an error", arguments: [
         "SUM(A1:XFD1048576*2)", "SUM(SEQUENCE(1048576,16384))", "ROWS(EXPAND(1,1048576,16384,0))", "SUM(VSTACK(A1:XFD1048576,1))",
         "SUM(SEQUENCE(1048576)*SEQUENCE(1,16384))", "SUM(MAKEARRAY(4E18,4E18,LAMBDA(a,b,1)))", "SUM(RANDARRAY(4E18,4E18))",
-        "SUM(WRAPROWS(A1:A3,2E9,0))", "SUM(MINVERSE(MUNIT(2000)))", "SUM(TRANSPOSE(A1:XFD1048576))"
+        "SUM(WRAPROWS(A1:A3,2E9,0))", "SUM(MINVERSE(MUNIT(2000)))", "SUM(TRANSPOSE(A1:XFD1048576))",
+        "ROWS(PIVOTBY(SEQUENCE(2100),SEQUENCE(2100),SEQUENCE(2100),SUM))"
     ])
     func arrays(formula: String) {
         #expect(Self.value(formula) == .error(.num))

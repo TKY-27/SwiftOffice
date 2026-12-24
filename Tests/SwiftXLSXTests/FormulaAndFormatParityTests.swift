@@ -193,12 +193,12 @@ struct FormulaAndFormatParityTests {
         #expect(sheet["E13"]?.value == .text("2024/01/15"))
 
         var g1Subtotals = 0
-        for r in 1...7 where sheet["H\(r)"]?.value == .text("G1") && sheet["I\(r)"]?.value == .text("Total") {
+        for r in 1...7 where sheet["H\(r)"]?.value == .text("G1") && sheet["I\(r)"]?.value == .text("") {
             g1Subtotals += 1
             #expect(sheet["J\(r)"]?.value == .number(60))
         }
         #expect(g1Subtotals == 1)
-        #expect(sheet["H7"]?.value == .text("Total") && sheet["I7"]?.value == .text(""))
+        #expect(sheet["H7"]?.value == .text("Grand Total") && sheet["I7"]?.value == .text(""))
         #expect(sheet["M1"]?.value == .text(""))
         #expect(sheet["O3"]?.value == .text(""))
 
