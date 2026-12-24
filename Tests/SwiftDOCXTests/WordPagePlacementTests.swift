@@ -108,6 +108,15 @@ struct WordPagePlacementTests {
         #expect(isClose(places["cell"]?.x, x))
     }
 
+    @Test("A line above a row is part of an exact height only", arguments: [("exact", 30.0), ("atLeast", 36.0)])
+    func rowHeight(rule: String, height: Double) throws {
+        let borders = "<w:tblBorders><w:insideH w:val=\"single\" w:sz=\"48\"/></w:tblBorders>"
+        let table = Self.table(["one", "two", "three"], borders)
+            .replacingOccurrences(of: "<w:tr>", with: "<w:tr><w:trPr><w:trHeight w:val=\"600\" w:hRule=\"\(rule)\"/></w:trPr>")
+        let places = try Self.places(table)
+        #expect(isClose((places["three"]?.y ?? 0) - (places["two"]?.y ?? 0), height))
+    }
+
     @Test func aDoubleLineIsThreeTimesAsThick() throws {
         let table = Self.table(["one"], "<w:tblBorders><w:top w:val=\"double\" w:sz=\"16\"/></w:tblBorders>")
         #expect(try isClose(Self.places(table)["one"]?.y, 50 + 6))
@@ -150,6 +159,34 @@ struct WordPagePlacementTests {
         let places = try Self.places(table + Self.paragraph("below"))
         #expect(places["one"].map { $0.page == 1 && isClose($0.y, 50) } == true)
         #expect(isClose(places["below"]?.y, 50 + Self.line))
+    }
+
+    /// A table with one cell in each row, whose paragraphs have the properties behind the text.
+    private static func rows(_ cells: [[(String, String)]]) -> String {
+        let rows = cells.map { cell in "<w:tr><w:tc>\(cell.map { paragraph($0.0, $0.1) }.joined())</w:tc></w:tr>" }.joined()
+        return "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid>\(rows)</w:tbl>"
+    }
+
+    @Test func rowsThatAreKeptWithTheNextOneMoveTogether() throws {
+        // 26 lines fit on a page.
+        let above = Self.paragraphs("x", 24)
+        let kept = Self.rows([[("one", "<w:keepNext/>")], [("two", "<w:keepNext/>")], [("three", "")], [("four", "")]])
+        let places = try Self.places(above + kept)
+        #expect(["x24", "one", "two", "three", "four"].map { places[$0]?.page } == [1, 2, 2, 2, 2])
+        #expect(isClose(places["one"]?.y, 50))
+        let loose = try Self.places(above + Self.rows([[("one", "")], [("two", "")], [("three", "")]]))
+        #expect(["one", "two", "three"].map { loose[$0]?.page } == [1, 1, 2])
+        let long = try Self.places(above + Self.rows((1...60).map { [("r\($0)", "<w:keepNext/>")] }))
+        #expect(["r1", "r26", "r27", "r60"].map { long[$0]?.page } == [2, 2, 3, 4], "more than a page holds breaks where it is full")
+    }
+
+    @Test func aRowMovesIfNothingInItMayBreak() throws {
+        let above = Self.paragraphs("x", 24)
+        let lines = (1...30).map { ("r\($0)", "<w:keepNext/>") }
+        let places = try Self.places(above + Self.rows([lines]))
+        #expect(["r1", "r26", "r27"].map { places[$0]?.page } == [2, 2, 3])
+        let loose = try Self.places(above + Self.rows([lines.map { ($0.0, "") }]))
+        #expect(["r1", "r2", "r3"].map { loose[$0]?.page } == [1, 1, 2])
     }
 
     // MARK: - Paragraphs
@@ -216,6 +253,25 @@ struct WordPagePlacementTests {
         <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphic></wp:inline></w:drawing></w:r></w:p>
         """
         #expect(try isClose(Self.places(drawing + Self.paragraph("below"))["below"]?.y, 50 + 50))
+    }
+
+    @Test func aPictureWiderThanTheTextKeepsItsSizeButNotInACell() throws {
+        let picture = WordParagraph(content: [.image(WordImage(image: ImageAsset(data: WordFixtures.png), width: 500, height: 100))])
+        let cell = WordTable(rows: [WordTableRow(cells: [WordTableCell(blocks: [.paragraph(picture)])])], columnWidths: [200])
+        let page = try WordDocument(blocks: [.paragraph(picture), .table(cell)], pageSetup: .letter).pages().page(at: 0)
+        let frames = page.elements.compactMap { if case .picture(let picture) = $0 { picture.frame } else { nil } }
+        #expect(frames.count == 2)
+        #expect(frames.first.map { $0.x.points == 72 && $0.width.points == 500 && $0.height.points == 100 } == true)
+        #expect(frames.last.map { $0.width.points < 200 && $0.height.points < 40 } == true)
+    }
+
+    @Test func neighbouringPunctuationStandsCloserIfTheFileSaysSo() throws {
+        // 20 characters of 10 pt fill a line. Two pairs of marks save one character.
+        let text = "\u{300C}\u{4E00}\u{300D}\u{3002}\u{4E00}\u{FF09}\u{FF08}" + String(repeating: "\u{4E00}", count: 14)
+        let body = Self.paragraph(text) + Self.paragraph("below")
+        let compressed = "<w:characterSpacingControl w:val=\"compressPunctuation\"/>"
+        #expect(try isClose(Self.places(body, settings: compressed)["below"]?.y, 50 + 12))
+        #expect(try isClose(Self.places(body, settings: "")["below"]?.y, 50 + 24))
     }
 
     @Test func aPictureBesideTextStandsOnItsBaseline() throws {

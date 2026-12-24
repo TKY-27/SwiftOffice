@@ -198,6 +198,16 @@ extension WordFlow {
         var elementIndex: Int
     }
 
+    /// Rows that have to stand on one page with the row below them.
+    private struct KeptRows {
+        /// The layout above the first of them; empty if they cannot go anywhere.
+        let start: [WordFlow]
+        let merges: [Int: OpenMerge]
+        let hasPendingHeader: Bool
+        let index: Int
+        let column: Int
+    }
+
     private struct TableGeometry {
         var x: Double
         let columnWidths: [Double]
@@ -352,8 +362,18 @@ extension WordFlow {
     ) throws {
         var merges: [Int: OpenMerge] = [:]
         var pendingHeader = header.height > 0
-        for index in range {
+        var kept: KeptRows?
+        var index = range.lowerBound
+        while index < range.upperBound {
             let row = table.rows[index]
+            // LibreOffice found in documents of Word that the first paragraph decides for the whole row.
+            let keepsWithNext = depth == 0 && index + 1 < range.upperBound
+                && row.cells.first?.blocks.first.map(self.keepsWithNext) == true
+            if keepsWithNext, kept == nil {
+                kept = KeptRows(
+                    start: isAtTop ? [] : [self], merges: merges, hasPendingHeader: pendingHeader, index: index, column: completed.count
+                )
+            }
             let startCounters = counters
             let footnotes = Self.collectRowFootnotes(row) + (pendingHeader ? header.footnoteIDs : [])
             let freshPage = max(16, height - header.height - noteHeightOnNextPage(footnotes))
@@ -377,10 +397,19 @@ extension WordFlow {
                 let split = row.keepsTogether || row.isExactHeight || room < 8 ? nil : try slices(pageHeights: [room])
                 let grows = isSingle && cells.allSatisfy { $0.merge != nil || $0.chunks[0].height + $0.verticalPadding <= room }
                 if let split, split.allSatisfy({ slice in
-                    slice.merge != nil || slice.chunks[0].height + slice.verticalPadding <= room + 0.01
+                    slice.merge != nil || (slice.chunks[0].height + slice.verticalPadding <= room + 0.01
+                        && (slice.chunks[0].height > 0 || slice.chunks.count == 1))
                 }), split.contains(where: { $0.chunks.count > 1 }) || (grows && !merges.isEmpty && needed.isDrivenByMerge) {
                     cells = split
                 } else {
+                    if let rows = kept, let start = rows.start.first, rows.index < index, rows.column == completed.count {
+                        // The rows above belong to the one that does not fit, so all of them go to the next page.
+                        (self, merges, index) = (start, rows.merges, rows.index)
+                        try breakTable(merges: &merges, header: rows.hasPendingHeader ? WordColumn() : header, geometry: geometry)
+                        pendingHeader = rows.hasPendingHeader
+                        kept = KeptRows(start: [], merges: [:], hasPendingHeader: false, index: index, column: completed.count)
+                        continue
+                    }
                     try breakTable(merges: &merges, header: header, geometry: geometry)
                     pendingHeader = false
                     counters = startCounters
@@ -404,6 +433,8 @@ extension WordFlow {
                 merges[cell.column]?.bottomBorder = cell.borders.bottom
             }
             try placeRow(row, index: index, cells: cells, merges: &merges, header: header, geometry: geometry, footnotes: footnotes)
+            if !keepsWithNext { kept = nil }
+            index += 1
         }
     }
 
@@ -479,9 +510,9 @@ extension WordFlow {
         chunk: Int = 0,
         room: Double
     ) throws -> (height: Double, isDrivenByMerge: Bool, leavesMergedContent: Bool) {
-        // The line above a row is not part of the height that the file gives it.
+        // The line above a row is part of an exact height, but comes on top of one that is only a minimum.
+        if row.isExactHeight, let exact = row.height { return (exact, false, false) }
         let rule = cells.first?.ruleAbove ?? 0
-        if row.isExactHeight, let exact = row.height { return (exact + rule, false, false) }
         let tallest = cells.map { cell -> Double in
             cell.chunks.indices.contains(chunk) ? cell.chunks[chunk].height + cell.verticalPadding : 0
         }.max() ?? 0
@@ -543,7 +574,8 @@ extension WordFlow {
     private func layOut(
         _ content: CellContent,
         pageHeights: [Double],
-        height: Double
+        height: Double,
+        isBelowRows: Bool = false
     ) throws -> (columns: [WordColumn], counters: WordListCounters) {
         var flow = WordFlow(
             width: content.isVertical ? max(2, height) : content.width,
@@ -562,6 +594,8 @@ extension WordFlow {
             counters: content.counters
         )
         flow.fieldContext.columnsPerPage = 1
+        // What does not fit into the rest of a page can go to the next one as a whole.
+        if isBelowRows { flow.spacingAbove = 0 }
         try flow.composeCell(content.blocks)
         var columns = flow.completed + [flow.current]
         if content.isVertical {
@@ -609,7 +643,7 @@ extension WordFlow {
                 let vertical = geometry.rules[index] + padding.top + padding.bottom
                 let result = try layOut(
                     content, pageHeights: spansRows ? [] : pageHeights.map { max(2, $0 - vertical) },
-                    height: max(2, height - vertical)
+                    height: max(2, height - vertical), isBelowRows: !spansRows && !pageHeights.isEmpty
                 )
                 counters = result.counters
                 if !spansRows { chunks = result.columns }
