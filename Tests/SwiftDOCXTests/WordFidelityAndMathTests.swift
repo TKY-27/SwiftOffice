@@ -115,6 +115,55 @@ struct WordFidelityTests {
         #expect(reopened.footnotes.first?.plainText == "Note: Verified")
     }
 
+    @Test func paragraphWithOwnTextAndAlternateContentTextboxReplacesBoth() throws {
+        var pkg = OPCPackage()
+        let mainPath = "/word/document.xml"
+        pkg.addRelationship(from: "/", type: WordRelationshipTypes.officeDocument, target: "word/document.xml")
+        let docXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="\(WordNamespaces.main)" xmlns:wp="\(WordNamespaces.wp)"
+          xmlns:a="\(WordNamespaces.drawingML)" xmlns:wps="\(WordNamespaces.wps)"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+          xmlns:v="urn:schemas-microsoft-com:vml" mc:Ignorable="wps">
+          <w:body>
+            <w:p>
+              <w:r><w:t xml:space="preserve">Lead {{TOKEN}} </w:t></w:r>
+              <mc:AlternateContent>
+                <mc:Choice Requires="wps">
+                  <w:r><w:drawing><wp:inline>
+                    <wp:extent cx="1270000" cy="635000"/>
+                    <wp:docPr id="1" name="Shape 1"/>
+                    <a:graphic><a:graphicData uri="\(WordNamespaces.wps)">
+                      <wps:wsp><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>
+                        <wps:txbx><w:txbxContent><w:p><w:r><w:t>Choice {{TOKEN}}</w:t></w:r></w:p></w:txbxContent></wps:txbx>
+                        <wps:bodyPr/></wps:wsp>
+                    </a:graphicData></a:graphic>
+                  </wp:inline></w:drawing></w:r>
+                </mc:Choice>
+                <mc:Fallback>
+                  <w:r><w:pict><v:shape><v:textbox>
+                    <w:txbxContent><w:p><w:r><w:t>Fallback {{TOKEN}}</w:t></w:r></w:p></w:txbxContent>
+                  </v:textbox></v:shape></w:pict></w:r>
+                </mc:Fallback>
+              </mc:AlternateContent>
+              <w:r><w:t xml:space="preserve"> Tail {{TOKEN}}</w:t></w:r>
+            </w:p>
+            <w:sectPr/>
+          </w:body>
+        </w:document>
+        """
+        pkg.setBinaryPart(mainPath, contentType: WordContentTypes.document, data: Data(docXML.utf8))
+        var doc = try WordDocument(data: try pkg.serialize())
+        doc.replaceText(["{{TOKEN}}": "REPLACED"])
+        let outPkg = try OPCPackage(data: try doc.data())
+        let rawMain = String(decoding: try #require(outPkg.partData(mainPath)), as: UTF8.self)
+        #expect(!rawMain.contains("{{TOKEN}}"))
+        #expect(rawMain.contains("Lead REPLACED "))
+        #expect(rawMain.contains("Choice REPLACED"))
+        #expect(rawMain.contains("Fallback REPLACED"))
+        #expect(rawMain.contains(" Tail REPLACED"))
+    }
+
     @Test func multiSectionSectPrAttachesToLastParagraphAndNeverMultipliesBlankParagraphs() throws {
         var s1 = WordSection(blocks: [.paragraph("Section 1 text")], pageSetup: .letter)
         s1.hasDifferentFirstPage = false

@@ -8,12 +8,19 @@ extension WordDocument {
     func colorIssues() -> [ValidationIssue] {
         var locations: [DocumentLocation] = []
         for (index, section) in sections.enumerated()
-        where section.pageBorders.hasInvalidColor || section.stories.contains(where: \.hasInvalidColor) {
+        where section.pageBorders.containsColor(where: \.hasInvalidRGB)
+            || section.stories.contains(where: { $0.containsColor(where: \.hasInvalidRGB) }) {
             locations.append(.section(index))
         }
-        if footnotes.contains(where: \.blocks.hasInvalidColor) { locations.append(.part("/word/footnotes.xml")) }
-        if endnotes.contains(where: \.blocks.hasInvalidColor) { locations.append(.part("/word/endnotes.xml")) }
-        if comments.contains(where: \.blocks.hasInvalidColor) { locations.append(.part("/word/comments.xml")) }
+        if footnotes.contains(where: { $0.blocks.containsColor(where: \.hasInvalidRGB) }) {
+            locations.append(.part("/word/footnotes.xml"))
+        }
+        if endnotes.contains(where: { $0.blocks.containsColor(where: \.hasInvalidRGB) }) {
+            locations.append(.part("/word/endnotes.xml"))
+        }
+        if comments.contains(where: { $0.blocks.containsColor(where: \.hasInvalidRGB) }) {
+            locations.append(.part("/word/comments.xml"))
+        }
         return locations.map {
             ValidationIssue(
                 severity: .error, code: "DOCX_INVALID_COLOR", location: $0,
@@ -23,60 +30,39 @@ extension WordDocument {
     }
 }
 
-private func isInvalid(_ color: OfficeColor?) -> Bool { color?.hasInvalidRGB == true }
+private func matches(_ color: OfficeColor?, _ predicate: (OfficeColor) -> Bool) -> Bool {
+    color.map(predicate) == true
+}
 
 extension WordBorders? {
-    fileprivate var hasInvalidColor: Bool {
+    fileprivate func containsColor(where predicate: (OfficeColor) -> Bool) -> Bool {
         guard let self else { return false }
-        return isInvalid(self.top?.color) || isInvalid(self.bottom?.color)
-            || isInvalid(self.left?.color) || isInvalid(self.right?.color)
-            || isInvalid(self.insideHorizontal?.color) || isInvalid(self.insideVertical?.color)
-    }
-
-    fileprivate var hasThemeColor: Bool {
-        guard let self else { return false }
-        return self.top?.color?.needsTheme == true || self.bottom?.color?.needsTheme == true
-            || self.left?.color?.needsTheme == true || self.right?.color?.needsTheme == true
-            || self.insideHorizontal?.color?.needsTheme == true || self.insideVertical?.color?.needsTheme == true
+        return matches(self.top?.color, predicate) || matches(self.bottom?.color, predicate)
+            || matches(self.left?.color, predicate) || matches(self.right?.color, predicate)
+            || matches(self.insideHorizontal?.color, predicate) || matches(self.insideVertical?.color, predicate)
     }
 }
 
 extension WordRunFormat {
-    fileprivate var hasInvalidColor: Bool {
-        isInvalid(color) || isInvalid(highlightColor) || isInvalid(underlineColor)
-    }
-
-    fileprivate var hasThemeColor: Bool {
-        color?.needsTheme == true || highlightColor?.needsTheme == true || underlineColor?.needsTheme == true
+    fileprivate func containsColor(where predicate: (OfficeColor) -> Bool) -> Bool {
+        matches(color, predicate) || matches(highlightColor, predicate) || matches(underlineColor, predicate)
     }
 }
 
 extension [WordBlock] {
-    fileprivate var hasInvalidColor: Bool {
+    fileprivate func containsColor(includeCharts: Bool = true, where predicate: (OfficeColor) -> Bool) -> Bool {
         contains { block in
             switch block {
             case .paragraph(let paragraph):
-                isInvalid(paragraph.shadingColor) || paragraph.borders.hasInvalidColor || paragraph.content.hasInvalidColor
+                matches(paragraph.shadingColor, predicate)
+                    || paragraph.borders.containsColor(where: predicate)
+                    || paragraph.content.containsColor(includeCharts: includeCharts, where: predicate)
             case .table(let table):
-                table.borders.hasInvalidColor || table.rows.contains { row in
+                table.borders.containsColor(where: predicate) || table.rows.contains { row in
                     row.cells.contains {
-                        isInvalid($0.backgroundColor) || $0.borders.hasInvalidColor || $0.blocks.hasInvalidColor
-                    }
-                }
-            case .pageBreak, .preserved: false
-            }
-        }
-    }
-
-    fileprivate var hasThemeColor: Bool {
-        contains { block in
-            switch block {
-            case .paragraph(let paragraph):
-                paragraph.shadingColor?.needsTheme == true || paragraph.borders.hasThemeColor || paragraph.content.hasThemeColor
-            case .table(let table):
-                table.borders.hasThemeColor || table.rows.contains { row in
-                    row.cells.contains {
-                        $0.backgroundColor?.needsTheme == true || $0.borders.hasThemeColor || $0.blocks.hasThemeColor
+                        matches($0.backgroundColor, predicate)
+                            || $0.borders.containsColor(where: predicate)
+                            || $0.blocks.containsColor(includeCharts: includeCharts, where: predicate)
                     }
                 }
             case .pageBreak, .preserved: false
@@ -86,30 +72,17 @@ extension [WordBlock] {
 }
 
 extension [WordInline] {
-    fileprivate var hasInvalidColor: Bool {
+    fileprivate func containsColor(includeCharts: Bool = true, where predicate: (OfficeColor) -> Bool) -> Bool {
         contains { inline in
             switch inline {
-            case .text(let run): run.format.hasInvalidColor
-            case .field(let field): field.format.hasInvalidColor
-            case .ruby(let ruby): ruby.format.hasInvalidColor
-            case .revision(let revision): revision.content.hasInvalidColor
+            case .text(let run): run.format.containsColor(where: predicate)
+            case .field(let field): field.format.containsColor(where: predicate)
+            case .ruby(let ruby): ruby.format.containsColor(where: predicate)
+            case .revision(let revision): revision.content.containsColor(includeCharts: includeCharts, where: predicate)
             case .shape(let shape):
-                isInvalid(shape.fillColor) || isInvalid(shape.strokeColor) || shape.textBlocks.hasInvalidColor
-            case .chart(let chart): chart.chart.series.contains { $0.color?.hasInvalidRGB == true }
-            default: false
-            }
-        }
-    }
-
-    fileprivate var hasThemeColor: Bool {
-        contains { inline in
-            switch inline {
-            case .text(let run): run.format.hasThemeColor
-            case .field(let field): field.format.hasThemeColor
-            case .ruby(let ruby): ruby.format.hasThemeColor
-            case .revision(let revision): revision.content.hasThemeColor
-            case .shape(let shape):
-                shape.fillColor?.needsTheme == true || shape.strokeColor?.needsTheme == true || shape.textBlocks.hasThemeColor
+                matches(shape.fillColor, predicate) || matches(shape.strokeColor, predicate)
+                    || shape.textBlocks.containsColor(includeCharts: includeCharts, where: predicate)
+            case .chart(let chart): includeCharts && chart.chart.series.contains { matches($0.color, predicate) }
             default: false
             }
         }
@@ -123,14 +96,22 @@ extension [WordInline] {
 extension WordDocument {
     private var usesThemeColors: Bool {
         for section in sections {
-            if section.pageBorders.hasThemeColor || section.blocks.hasThemeColor { return true }
-            for path in WordSection.headersAndFooters where section[keyPath: path]?.hasThemeColor == true {
+            if section.pageBorders.containsColor(where: \.needsTheme)
+                || section.blocks.containsColor(includeCharts: false, where: \.needsTheme) {
+                return true
+            }
+            for path in WordSection.headersAndFooters
+            where section[keyPath: path]?.containsColor(includeCharts: false, where: \.needsTheme) == true {
                 return true
             }
         }
-        if footnotes.contains(where: \.blocks.hasThemeColor) { return true }
-        if endnotes.contains(where: \.blocks.hasThemeColor) { return true }
-        return comments.contains(where: \.blocks.hasThemeColor)
+        if footnotes.contains(where: { $0.blocks.containsColor(includeCharts: false, where: \.needsTheme) }) {
+            return true
+        }
+        if endnotes.contains(where: { $0.blocks.containsColor(includeCharts: false, where: \.needsTheme) }) {
+            return true
+        }
+        return comments.contains(where: { $0.blocks.containsColor(includeCharts: false, where: \.needsTheme) })
     }
 
     func withResolvedColors() -> WordDocument {

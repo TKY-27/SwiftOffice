@@ -19,30 +19,22 @@ struct WordTextCascade {
         self.paragraph = sheet.paragraphChain(for: paragraph)
     }
 
+    @inline(__always)
+    private func strongest(where matches: (WordResolvedStyle) -> Bool) -> WordResolvedStyle? {
+        if let style = paragraph.last(where: matches) { return style }
+        if let style = table.last(where: matches) { return style }
+        if let defaults = sheet.defaults, matches(defaults) { return defaults }
+        return nil
+    }
+
     /// The strongest level's value of a property that simply overrides.
     func inherited<Value>(_ read: (WordResolvedStyle) -> Value?) -> Value? {
-        if let v = Self.last(in: paragraph, read) { return v }
-        if let v = Self.last(in: table, read) { return v }
-        if let defaults = sheet.defaults { return read(defaults) }
-        return nil
+        strongest { read($0) != nil }.flatMap(read)
     }
 
     /// KeyPath overload kept for internal callers outside this file.
     func inherited<Value>(_ property: KeyPath<WordResolvedStyle, Value?>) -> Value? {
         inherited { $0[keyPath: property] }
-    }
-
-    @inline(__always)
-    private static func last<Value>(
-        in styles: [WordResolvedStyle],
-        _ read: (WordResolvedStyle) -> Value?
-    ) -> Value? {
-        var idx = styles.count
-        while idx > 0 {
-            idx -= 1
-            if let value = read(styles[idx]) { return value }
-        }
-        return nil
     }
 
     /// ISO/IEC 29500-1 §17.7.3: direct formatting sets a toggle, a document default of "on" holds, and
@@ -55,9 +47,9 @@ struct WordTextCascade {
     ) -> Bool {
         if let direct { return direct }
         if let defaults = sheet.defaults, read(defaults) == true { return true }
-        let tableValue = Self.last(in: table, read) ?? false
-        let paragraphValue = Self.last(in: paragraph, read) ?? false
-        let characterValue = Self.last(in: character, read) ?? false
+        let tableValue = table.last { read($0) != nil }.flatMap(read) ?? false
+        let paragraphValue = paragraph.last { read($0) != nil }.flatMap(read) ?? false
+        let characterValue = character.last { read($0) != nil }.flatMap(read) ?? false
         return (tableValue != paragraphValue) != characterValue
     }
 
@@ -67,7 +59,7 @@ struct WordTextCascade {
         @inline(__always)
         func value<Value>(_ direct: Value?, _ read: (WordResolvedStyle) -> Value?) -> Value? {
             if let direct { return direct }
-            if !character.isEmpty, let c = Self.last(in: character, read) { return c }
+            if let fromChar = character.last(where: { read($0) != nil }).flatMap(read) { return fromChar }
             return inherited(read)
         }
         let allCaps = toggle({ $0.isAllCaps }, direct: format.isAllCaps, character: character)
@@ -129,24 +121,7 @@ struct WordTextCascade {
     func shading(for paragraph: WordParagraph) -> OfficeColor? {
         if let color = paragraph.shadingColor { return color }
         if paragraph.clearsShading { return nil }
-        var idx = self.paragraph.count
-        while idx > 0 {
-            idx -= 1
-            if self.paragraph[idx].clearsShading || self.paragraph[idx].shadingColor != nil {
-                return self.paragraph[idx].shadingColor
-            }
-        }
-        idx = table.count
-        while idx > 0 {
-            idx -= 1
-            if table[idx].clearsShading || table[idx].shadingColor != nil {
-                return table[idx].shadingColor
-            }
-        }
-        if let defaults = sheet.defaults, defaults.clearsShading || defaults.shadingColor != nil {
-            return defaults.shadingColor
-        }
-        return nil
+        return strongest { $0.clearsShading || $0.shadingColor != nil }?.shadingColor
     }
 
     /// Tab stops of all levels plus the paragraph's own, sorted by position.
@@ -157,8 +132,8 @@ struct WordTextCascade {
             for stop in style.tabStops { stops[stop.position] = stop }
         }
         if let defaults = sheet.defaults { apply(defaults) }
-        for idx in table.indices { apply(table[idx]) }
-        for idx in self.paragraph.indices { apply(self.paragraph[idx]) }
+        for style in table { apply(style) }
+        for style in self.paragraph { apply(style) }
         for pos in paragraph.clearedTabStops { stops[pos] = nil }
         for stop in paragraph.tabStops { stops[stop.position] = stop }
         return stops.isEmpty ? [] : stops.values.sorted { $0.position < $1.position }
@@ -263,11 +238,8 @@ struct WordParagraphMetrics {
             _ listValue: Double?
         ) -> Double {
             if let direct { return direct }
-            let strongest = cascade.stylesOutranking(list: paragraph.list)
-            var idx = strongest.endIndex
-            while idx > strongest.startIndex {
-                idx -= 1
-                if let val = style(strongest[idx]) { return val }
+            if let fromStrongest = cascade.stylesOutranking(list: paragraph.list).last(where: { style($0) != nil }).flatMap(style) {
+                return fromStrongest
             }
             return listValue ?? cascade.inherited(style) ?? 0
         }
@@ -279,20 +251,10 @@ struct WordParagraphMetrics {
 
 extension WordTextCascade {
     var inheritedLineSpacing: (Double, WordLineSpacingRule?)? {
-        var idx = paragraph.count
-        while idx > 0 {
-            idx -= 1
-            if let spacing = paragraph[idx].lineSpacing { return (spacing, paragraph[idx].lineSpacingRule) }
+        guard let style = strongest(where: { $0.lineSpacing != nil }), let spacing = style.lineSpacing else {
+            return nil
         }
-        idx = table.count
-        while idx > 0 {
-            idx -= 1
-            if let spacing = table[idx].lineSpacing { return (spacing, table[idx].lineSpacingRule) }
-        }
-        if let defaults = sheet.defaults, let spacing = defaults.lineSpacing {
-            return (spacing, defaults.lineSpacingRule)
-        }
-        return nil
+        return (spacing, style.lineSpacingRule)
     }
 
     /// Paragraph styles at or above the one whose `w:numPr` put the paragraph in `list`; none when the
