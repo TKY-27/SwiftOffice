@@ -1,5 +1,6 @@
 import Foundation
 import SwiftDOCX
+import SwiftOfficeCore
 
 /// Formatting runs are keyed by file offset, not by character position in the piece table.
 struct LegacyWordFormatting {
@@ -7,6 +8,18 @@ struct LegacyWordFormatting {
         var style: WordParagraphStyle = .normal
         var alignment: WordAlignment?
         var inTable = false
+    }
+
+    struct Character {
+        var format = WordRunFormat()
+        /// What the run shows. The text itself has a parenthesis in its place.
+        var symbol: Unicode.Scalar?
+
+        func resolved(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
+            if let symbol, scalar == "(" { return symbol }
+            guard (0xF000...0xF0FF).contains(scalar.value) else { return scalar }
+            return SymbolFont.unicode(scalar, font: format.fontName) ?? scalar
+        }
     }
 
     struct Runs<Value> {
@@ -24,7 +37,7 @@ struct LegacyWordFormatting {
     }
 
     var paragraphs = Runs<Paragraph>()
-    var characters = Runs<WordRunFormat>()
+    var characters = Runs<Character>()
 
     init(word: Data, papx: Data, chpx: Data, fonts: Data) {
         let names = Self.fontNames(fonts)
@@ -47,6 +60,7 @@ struct LegacyWordFormatting {
         }
         Self.readRuns(word, plc: chpx, paragraph: false) { range, page, start, end in
             var format = WordRunFormat()
+            var symbol: (font: Int, scalar: Unicode.Scalar)?
             Self.properties(page, start, end) { key, pos in
                 switch key {
                 case 0x0835 where page[pos] <= 1: format.isBold = page[pos] == 1
@@ -60,6 +74,10 @@ struct LegacyWordFormatting {
                        !names[Int(font)].isEmpty, key == 0x4A4F || format.fontName == nil {
                         format.fontName = names[Int(font)]
                     }
+                case 0x6A09:
+                    if let font = try? BinaryCursor.uint16LE(page, at: pos), let place = try? BinaryCursor.uint16LE(page, at: pos + 2) {
+                        symbol = Unicode.Scalar(place).map { (Int(font), $0) }
+                    }
                 case 0x6870 where page[pos + 3] == 0:
                     format.color = .rgb(page[pos], page[pos + 1], page[pos + 2])
                 case 0x2A42:
@@ -70,7 +88,15 @@ struct LegacyWordFormatting {
                 default: break
                 }
             }
-            characters.entries.append((range, format))
+            var shown = symbol?.scalar
+            if let symbol, names.indices.contains(symbol.font), !names[symbol.font].isEmpty {
+                if let letter = SymbolFont.unicode(symbol.scalar, font: names[symbol.font]) {
+                    shown = letter
+                } else {
+                    format.fontName = names[symbol.font]
+                }
+            }
+            characters.entries.append((range, Character(format: format, symbol: shown)))
         }
     }
 

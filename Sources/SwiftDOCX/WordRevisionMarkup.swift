@@ -342,7 +342,9 @@ extension WordSection {
                 restorer.restore(\.isRightToLeft)
                 self = restorer.value
             }
-            source.value = WordSectionSource(original: previous ?? read.original, breakParagraph: read.breakParagraph, token: read.token)
+            source.value = WordSectionSource(
+                original: previous ?? read.original, breakParagraph: read.breakParagraph, breakControl: read.breakControl, token: read.token
+            )
         }
         // An unmodeled change leaves the blocks equal to the snapshot, which would keep the part as it is.
         for (slot, snapshot) in preservedHeaderFooters where snapshot.blocks.contains(where: \.hasRevisionMarkup) {

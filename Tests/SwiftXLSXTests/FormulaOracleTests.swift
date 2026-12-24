@@ -3,10 +3,9 @@ import SwiftXLSX
 
 @Suite("Excel formula compatibility")
 struct FormulaOracleTests {
-    @Test("ACCRINT calc_method only changes accrual after the first coupon")
+    @Test("ACCRINT with FALSE omits whole coupons but keeps the reference period")
     func firstCoupon() {
-        // [MS-OI29500] 2.1.874(a), §18.17.7.2. At 10% on 1000, each NASD half-year earns 50.
-        // formulas 1.3.4 includes an extra stub for some FALSE calls after the first coupon.
+        // Excel 16.112, with each half-year worth 50. FALSE measures from July 2021 even for earlier settlements.
         var sheet = Worksheet(name: "Bonds")
         let dates = ["2020,7,1", "2022,1,1", "2022,7,1", "2022,7,1"]
         for (index, date) in dates.enumerated() {
@@ -16,7 +15,7 @@ struct FormulaOracleTests {
         }
         var workbook = Workbook(sheets: [sheet])
         workbook.recalculate()
-        #expect((1...4).map { workbook.sheets[0][$0, 1]?.value } == [.number(50), .number(200), .number(50), .number(250)])
+        #expect((1...4).map { workbook.sheets[0][$0, 1]?.value } == [.number(-100), .number(50), .number(100), .number(250)])
     }
 
     @Test("Excel serial weekdays include the fictitious leap day only under the 1900 system")
@@ -178,6 +177,16 @@ extension FormulaOracleTests {
         let book = Workbook(sheets: [Worksheet(name: "S")])
         // [MS-OI29500] 2.1.1075(d). The issue date must precede settlement.
         #expect(book.evaluate("YIELDMAT(39522,39755,39522,0.0625,100,1)") == .error(.num))
+        #expect(book.evaluate("BETA.DIST(1,3,1,FALSE,-2,2)") == .error(.num))
+        #expect(book.evaluate("BETA.DIST(0,3,1,FALSE,-2,2)").doubleValue.map { abs($0 - 0.1875) < 1e-12 } == true)
+        #expect(book.evaluate("CONVERT(1,\"us_acre\",\"m^2\")").doubleValue.map { abs($0 - 4_046.87261) < 1e-5 } == true)
+        #expect(book.evaluate("DAYS360(59,60)") == .number(1))
+        #expect(book.evaluate("DAYS360(60,91)") == .number(30))
+        #expect(book.evaluate("DAYS360(60,60)") == .number(-1))
+        #expect(book.evaluate(#"VALUE("1:120:30")"#) == .number(10_830.0 / 86_400))
+        #expect(book.evaluate(#"VALUE("1:60 PM")"#) == .error(.value))
+        #expect(book.evaluate(#"UPPER("άέήίόύώϊϋἀὀὰ")"#) == .text("ΑΕΗΙΟΥΩΪΫἀὀὰ"))
+        #expect(book.evaluate(#"LOWER("ẞὈἈΆᾺῼΑΒΓ")"#) == .text("ẞὈἈάᾺῼαβγ"))
         #expect(book.evaluate("SMALL({3,1,2},1.5)") == .number(1))
         #expect(book.evaluate("AMORDEGRC(1000,39000,39300,0,1E20,1E-25,1)") == .error(.num))
         #expect(book.evaluate("1234567890123456-1234567890123450") == .number(0))

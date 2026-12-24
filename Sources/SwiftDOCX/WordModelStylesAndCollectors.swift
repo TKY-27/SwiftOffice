@@ -157,6 +157,8 @@ struct WordLayoutSettings: Sendable, Hashable {
     var mirrorsMargins = false
     /// `w:noColumnBalance`: columns are filled one after the other, also above a section that goes on below them.
     var keepsColumnsUnbalanced = false
+    /// `w:characterSpacingControl`: punctuation of East Asian text stands closer to other punctuation.
+    var compressesPunctuation = false
     var footnotes = WordNoteFormat.footnotes
     var endnotes = WordNoteFormat.endnotes
 
@@ -173,6 +175,8 @@ struct WordLayoutSettings: Sendable, Hashable {
         compatibilityMode = mode?.attribute(localName: "val").flatMap(Int.init) ?? compatibilityMode
         if let stop = settings?.firstChild(localName: "defaultTabStop")?.points("val"), stop > 1 { defaultTabStop = stop }
         hasGutterAtTop = settings?.firstChild(localName: "gutterAtTop").map { WordXML.isOn($0) } ?? false
+        compressesPunctuation = settings?.firstChild(localName: "characterSpacingControl")?
+            .attribute(localName: "val")?.hasPrefix("compressPunctuation") ?? false
         mirrorsMargins = settings?.firstChild(localName: "mirrorMargins").map { WordXML.isOn($0) } ?? false
         footnotes = footnotes.overridden(by: settings?.firstChild(localName: "footnotePr"))
         endnotes = endnotes.overridden(by: settings?.firstChild(localName: "endnotePr"))

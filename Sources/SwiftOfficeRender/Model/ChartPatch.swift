@@ -36,7 +36,7 @@ struct ChartPatch {
         }
         if !old.title.isExactly(new.title) {
             try updateTitle(in: &chart, to: new.title, made: madeChart.firstChild(localName: "title"), after: [])
-            chart.setValue(new.title == nil ? "1" : "0", of: "autoTitleDeleted", after: ["title"])
+            chart.setValue(new.title?.isEmpty ?? true ? "1" : "0", of: "autoTitleDeleted", after: ["title"])
         }
         updateLegend(in: &chart, made: madeChart.firstChild(localName: "legend"))
         root.children[index] = .element(chart)

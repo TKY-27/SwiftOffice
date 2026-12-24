@@ -432,7 +432,20 @@ extension SpreadsheetFormat {
         return (q == 0.0 ? 0.0 : q).bitPattern
     }
 
-    /// Exact 15-significant-digit string serializer for `<v>`, CSV, chart caches, and formula `coerceToString`.
+    // Excel allows one more character per component of a complex number than in concatenation.
+    static func formulaNumberString(_ value: Double, width: Int = 20) -> String {
+        guard value.isFinite, value != 0 else { return canonicalNumberString(value) }
+        let dec = DecimalDigits(abs(value))
+        let places = max(0, dec.digits.count - 1 - dec.exponent)
+        let length = max(1, dec.exponent + 1) + (places == 0 ? 0 : 1 + places)
+        guard length <= width else { return canonicalNumberString(value) }
+        let (whole, fraction) = dec.roundedFixed(decimalPlaces: places)
+        let sign = value < 0 ? "-" : ""
+        let integer = whole.isEmpty ? "0" : whole
+        return sign + integer + (places == 0 ? "" : "." + fraction.map(String.init).joined())
+    }
+
+    /// 15-significant-digit serializer for CSV and chart caches.
     package static func canonicalNumberString(_ value: Double) -> String {
         guard value.isFinite else { return "#NUM!" }
         if value == 0.0 { return "0" }

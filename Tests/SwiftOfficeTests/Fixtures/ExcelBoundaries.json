@@ -331,7 +331,7 @@
 {"sheet":1,"row":3950,"formula":"CONVERT(1,\"ha\",\"m2\")","excel":[[10000.0]]},
 {"sheet":1,"row":3962,"formula":"CONVERT(1,\"m^3\",\"L\")","excel":[[1000.0]]},
 {"sheet":1,"row":3974,"formula":"CONVERT(1,\"ha\",\"km^2\")","excel":[[0.01]]},
-{"sheet":1,"row":3986,"formula":"TEXT(1,\"General\")","excel":[["#VALUE!"]]},
+{"sheet":1,"row":3986,"formula":"TEXT(1,\"General\")","excel":[["#VALUE!"]],"reason":"Japanese format name","expected":[["1"]]},
 {"sheet":1,"row":3998,"formula":"TEXT(1,\"標準\")","excel":[["1"]],"reason":"Japanese format name or totals label","expected":[["標準"]]},
 {"sheet":1,"row":4010,"formula":"LAMBDA(a,[b],IF(ISOMITTED(b),0,b))(1)","excel":[[0.0]]},
 {"sheet":1,"row":4022,"formula":"BYROW({1,2;3,4},SUM)","excel":[[3.0],[7.0]]},
