@@ -65,7 +65,7 @@ extension DataBar {
         if end > start {
             let color = isNegative ? style.negativeColor : style.color
             let faded = style.isGradient ? color.mixedWithWhite(DataBar.fading) : color
-            let (first, last) = isNegative ? (faded, color) : (color, faded)
+            let (first, last) = runsBackwards ? (faded, color) : (color, faded)
             layers.append(layer(from: ConditionalLook.percent(start), to: ConditionalLook.percent(end), first, last))
         }
         return layers.isEmpty ? "none" : layers.joined(separator: ",")

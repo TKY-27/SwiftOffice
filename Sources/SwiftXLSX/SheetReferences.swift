@@ -209,9 +209,9 @@ extension ConditionalFormatRule {
         if var graphic = details?.extendedGraphic { patch(&graphic); details?.extendedGraphic = graphic }
 
         guard let old = source.value else { return }
-        func renamed(_ element: XMLElement?) -> XMLElement? {
+        func renamed(_ element: ConditionalFormatElement?) -> ConditionalFormatElement? {
             guard var element else { return nil }
-            patch(&element)
+            patch(&element.rule)
             return element
         }
         var read = old.read

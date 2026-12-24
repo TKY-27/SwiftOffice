@@ -84,6 +84,9 @@ struct DataBar {
     /// Where a line stands between negative and positive bars.
     let axis: Double?
 
+    /// Without an axis, all bars start at the same side.
+    var runsBackwards: Bool { isNegative && style.axis != .none }
+
     /// How much white the far end of a gradient has.
     static let fading = 0.9
 
@@ -96,13 +99,13 @@ struct DataBar {
             if first == last { share = (isDownwards ? value < first : value > first) ? 1 : 0 }
             return shortest + (longest - shortest) * (share.isFinite ? min(1, max(0, share)) : 0)
         }
+        isNegative = value < 0
         guard style.axis != .none else {
-            (isNegative, start, end, axis) = (false, 0, length(from: lowest, to: highest), nil)
+            (start, end, axis) = (0, length(from: lowest, to: highest), nil)
             return
         }
         let zero = style.axis == .middle ? 0.5 : lowest >= 0 ? 0 : highest <= 0 ? 1 : -lowest / (highest - lowest)
         let place = zero.isFinite ? zero : 0.5
-        isNegative = value < 0
         start = isNegative ? place - place * length(from: min(0, highest), to: lowest, isDownwards: true) : place
         end = isNegative ? place : place + (1 - place) * length(from: max(0, lowest), to: highest)
         axis = place > 0 && place < 1 ? place : nil
@@ -123,7 +126,7 @@ struct DataBar {
             var fill = OfficeFillStyle.solid(color)
             if style.isGradient {
                 let stops = [GradientStop(position: 0, color: color), GradientStop(position: 1, color: color.mixedWithWhite(Self.fading))]
-                fill = .linearGradient(stops: stops, angleDegrees: runsFromRight != isNegative ? 180 : 0)
+                fill = .linearGradient(stops: stops, angleDegrees: runsFromRight != runsBackwards ? 180 : 0)
             }
             let bar = OfficeFrame.pt(
                 x: min(x(start), x(end)), y: frame.y.points + gap, width: width * (end - start), height: frame.height.points - 2 * gap

@@ -173,11 +173,17 @@ struct ConditionalFormatTests {
         }
     }
 
+    /// Connects a bar with its addition, as Excel writes it.
+    private static let link = """
+    <ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" \
+    xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>{A}</x14:id></ext>
+    """
+
     private static func extendedBar(_ attributes: String, _ stops: (String, String?)...) -> (String, String) {
         let limits = stops.map { "<x14:cfvo type=\"\($0.0)\">\($0.1.map { "<xm:f>\($0)</xm:f>" } ?? "")</x14:cfvo>" }.joined()
         let old = """
         <conditionalFormatting sqref="A1:A4"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/>\
-        <color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{A}</x14:id></ext></extLst>\
+        <color rgb="FF638EC6"/></dataBar><extLst>\(link)</extLst>\
         </cfRule></conditionalFormatting>
         """
         let new = """
@@ -202,6 +208,7 @@ struct ConditionalFormatTests {
         (extendedBar("axisPosition=\"middle\"", ("autoMin", nil), ("autoMax", nil)),
          [-20, -10, 40, 80], ["x0-50", "x25-50", "50-75", "50-100"]),
         (extendedBar("axisPosition=\"none\"", ("min", nil), ("max", nil)), [-50, 0, 25, 50], ["", "0-50", "0-75", "0-100"]),
+        (extendedBar("axisPosition=\"none\"", ("min", nil), ("max", nil)), [-20, -10, 0, 20], ["", "x0-25", "0-50", "0-100"]),
         (extendedBar("direction=\"rightToLeft\"", ("autoMin", nil), ("autoMax", nil)),
          [0, 25, 50, 100], ["", "75-100", "50-100", "0-100"]),
         // Excel 2007 keeps bars between 10 and 90 percent, and does not treat negative values differently.
@@ -379,7 +386,7 @@ extension ConditionalFormatTests {
     <cfRule type="colorScale" priority="2"><colorScale><cfvo type="min" val="0"/><cfvo type="max" val="0"/><color theme="4" tint="0.5"/>\
     <color indexed="2"/></colorScale></cfRule></conditionalFormatting>\
     <conditionalFormatting sqref="B1:B3"><cfRule type="dataBar" priority="3"><dataBar><cfvo type="min"/><cfvo type="max"/>\
-    <color theme="5"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{A}</x14:id></ext></extLst>\
+    <color theme="5"/></dataBar><extLst>\(link)</extLst>\
     </cfRule></conditionalFormatting>
     """
     private static let peculiarExtended = extendedBar("", ("autoMin", nil), ("autoMax", nil)).1

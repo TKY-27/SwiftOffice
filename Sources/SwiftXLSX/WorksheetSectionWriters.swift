@@ -128,8 +128,10 @@ extension Worksheet {
 
     func writeFilterMergesFormattingAndValidations(
         root: inout SwiftOfficeCore.XMLElement,
+        part: String,
         original: Worksheet?,
-        styles: inout SpreadsheetStyles
+        styles: inout SpreadsheetStyles,
+        package: inout OPCPackage
     ) throws {
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         if original?.autoFilterRange != autoFilterRange {
@@ -149,9 +151,9 @@ extension Worksheet {
             )
             root.replaceOrderedChild("mergeCells", with: mergeNodes.isEmpty ? nil : merges, order: wsOrder)
         }
-        let old = original?.conditionalFormats ?? []
-        if old.count != conditionalFormats.count || !zip(conditionalFormats, old).allSatisfy({ $0.isUnchanged(from: $1) }) {
+        if !hasSameConditionalFormats(as: original) {
             try writeConditionalFormats(into: &root, styles: &styles)
+            if let original { try updateRulesOfPivotTables(on: part, original: original, package: &package) }
         }
         if original?.dataValidations != dataValidations {
             let dvNode = buildDataValidationsElement()

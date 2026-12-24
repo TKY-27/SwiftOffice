@@ -55,7 +55,9 @@ extension Worksheet {
 
         // 4. cols, 5. autoFilter, 6. mergeCells, 7. conditionalFormatting, 8. dataValidations
         try writeColsElement(root: &root, original: original)
-        try writeFilterMergesFormattingAndValidations(root: &root, original: original, styles: &styles)
+        try writeFilterMergesFormattingAndValidations(
+            root: &root, part: normPart, original: original, styles: &styles, package: &package
+        )
 
         // 9. hyperlinks & 10. pageMargins / pageSetup
         writeHyperlinksSection(

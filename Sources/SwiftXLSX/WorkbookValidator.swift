@@ -43,6 +43,14 @@ extension Workbook {
         for (sheetIdx, sheet) in sheets.enumerated() {
             let sheetLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name)
             if let issue = sheet.invalidColor(sheetIndex: sheetIdx) { issues.append(issue) }
+            if let source, !sheet.hasSameConditionalFormats(as: sheet.sourcePath.flatMap { source.originals[$0] }),
+               sheet.losesConditionalFormatExtensions(in: source.home) {
+                issues.append(ValidationIssue(
+                    severity: .warning, code: "XLSX_CONDITIONAL_FORMAT_EXTENSION_LOST", location: sheetLoc,
+                    message: "Saving drops an extension or an alternative version of conditional formats, because it belonged to rules "
+                        + "that stood together and were changed, moved or removed."
+                ))
+            }
             Self.validateSheetName(
                 sheet.name,
                 length: sheetNameLength(sheet),

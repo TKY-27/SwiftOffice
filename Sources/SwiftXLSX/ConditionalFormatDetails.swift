@@ -150,11 +150,12 @@ enum ConditionalFormatExtension {
     static let namespaces = [("xmlns:x14", SparklineXMLCodec.x14Namespace), ("xmlns:xm", SparklineXMLCodec.xmNamespace)]
 
     struct Rule {
-        /// `x14:cfRule` as `selfContained` gives it.
-        let node: SwiftOfficeCore.XMLElement
+        let element: ConditionalFormatElement
+        /// Empty if an addition leaves them to its bar.
         let ranges: [CellRange]
         let isForPivotTable: Bool
 
+        var node: SwiftOfficeCore.XMLElement { element.rule }
         var id: String? { node[attribute: "id"] }
         /// With a priority it is a rule like any other, and its `id` means nothing. Without, it only says more about the data
         /// bar of the main part with the same `id` ([MS-XLSX] 2.6.27).
@@ -166,13 +167,14 @@ enum ConditionalFormatExtension {
         for list in root.children(localName: "extLst") {
             for ext in list.children(localName: "ext") {
                 for formats in ext.children(localName: "conditionalFormattings") {
+                    let scope = [root, list, ext, formats].reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
                     for format in formats.children(localName: "conditionalFormatting") {
-                        let ranges = SpreadsheetXML.parseSqref(format.firstChild(localName: "sqref")?.textContent)
-                        let scope = [root, list, ext, formats, format].reduce(into: [String: String]()) { $0 = $1.scope(in: $0) }
-                        for node in format.children(localName: "cfRule") where !ranges.isEmpty {
+                        let container = ConditionalFormatContainer(format, in: scope, isExtended: true)
+                        let ranges = SpreadsheetXML.parseSqref(container.element.firstChild(localName: "sqref")?.textContent)
+                        for (position, rule) in container.rules.enumerated() {
                             result.append(Rule(
-                                node: node.selfContained(in: scope), ranges: ranges,
-                                isForPivotTable: SpreadsheetXML.flag(format[attribute: "pivot"])
+                                element: ConditionalFormatElement(rule: rule, container: container, position: position),
+                                ranges: ranges, isForPivotTable: SpreadsheetXML.flag(format[attribute: "pivot"])
                             ))
                         }
                     }
@@ -185,7 +187,9 @@ enum ConditionalFormatExtension {
     /// The `id` that connects a rule of the main part with one of the extension.
     static func link(of rule: SwiftOfficeCore.XMLElement) -> String? {
         rule.firstChild(localName: "extLst")?.children(localName: "ext").lazy
-            .compactMap { $0.firstChild(localName: "id")?.textContent.trimmingCharacters(in: .whitespacesAndNewlines) }.first
+            .filter { $0[attribute: "uri"]?.uppercased() == linkURI }
+            .compactMap { ext in ext.elementChildren.first { $0.name == "x14:id" } }.first?
+            .textContent.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The rule with a link to its addition, or without one. Other extensions of the rule stay.

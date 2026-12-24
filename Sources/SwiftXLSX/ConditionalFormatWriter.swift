@@ -16,14 +16,13 @@ final class ConditionalFormatSource: Sendable {
     let home: SpreadsheetImport
     /// Tells a rule from another one that says the same. A copy has the number of the original.
     let id: UUID
-    /// `cfRule` as `selfContained` gives it.
-    let main: SwiftOfficeCore.XMLElement?
+    let main: ConditionalFormatElement?
     /// `x14:cfRule`: the rule itself, or the addition to a data bar.
-    let extended: SwiftOfficeCore.XMLElement?
+    let extended: ConditionalFormatElement?
     let read: ConditionalFormatRule
 
     init(
-        home: SpreadsheetImport, id: UUID = UUID(), main: SwiftOfficeCore.XMLElement?, extended: SwiftOfficeCore.XMLElement?,
+        home: SpreadsheetImport, id: UUID = UUID(), main: ConditionalFormatElement?, extended: ConditionalFormatElement?,
         read: ConditionalFormatRule
     ) {
         (self.home, self.id, self.main, self.extended, self.read) = (home, id, main, extended, read)
@@ -126,86 +125,102 @@ extension ConditionalFormatRule {
 }
 
 extension Worksheet {
-    /// Puts all rules into the main part and the extension of the sheet, each into an element of its own.
+    /// Puts all rules into the main part and the extension of the sheet.
     func writeConditionalFormats(into root: inout SwiftOfficeCore.XMLElement, styles: inout SpreadsheetStyles) throws {
-        var main: [SwiftOfficeCore.XMLElement] = [], extended: [SwiftOfficeCore.XMLElement] = []
+        var main = ConditionalFormatContainers(isExtended: false), extended = ConditionalFormatContainers(isExtended: true)
         var links = ConditionalFormatLinks(taken: conditionalFormats.compactMap { $0.details?.id })
         let order = ConditionalFormatRule.elementOrder
         for rule in conditionalFormats where !rule.ranges.isEmpty {
             let source = rule.source.value.flatMap { styles.owns($0.home) ? $0 : nil }
             let keepsLook = source.map { $0.read.style == rule.style && $0.read.format == rule.format } ?? false
-            let area = SpreadsheetXML.formatSqref(rule.ranges)
-            let owner = rule.details?.isForPivotTable == true ? [("pivot", "1")] : []
-            func addExtended(_ element: SwiftOfficeCore.XMLElement) {
-                extended.append(SwiftOfficeCore.XMLElement(
-                    "x14:conditionalFormatting", owner, elements: [element, SwiftOfficeCore.XMLElement("xm:sqref", text: area)]
-                ))
-            }
-
             if rule.details?.isExtended == true {
-                var element = try rule.updated(source?.extended, from: source?.read) { try $0.extendedElement() }
-                var look = keepsLook ? source?.extended?.firstChild(localName: "dxf")
+                var element = try rule.updated(source?.extended?.rule, from: source?.read) { try $0.extendedElement() }
+                var look = keepsLook ? source?.extended?.rule.firstChild(localName: "dxf")
                     : try rule.style.map { try styles.dxfElement(for: $0, format: rule.format) }
                 look?.name = "x14:dxf"
                 element.replaceAllOrderedChildren("dxf", with: look.map { [$0] } ?? [], order: order)
-                addExtended(element)
+                extended.add(element, of: rule, from: source?.extended)
                 continue
             }
-            var element = try rule.updated(source?.main, from: source?.read) { try $0.mainElement() }
+            var element = try rule.updated(source?.main?.rule, from: source?.read) { try $0.mainElement() }
             if let style = rule.style {
                 element[attribute: "dxfId"] = String(try styles.dxfID(for: style, format: rule.format))
             } else if !keepsLook {
                 element[attribute: "dxfId"] = nil
             }
-            var link = rule.details?.id
-            if let id = link {
-                var addition = try rule.details?.extendedGraphic.map { _ in
-                    try rule.updated(source?.extended, from: source?.read) { try $0.extendedElement() }
-                }
-                let (newID, isWritten) = links.link(id, to: addition, ranges: rule.ranges)
-                link = newID
-                if newID != id { addition?[attribute: "id"] = newID }
-                if let addition, !isWritten { addExtended(addition) }
+            let link = rule.details?.id.map { links.unique($0) }
+            if let link, rule.details?.extendedGraphic != nil {
+                var addition = try rule.updated(source?.extended?.rule, from: source?.read) { try $0.extendedElement() }
+                if link != rule.details?.id { addition[attribute: "id"] = link }
+                extended.add(addition, of: rule, from: source?.extended)
             }
             if ConditionalFormatExtension.link(of: element) != link { element = ConditionalFormatExtension.linking(element, to: link) }
-            main.append(SwiftOfficeCore.XMLElement("conditionalFormatting", owner + [("sqref", area)], elements: [element]))
+            main.add(element, of: rule, from: source?.main)
         }
 
-        root.replaceAllOrderedChildren("conditionalFormatting", with: main, order: SpreadsheetSchemaOrder.worksheet)
-        let ext = extended.isEmpty ? nil : SwiftOfficeCore.XMLElement(
+        root.replaceAllOrderedChildren("conditionalFormatting", with: main.result().elements, order: SpreadsheetSchemaOrder.worksheet)
+        let additions = extended.result().elements
+        let ext = additions.isEmpty ? nil : SwiftOfficeCore.XMLElement(
             "ext", ConditionalFormatExtension.namespaces + [("uri", ConditionalFormatExtension.uri)],
-            elements: [SwiftOfficeCore.XMLElement("x14:conditionalFormattings", elements: extended)]
+            elements: [SwiftOfficeCore.XMLElement("x14:conditionalFormattings", elements: additions)]
         )
         Self.replaceExtension(ConditionalFormatExtension.uri, with: ext, in: &root)
+    }
+
+    /// Pivot tables name their rules by priority.
+    func updateRulesOfPivotTables(on part: String, original: Worksheet, package: inout OPCPackage) throws {
+        let rules = Dictionary(conditionalFormats.map { ($0.source.value?.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var priorities: [String: Int?] = [:]
+        for old in original.conditionalFormats where old.details?.isForPivotTable == true {
+            let rule = old.source.value.flatMap { rules[$0.id] }
+            priorities[String(old.priority)] = .some(rule?.details?.isForPivotTable == true ? rule?.priority : nil)
+        }
+        for link in package.relationships(for: part) where !link.isExternal && link.type.hasSuffix("/pivotTable") {
+            let path = OPCPackage.resolveTarget(link.target, relativeTo: part)
+            guard let old = try package.xmlPart(path)?.root, let new = old.withPriorities(priorities), new != old else { continue }
+            try package.setXMLPart(
+                path, contentType: package.contentType(forPart: path), document: SwiftOfficeCore.XMLDocument(root: new)
+            )
+        }
+    }
+}
+
+extension SwiftOfficeCore.XMLElement {
+    /// A part of a pivot table with new numbers for its conditional formats. `nil` if none of them is left in it.
+    fileprivate func withPriorities(_ priorities: [String: Int?]) -> Self? {
+        var copy = self
+        if localName == "conditionalFormat", let old = self[attribute: "priority"], let new = priorities[old] {
+            guard let new else { return nil }
+            copy[attribute: "priority"] = String(new)
+        }
+        copy.children = children.compactMap { child in
+            guard case .element(let inner) = child else { return child }
+            return inner.withPriorities(priorities).map { .element($0) }
+        }
+        let count = copy.elementChildren.count
+        guard localName == "conditionalFormats", count != elementChildren.count else { return copy }
+        copy[attribute: "count"] = String(count)
+        return count == 0 ? nil : copy
     }
 }
 
 /// Gives every data bar an `id` of its own, also one whose addition is missing. It must not get that of another bar.
 private struct ConditionalFormatLinks {
-    private var taken: Set<String>
-    private var used: [String: (addition: SwiftOfficeCore.XMLElement?, ranges: [CellRange])] = [:]
+    private let taken: Set<String>
+    private var used: Set<String> = []
+    private var number = 0
 
     init(taken: [String]) { self.taken = Set(taken.map { $0.lowercased() }) }
 
-    /// `isWritten`: the same addition already stands in the extension.
-    mutating func link(
-        _ id: String, to addition: SwiftOfficeCore.XMLElement?, ranges: [CellRange]
-    ) -> (id: String, isWritten: Bool) {
-        guard let other = used[id.lowercased()] else {
-            used[id.lowercased()] = (addition, ranges)
-            return (id, false)
-        }
-        if other.addition == addition, other.ranges == ranges { return (id, true) }
-        // Counting on from the old one gives the same file every time.
-        let head = UUID(uuidString: id.trimmingCharacters(in: ["{", "}"]))?.uuidString.prefix(24) ?? "5F0FF1CE-0000-4000-8000-"
-        var number = UInt64(id.trimmingCharacters(in: ["{", "}"]).suffix(12), radix: 16) ?? 0
+    /// `id`, or for a copy a new one. Counting gives the same file every time.
+    mutating func unique(_ id: String) -> String {
+        if used.insert(id.lowercased()).inserted { return id }
         var next: String
         repeat {
-            number = (number + 1) & 0xFFFF_FFFF_FFFF
+            number += 1
             let digits = String(number, radix: 16, uppercase: true)
-            next = "{" + head + String(repeating: "0", count: 12 - digits.count) + digits + "}"
-        } while !taken.insert(next.lowercased()).inserted
-        used[next.lowercased()] = (addition, ranges)
-        return (next, false)
+            next = "{5F0FF1CE-0000-4000-8000-" + String(repeating: "0", count: 12 - digits.count) + digits + "}"
+        } while taken.contains(next.lowercased())
+        return next
     }
 }

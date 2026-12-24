@@ -633,7 +633,7 @@ extension Worksheet {
         home: SpreadsheetImport
     ) -> [ConditionalFormatRule] {
         var rules: [ConditionalFormatRule] = []
-        func add(_ rule: ConditionalFormatRule, main: SwiftOfficeCore.XMLElement?, extended: SwiftOfficeCore.XMLElement?) {
+        func add(_ rule: ConditionalFormatRule, main: ConditionalFormatElement?, extended: ConditionalFormatElement?) {
             var rule = rule
             rule.source.value = ConditionalFormatSource(home: home, main: main, extended: extended, read: rule)
             rules.append(rule)
@@ -645,8 +645,8 @@ extension Worksheet {
         for cfNode in root.children(localName: "conditionalFormatting") {
             let ranges = SpreadsheetXML.parseSqref(cfNode[attribute: "sqref"])
             guard !ranges.isEmpty else { continue }
-            for child in cfNode.children(localName: "cfRule") {
-                let node = child.selfContained(in: cfNode.scope(in: scope))
+            let container = ConditionalFormatContainer(cfNode, in: scope, isExtended: false)
+            for (position, node) in container.rules.enumerated() {
                 let style = node[attribute: "dxfId"].flatMap(Int.init).flatMap { dxfStyles.indices.contains($0) ? dxfStyles[$0] : nil }
                 guard var rule = readConditionalFormat(
                     node, ranges: ranges, formulas: node.children(localName: "formula").map(\.textContent),
@@ -655,17 +655,18 @@ extension Worksheet {
                 var details = rule.details ?? ConditionalFormatDetails()
                 details.isForPivotTable = SpreadsheetXML.flag(cfNode[attribute: "pivot"])
                 details.id = ConditionalFormatExtension.link(of: node)
-                let addition = rule.type == .dataBar ? details.id.flatMap { additionsByID[$0.lowercased()]?.node } : nil
+                let addition = rule.type == .dataBar ? details.id.flatMap { additionsByID[$0.lowercased()]?.element } : nil
                 if rule.type == .dataBar || rule.type == .iconSet {
-                    details.graphic = node.firstChild(localName: rule.type.rawValue)?.withResolvedColors(home)
-                    details.extendedGraphic = addition?.firstChild(localName: "dataBar")?.withResolvedColors(home)
-                    details.activeFormula = addition?.firstChild(localName: "f")?.textContent
+                    details.graphic = node.firstChild(localName: rule.type.rawValue)?.portable(from: home)
+                    details.extendedGraphic = addition?.rule.firstChild(localName: "dataBar")?.portable(from: home)
+                    details.activeFormula = addition?.rule.firstChild(localName: "f")?.textContent
                 }
                 if details != ConditionalFormatDetails() { rule.details = details }
-                add(rule, main: node, extended: addition)
+                let element = ConditionalFormatElement(rule: node, container: container, position: position)
+                add(rule, main: element, extended: addition)
             }
         }
-        for item in extended where item.isIndependent {
+        for item in extended where item.isIndependent && !item.ranges.isEmpty {
             let style = item.node.firstChild(localName: "dxf").map { SpreadsheetStyles.style(ofDXF: $0, index: -1, home: home) }
             guard var rule = readConditionalFormat(
                 item.node, ranges: item.ranges, formulas: item.node.children(localName: "f").map(\.textContent),
@@ -677,10 +678,10 @@ extension Worksheet {
                 (details.activeFormula, rule.formulas) = (rule.formulas.first, [])
             }
             if rule.type == .dataBar || rule.type == .iconSet {
-                details.extendedGraphic = item.node.firstChild(localName: rule.type.rawValue)?.withResolvedColors(home)
+                details.extendedGraphic = item.node.firstChild(localName: rule.type.rawValue)?.portable(from: home)
             }
             rule.details = details
-            add(rule, main: nil, extended: item.node)
+            add(rule, main: nil, extended: item.element)
         }
         return rules
     }

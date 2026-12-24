@@ -13,7 +13,7 @@ struct DifferentialFormat: Sendable, Hashable, Codable {
     private static let sides = ["left": 10, "right": 20, "top": 30, "bottom": 40, "diagonal": 50, "vertical": 60, "horizontal": 70]
 
     init(_ dxf: SwiftOfficeCore.XMLElement, style: CellStyle, home: SpreadsheetImport) {
-        element = dxf.withResolvedColors(home)
+        element = dxf.portable(from: home)
         baseline = style
     }
 
@@ -69,9 +69,15 @@ struct DifferentialFormat: Sendable, Hashable, Codable {
 }
 
 extension SwiftOfficeCore.XMLElement {
-    /// With digits instead of references to the theme or a palette, so that a sheet keeps its colors in another workbook.
-    func withResolvedColors(_ home: SpreadsheetImport) -> Self {
+    /// What another workbook can use of a look, a bar or a set of icons. Colors have digits instead of references to the theme
+    /// or a palette, and extensions stay behind.
+    func portable(from home: SpreadsheetImport) -> Self {
+        portable(from: home, prefixes: prefix == nil || localName == "dxf" ? [nil] : [nil, "x14", "xm"])
+    }
+
+    private func portable(from home: SpreadsheetImport, prefixes: Set<String?>) -> Self {
         var copy = self
+        copy.attributes.removeAll { $0.isNamespaceDeclaration || $0.prefix != nil }
         // Colors 64 and 65 are those of the system.
         let hasIndex = self[attribute: "indexed"].flatMap(Int.init).map { $0 < 64 } ?? false
         if self[attribute: "theme"] != nil || hasIndex,
@@ -79,12 +85,10 @@ extension SwiftOfficeCore.XMLElement {
             copy.attributes.removeAll { ["theme", "indexed", "tint"].contains($0.name) }
             copy[attribute: "rgb"] = "FF" + hex
         }
-        copy.children = children.map { child in
-            if case .element(let inner) = child {
-                .element(inner.withResolvedColors(home))
-            } else {
-                child
-            }
+        copy.children = children.compactMap { child in
+            guard case .element(let inner) = child else { return child }
+            let isOwn = prefixes.contains(inner.prefix) && inner.isMain && inner.localName != "extLst"
+            return isOwn ? .element(inner.portable(from: home, prefixes: prefixes)) : nil
         }
         return copy
     }
