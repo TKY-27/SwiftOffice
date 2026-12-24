@@ -443,6 +443,11 @@ extension Worksheet {
         )
     }
 
+    /// The part of a table repeats the texts of its totals row.
+    func rewritesTables(of original: Worksheet?) -> Bool {
+        original?.tables != tables || tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
+    }
+
     func writeTablesSection(
         part: String,
         normPart: String,
@@ -453,8 +458,7 @@ extension Worksheet {
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>
     ) throws {
-        let hasNewTotals = tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
-        guard original?.tables != tables || hasNewTotals else { return }
+        guard rewritesTables(of: original) else { return }
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         let retained = Set(tables.compactMap(\.sourcePath))
         var links = [String: String]()
