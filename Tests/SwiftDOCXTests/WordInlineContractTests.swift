@@ -18,7 +18,7 @@ import SwiftOfficeCore
         let paragraph = WordParagraph(content: [
             .text(WordRun("A\tB\nC", format: format)), .tab, .lineBreak, .pageBreak, .columnBreak,
             .text(WordRun("link", format: WordRunFormat(isUnderlined: true), hyperlink: "#home"))
-        ], tabStops: [WordTabStop(position: 100, alignment: .right)], bookmarkName: "home")
+        ], indentLeft: 36, firstLineIndent: -18, tabStops: [WordTabStop(position: 100, alignment: .right)], bookmarkName: "home")
         let root = try body(WordDocument(blocks: [.paragraph(paragraph)]))
         let p = try #require(root.firstChild(named: "w:p"))
         #expect(p.firstChild(named: "w:bookmarkStart")?[attribute: "w:name"] == "home")
@@ -26,6 +26,8 @@ import SwiftOfficeCore
         #expect(markers == ["w:pPr", "w:bookmarkStart", "w:hyperlink", "w:bookmarkEnd"])
         let tabs = p.firstChild(named: "w:pPr")?.firstChild(named: "w:tabs")
         #expect(tabs?.children(named: "w:tab").count == 1)
+        let indent = p.firstChild(named: "w:pPr")?.firstChild(named: "w:ind")
+        #expect(indent?[attribute: "w:left"] == "720" && indent?[attribute: "w:hanging"] == "360")
         let runs = p.children(named: "w:r")
         let items = runs.flatMap(\.elementChildren).filter { $0.localName != "rPr" }
         #expect(items.map(\.name) == ["w:t", "w:tab", "w:t", "w:br", "w:t", "w:tab", "w:br", "w:br", "w:br"])
@@ -70,6 +72,7 @@ import SwiftOfficeCore
         let properties = try #require(controls[0].firstChild(named: "w:sdtPr"))
         for name in ["alias", "tag", "id", "text"] { #expect(properties.firstChild(named: "w:" + name) != nil) }
         let check = controls[1].firstChild(named: "w:sdtPr")?.firstChild(named: "w14:checkbox")
+        #expect(check?.firstChild(named: "w14:checked")?[attribute: "w14:val"] == "1")
         #expect(check?.firstChild(named: "w14:checkedState")?[attribute: "w14:val"] == "2612")
         #expect(check?.firstChild(named: "w14:uncheckedState")?[attribute: "w14:val"] == "2610")
         let runs = p.children(named: "w:r")

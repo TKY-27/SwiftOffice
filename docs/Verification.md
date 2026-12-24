@@ -38,3 +38,15 @@ Only a failing test or a test crash counts as a kill. Timeouts and runner errors
 The sample selects one alternative per matching line, then samples lines without replacement. It covers selected ZIP and CFB
 writer routines, XML output, sheet and table references, date and bond calculations, and Word inline XML.
 It does not measure cryptographic protections, all save paths, or the whole suite. A survivor means the selected tests passed.
+
+### Results in December 2026
+
+| Sample | Detected |
+|---|---:|
+| Seed 20261224, before the tests were extended | 154 of 300 |
+| Seed 20261224, after the tests were extended with its survivors in view | 289 of 300 |
+| Seed 4711, only the 96 changes that the first sample did not contain | 76 of 96 |
+
+The last line is the fairest one, because nobody had looked at those changes when the tests were written. It also shows
+how small the pool is: the two samples share 204 changes. Tests for the gaps that could give a wrong file or a wrong result
+were added afterwards, so that line cannot be repeated with the current tests.

@@ -17,6 +17,8 @@ import Testing
         let exact = SecurityLimits(maxArchiveSize: size, maxTotalUncompressedSize: 2)
         #expect(try archive.serialize(limits: exact).count == size)
         #expect(throws: OfficeError.self) { try archive.serialize(limits: SecurityLimits(maxTotalUncompressedSize: 1)) }
+        #expect(try archive.serialize(limits: SecurityLimits(maxEntryUncompressedSize: 2)).count == size)
+        #expect(throws: OfficeError.self) { try archive.serialize(limits: SecurityLimits(maxEntryUncompressedSize: 1)) }
         // When the local record fits exactly, report the final size including the directory.
         let local = 30 + 65_535 + 2
         let error = OfficeError.limitExceeded("Serialized archive size (\(size) bytes) exceeds limit of \(local) bytes")
