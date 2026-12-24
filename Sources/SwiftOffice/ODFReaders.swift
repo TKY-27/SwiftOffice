@@ -693,7 +693,7 @@ struct ODSContentReader {
         let materializedRepeat = carriesData
             ? rowRepeat
             : min(rowRepeat, min(4096, Self.maxGridRow - scan.rowCursor + 1))
-        for rOff in 0 ..< materializedRepeat where carriesData || rOff == 0 || scan.remainingCopies > 0 {
+        for rOff in 0 ..< materializedRepeat {
             let targetRow = scan.rowCursor + rOff
             if rowHidden {
                 sheet.rowHeights[targetRow] = 0
@@ -702,6 +702,7 @@ struct ODSContentReader {
             } else if let heightPt = rowRes.rowHeightPoints, heightPt > 0 {
                 sheet.rowHeights[targetRow] = heightPt
             }
+            guard carriesData || rOff == 0 || scan.remainingCopies > 0 else { continue }
             try populateRowItems(items, targetRow: targetRow, isFirstRepeat: rOff == 0, scan: &scan, sheet: &sheet)
         }
         scan.rowCursor = min(1_048_577, nextRowCursor)
