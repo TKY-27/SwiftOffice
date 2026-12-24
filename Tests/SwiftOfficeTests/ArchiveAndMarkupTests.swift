@@ -454,7 +454,13 @@ struct ArchiveConformanceTests {
 
     @Test("Aggregate ratio is order-independent and agrees between DOM and streaming readers")
     func aggregateRatioIsOrderIndependent() throws {
-        let tiny = (0..<5).map { ZIPEntry(path: "zeros\($0).bin", data: Data(count: 60_000)) }
+        // Packed here, because the writer itself keeps repetitive parts within the ratio.
+        let zeros = Data(count: 60_000)
+        let slice = CompressedEntrySlice(
+            rawCompressed: try Compression.deflate(zeros), method: ZIPArchive.methodDeflate, crc32: CRC32.checksum(zeros),
+            uncompressedSize: zeros.count, maxCompressionRatio: 0
+        )
+        let tiny = (0..<5).map { ZIPEntry(path: "zeros\($0).bin", payload: .compressed(slice)) }
         let bulk = ZIPEntry(path: "bulk.bin", data: W2Fixtures.noise(count: 2_000_000))
         for entries in [tiny + [bulk], [bulk] + tiny] {
             let data = try ZIPArchive(entries: entries).serialize()
@@ -462,7 +468,7 @@ struct ArchiveConformanceTests {
             #expect(try StreamingZIPArchive(data: data).entryPaths.count == 6)
         }
 
-        let bomb = try ZIPArchive(entries: (0..<10).map { ZIPEntry(path: "z\($0).bin", data: Data(count: 60_000)) })
+        let bomb = try ZIPArchive(entries: (0..<10).map { ZIPEntry(path: "z\($0).bin", payload: .compressed(slice)) })
             .serialize()
         #expect(throws: OfficeError.self) { _ = try ZIPArchive(data: bomb) }
         #expect(throws: OfficeError.self) { _ = try StreamingZIPArchive(data: bomb) }

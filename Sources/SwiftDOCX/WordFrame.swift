@@ -280,12 +280,21 @@ extension WordFlow {
     mutating func compose(_ paragraph: WordParagraph, with frames: inout WordPendingFrames) throws -> Int {
         guard !frames.objects.isEmpty else { return try compose(paragraph) }
         defer { frames = WordPendingFrames() }
+        let (before, text) = ([self], paragraph)
         var paragraph = paragraph
         // The frames move to the next page with the text of the paragraph.
         let start = paragraph.content.prefix { $0 == .pageBreak || $0 == .columnBreak }.count
         paragraph.content.insert(contentsOf: frames.objects, at: start < paragraph.content.count ? start : 0)
         let (headingCount, areaCount) = (recordedHeadings.count, wrapAreas[0]?.count ?? 0)
         let column = try compose(paragraph)
+        let page = column / max(1, fieldContext.columnsPerPage)
+        if !isMargin, !(column < completed.count ? completed[column] : current).fits(in: height(ofPage: page)), let start = before.first {
+            // The frames alone fill the column, so the text goes to the next one without them.
+            self = start
+            try place(&frames)
+            try nextColumn()
+            return try compose(text)
+        }
         record(frames.headings, at: headingCount, column: column)
         if isMargin, let areas = wrapAreas[0]?.dropFirst(areaCount), !areas.isEmpty {
             // Of the text in a header or footer, only this paragraph makes way for them.

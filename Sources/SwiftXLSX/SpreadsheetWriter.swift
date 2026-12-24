@@ -835,6 +835,8 @@ extension Workbook {
 
     static func purgePart(_ part: String, from package: inout OPCPackage) {
         let norm = OPCPackage.normalizePartPath(part)
+        // An address outside the file resolves to the package itself, whose relationships must stay.
+        guard norm != "/" else { return }
         package.removePart(norm)
         package.overrideContentTypes[norm] = nil
         package.relationshipsByPart[norm] = nil
@@ -1028,6 +1030,8 @@ extension Workbook {
     }
 
     private func validateWorkbook() throws {
+        let issues = nonCellFormulaIssues()
+        if !issues.isEmpty { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
         guard sheets.contains(where: { !$0.isHidden }) || source?.tabs.contains(where: \.isVisibleSheet) == true else {
             throw OfficeError.invalidWorkbook("At least one visible worksheet is required")
         }

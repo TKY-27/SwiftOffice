@@ -185,6 +185,16 @@ struct ExcelFormulaLimitsTests {
         #expect(reopened.sheets[0]["B1"]?.value == .error(.connect))
     }
 
+    @Test func stackedAggregationNamesAreQualifiedOnlyInFunctionSlots() {
+        let formula = "GROUPBY(A1:A3,B1:B3,HSTACK(SUM,AVERAGE))"
+        let saved = "_xlfn.GROUPBY(A1:A3,B1:B3,_xlfn.HSTACK(_xleta.SUM,_xleta.AVERAGE))"
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(formula) == saved)
+        #expect(ExcelNameNormalizer.stripXMLQualification(saved) == formula)
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML("HSTACK(SUM,AVERAGE)") == "_xlfn.HSTACK(SUM,AVERAGE)")
+        let bound = "LET(SUM,LAMBDA(x,MAX(x)),PIVOTBY(A1:A3,B1:B3,C1:C3,VSTACK(SUM,MIN)))"
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(bound).contains("_xlfn.VSTACK(_xlpm.SUM,_xleta.MIN)"))
+    }
+
     @Test func optionalLambdaAndShortFunctions() throws {
         let formula = "LAMBDA(a,[b],IF(ISOMITTED(b),0,b))(1)"
         let saved = "_xlfn.LAMBDA(_xlpm.a,_xlop.b,IF(_xlfn.ISOMITTED(_xlpm.b),0,_xlpm.b))(1)"
@@ -284,5 +294,48 @@ struct ExcelFormulaLimitsTests {
         #expect(Set(fields[1].elementChildren.compactMap { $0[attribute: "v"].flatMap(Double.init) }).count == 2)
         #expect(fields[1][attribute: "containsDate"] == nil)
         #expect(fields[2][attribute: "containsNonDate"] == "0" && fields[2][attribute: "containsBlank"] == "1")
+    }
+}
+
+extension ExcelFormulaLimitsTests {
+    private func bookWithRules(_ expression: String) throws -> Workbook {
+        let ranges = [try CellRange("A1:A3")]
+        var sheet = Worksheet(name: "S", definedNames: ["LocalName": expression])
+        sheet.dataValidations = [DataValidation(ranges: ranges, type: .whole, formula1: expression, formula2: expression)]
+        sheet.conditionalFormats = [ConditionalFormatRule(ranges: ranges, type: .expression, formulas: [expression])]
+        sheet.sparklineGroups = [SparklineGroup(items: [.init(location: try CellAddress("B1"), formula: expression)])]
+        return Workbook(sheets: [sheet], definedNames: ["GlobalName": expression])
+    }
+
+    @Test(arguments: ["=ABS(1,2)", "[1]Data!A1", String(repeating: "A", count: 8_193)])
+    func refusesInvalidFormulasOutsideCells(_ expression: String) throws {
+        let book = try bookWithRules(expression)
+        #expect(book.validate().issues.filter { $0.code == "XLSX_INVALID_FORMULA" }.count == 6)
+        #expect(throws: OfficeError.self) { try book.data() }
+    }
+
+    @Test func importedRuleFormulasSurviveUnrelatedEdits() throws {
+        var package = try OPCPackage(data: bookWithRules("=S!A1:A3").data())
+        for path in ["/xl/workbook.xml", "/xl/worksheets/sheet1.xml"] {
+            let xml = String(decoding: try #require(package.partData(path)), as: UTF8.self)
+            package.setBinaryPart(path, data: Data(xml.replacingOccurrences(of: "S!A1:A3", with: "ABS(1,2)").utf8))
+        }
+        var book = try Workbook(data: package.serialize())
+        book.sheets[0].dataValidations[0].formula2 = "10"
+        book.sheets[0].conditionalFormats[0].priority = 2
+        book.sheets[0].sparklineGroups[0].showsMarkers = true
+        book.sheets[0]["C1"] = 3
+        #expect(!book.validate().issues.contains { $0.code == "XLSX_INVALID_FORMULA" })
+        let saved = try Workbook(data: book.data())
+        #expect(saved.definedNames["GlobalName"] == "ABS(1,2)")
+        #expect(saved.sheets[0].definedNames["LocalName"] == "ABS(1,2)")
+        #expect(saved.sheets[0].dataValidations.first?.formula1 == "ABS(1,2)")
+        #expect(saved.sheets[0].conditionalFormats.first?.formulas == ["ABS(1,2)"])
+        #expect(saved.sheets[0].sparklineGroups.first?.items.first?.formula == "ABS(1,2)")
+        book.sheets[0].dataValidations.append(book.sheets[0].dataValidations[0])
+        book.sheets[0].conditionalFormats[0].formulas = ["ABS(1,3)"]
+        book.definedNames["GlobalName"] = "PI(1)"
+        #expect(book.validate().issues.filter { $0.code == "XLSX_INVALID_FORMULA" }.count == 3)
+        #expect(throws: OfficeError.self) { try book.data() }
     }
 }

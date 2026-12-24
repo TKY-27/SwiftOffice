@@ -30,6 +30,8 @@ Text that you copy from one Word document to another brings its styles, table se
 
 When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
+`appendSlides(of:)` brings the layouts, masters, media, tags, custom XML and sections of the added slides. What belongs to the other presentation as a whole, such as its properties and its own custom XML, stays out. Slides, layouts and masters of another size are scaled to fit the page. Text keeps its size, so long text can need more room than before.
+
 PowerPoint saves drop links from pictures and embedded objects to local files (`file:`) and network shares. The picture that the file stores for them stays. The link from a chart to its workbook is kept, wherever the workbook is, also in copies of the chart. Other links in a chart to such places, for example from its background to a picture, are dropped. The shapes that someone drew on top of a chart keep theirs. Word saves keep all links of a chart. `sanitize` with the `strict` or `maximum` profile removes links to workbooks too.
 
 If a chart names a link or file that the document does not have, PowerPoint asks to repair the document. Saving a presentation or an edited Word document removes such references from charts, and links to deleted slides from layouts and masters. A Word document without edits is saved byte for byte.
@@ -88,6 +90,7 @@ Warnings describe the content available to the writer. They cannot detect everyt
 - Charts in Word and PowerPoint store their values twice: in the chart and in its embedded workbook. If the two disagree, nobody can tell which is right, so saving a changed chart overwrites a cell only if it holds what the chart showed, and puts new values only into empty cells. Otherwise the chart gets the change, the workbook stays as it is, and `validate()` reports `PPTX_CHART_WORKBOOK_NOT_UPDATED` or `DOCX_CHART_WORKBOOK_NOT_UPDATED`. "Edit Data" then shows the data from before the change.
 - LibreOffice Calc 26.8 can omit a named series when its values are stored as chart literals. This includes series whose values you change in SwiftOffice. Editing only a title or color keeps the original data references.
 - In a copied sheet, formulas that name the sheet itself refer to the copy, in the same workbook and in another one. The copy also has the print area and hidden names of the sheet, and charts of its own.
+- SwiftOffice checks new and edited formulas in cells, defined names, validation rules, conditional formats and sparklines before saving. It rejects known errors such as extra arguments to `ABS`. Unchanged formulas from the original XLSX file can still be saved. When importing XLS, XLSB or ODS, SwiftOffice omits names and rules whose formulas Excel cannot read and reports `XLSX_LEGACY_FORMULA_LOST`.
 - An array formula with a fixed range, or a what-if data table, fills several cells. As in Excel, you cannot change only some of them: saving throws an error, and `validate()` reports `XLSX_ARRAY_PART_CHANGED`. Change or remove the formula in the first cell instead. `recalculate()` keeps the values of data tables but does not calculate them anew.
 
 ## Excel calculation
@@ -101,8 +104,11 @@ Excel 16.112 for Mac calculated the following formulas with Japanese regional se
 | [Boundary cases](../Tests/SwiftOfficeTests/Fixtures/ExcelBoundaries.json) | 295/346 (85.3%) | 339/346 (98.0%) |
 | [Coupon periods, distributions, dates and other boundaries](../Tests/SwiftOfficeTests/Fixtures/ExcelIntervals.json) | 338/398 (84.9%) | 386/398 (97.0%) |
 | [Other boundaries and ordinary formulas](../Tests/SwiftOfficeTests/Fixtures/ExcelCommon.json) | 396/400 (99.0%) | 400/400 (100%) |
+| [Grouping, lookups and sorting](../Tests/SwiftOfficeTests/Fixtures/ExcelGroups.json) | 133/358 (37.2%) | 209/358 (58.4%) |
 
-We wrote all four sets. The last set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+We wrote these sets. The fourth set was fixed before the third set informed further changes. On that unseen set the engine matched 196 of 200 boundary cases and all 200 ordinary formulas (100%). We wrote two examples with plain values for each of 100 common functions. These examples are not a sample of real workbooks.
+
+The 149 remaining differences in the grouping set are Japanese labels for totals or generated headers. All 5,306 cells match after translating those labels. `GROUPBY` and `PIVOTBY` accept a vector of aggregations written directly with `HSTACK` or `VSTACK`. In this Excel version, automatic headers can hide field names even with several row levels. Use `field_headers=3` to show existing headers.
 
 The initial comparison counts the rich error in `SEQUENCE(0)` as `#CALC!`. The first two sets previously reached 1,645 and 340 matches. Three of those matches came from rejecting the English format name `General` on a Japanese installation. SwiftOffice now accepts it. Each fixture records the reason and both results for every remaining difference.
 

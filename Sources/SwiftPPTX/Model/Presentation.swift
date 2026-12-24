@@ -377,8 +377,10 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
         }
     }
 
-    /// Removes a slide, also from its section, and gives it back. `nil` when no slide has this ID. Links to it stay and
-    /// are reported by `validate()`.
+    /// Removes a slide, also from its section, and gives it back. `nil` when no slide has this ID.
+    ///
+    /// Links to it stay in the presentation, where `validate()` names them. A saved file has no place for them to lead
+    /// to, so saving leaves them out.
     @discardableResult
     public mutating func removeSlide(withID id: SlideID) -> Slide? {
         guard let idx = slides.firstIndex(where: { $0.id == id }) else { return nil }
@@ -401,6 +403,14 @@ public struct Presentation: Sendable, Hashable, Codable, CustomStringConvertible
 
     /// Adds all slides of another presentation with their layouts and media. A slide whose ID is taken gets a new one,
     /// and links between the added slides follow.
+    ///
+    /// Slides of another size are scaled to fit, with the copies of their layouts and masters. Text keeps its size.
+    ///
+    /// Sections come along behind the existing ones. If only the added slides have sections, the others go into a
+    /// "Default Section", as in PowerPoint. If only this presentation has sections, the slides go into the last one.
+    ///
+    /// What belongs to the other presentation as a whole stays out, such as its properties and custom XML. What a slide,
+    /// layout or master refers to comes along.
     public mutating func appendSlides(of other: Presentation) {
         PreservedPackageMerger.append(other, into: &self)
     }

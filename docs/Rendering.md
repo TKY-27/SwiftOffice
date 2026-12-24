@@ -20,6 +20,8 @@ let files = try pages.exportPages(.svg, to: folder)
 
 `exportPages(_:to:)` writes one numbered file for each page. `pageCount()` counts pages, and for workbooks and presentations it does so without building them. `markdown()` and `plainText(options:)` give the text without pages. Apple platforms also have `thumbnail(at:maxPixelSize:)`.
 
+Web, mail and phone links work in PDF, SVG and HTML, also those of worksheet cells. Links to files are left out, and so are links to places inside a workbook. Links between slides work in PDF and HTML; an SVG file has only one slide.
+
 All of this works on every platform. On Apple platforms Core Graphics draws the pictures. Elsewhere SwiftOffice draws them itself.
 
 ## Fonts
@@ -61,7 +63,7 @@ On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among th
 
 **Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text or style, the entries are made anew.
 
-**Footnotes** stand at the bottom of the page in as many columns as its text. A long one goes on on the next pages, and text follows where it ends. As in Word, a page with a footnote ignores the vertical alignment of its section. References in headers, footers and text boxes keep their number, but their notes are not shown.
+**Footnotes** stand at the bottom of the page in as many columns as its text. A long one goes on on the next pages, and text follows where it ends. As in Word, a page with a footnote ignores the vertical alignment of its section. Where columns differ in width, notes are as wide as the narrowest one. References in headers, footers and text boxes keep their number, but their notes are not shown.
 
 **Text around objects.** Text goes around pictures, shapes and charts as the document says: on both sides, on one side, along the outline, or above and below. This also works in table cells and for objects in headers and footers.
 

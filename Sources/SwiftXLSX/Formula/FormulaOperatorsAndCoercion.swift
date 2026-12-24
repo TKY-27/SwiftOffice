@@ -446,7 +446,7 @@ extension FormulaEvaluationEngine {
     // MARK: - Array Broadcasting and Operators
 
     /// One short formula over a whole sheet would otherwise need several gigabytes. Four full columns fit.
-    private static let maxArrayCells = 4 * CellAddress.maxRow
+    static let maxArrayCells = 4 * CellAddress.maxRow
 
     /// A cell keeps its saved value when its formula needs a larger array.
     func allowsArray(rows: Int, columns: Int) -> Bool {

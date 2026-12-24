@@ -5,7 +5,8 @@ import SwiftOfficeRender
 // MARK: - Column Flow, Paragraph Layout, 2D Visual Math, Ruby and Floating Drawings
 
 struct WordFlow {
-    let width: Double
+    /// Of the current column.
+    var width: Double
     var fullPageTextWidth: Double = 0
     let height: Double
     /// Heights of the first pages where they differ from `height`.
@@ -15,6 +16,9 @@ struct WordFlow {
     var numberingMap = WordNumberingMap()
     /// `nil` without footnotes, and in cells, whose references count for the row of the table.
     var notes: WordPageNotes?
+    /// Widths and places of the columns of a page if they differ.
+    var columnWidths: [Double] = []
+    var columnStarts: [Double] = []
     /// Columns of the first page that the section above has filled.
     var takenColumns = 0
     var noteNumbers = WordNoteNumbers()
@@ -211,6 +215,7 @@ struct WordFlow {
         completedElementCount += current.elements.count + current.backgroundElements.count
         completed.append(current)
         current = WordColumn()
+        if !columnWidths.isEmpty { width = columnWidths[completed.count % columnWidths.count] }
         currentFootnoteSet.removeAll(keepingCapacity: true)
         spacing = 0
         keepsSpacingAtTop = false
@@ -405,7 +410,7 @@ extension WordFlow {
         let objects = inlines.compactMap(WordFloatingObject.init)
         let isAnchor = objects.contains(where: \.movesText)
         try startColumn(for: paragraph, isAnchor: isAnchor)
-        let before = !objects.isEmpty || currentWrapAreas.contains { $0.bottom > current.height } ? [self] : []
+        let before = !objects.isEmpty || !columnWidths.isEmpty || currentWrapAreas.contains { $0.bottom > current.height } ? [self] : []
         // At its top too, a column can have no room left below the objects of other paragraphs. The paragraph takes its own ones
         // along, which helps where notes take room from them.
         let isCovered = wrapAreas[completed.count]?.isEmpty == false || (isAnchor && notes?.rows.isEmpty == false)
@@ -531,14 +536,41 @@ extension WordFlow {
         }
     }
 
+    /// Returns the column of the first line.
     private mutating func layoutParagraphInlines(
         _ flattened: [WordInline],
         paragraph: WordParagraph,
         rules: WordParagraphBreakRules,
         state: inout WordParagraphLayoutState
     ) throws -> Int {
-        var firstColumn: Int?
-        func note(_ column: Int?) { firstColumn = firstColumn ?? column }
+        var (inlines, rules, firstColumn) = (flattened, rules, Int?.none)
+        if !columnWidths.isEmpty { inlines = separated(inlines, cascade: state.cascade) }
+        while let position = try layoutLines(inlines, paragraph: paragraph, rules: rules, firstColumn: &firstColumn, state: &state) {
+            // Nothing stands in the column above: the whole paragraph is laid out again.
+            if firstColumn == nil, !state.startsWithBreak { return completed.count }
+            inlines = rest(of: inlines, from: position)
+            (state, rules) = continued(state, rules: rules)
+            startLines(of: &state, with: inlines[...])
+        }
+        return firstColumn ?? completed.count
+    }
+
+    /// Lays out text and places its lines, up to a column of another width. Returns where the text goes on there.
+    private mutating func layoutLines(
+        _ flattened: [WordInline],
+        paragraph: WordParagraph,
+        rules: WordParagraphBreakRules,
+        firstColumn: inout Int?,
+        state: inout WordParagraphLayoutState
+    ) throws -> WordLinePosition? {
+        var start = WordLinePosition(inline: 0, units: 0)
+        func place(isEnd: Bool = false) throws -> WordLinePosition? {
+            let ends = [start] + state.lineEnds
+            state.lineEnds.removeAll()
+            let placed = try emitParagraphLines(state.takeLines(isEnd: isEnd), rules: rules, width: state.fullColumnWidth)
+            firstColumn = firstColumn ?? placed.firstColumn
+            return placed.rest.map { ends[$0] }
+        }
         let appearances = flattened.map { inline -> WordRunAppearance? in
             guard case .text(let run) = inline else { return nil }
             return state.cascade.appearance(of: run.format, link: run.hyperlink)
@@ -548,19 +580,14 @@ extension WordFlow {
             let ownLevels = levels?[index] ?? []
             switch inline {
             case .columnBreak where isInCell, .pageBreak where isInCell: break
-            case .columnBreak:
+            case .columnBreak, .pageBreak:
                 state.flushRuns()
                 if state.hasContent { state.endLine() }
-                note(try emitParagraphLines(state.takeLines(), rules: rules))
+                if let rest = try place() { return rest }
                 state.startsWithBreak = firstColumn == nil
-                try nextColumn()
-                startLines(of: &state, with: flattened[(index + 1)...])
-            case .pageBreak:
-                state.flushRuns()
-                if state.hasContent { state.endLine() }
-                note(try emitParagraphLines(state.takeLines(), rules: rules))
-                state.startsWithBreak = firstColumn == nil
-                try advanceToNextPage()
+                if inline == .pageBreak { try advanceToNextPage() } else { try nextColumn() }
+                start = WordLinePosition(inline: index + 1, units: 0)
+                if needsNewLines(rules, laidOutFor: state.fullColumnWidth) { return start }
                 startLines(of: &state, with: flattened[(index + 1)...])
             case .shape(let wordShape):
                 try appendShapeInline(wordShape, state: &state)
@@ -568,6 +595,11 @@ extension WordFlow {
                 try appendDrawnObject(in: node, state: &state)
             default:
                 append(inline, appearance: appearances[index], levels: ownLevels, state: &state)
+            }
+            state.nextInline = index + 1
+            // The line that a break ends has it behind its text.
+            if inline.endsLine, let last = state.lineEnds.indices.last {
+                state.lineEnds[last] = WordLinePosition(inline: index + 1, units: 0)
             }
         }
 
@@ -579,8 +611,15 @@ extension WordFlow {
             let jc = paragraph.source.value?.firstChild("pPr")?.firstChild(localName: "jc")
             state.endLine(justified: jc?.attribute(localName: "val") == "distribute")
         }
-        note(try emitParagraphLines(state.takeLines(isEnd: true), rules: rules))
-        return firstColumn ?? completed.count
+        return try place(isEnd: true)
+    }
+}
+
+private extension WordInline {
+    /// A line break, also as a character of a run.
+    var endsLine: Bool {
+        if case .text(let run) = self { return run.text.first?.isNewline == true }
+        return self == .lineBreak
     }
 }
 
@@ -631,7 +670,7 @@ extension WordFlow {
         }
     }
 
-    private func noteLabel(_ reference: WordInline) -> String {
+    func noteLabel(_ reference: WordInline) -> String {
         switch reference {
         case .footnoteReference(let note): noteNumbers.footnotes[note.id]?.label ?? String(note.id)
         case .endnoteReference(let note): noteNumbers.endnotes[note.id]?.label ?? String(note.id)
@@ -974,16 +1013,21 @@ extension WordFlow {
         return result
     }
 
-    /// Places a paragraph's lines, breaking between columns by its rules. Returns the first line's column.
+    /// Places a paragraph's lines, breaking between columns by its rules. Returns the first line's column and the first line
+    /// that is left because it comes to a column of another width.
     private mutating func emitParagraphLines(
         _ lines: [WordColumn],
-        rules: WordParagraphBreakRules
-    ) throws -> Int? {
-        guard !lines.isEmpty else { return nil }
+        rules: WordParagraphBreakRules,
+        width: Double
+    ) throws -> (firstColumn: Int?, rest: Int?) {
+        guard !lines.isEmpty else { return (nil, nil) }
         let total = lines.reduce(0.0) { $0 + $1.height }
         if !isAtTop, rules.keepsLinesTogether, lines.count > 1 {
             let available = effectiveColumnLimit(adding: lines.flatMap(\.footnoteIDs))
-            if current.height + spacing + total > available, total <= available { try nextColumn() }
+            if current.height + spacing + total > available, total <= available {
+                try nextColumn()
+                if needsNewLines(rules, laidOutFor: width) { return (nil, 0) }
+            }
         }
 
         var firstColumn: Int?
@@ -999,6 +1043,7 @@ extension WordFlow {
             if count <= 0 {
                 if !isAtTop || rules.coveredColumn == completed.count {
                     try nextColumn()
+                    if needsNewLines(rules, laidOutFor: width) { return (firstColumn, index) }
                     continue
                 }
                 count = max(1, fitting)
@@ -1011,9 +1056,12 @@ extension WordFlow {
                 endRow()
             }
             index += count
-            if index < lines.count { try nextColumn() }
+            if index < lines.count {
+                try nextColumn()
+                if needsNewLines(rules, laidOutFor: width) { return (firstColumn, index) }
+            }
         }
-        return firstColumn
+        return (firstColumn, nil)
     }
 
     private func lineCountThatFits(_ lines: ArraySlice<WordColumn>) -> Int {
@@ -1048,7 +1096,9 @@ struct WordParagraphBreakRules {
     /// The column that the paragraph starts in, if objects stand there and it may leave them.
     var coveredColumn: Int?
     let left: Double
-    let right: Double
+    var right: Double
+    /// How often the paragraph has come to a column of another width.
+    var widthChanges = 0
 
     /// Stacks `lines` into one column with the paragraph's shading and borders.
     func decorate(_ lines: ArraySlice<WordColumn>, gapAbove: Double = 0) -> WordColumn {
