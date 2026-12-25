@@ -1,5 +1,5 @@
-import SwiftOfficeCore
 import Foundation
+import SwiftOfficeCore
 
 /// Type of chart. Columns are vertical and bars are horizontal. Percent-stacked charts show each category as 100
 /// percent.
@@ -25,6 +25,9 @@ public enum ChartKind: String, Sendable, Hashable, Codable, CaseIterable {
     case bubble
     case radar
     case radarFilled
+
+    /// Whether both axes have numbers.
+    var isXY: Bool { self == .scatter || self == .scatterLines || self == .bubble }
 }
 
 /// Where the legend is. `none` hides it.
@@ -61,10 +64,47 @@ struct ChartAxisLayout: Sendable, Hashable {
     var categoryLabels = Labels.nextTo
     var valueLabels = Labels.nextTo
     var secondaryValueLabels = Labels.nextTo
+    /// Lines between the labels of an axis. Without a unit, there are four of them.
+    struct MinorGrid: Sendable, Hashable {
+        var unit: Double?
+
+        init?(_ axis: SwiftOfficeCore.XMLElement?) {
+            guard let axis, axis.firstChild(localName: "minorGridlines") != nil else { return nil }
+            unit = DrawingMLChartReader.number(axis.firstChild(localName: "minorUnit")?.attribute(localName: "val") ?? "")
+        }
+    }
+
+    var minorGrid: MinorGrid?
+    var secondaryMinorGrid: MinorGrid?
+    var xMinorGrid: MinorGrid?
+
+    /// The number format of categories that are numbers, or of X values.
+    var categoryFormat: String?
+    var secondaryFormat: String?
+    var dates: ChartDateAxis?
+    var uses1904DateSystem = false
+    var blanks = ChartBlanks.gap
+
+    /// The X axis of the second pair, if it is to be seen.
+    struct SecondaryX: Sendable, Hashable {
+        var scale: ChartAxisScale
+        var isReversed: Bool
+        var labels: Labels
+        var format: String?
+    }
+
+    var secondaryX: SecondaryX?
+}
+
+/// What `OfficeChart` said about labels when it was read. Later changes go before the labels of single points.
+struct ChartLabelState: Sendable, Hashable {
+    let showsValues: Bool
+    let showsPercent: Bool
+    let numberFormat: String
 }
 
 /// Something that no public property shows and JSON does not keep, so it does not make values different.
-private struct FromFile<Value: Sendable>: Sendable, Hashable {
+struct FromFile<Value: Sendable>: Sendable, Hashable {
     var value: Value
 
     static func == (lhs: Self, rhs: Self) -> Bool { true }
@@ -92,11 +132,18 @@ extension OfficeChart {
 public struct ChartSeries: Sendable, Hashable, Codable {
     public var name: String
     /// One number for each entry of `OfficeChart.categories`. For scatter and bubble charts, the Y values.
-    public var values: [Double]
-    // Resolved while drawing worksheet cells. A missing point has a slot on the axis but no marker.
-    var gaps = Set<Int>()
+    public var values: [Double] {
+        didSet {
+            if !blankPoints.isEmpty { blankPoints = blankPoints.filter { values.indices.contains($0) && values[$0] == 0 } }
+        }
+    }
+    /// Places in `values` without a number, such as an empty cell. The value there is 0, and lines have a gap.
+    ///
+    /// Setting a value other than 0 removes its place from here. To show the value 0 itself, remove the place.
+    public var blankPoints: Set<Int>
     /// What single points look like in the file that the chart was read from.
     var looks = ChartPointLooks()
+    var labels = ChartPointLabels()
     /// Optional X values for XY scatter and bubble charts.
     public var xValues: [Double]?
     /// Optional bubble sizes for bubble charts.
@@ -109,7 +156,7 @@ public struct ChartSeries: Sendable, Hashable, Codable {
     public var usesSecondaryAxis: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case name, values, xValues, bubbleSizes, color, seriesKind, usesSecondaryAxis
+        case name, values, xValues, bubbleSizes, color, seriesKind, usesSecondaryAxis, blankPoints
     }
 
     public init(
@@ -119,7 +166,8 @@ public struct ChartSeries: Sendable, Hashable, Codable {
         bubbleSizes: [Double]? = nil,
         color: OfficeColor? = nil,
         seriesKind: ChartKind? = nil,
-        usesSecondaryAxis: Bool = false
+        usesSecondaryAxis: Bool = false,
+        blankPoints: Set<Int> = []
     ) {
         self.name = name
         self.values = values.map { $0.isFinite ? $0 : 0.0 }
@@ -128,6 +176,7 @@ public struct ChartSeries: Sendable, Hashable, Codable {
         self.color = color
         self.seriesKind = seriesKind
         self.usesSecondaryAxis = usesSecondaryAxis
+        self.blankPoints = blankPoints.filter { values.indices.contains($0) && !(abs(values[$0]) > 0) }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -146,7 +195,8 @@ public struct ChartSeries: Sendable, Hashable, Codable {
             bubbleSizes: bubbleSizes,
             color: color,
             seriesKind: seriesKind,
-            usesSecondaryAxis: usesSecondaryAxis
+            usesSecondaryAxis: usesSecondaryAxis,
+            blankPoints: Set(try container.decodeIfPresent([Int].self, forKey: .blankPoints) ?? [])
         )
     }
 
@@ -161,11 +211,12 @@ public struct ChartSeries: Sendable, Hashable, Codable {
         if usesSecondaryAxis {
             try container.encode(true, forKey: .usesSecondaryAxis)
         }
+        if !blankPoints.isEmpty { try container.encode(blankPoints.sorted(), forKey: .blankPoints) }
     }
 
     /// Also false for text that only differs in how its characters are encoded.
     public static func == (lhs: Self, rhs: Self) -> Bool {
-        guard lhs.name.isExactly(rhs.name), lhs.values == rhs.values, lhs.gaps == rhs.gaps, lhs.looks == rhs.looks else { return false }
+        guard lhs.name.isExactly(rhs.name), lhs.values == rhs.values, lhs.blankPoints == rhs.blankPoints else { return false }
         guard lhs.xValues == rhs.xValues, lhs.bubbleSizes == rhs.bubbleSizes, lhs.color == rhs.color else { return false }
         return lhs.seriesKind == rhs.seriesKind && lhs.usesSecondaryAxis == rhs.usesSecondaryAxis
     }
@@ -179,6 +230,8 @@ public struct OfficeChart: Sendable, Hashable, Codable {
     public var categories: [String]
     public var series: [ChartSeries]
     public var legendPosition: ChartLegendPosition
+    /// Shows the value of each point, or the size of a bubble. In a chart from a file, it is also `true` if only some series
+    /// have labels, or if they show names. Pages show what the file says until you change this.
     public var showsDataLabels: Bool
     /// Shows the share of each slice. For pie and doughnut charts only.
     public var showsPercentDataLabels: Bool
@@ -201,17 +254,34 @@ public struct OfficeChart: Sendable, Hashable, Codable {
     /// Office starts bar charts at the bottom, so `true` puts the first category on top. This is "Categories in reverse
     /// order" in Excel, and also moves the value axis to the other side.
     public var reversesCategories: Bool
+    /// Limits and steps of the main value axis. The 100% of a percent-stacked chart is 1. A pie has no axes and loses them when
+    /// it is saved.
+    public var valueAxisScale: ChartAxisScale
+    /// The same for the axis of series with `usesSecondaryAxis`.
+    public var secondaryValueAxisScale: ChartAxisScale
+    /// The same for the X axis of scatter and bubble charts. Not used by others.
+    public var xAxisScale: ChartAxisScale
     var axes: ChartAxisLayout {
         get { fileAxes.value }
         set { fileAxes.value = newValue }
     }
     private var fileAxes = FromFile(value: ChartAxisLayout())
+    private var fileLabels = FromFile<ChartLabelState?>(value: nil)
+
+    private var labelState: ChartLabelState {
+        ChartLabelState(showsValues: showsDataLabels, showsPercent: showsPercentDataLabels, numberFormat: numberFormat)
+    }
+
+    /// Whether labels look as in the file that the chart was read from.
+    var hasLabelsOfFile: Bool { fileLabels.value == labelState }
+
+    mutating func keepLabelsOfFile() { fileLabels.value = labelState }
 
     private enum CodingKeys: String, CodingKey {
         case kind, title, categories, series, legendPosition, showsDataLabels
         case showsPercentDataLabels, numberFormat, categoryAxisTitle, valueAxisTitle, secondaryValueAxisTitle
         case primaryAxisCrosses, primaryAxisCrossesAt, secondaryAxisCrosses, secondaryAxisCrossesAt
-        case reversesCategories
+        case reversesCategories, valueAxisScale, secondaryValueAxisScale, xAxisScale
     }
 
     public init(
@@ -230,7 +300,10 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         primaryAxisCrossesAt: Double? = nil,
         secondaryAxisCrosses: ChartAxisCrosses = .autoZero,
         secondaryAxisCrossesAt: Double? = nil,
-        reversesCategories: Bool = false
+        reversesCategories: Bool = false,
+        valueAxisScale: ChartAxisScale = ChartAxisScale(),
+        secondaryValueAxisScale: ChartAxisScale = ChartAxisScale(),
+        xAxisScale: ChartAxisScale = ChartAxisScale()
     ) {
         self.kind = kind
         self.title = title
@@ -248,6 +321,9 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         self.secondaryAxisCrosses = secondaryAxisCrosses
         self.secondaryAxisCrossesAt = secondaryAxisCrossesAt.flatMap { $0.isFinite ? $0 : nil }
         self.reversesCategories = reversesCategories
+        self.valueAxisScale = valueAxisScale
+        self.secondaryValueAxisScale = secondaryValueAxisScale
+        self.xAxisScale = xAxisScale
     }
 
     public init(from decoder: any Decoder) throws {
@@ -268,6 +344,10 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         self.secondaryAxisCrosses = try container.decodeIfPresent(ChartAxisCrosses.self, forKey: .secondaryAxisCrosses) ?? .autoZero
         self.secondaryAxisCrossesAt = try container.decodeIfPresent(Double.self, forKey: .secondaryAxisCrossesAt)
         self.reversesCategories = try container.decodeIfPresent(Bool.self, forKey: .reversesCategories) ?? false
+        self.valueAxisScale = try container.decodeIfPresent(ChartAxisScale.self, forKey: .valueAxisScale) ?? ChartAxisScale()
+        self.secondaryValueAxisScale = try container.decodeIfPresent(ChartAxisScale.self, forKey: .secondaryValueAxisScale)
+            ?? ChartAxisScale()
+        self.xAxisScale = try container.decodeIfPresent(ChartAxisScale.self, forKey: .xAxisScale) ?? ChartAxisScale()
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -294,6 +374,11 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         }
         try container.encodeIfPresent(secondaryAxisCrossesAt, forKey: .secondaryAxisCrossesAt)
         if reversesCategories { try container.encode(true, forKey: .reversesCategories) }
+        for (scale, key) in [
+            (valueAxisScale, CodingKeys.valueAxisScale), (secondaryValueAxisScale, .secondaryValueAxisScale), (xAxisScale, .xAxisScale)
+        ] where scale != ChartAxisScale() {
+            try container.encode(scale, forKey: key)
+        }
     }
 
     /// Also false for text that only differs in how its characters are encoded.
@@ -307,7 +392,8 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         guard lhs.primaryAxisCrosses == rhs.primaryAxisCrosses else { return false }
         guard lhs.primaryAxisCrossesAt == rhs.primaryAxisCrossesAt else { return false }
         guard lhs.secondaryAxisCrosses == rhs.secondaryAxisCrosses else { return false }
-        guard lhs.reversesCategories == rhs.reversesCategories else { return false }
+        guard lhs.reversesCategories == rhs.reversesCategories, lhs.valueAxisScale == rhs.valueAxisScale else { return false }
+        guard lhs.secondaryValueAxisScale == rhs.secondaryValueAxisScale, lhs.xAxisScale == rhs.xAxisScale else { return false }
         return lhs.secondaryAxisCrossesAt == rhs.secondaryAxisCrossesAt
     }
 }

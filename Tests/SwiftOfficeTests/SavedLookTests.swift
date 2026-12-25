@@ -30,6 +30,11 @@ struct SavedLookTests {
                 picture.placement = .stretch
                 return add(picture, path: path)
             }
+            if var style = value as? ParagraphStyle, style.look?.isPlain == true {
+                // A paragraph of a file that says nothing looks like one made in code.
+                style.look = nil
+                return add(style, path: path)
+            }
             let mirror = Mirror(reflecting: value)
             if value is Length || mirror.children.isEmpty {
                 lines.append("\(path): \(value)")

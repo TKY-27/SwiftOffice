@@ -284,7 +284,8 @@ import Testing
         let saved = try xml(book)
         #expect(saved.contains("<c:date1904 val=\"1\"") && saved.contains("<c:cat><c:numRef>"))
         #expect(saved.contains("<c:v>24107</c:v>") && saved.contains("<c:v>24108</c:v>"))
-        #expect(try rendered(book).categories.first?.hasPrefix("1970-01-01") == true)
+        // An axis of dates needs the days themselves to draw them.
+        #expect(try rendered(book).categories == ["24107", "24108"])
     }
 
     @Test func rejectInvalidRangesAndReportMissingSheets() throws {

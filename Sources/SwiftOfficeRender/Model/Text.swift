@@ -205,7 +205,18 @@ public struct ParagraphStyle: Sendable, Hashable, Codable {
     public var alignment: OfficeTextAlignment?
     /// From 0 to 8, where 0 is the outermost level.
     public var indentLevel: Int
-    public var bullet: BulletStyle
+    public var bullet: BulletStyle {
+        didSet {
+            guard bullet != oldValue, var changed = look else { return }
+            // Saving gives a new bullet its usual place and look.
+            switch bullet {
+            case .character, .numbered: (changed.margin, changed.indent) = (Double(indentLevel) * 27 + 18, -18)
+            case .none, .inherited: (changed.margin, changed.indent) = (nil, nil)
+            }
+            (changed.bulletColor, changed.bulletSize, changed.bulletFont) = (nil, nil, nil)
+            look = changed
+        }
+    }
     /// 1 is single and 1.5 is one and a half line spacing. `nil` is inherited.
     public var lineSpacingMultiple: Double?
     public var spacingBefore: Double?
@@ -216,6 +227,12 @@ public struct ParagraphStyle: Sendable, Hashable, Codable {
     }
     /// `nil` where a file leaves the direction to the styles around the paragraph.
     package var statedDirection: Bool?
+    /// `nil` for a paragraph that does not come from a file.
+    package var look: ParagraphLook? {
+        get { fileLook.value }
+        set { fileLook.value = newValue }
+    }
+    private var fileLook = FromFile<ParagraphLook?>(value: nil)
 
     private enum CodingKeys: String, CodingKey {
         case alignment, indentLevel, bullet, lineSpacingMultiple, spacingBefore, spacingAfter
@@ -373,6 +390,8 @@ public struct TextBody: Sendable, Hashable, Codable, ExpressibleByStringLiteral 
     package var shapeStyle: TextStyle?
     /// The text says nothing about `autofit`, so a placeholder takes it from its layout.
     package var inheritsAutofit = false
+    /// `spcFirstLastPara`: whether the space above the first and below the last paragraph counts too.
+    package var spacesEnds: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case paragraphs, insets, verticalAnchor, wrapsText, autofit, direction, columnCount, columnSpacing

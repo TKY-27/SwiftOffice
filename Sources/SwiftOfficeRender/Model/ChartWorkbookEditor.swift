@@ -14,11 +14,14 @@ struct ChartWorkbookEditor {
         case number(Double)
         /// Becomes a number when the cell already holds one and the text is one.
         case text(String)
+        /// An empty cell, and no point in the chart.
+        case blank
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             switch (lhs, rhs) {
             case (.number(let first), .number(let second)): first == second
             case (.text(let first), .text(let second)): first.isExactly(second)
+            case (.blank, .blank): true
             default: false
             }
         }
@@ -104,6 +107,9 @@ struct ChartWorkbookEditor {
         }
         switch (value, content) {
         // Charts draw blanks as zero. They do so with texts too, but such a text says something that the chart does not show.
+        case (.blank, .empty): return true
+        case (.blank, .text(let text)): return text.isEmpty
+        case (.blank, .number): return false
         case (.number(let value), .empty): return value == 0
         case (.number(let value), .text(let text)): return value == 0 && text.isEmpty
         case (.number(let value), .number(let number, _)): return isSame(value, number)
@@ -128,6 +134,7 @@ struct ChartWorkbookEditor {
             let text = switch value {
             case .number(let number): DrawingMLChartWriter.formatNumericValue(number)
             case .text(let text): text
+            case .blank: ""
             }
             guard points.indices.contains(index),
                   points[index] == text || Double(points[index]) == Double(text) && Double(text) != nil else {
