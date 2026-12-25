@@ -19,6 +19,11 @@ enum DrawingMLXML {
             return SwiftOfficeCore.XMLElement("a:noFill")
         case .solid(let c):
             return SwiftOfficeCore.XMLElement("a:solidFill", [], elements: [color(c)])
+        case .pattern(let name, let front, let back):
+            return SwiftOfficeCore.XMLElement("a:pattFill", [("prst", name)], elements: [
+                SwiftOfficeCore.XMLElement("a:fgClr", [], elements: [color(front)]),
+                SwiftOfficeCore.XMLElement("a:bgClr", [], elements: [color(back)])
+            ])
         case .linearGradient(let stops, let angleDegrees):
             return gradientFill(stops: stops, angleDegrees: angleDegrees)
         case .radialGradient(let stops, let centerX, let centerY):

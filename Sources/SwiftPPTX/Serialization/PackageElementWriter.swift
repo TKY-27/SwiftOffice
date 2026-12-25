@@ -96,17 +96,22 @@ extension PackageSerializer {
         }
     }
 
-    private mutating func serializeFill(
+    mutating func serializeFill(
         _ fill: OfficeFillStyle,
         partPath: String
     ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
-        if case .picture(let asset, let crop) = fill {
+        if case .picture(let asset, let crop, let opacity) = fill {
             let cached = try embedImage(asset)
             let relId = package.addRelationship(
                 from: partPath, type: OPCRelationshipTypes.image,
                 target: OPCPackage.relativeTarget(to: cached.partPath, from: partPath)
             )
-            var children: [SwiftOfficeCore.XMLElement] = [SwiftOfficeCore.XMLElement("a:blip", [("r:embed", relId)])]
+            var children: [SwiftOfficeCore.XMLElement] = [SwiftOfficeCore.XMLElement(
+                "a:blip", [("r:embed", relId)],
+                elements: opacity < 100
+                    ? [SwiftOfficeCore.XMLElement("a:alphaModFix", [("amt", String(clampedInt(opacity * 1_000, min: 0, max: 100_000)))])]
+                    : []
+            )]
             if !crop.isZero {
                 children.append(SwiftOfficeCore.XMLElement("a:srcRect", [
                     ("l", String(Int((crop.leadingPercent * 1_000.0).rounded()))),

@@ -40,6 +40,10 @@ extension PackageReader {
             context.hasSeveralSubtitles = roles.count { $0 == .subtitle } > 1
         }
         for (position, child) in container.elementChildren.enumerated() {
+            let properties = child.elementChildren.first?.firstChild(localName: "cNvPr")
+            if parseOptionalBool(properties?.attribute(localName: "hidden")) == true, let id = parseShapeID(properties) {
+                context.hiddenShapeIDs.insert(id)
+            }
             switch child.localName {
             case "nvGrpSpPr", "grpSpPr":
                 continue
@@ -113,8 +117,9 @@ extension PackageReader {
         let geometryName = nonEmpty(prstGeomEl?.attribute(localName: "prst"))
         let adjustments = parseAdjustments(prstGeomEl?.firstChild(localName: "avLst"))
         let styleEl = sp.firstChild(localName: "style")
-        let fill = shapeBlipFill ?? parseFill(in: spPr, styleEl: styleEl)
-        let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl)
+        let theme = styleEl == nil ? nil : context.formatScheme
+        let fill = shapeBlipFill ?? parseFill(in: spPr, styleEl: styleEl, theme: theme)
+        let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl, theme: theme)
         let shadow = parseShadow(spPr?.firstChild(localName: "effectLst"))
         var textBody = sp.firstChild(localName: "txBody").map { parseTextBody($0, context: &context) }
         if let reference = styleEl?.firstChild(localName: "fontRef") {
@@ -131,7 +136,7 @@ extension PackageReader {
                 adjustments: adjustments, fill: fill, stroke: stroke, shadow: shadow,
                 rotation: rotation, flipH: flipH, flipV: flipV, hyperlink: hyperlink,
                 // The property stands for one placeholder only, so with several of them each stays an element.
-                keepElement: isTargetedByTiming
+                keepElement: isTargetedByTiming || shapeID.map { context.hiddenShapeIDs.contains($0) } ?? false
                     || (SlideTextRole(ph) == .title ? context.hasSeveralTitles : context.hasSeveralSubtitles)
             )
             if folded {
@@ -179,7 +184,9 @@ extension PackageReader {
               let asset = try resolveImageAsset(from: blip, context: &context) else {
             return nil
         }
-        return .picture(asset, crop: parseSrcRectCrop(bf.firstChild(localName: "srcRect")))
+        return .picture(
+            asset, crop: parseSrcRectCrop(bf.firstChild(localName: "srcRect")), opacityPercent: parseOpacity(of: blip)
+        )
     }
 
     static func parsePlaceholderDescriptor(_ phEl: SwiftOfficeCore.XMLElement?) -> PlaceholderDescriptor? {
@@ -301,37 +308,32 @@ extension PackageReader {
         let placeholder = parsePlaceholderDescriptor(nvPr?.firstChild(localName: "ph"))
         let crop = parseSrcRectCrop(blipFill?.firstChild(localName: "srcRect"))
 
-        var opacity = 100.0
-        if let alphaMod = blip.firstChild(localName: "alphaModFix"),
-           let amtStr = alphaMod.attribute(localName: "amt"),
-           let amt = Double(amtStr) {
-            opacity = amt / 1_000.0
-        }
-
         let maskName = nonEmpty(spPr?.firstChild(localName: "prstGeom")?.attribute(localName: "prst")) ?? "rect"
-        let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl)
+        let stroke = parseStroke(
+            spPr?.firstChild(localName: "ln"), styleEl: styleEl, theme: styleEl == nil ? nil : context.formatScheme
+        )
         let shadow = parseShadow(spPr?.firstChild(localName: "effectLst"))
 
-        return .picture(
-            Picture(
-                asset,
-                frame: hasExplicitXfrm ? frame : .zero,
-                placement: .stretch,
-                crop: crop,
-                maskGeometry: PresetGeometry(maskName),
-                stroke: stroke,
-                shadow: shadow,
-                opacityPercent: opacity,
-                rotation: rotation,
-                name: name,
-                altText: altText,
-                isDecorative: isDecorative,
-                hyperlink: hyperlink,
-                placeholder: placeholder,
-                media: media,
-                shapeID: shapeID
-            )
+        var picture = Picture(
+            asset,
+            frame: hasExplicitXfrm ? frame : .zero,
+            placement: .stretch,
+            crop: crop,
+            maskGeometry: PresetGeometry(maskName),
+            stroke: stroke,
+            shadow: shadow,
+            opacityPercent: parseOpacity(of: blip),
+            rotation: rotation,
+            name: name,
+            altText: altText,
+            isDecorative: isDecorative,
+            hyperlink: hyperlink,
+            placeholder: placeholder,
+            media: media,
+            shapeID: shapeID
         )
+        picture.isGrayscale = blip.firstChild(localName: "grayscl") != nil
+        return .picture(picture)
     }
 
     private static func parseSrcRectCrop(_ srcRect: SwiftOfficeCore.XMLElement?) -> ImageCrop {
@@ -732,7 +734,9 @@ extension PackageReader {
         let prstGeomEl = spPr?.firstChild(localName: "prstGeom")
         let preset = nonEmpty(prstGeomEl?.attribute(localName: "prst")) ?? "line"
         let adjustments = parseAdjustments(prstGeomEl?.firstChild(localName: "avLst"))
-        let stroke = parseStroke(spPr?.firstChild(localName: "ln"), styleEl: styleEl) ?? OfficeStrokeStyle()
+        let stroke = parseStroke(
+            spPr?.firstChild(localName: "ln"), styleEl: styleEl, theme: styleEl == nil ? nil : context.formatScheme
+        ) ?? OfficeStrokeStyle()
         return Connector(
             frame: parsedXfrm.frame, geometry: PresetGeometry(preset), stroke: stroke, rotation: parsedXfrm.rotation,
             adjustments: adjustments, isFlippedHorizontally: parsedXfrm.flipH, isFlippedVertically: parsedXfrm.flipV,

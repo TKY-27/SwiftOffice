@@ -490,16 +490,8 @@ extension PackageSerializer {
             fillElement = DrawingMLXML.gradientFill(stops: stops, angleDegrees: angleDegrees)
         case .radialGradient(let stops, let centerX, let centerY):
             fillElement = DrawingMLXML.radialGradientFill(stops: stops, centerX: centerX, centerY: centerY)
-        case .picture(let asset):
-            let cached = try embedImage(asset)
-            let relId = package.addRelationship(
-                from: slidePartPath, type: OPCRelationshipTypes.image,
-                target: OPCPackage.relativeTarget(to: cached.partPath, from: slidePartPath)
-            )
-            fillElement = SwiftOfficeCore.XMLElement("a:blipFill", [("dpi", "0"), ("rotWithShape", "1")], elements: [
-                SwiftOfficeCore.XMLElement("a:blip", [("r:embed", relId)]),
-                SwiftOfficeCore.XMLElement("a:stretch", [], elements: [SwiftOfficeCore.XMLElement("a:fillRect")])
-            ])
+        case .picture(let asset, let opacity):
+            fillElement = try serializeFill(.picture(asset, opacityPercent: opacity), partPath: slidePartPath)
         }
         return SwiftOfficeCore.XMLElement("p:bg", [], elements: [
             SwiftOfficeCore.XMLElement("p:bgPr", [], elements: [

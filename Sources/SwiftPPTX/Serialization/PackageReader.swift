@@ -75,6 +75,11 @@ enum PackageReader {
         var shapeNamespaces: [String: String] = [:]
         var referencedTimingShapeIDs: Set<UInt32> = []
         var foldedShapes: [Int: TextBody] = [:]
+        /// Shapes that a user has switched off in the selection pane.
+        var hiddenShapeIDs: Set<UInt32> = []
+        /// Fills and lines of the theme, which styles of shapes refer to.
+        lazy var formatScheme: SwiftOfficeCore.XMLElement? = (try? package.xmlPart(themePath ?? "/ppt/theme/theme1.xml", limits: limits))?
+            .root.firstChild(localName: "themeElements")?.firstChild(localName: "fmtScheme")
         var hasSeveralTitles = false
         var hasSeveralSubtitles = false
         var elementCount: Int = 0
@@ -577,6 +582,7 @@ extension PackageReader {
                 if let spTree = child.firstChild(localName: "spTree") {
                     context.shapeNamespaces = MarkupCompatibility.collectNamespaces(on: child)
                     slide.elements = try parseShapeTree(spTree, slide: &slide, context: &context, isTopLevel: true)
+                    slide.hiddenShapeIDs = context.hiddenShapeIDs
                 }
             case "clrMapOvr":
                 if child.firstChild(localName: "overrideClrMapping") != nil
@@ -691,7 +697,7 @@ extension PackageReader {
             if let blipFill = bgPr.firstChild(localName: "blipFill"),
                let blip = blipFill.firstChild(localName: "blip"),
                let asset = try resolveImageAsset(from: blip, context: &context) {
-                return .picture(asset)
+                return .picture(asset, opacityPercent: parseOpacity(of: blip))
             }
         }
         if let bgRef = bgEl.firstChild(localName: "bgRef"),
@@ -699,61 +705,17 @@ extension PackageReader {
            let idx = Int(idxStr),
            idx != 0,
            let baseColor = DrawingMLColorReader.read(bgRef) {
-            return resolveThemeBackgroundFill(index: idx, phColor: baseColor, context: context)
-                ?? .solid(baseColor)
-        }
-        return nil
-    }
-
-    private static func resolveThemeBackgroundFill(
-        index: Int,
-        phColor: OfficeColor,
-        context: SlideReadContext
-    ) -> Slide.Background? {
-        let listIndex = index >= 1001 ? (index - 1001) : (index - 1)
-        guard listIndex >= 0 else { return nil }
-        let themePath = context.themePath ?? "/ppt/theme/theme1.xml"
-        guard let themeDoc = try? context.package.xmlPart(themePath, limits: context.limits) else { return nil }
-        let fmtScheme = themeDoc.root.firstChild(localName: "themeElements")?.firstChild(localName: "fmtScheme")
-        let styleList = index >= 1001
-            ? fmtScheme?.firstChild(localName: "bgFillStyleLst")
-            : fmtScheme?.firstChild(localName: "fillStyleLst")
-        guard let children = styleList?.elementChildren, listIndex < children.count else { return nil }
-
-        let templateFill = substitutePhColor(in: children[listIndex], with: phColor)
-        if templateFill.localName == "solidFill", let c = DrawingMLColorReader.read(templateFill) {
-            return .solid(c)
-        }
-        if templateFill.localName == "gradFill" {
-            switch parseGradientFill(templateFill) {
-            case .linearGradient(let stops, let angle):
-                return .linearGradient(stops: stops, angleDegrees: angle)
-            case .radialGradient(let stops, let cx, let cy):
-                return .radialGradient(stops: stops, centerX: cx, centerY: cy)
-            default:
-                break
+            let reference = SwiftOfficeCore.XMLElement("a:style", elements: [
+                SwiftOfficeCore.XMLElement("a:fillRef", [("idx", String(idx))], elements: bgRef.elementChildren)
+            ])
+            switch parseFill(in: nil, styleEl: reference, theme: context.formatScheme) {
+            case .solid(let color): return .solid(color)
+            case .linearGradient(let stops, let angle): return .linearGradient(stops: stops, angleDegrees: angle)
+            case .radialGradient(let stops, let cx, let cy): return .radialGradient(stops: stops, centerX: cx, centerY: cy)
+            case .none, .picture, .pattern: return .solid(baseColor)
             }
         }
         return nil
-    }
-
-    private static func substitutePhColor(
-        in element: SwiftOfficeCore.XMLElement,
-        with phColor: OfficeColor
-    ) -> SwiftOfficeCore.XMLElement {
-        if element.localName == "schemeClr", element.attribute(localName: "val") == "phClr" {
-            var replacement = DrawingMLXML.color(phColor)
-            for child in element.elementChildren { replacement.append(child) }
-            return replacement
-        }
-        var copy = element
-        copy.children = element.children.map { child in
-            switch child {
-            case .text(let s): .text(s)
-            case .element(let el): .element(substitutePhColor(in: el, with: phColor))
-            }
-        }
-        return copy
     }
 
     private static func parseTransition(_ transEl: SwiftOfficeCore.XMLElement) -> Slide.Transition? {

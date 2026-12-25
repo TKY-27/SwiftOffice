@@ -64,6 +64,11 @@ package enum DrawingMLColorReader {
             case "lumMod": list.append(.luminanceModulation(pct))
             case "lumOff": list.append(.luminanceOffset(pct))
             case "satMod": list.append(.saturationModulation(pct))
+            case "satOff": list.append(.saturationOffset(pct))
+            case "hueMod": list.append(.hueModulation(pct))
+            case "hueOff": list.append(.hueOffset(raw / 60_000))
+            case "alphaMod": list.append(.alphaModulation(pct))
+            case "alphaOff": list.append(.alphaOffset(pct))
             default: break
             }
         }

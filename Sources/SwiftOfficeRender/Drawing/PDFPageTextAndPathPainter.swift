@@ -29,22 +29,6 @@ extension PDFPageContext {
         ])
     }
 
-    private static func adjustedFill(_ fill: OfficeFillStyle, mode: PathFillMode) -> OfficeFillStyle {
-        switch mode {
-        case .none: return .none
-        case .norm: return fill
-        case .lighten, .lightenLess, .darken, .darkenLess:
-            guard case .solid(let base) = fill else { return fill }
-            switch mode {
-            case .lighten: return .solid(base.tinted(60))
-            case .lightenLess: return .solid(base.tinted(80))
-            case .darken: return .solid(base.shaded(60))
-            case .darkenLess: return .solid(base.shaded(80))
-            default: return fill
-            }
-        }
-    }
-
     mutating func paintSubpaths(
         _ subpaths: [ResolvedSubpath],
         in rect: ResolvedRect,
@@ -58,7 +42,7 @@ extension PDFPageContext {
             drawShadowPass(subpaths: subpaths, in: rect, shadow: shadow, opacityScale: 1.0)
         }
         for sp in subpaths where sp.fillMode != .none {
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             if spFill != .none {
                 fillSubpath(sp, in: rect, fill: spFill, doc: &doc)
             }
@@ -128,20 +112,24 @@ extension PDFPageContext {
         case .radialGradient(let stops, let centerX, let centerY):
             let geometry = Self.radialShading(centerX: centerX, centerY: centerY, in: rect)
             paintShading(geometry, stops: stops, inside: subpath, of: rect, doc: &doc)
-        case .picture(let asset, let crop):
+        case .pattern:
+            let picture = fill.patternPicture(width: rect.width, height: rect.height, theme: theme)
+            fillSubpath(subpath, in: rect, fill: picture, doc: &doc)
+        case .picture(let asset, let crop, let opacityPercent):
+            let opacity = opacityPercent / 100
             guard rect.width > 0, rect.height > 0 else { return }
             if MetafileDecoder.isEMF(asset.data) || MetafileDecoder.isWMF(asset.data),
                let cmds = try? MetafileDecoder.decode(asset.data, targetWidthPt: rect.width, targetHeightPt: rect.height) {
                 saveState()
                 appendOperations(subpath.operations, offsetX: rect.x, offsetY: rect.y)
                 commands += "W* n\n"
-                drawMetafileCommands(cmds, offsetX: rect.x, offsetY: rect.y, opacity: 1.0, doc: &doc)
+                drawMetafileCommands(cmds, offsetX: rect.x, offsetY: rect.y, opacity: opacity, doc: &doc)
                 restoreState()
             } else if let embedded = doc.embedImage(asset) {
                 saveState()
                 appendOperations(subpath.operations, offsetX: rect.x, offsetY: rect.y)
                 commands += "W* n\n"
-                drawEmbeddedImage(embedded, in: rect, crop: crop, opacity: 1.0)
+                drawEmbeddedImage(embedded, in: rect, crop: crop, opacity: opacity)
                 restoreState()
             } else {
                 saveState()

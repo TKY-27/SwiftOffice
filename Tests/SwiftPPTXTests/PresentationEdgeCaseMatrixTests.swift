@@ -68,7 +68,7 @@ struct PresentationEdgeCaseMatrixTests {
         let deck = Presentation(slides: [Slide(elements: [.shape(shape)])])
         let reopened = try Presentation(data: deck.data())
         guard case .shape(let rs) = reopened.slides[0].elements[0],
-              case .picture(_, let rCrop) = rs.fill else {
+              case .picture(_, let rCrop, _) = rs.fill else {
             Issue.record("Expected picture-filled shape")
             return
         }

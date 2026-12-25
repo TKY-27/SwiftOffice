@@ -153,22 +153,6 @@ internal struct AppleDrawing {
         body()
     }
 
-    private static func adjustedFill(_ fill: OfficeFillStyle, mode: PathFillMode) -> OfficeFillStyle {
-        switch mode {
-        case .none: return .none
-        case .norm: return fill
-        case .lighten, .lightenLess, .darken, .darkenLess:
-            guard case .solid(let base) = fill else { return fill }
-            switch mode {
-            case .lighten: return .solid(base.tinted(60))
-            case .lightenLess: return .solid(base.tinted(80))
-            case .darken: return .solid(base.shaded(60))
-            case .darkenLess: return .solid(base.shaded(80))
-            default: return fill
-            }
-        }
-    }
-
     private func paintSubpaths(
         _ subpaths: [ResolvedSubpath],
         in rect: CGRect,
@@ -185,7 +169,7 @@ internal struct AppleDrawing {
             context.beginTransparencyLayer(auxiliaryInfo: nil)
         }
         for sp in subpaths where sp.fillMode != .none {
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             if spFill != .none {
                 fillPath(sp.cgPath(transform: offset), spFill, boundsOverride: rect)
             }
@@ -434,8 +418,14 @@ extension AppleDrawing {
             drawLinearGradientFill(path: path, stops: stops, angle: angle, boundsOverride: boundsOverride)
         case .radialGradient(let stops, let centerX, let centerY):
             drawRadialGradientFill(path: path, stops: stops, centerX: centerX, centerY: centerY, boundsOverride: boundsOverride)
-        case .picture(let asset, let crop):
+        case .pattern:
+            let box = boundsOverride ?? path.boundingBoxOfPath
+            fillPath(path, fill.patternPicture(width: box.width, height: box.height, theme: theme), boundsOverride: box)
+        case .picture(let asset, let crop, let opacity):
+            context.saveGState()
+            context.setAlpha(opacity / 100)
             drawPictureFill(path: path, asset: asset, crop: crop, boundsOverride: boundsOverride)
+            context.restoreGState()
         }
     }
 

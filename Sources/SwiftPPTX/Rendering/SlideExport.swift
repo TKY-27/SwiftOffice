@@ -52,7 +52,8 @@ extension Presentation: OfficeDocumentModel {
             result.append(background(.linearGradient(stops: stops, angleDegrees: angle)))
         case .radialGradient(let stops, let cx, let cy):
             result.append(background(.radialGradient(stops: stops, centerX: cx, centerY: cy)))
-        case .picture(let image): result.append(.picture(Picture(image, frame: frame, placement: .stretch)))
+        case .picture(let image, let opacity):
+            result.append(.picture(Picture(image, frame: frame, placement: .stretch, opacityPercent: opacity)))
         case nil: break
         }
         var page = OfficePage(size: slideSize, elements: result + slide.elements, theme: slideTheme)

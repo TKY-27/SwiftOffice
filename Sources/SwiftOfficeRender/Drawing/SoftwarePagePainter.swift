@@ -403,22 +403,6 @@ extension SoftwarePagePainter {
         canvas.restoreState()
     }
 
-    private static func adjustedFill(_ fill: OfficeFillStyle, mode: PathFillMode) -> OfficeFillStyle {
-        switch mode {
-        case .none: return .none
-        case .norm: return fill
-        case .lighten, .lightenLess, .darken, .darkenLess:
-            guard case .solid(let base) = fill else { return fill }
-            switch mode {
-            case .lighten: return .solid(base.tinted(60))
-            case .lightenLess: return .solid(base.tinted(80))
-            case .darken: return .solid(base.shaded(60))
-            case .darkenLess: return .solid(base.shaded(80))
-            default: return fill
-            }
-        }
-    }
-
     fileprivate func paintSubpaths(
         _ subpaths: [ResolvedSubpath],
         in rect: CanvasRect,
@@ -432,7 +416,7 @@ extension SoftwarePagePainter {
             paintShadowPass(subpaths: subpaths, in: rect, shadow: shadow, opacityScale: 1.0, into: &canvas)
         }
         for sp in subpaths where sp.fillMode != .none {
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             if spFill != .none {
                 let spPath = Self.buildCanvasPath(from: sp.operations, offsetX: rect.x, offsetY: rect.y)
                 fillCanvasPath(spPath, in: rect, fill: spFill, into: &canvas)
@@ -506,11 +490,13 @@ extension SoftwarePagePainter {
             canvas.fillRadialGradient(
                 path: path, stops: cStops, center: CanvasPoint(x: cx, y: cy), radius: radius, rule: .evenOdd
             )
-        case .picture(let asset, let crop):
+        case .pattern:
+            fillCanvasPath(path, in: rect, fill: fill.patternPicture(width: rect.width, height: rect.height, theme: theme), into: &canvas)
+        case .picture(let asset, let crop, let opacity):
             guard rect.width > 0, rect.height > 0 else { return }
             canvas.saveState()
             canvas.clip(to: path, rule: .evenOdd)
-            drawAssetInRect(asset, rect: rect, crop: crop, opacity: 1.0, into: &canvas)
+            drawAssetInRect(asset, rect: rect, crop: crop, opacity: opacity / 100, into: &canvas)
             canvas.restoreState()
         }
     }

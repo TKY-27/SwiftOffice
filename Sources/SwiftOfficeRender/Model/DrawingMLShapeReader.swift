@@ -219,23 +219,59 @@ extension DrawingMLShapeReader {
         return result
     }
 
-    package static func parseFill(in spPr: SwiftOfficeCore.XMLElement?, styleEl: SwiftOfficeCore.XMLElement?) -> OfficeFillStyle {
-        if let spPr {
-            if spPr.firstChild(localName: "noFill") != nil { return .none }
-            if let solid = spPr.firstChild(localName: "solidFill"),
-               let color = DrawingMLColorReader.read(solid) {
-                return .solid(color)
-            }
-            if let grad = spPr.firstChild(localName: "gradFill") {
-                return parseGradientFill(grad)
-            }
+    /// `theme` is the `fmtScheme` of the theme. A shape without a fill of its own names one of its fills and a color.
+    package static func parseFill(
+        in spPr: SwiftOfficeCore.XMLElement?,
+        styleEl: SwiftOfficeCore.XMLElement?,
+        theme: SwiftOfficeCore.XMLElement? = nil
+    ) -> OfficeFillStyle {
+        if let stated = spPr?.elementChildren.lazy.compactMap(parseStatedFill).first { return stated }
+        guard let reference = styleEl?.firstChild(localName: "fillRef"), reference.attribute(localName: "idx") != "0",
+              let color = DrawingMLColorReader.read(reference) else { return .none }
+        return themeElement(reference, color: color, in: theme, lists: ("fillStyleLst", "bgFillStyleLst"))
+            .flatMap(parseStatedFill) ?? .solid(color)
+    }
+
+    /// `nil` for an element that is not a fill, or that needs more than its XML.
+    private static func parseStatedFill(_ element: SwiftOfficeCore.XMLElement) -> OfficeFillStyle? {
+        switch element.localName {
+        case "noFill": return OfficeFillStyle.none
+        case "solidFill": return DrawingMLColorReader.read(element).map(OfficeFillStyle.solid)
+        case "gradFill": return parseGradientFill(element)
+        case "pattFill":
+            return .pattern(
+                nonEmpty(element.attribute(localName: "prst")) ?? "pct5",
+                foreground: element.firstChild(localName: "fgClr").flatMap(DrawingMLColorReader.read) ?? .black,
+                background: element.firstChild(localName: "bgClr").flatMap(DrawingMLColorReader.read) ?? .white
+            )
+        default: return nil
         }
-        if let fillRef = styleEl?.firstChild(localName: "fillRef"),
-           fillRef.attribute(localName: "idx") != "0",
-           let color = DrawingMLColorReader.read(fillRef) {
-            return .solid(color)
+    }
+
+    /// The format of the theme that `reference` counts from 1, or from 1001 in the second list, with `color` in the place
+    /// that the theme leaves open.
+    private static func themeElement(
+        _ reference: SwiftOfficeCore.XMLElement, color: OfficeColor, in theme: SwiftOfficeCore.XMLElement?,
+        lists: (first: String, second: String?)
+    ) -> SwiftOfficeCore.XMLElement? {
+        guard let index = reference.attribute(localName: "idx").flatMap(Int.init), index > 0,
+              let list = index > 1_000 ? lists.second : lists.first,
+              let formats = theme?.firstChild(localName: list)?.elementChildren else { return nil }
+        let position = (index - 1) % 1_000
+        return formats.indices.contains(position) ? filled(formats[position], with: color) : nil
+    }
+
+    private static func filled(_ element: SwiftOfficeCore.XMLElement, with color: OfficeColor) -> SwiftOfficeCore.XMLElement {
+        if element.localName == "schemeClr", element.attribute(localName: "val") == "phClr" {
+            var replacement = DrawingMLChartWriter.colorElement(color)
+            for child in element.elementChildren { replacement.append(child) }
+            return replacement
         }
-        return .none
+        var copy = element
+        copy.children = element.children.map { child in
+            if case .element(let inner) = child { .element(filled(inner, with: color)) } else { child }
+        }
+        return copy
     }
 
     package static func parseGradientFill(_ gradEl: SwiftOfficeCore.XMLElement) -> OfficeFillStyle {
@@ -265,31 +301,59 @@ extension DrawingMLShapeReader {
         return (min(max((l + (1.0 - r)) * 0.5, 0), 1), min(max((t + (1.0 - b)) * 0.5, 0), 1))
     }
 
-    package static func parseStroke(_ lnEl: SwiftOfficeCore.XMLElement?, styleEl: SwiftOfficeCore.XMLElement?) -> OfficeStrokeStyle? {
-        if let lnEl {
-            guard lnEl.firstChild(localName: "noFill") == nil else { return nil }
-            return buildExplicitLineStroke(lnEl, styleEl: styleEl)
+    /// `theme` is the `fmtScheme` of the theme. It has what the line of the shape leaves open.
+    package static func parseStroke(
+        _ lnEl: SwiftOfficeCore.XMLElement?,
+        styleEl: SwiftOfficeCore.XMLElement?,
+        theme: SwiftOfficeCore.XMLElement? = nil
+    ) -> OfficeStrokeStyle? {
+        let reference = styleEl?.firstChild(localName: "lnRef").flatMap { $0.attribute(localName: "idx") == "0" ? nil : $0 }
+        let color = reference.flatMap(DrawingMLColorReader.read)
+        let base = reference.flatMap { reference in
+            color.flatMap { themeElement(reference, color: $0, in: theme, lists: ("lnStyleLst", nil)) }
         }
-        if let lnRef = styleEl?.firstChild(localName: "lnRef"),
-           lnRef.attribute(localName: "idx") != "0",
-           let color = DrawingMLColorReader.read(lnRef) {
-            return OfficeStrokeStyle(width: .pt(1), color: color)
+        if let line = lnEl.map({ own in base.map { merged(own, over: $0) } ?? own }) ?? base {
+            // A line that nobody gives a color is not drawn.
+            guard line.firstChild(localName: "noFill") == nil,
+                  color != nil || line.elementChildren.contains(where: { $0.localName.hasSuffix("Fill") }) else { return nil }
+            return buildExplicitLineStroke(line, color: color)
         }
-        return nil
+        return color.map { OfficeStrokeStyle(width: .pt(1), color: $0) }
     }
 
-    private static func buildExplicitLineStroke(
-        _ lnEl: SwiftOfficeCore.XMLElement,
-        styleEl: SwiftOfficeCore.XMLElement?
-    ) -> OfficeStrokeStyle {
+    /// The line `own` with the attributes and parts of `base` that it does not name.
+    private static func merged(
+        _ own: SwiftOfficeCore.XMLElement, over base: SwiftOfficeCore.XMLElement
+    ) -> SwiftOfficeCore.XMLElement {
+        func part(_ element: SwiftOfficeCore.XMLElement) -> String {
+            switch element.localName {
+            case let name where name.hasSuffix("Fill"): "fill"
+            case let name where name.hasSuffix("Dash"): "dash"
+            case "round", "bevel", "miter": "join"
+            case let name: name
+            }
+        }
+        var line = own
+        line.attributes += base.attributes.filter { own[attribute: $0.localName] == nil }
+        let named = Set(own.elementChildren.map(part))
+        for child in base.elementChildren where !named.contains(part(child)) { line.append(child) }
+        return line
+    }
+
+    private static func buildExplicitLineStroke(_ lnEl: SwiftOfficeCore.XMLElement, color reference: OfficeColor?) -> OfficeStrokeStyle {
         let width = lnEl.attribute(localName: "w").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(1)
         let color = lnEl.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
-            ?? styleEl?.firstChild(localName: "lnRef").flatMap(DrawingMLColorReader.read)
-            ?? .scheme(.text1)
+            ?? reference ?? .scheme(.text1)
         let dash = lnEl.firstChild(localName: "prstDash")?.attribute(localName: "val").flatMap(LineDash.init(rawValue:)) ?? .solid
         let head = lnEl.firstChild(localName: "headEnd")?.attribute(localName: "type").flatMap(ArrowHead.init(rawValue:)) ?? .none
         let tail = lnEl.firstChild(localName: "tailEnd")?.attribute(localName: "type").flatMap(ArrowHead.init(rawValue:)) ?? .none
         return OfficeStrokeStyle(width: width, color: color, dash: dash, headArrow: head, tailArrow: tail)
+    }
+
+    /// In percent.
+    package static func parseOpacity(of blip: SwiftOfficeCore.XMLElement) -> Double {
+        let amount = blip.firstChild(localName: "alphaModFix")?.attribute(localName: "amt").flatMap(Double.init)
+        return min(max((amount ?? 100_000) / 1_000, 0), 100)
     }
 
     package static func parseShadow(_ effectLst: SwiftOfficeCore.XMLElement?) -> OfficeShadowStyle? {

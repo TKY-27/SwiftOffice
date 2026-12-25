@@ -164,7 +164,7 @@ struct AdvancedGeometryAndChartsTests {
         } else {
             Issue.record("Expected radialGradient fill")
         }
-        if case .picture(let asset, _) = roundTrippedPicShape.fill {
+        if case .picture(let asset, _, _) = roundTrippedPicShape.fill {
             #expect(asset.data == Self.onePixelPNG)
         } else {
             Issue.record("Expected picture fill on shape")

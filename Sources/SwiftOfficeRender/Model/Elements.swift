@@ -532,6 +532,17 @@ public struct Picture: Sendable, Hashable, Codable {
     public var hyperlink: OfficeHyperlink?
     public var placeholder: PlaceholderDescriptor?
     public var media: PictureMedia?
+    /// Drawn without its colors, as the file says.
+    package var isGrayscale: Bool {
+        get { fileGrayscale.value }
+        set { fileGrayscale.value = newValue }
+    }
+    private var fileGrayscale = FromFile(value: false)
+
+    private enum CodingKeys: String, CodingKey {
+        case shapeID, name, frame, image, placement, crop, maskGeometry, stroke, shadow, opacityPercent, rotation, altText
+        case isDecorative, hyperlink, placeholder, media
+    }
 
     public init(
         _ image: ImageAsset,

@@ -35,11 +35,32 @@ package struct RGBColor: Hashable, Sendable {
     }
 
     package var relativeLuminance: Double {
-        func linearize(_ c: Double) -> Double {
-            let clamped = min(max(c, 0), 1)
-            return clamped <= 0.04045 ? (clamped / 12.92) : pow((clamped + 0.055) / 1.055, 2.4)
+        0.2126 * Self.light(r) + 0.7152 * Self.light(g) + 0.0722 * Self.light(b)
+    }
+
+    private static func light(_ stored: Double) -> Double {
+        let clamped = min(max(stored, 0), 1)
+        return clamped <= 0.04045 ? clamped / 12.92 : pow((clamped + 0.055) / 1.055, 2.4)
+    }
+
+    fileprivate func with(alpha: Double) -> RGBColor {
+        RGBColor(r: r, g: g, b: b, alpha: min(max(alpha, 0), 1))
+    }
+
+    fileprivate func inLinearLight(_ change: (Double) -> Double) -> RGBColor {
+        func changed(_ stored: Double) -> Double {
+            let light = change(Self.light(stored))
+            return light <= 0.003_130_8 ? light * 12.92 : 1.055 * pow(light, 1 / 2.4) - 0.055
         }
-        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        return RGBColor(r: changed(r), g: changed(g), b: changed(b), alpha: alpha)
+    }
+
+    fileprivate func inHSL(_ change: (inout (hue: Double, saturation: Double, lightness: Double)) -> Void) -> RGBColor {
+        var color = Theme.rgbToHSL(r, g, b)
+        change(&color)
+        let turn = color.hue - color.hue.rounded(.down)
+        let changed = Theme.hslToRGB(turn, min(max(color.saturation, 0), 1), min(max(color.lightness, 0), 1))
+        return RGBColor(r: changed.0, g: changed.1, b: changed.2, alpha: alpha)
     }
 
     package func contrastRatio(against other: RGBColor) -> Double {
@@ -111,40 +132,26 @@ extension Theme {
     }
 
     fileprivate static func applyTransform(_ transform: ColorTransform, to color: RGBColor) -> RGBColor {
-        var out = color
         switch transform {
-        case .alpha(let pct):
-            out.alpha = min(max(pct / 100.0, 0), 1)
-        case .tint(let pct):
-            let t = min(max(pct / 100.0, 0), 1)
-            out.r = out.r * t + (1.0 - t)
-            out.g = out.g * t + (1.0 - t)
-            out.b = out.b * t + (1.0 - t)
-        case .shade(let pct):
-            let s = min(max(pct / 100.0, 0), 1)
-            out.r *= s
-            out.g *= s
-            out.b *= s
-        case .luminanceModulation(let pct):
-            let factor = max(pct / 100.0, 0)
-            var (h, s, l) = rgbToHSL(out.r, out.g, out.b)
-            l = min(max(l * factor, 0), 1)
-            (out.r, out.g, out.b) = hslToRGB(h, s, l)
-        case .luminanceOffset(let pct):
-            let delta = min(max(pct / 100.0, -1), 1)
-            var (h, s, l) = rgbToHSL(out.r, out.g, out.b)
-            l = min(max(l + delta, 0), 1)
-            (out.r, out.g, out.b) = hslToRGB(h, s, l)
-        case .saturationModulation(let pct):
-            let factor = max(pct / 100.0, 0)
-            var (h, s, l) = rgbToHSL(out.r, out.g, out.b)
-            s = min(max(s * factor, 0), 1)
-            (out.r, out.g, out.b) = hslToRGB(h, s, l)
+        case .alpha(let percent): color.with(alpha: percent / 100)
+        case .alphaModulation(let percent): color.with(alpha: color.alpha * percent / 100)
+        case .alphaOffset(let percent): color.with(alpha: color.alpha + percent / 100)
+        case .tint(let percent):
+            // Office mixes light, not the stored values: 20 % of 4472C4 is E9EBF5 and a shade of 50 % is 2F528F.
+            color.inLinearLight { 1 - (1 - $0) * min(max(percent / 100, 0), 1) }
+        case .shade(let percent): color.inLinearLight { $0 * min(max(percent / 100, 0), 1) }
+        case .luminanceModulation(let percent): color.inHSL { $0.lightness *= max(percent / 100, 0) }
+        case .luminanceOffset(let percent): color.inHSL { $0.lightness += percent / 100 }
+        case .saturationModulation(let percent): color.inHSL { $0.saturation *= max(percent / 100, 0) }
+        case .saturationOffset(let percent): color.inHSL { $0.saturation += percent / 100 }
+        case .hueModulation(let percent): color.inHSL { $0.hue *= max(percent / 100, 0) }
+        case .hueOffset(let degrees): color.inHSL { $0.hue += degrees / 360 }
         }
-        return out
     }
 
-    private static func rgbToHSL(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+    fileprivate static func rgbToHSL(
+        _ r: Double, _ g: Double, _ b: Double
+    ) -> (hue: Double, saturation: Double, lightness: Double) {
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
         let l = (maxC + minC) / 2.0
@@ -165,7 +172,7 @@ extension Theme {
         return (h, s, l)
     }
 
-    private static func hslToRGB(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
+    fileprivate static func hslToRGB(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
         guard s > 1e-9 else { return (l, l, l) }
         func hueToRGB(_ p: Double, _ q: Double, _ tIn: Double) -> Double {
             var t = tIn
