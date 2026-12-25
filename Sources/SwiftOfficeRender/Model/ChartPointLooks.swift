@@ -24,7 +24,7 @@ struct ChartPointLooks: Sendable, Hashable {
     /// `c:varyColors`: the points of an only series have different colors.
     private(set) var isVaried = false
     /// `nil` for a new series.
-    private(set) var marker: ChartMarker?
+    var marker: ChartMarker?
     private(set) var isSmooth = false
     /// Negative bars are empty, with a black outline.
     private(set) var invertsNegatives = false

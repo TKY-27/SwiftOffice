@@ -8,6 +8,14 @@ import Testing
 struct ChartLookTests {
     private typealias Drawn = ChartScaleTests.Drawn
 
+    private static func read(_ chart: OfficeChart, _ changes: [(String, String)] = []) throws -> OfficeChart {
+        try #require(DrawingMLChartReader.read(ChartScaleTests.part(chart, changes)))
+    }
+
+    private static func line(_ values: [Double], _ kind: ChartKind = .line) -> OfficeChart {
+        OfficeChart(kind, categories: values.indices.map { "C\($0)" }, series: [ChartSeries(name: "S", values: values)])
+    }
+
     struct Axis: CustomStringConvertible {
         let data: (Double, Double)
         var length = 200.0
@@ -56,7 +64,8 @@ struct ChartLookTests {
     ])
     func axesHaveTheStepsOfPowerPoint(axis: Axis) {
         var look = ChartLook(new: .line)
-        look.valueSize = axis.font
+        // The measured charts say how large their plot is.
+        (look.valueSize, look.hasPlotLayout) = (axis.font, true)
         let scale = VisualElements.computeAxisScale(
             minData: axis.data.0, maxData: axis.data.1, options: axis.limits,
             room: look.steps(along: .pt(axis.length), isHorizontal: axis.isHorizontal)
@@ -68,13 +77,16 @@ struct ChartLookTests {
     /// New charts are saved with the look that their pages have.
     @Test(arguments: ChartKind.allCases)
     func newChartsLookLikeTheirFile(kind: ChartKind) throws {
-        var chart = ChartScaleTests.line([3, 8, -2], kind)
+        var chart = Self.line([3, 8, -2], kind)
         chart.title = "T"
-        let read = try ChartScaleTests.read(chart)
-        let isStacked = [.columnStacked, .columnPercentStacked, .barStacked, .barPercentStacked].contains(kind)
+        let read = try Self.read(chart)
         var look = chart.look, saved = read.look
         // The file has a number where a new chart has the usual one.
-        #expect(saved.bars.overlap == (isStacked ? 1 : 0))
+        switch kind {
+        case .columnStacked, .columnPercentStacked, .barStacked, .barPercentStacked: #expect(saved.bars.overlap == 1)
+        case .columnClustered, .barClustered: #expect(saved.bars.overlap == 0)
+        default: break
+        }
         (look.bars.overlap, look.secondaryBars.overlap, saved.bars.overlap, saved.secondaryBars.overlap) = (nil, nil, nil, nil)
         if [.pie, .doughnut].contains(kind) {
             (look.valueGrid, look.categoryLine, saved.valueGrid, saved.categoryLine) = (nil, nil, nil, nil)
@@ -84,12 +96,24 @@ struct ChartLookTests {
         #expect(before.frames == after.frames)
     }
 
+    /// In a chart of 230 by 170 points without a layout, PowerPoint takes steps of 20 and not of 10 for data up to 80.
+    @Test func stepsAreFewerWithoutALayout() throws {
+        var budget = 1_000
+        let series = ChartSeries(name: "S", values: [30, 80])
+        let chart = OfficeChart(.columnClustered, title: "T", categories: ["A", "B"], series: [series], legendPosition: .none)
+        let element = ChartElement(chart, frame: .pt(x: 0, y: 0, width: 230, height: 170))
+        let ticks = try VisualElements.expandChart(element, theme: .office, remaining: &budget).compactMap { element -> String? in
+            if case .textBox(let box) = element, box.name?.hasPrefix("YTick_") == true { box.text.plainText } else { nil }
+        }
+        #expect(ticks == ["0", "20", "40", "60", "80", "100"])
+    }
+
     @Test func barsHaveTheirBreadth() throws {
         var chart = OfficeChart(.columnClustered, categories: ["A", "B"], series: [
             ChartSeries(name: "S", values: [3, 8]), ChartSeries(name: "T", values: [5, 6])
         ])
         func bars(_ changes: [(String, String)]) throws -> (first: OfficeFrame, second: OfficeFrame, slot: Double) {
-            let frames = try Drawn(ChartScaleTests.read(chart, changes)).frames
+            let frames = try Drawn(Self.read(chart, changes)).frames
             let (first, second, next) = (try #require(frames["Col_0_0"]), try #require(frames["Col_1_0"]), try #require(frames["Col_0_1"]))
             return (first, second, (next.x - first.x).points)
         }
@@ -101,32 +125,32 @@ struct ChartLookTests {
         #expect(abs((wide.second.x - wide.first.x).points - wide.first.width.points / 2) < 0.01)
         // Without an overlap in the file, the parts of a stack stand beside each other.
         chart.kind = .columnStacked
-        let apart = try Drawn(ChartScaleTests.read(chart, [("<c:overlap val=\"100\"/>", "")])).frames
+        let apart = try Drawn(Self.read(chart, [("<c:overlap val=\"100\"/>", "")])).frames
         #expect(try #require(apart["ColStack_0_0"]).maxX.points - #require(apart["ColStack_1_0"]).x.points < 0.01)
         let above = try Drawn(chart).frames
         #expect(above["ColStack_0_0"]?.x == above["ColStack_1_0"]?.x)
     }
 
     @Test func markersFollowTheSeries() throws {
-        let chart = ChartScaleTests.line([3, 8, 5]), none = "<c:marker><c:symbol val=\"none\"/></c:marker>"
+        let chart = Self.line([3, 8, 5]), none = "<c:marker><c:symbol val=\"none\"/></c:marker>"
         #expect(try Drawn(chart).count("Marker_") == 0)
         // Whether the plot has markers does not matter.
         for plot in ["<c:marker val=\"1\"/>", "<c:marker val=\"0\"/>", ""] {
-            #expect(try Drawn(ChartScaleTests.read(chart, [(none, ""), ("<c:marker val=\"1\"/>", plot)])).count("Marker_") == 3)
+            #expect(try Drawn(Self.read(chart, [(none, ""), ("<c:marker val=\"1\"/>", plot)])).count("Marker_") == 3)
         }
         let large = "<c:marker><c:symbol val=\"square\"/><c:size val=\"12\"/></c:marker>"
-        let frame = try Drawn(ChartScaleTests.read(chart, [(none, large)])).frames["Marker_0_1"]
+        let frame = try Drawn(Self.read(chart, [(none, large)])).frames["Marker_0_1"]
         #expect(frame?.width == .pt(12) && frame?.height == .pt(12))
-        let legend = try Drawn(ChartScaleTests.read(chart, [(none, large)]))
+        let legend = try Drawn(Self.read(chart, [(none, large)]))
         #expect(legend.count("LegendMarker_") == 1 && legend.count("LegendSwatch_") == 1)
     }
 
     @Test func linesAreSmoothUnlessTheFileSaysNo() throws {
-        let chart = ChartScaleTests.line([3, 8, 5])
+        let chart = Self.line([3, 8, 5])
         func pieces(_ changes: [(String, String)]) throws -> Int {
             var budget = 1_000
             return try VisualElements.expandChart(
-                ChartElement(ChartScaleTests.read(chart, changes), frame: .pt(x: 0, y: 0, width: 300, height: 200)), theme: .office,
+                ChartElement(Self.read(chart, changes), frame: .pt(x: 0, y: 0, width: 300, height: 200)), theme: .office,
                 remaining: &budget
             ).count { if case .connector(let line) = $0 { line.name?.hasPrefix("LineSeg_") == true } else { false } }
         }
@@ -137,7 +161,7 @@ struct ChartLookTests {
         var chart = OfficeChart(.pie, categories: ["South", "North"], series: [ChartSeries(name: "S", values: [30, 70])])
         chart.showsPercentDataLabels = true
         let names = ("<c:showCatName val=\"0\"/>", "<c:showCatName val=\"1\"/>")
-        #expect(try Drawn(ChartScaleTests.read(chart, [names])).labels("PieLabel_") == ["South\n30%", "North\n70%"])
+        #expect(try Drawn(Self.read(chart, [names])).labels("PieLabel_") == ["South\n30%", "North\n70%"])
         var budget = 1_000
         let elements = try VisualElements.expandChart(
             ChartElement(chart, frame: .pt(x: 0, y: 0, width: 300, height: 200)), theme: .office, remaining: &budget

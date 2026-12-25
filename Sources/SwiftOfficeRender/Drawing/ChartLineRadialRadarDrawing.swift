@@ -389,7 +389,8 @@ extension VisualElements {
         let radius = max(8.0, min(bounds.width.points, bounds.height.points) * 0.36)
         let scale = computeAxisScale(
             minData: 0, maxData: max(maxVal, 1e-6), options: chart.valueAxisScale,
-            room: chart.look.steps(along: .pt(radius), isHorizontal: false), isPadded: false
+            // The numbers stand closer to each other than beside other charts.
+            room: radius / axisFontSize, isPadded: false
         )
 
         func spokePoint(index: Int, fraction: Double) -> OfficePoint {

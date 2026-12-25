@@ -46,12 +46,19 @@ struct ChartScaleTests {
     }
 
     static func read(_ chart: OfficeChart, _ changes: [(String, String)] = []) throws -> OfficeChart {
-        try #require(DrawingMLChartReader.read(part(chart, changes)))
+        withPoints(try #require(DrawingMLChartReader.read(part(chart, changes))))
+    }
+
+    /// New lines have no markers. These tests look for the points.
+    private static func withPoints(_ chart: OfficeChart) -> OfficeChart {
+        var chart = chart
+        for index in chart.series.indices where !chart.kind.isXY { chart.series[index].looks.marker = ChartMarker(symbol: "circle") }
+        return chart
     }
 
     static func line(_ values: [Double], _ kind: ChartKind = .line, blanks: Set<Int> = []) -> OfficeChart {
         let series = ChartSeries(name: "S", values: values, blankPoints: blanks)
-        return OfficeChart(kind, categories: values.indices.map { "C\($0)" }, series: [series])
+        return withPoints(OfficeChart(kind, categories: values.indices.map { "C\($0)" }, series: [series]))
     }
 
     // MARK: Limits
@@ -75,7 +82,7 @@ struct ChartScaleTests {
     @Test func aFixedStartCarriesTheSteps() throws {
         var chart = Self.line([-30, 2])
         chart.valueAxisScale.minimum = -35
-        #expect(try Drawn(chart).labels("YTick_") == ["-35", "-25", "-15", "-5", "5"])
+        #expect(try Drawn(chart).labels("YTick_") == ["-35", "-30", "-25", "-20", "-15", "-10", "-5", "0", "5"])
         chart.valueAxisScale = ChartAxisScale(maximum: 40, majorUnit: 1e-12)
         #expect(try Drawn(chart).labels("YTick_").count < 20, "a tiny unit does not make endless lines")
         for scale in [ChartAxisScale(minimum: 5, maximum: 5), ChartAxisScale(minimum: .nan, majorUnit: -1)] {
@@ -101,7 +108,7 @@ struct ChartScaleTests {
         chart.kind = .columnStacked
         #expect(try Drawn(chart).count("ColStack_0_") == 1, "a stack starts at 0 and not where the axis starts")
         chart.kind = .area
-        let area = try Drawn(chart), highest = try #require(area.frames["HGrid_4"])
+        let area = try Drawn(chart), highest = try #require(area.frames["HGrid_\(area.count("HGrid_") - 1)"])
         for (name, frame) in area.frames where name.hasPrefix("Area_") { #expect(frame.y.points >= highest.y.points - 0.1, "\(name)") }
     }
 

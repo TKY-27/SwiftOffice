@@ -107,8 +107,8 @@ extension VisualElements {
     private static func scatterAxes(
         of points: [[[ScatterPoint]]], in chart: OfficeChart, plot: OfficeFrame
     ) -> (main: ScatterAxes, second: ScatterAxes?) {
-        // About what the labels beside the plot leave.
-        let (width, height) = (plot.width * 0.9, plot.height * 0.88)
+        // What the labels leave in the height, and about that in the width.
+        let (width, height) = (plot.width * 0.9, plot.height - .pt(chart.look.points(chart.look.valueSize) * 2.1 + 8))
         let hasSecond = chart.series.contains(where: \.usesSecondaryAxis) && !chart.series.allSatisfy(\.usesSecondaryAxis)
         // `nil` stands for all series.
         func extent(isSecondary: Bool?, _ value: (ScatterPoint) -> Double) -> (min: Double, max: Double) {
