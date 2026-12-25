@@ -184,7 +184,7 @@ extension WordPartReader {
            let chartRelID = chartEl.attribute(localName: "id"),
            let rel = relationships[chartRelID], !rel.isExternal {
             let chartPath = OPCPackage.resolveTarget(rel.target, relativeTo: partPath)
-            if let chartRoot = try package.xmlPart(chartPath, limits: limits)?.root {
+            if let chartRoot = try package.chartRoot(chartPath, limits: limits) {
                 let valueLookup = makeEmbeddedWorkbookLookup(forChartPart: chartPath)
                 if let slideChart = DrawingMLChartReader.read(
                     chartRoot,

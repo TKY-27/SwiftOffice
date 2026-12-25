@@ -436,6 +436,7 @@ extension Worksheet {
         )
         let parsedVal = try cellValue(
             vNode: vNode,
+            missingResult: vNode == nil && fNode != nil && attrs.vm == nil,
             isNode: isNode,
             typeAttr: attrs.t,
             cellRef: attrs.r,
@@ -899,20 +900,6 @@ extension Worksheet {
         return node.textContent
     }
 
-    private static func trimASCIIOrUnicodeWhitespace(_ raw: String) -> String {
-        var copy = raw
-        let needsTrim = copy.withUTF8 { buf -> Bool in
-            // buf.first and buf.last are bounds-checked optionals returning nil on empty buffers.
-            guard let first = buf.first, let last = buf.last else { return false }
-            return first <= 0x20 || first >= 0x80 || last <= 0x20 || last >= 0x80
-        }
-        guard needsTrim else { return raw }
-        if raw.first?.isWhitespace == true || raw.last?.isWhitespace == true {
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return raw
-    }
-
     private static func fastCellValue(
         vNode: SwiftOfficeCore.XMLElement?,
         typeAttr: String?,
@@ -924,7 +911,7 @@ extension Worksheet {
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
         let raw = singleTextChild(vNode)
-        let value = trimASCIIOrUnicodeWhitespace(raw)
+        let value = SpreadsheetXML.trimmedValue(raw)
         if typeAttr == "s" {
             guard !value.isEmpty else { return (.blank, nil, nil) }
             guard let id = parseASCIIInt(value), strings.indices.contains(id) else {
@@ -934,19 +921,15 @@ extension Worksheet {
             let rich = richSIs.isEmpty ? nil : richSIs[id]
             return (.text(strings[id]), ph, rich)
         }
-        guard !value.isEmpty else { return (.blank, nil, nil) }
-        guard let number = Double(value), number.isFinite else {
+        guard let number = SpreadsheetXML.numericValue(value, dateFormat: dateFormat, epoch1904: epoch1904) else {
             throw OfficeError.invalidCell(cellRef ?? "unknown")
         }
-        if let dateFormat, dateFormat.isCalendarDate(number),
-           let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-            return (.date(date), nil, nil)
-        }
-        return (.number(number), nil, nil)
+        return (number, nil, nil)
     }
 
     private static func cellValue(
         vNode: SwiftOfficeCore.XMLElement?,
+        missingResult: Bool,
         isNode: SwiftOfficeCore.XMLElement?,
         typeAttr: String?,
         cellRef: String?,
@@ -983,24 +966,12 @@ extension Worksheet {
                 if isNode.prefix == nil { rich?.name = "si" }
             }
             return (.text(parsed.text), parsed.phonetic, rich)
-        case "str":
-            return (.text(SpreadsheetXML.unescape(singleTextChild(vNode))), nil, nil)
-        case "b":
-            let lower = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)).lowercased()
-            guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else {
-                throw OfficeError.invalidCell(cellRef ?? "unknown")
-            }
-            return (.boolean(lower == "1" || lower == "true"), nil, nil)
-        case "e":
-            return (.error(ExcelError(cellText: trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)))), nil, nil)
-        case "d":
-            let value = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode))
-            guard let date = ExcelDateEngine.parseISO8601Date(value) else {
-                throw OfficeError.invalidCell(cellRef ?? "unknown")
-            }
-            return (.date(date), nil, nil)
         default:
-            throw OfficeError.invalidCell(cellRef ?? "unknown")
+            let raw = missingResult ? nil : singleTextChild(vNode)
+            guard let scalar = SpreadsheetXML.scalar(typeAttr ?? "n", raw, dateFormat: dateFormat, epoch1904: epoch1904) else {
+                throw OfficeError.invalidCell(cellRef ?? "unknown")
+            }
+            return (scalar, nil, nil)
         }
     }
 }

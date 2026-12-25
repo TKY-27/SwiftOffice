@@ -314,7 +314,7 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
             if let subject = deck.properties.subject { scan(subject) }
             for slide in deck.slides {
                 scan(slide.plainText(options: .everything))
-                for comment in slide.comments { scan(comment.text) }
+                for comment in slide.comments.map(\.text) + deck.modernComments(on: slide) { scan(comment) }
             }
         }
         return tokens
@@ -510,9 +510,9 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
             add(deck.properties.title, at: .part("/docProps/core.xml"), "document title")
             add(deck.properties.subject, at: .part("/docProps/core.xml"), "document subject")
             for (idx, slide) in deck.slides.enumerated() {
-                add(slide.plainText(options: .everything), at: .slide(idx), "slide \(idx + 1)")
-                for (number, comment) in slide.comments.enumerated() {
-                    add(comment.text, at: .slide(idx), "slide \(idx + 1), comment \(number + 1)")
+                add(slide.searchText, at: .slide(idx), "slide \(idx + 1)")
+                for (number, comment) in (slide.comments.map(\.text) + deck.modernComments(on: slide)).enumerated() {
+                    add(comment, at: .slide(idx), "slide \(idx + 1), comment \(number + 1)")
                 }
             }
         }
@@ -522,8 +522,8 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
     /// The document as a file of the type in `variant`. A password encrypts it with AES-256; an empty one throws
     /// `OfficeError.invalidArgument`.
     ///
-    /// Content that the model does not cover, such as macros, is kept. Digital signatures no longer match after a
-    /// change. Throws `OfficeError.invalidContent` for content that the format cannot hold.
+    /// Content that the model does not cover, such as macros, is kept. Digital signatures usually no longer match
+    /// after a change. Throws `OfficeError.invalidContent` for content that the format cannot hold.
     public func data(password: String? = nil) throws -> Data {
         switch self {
         case .word(let doc): try doc.data(password: password)
@@ -877,13 +877,12 @@ extension OfficeDocument {
                 scheme: .standard, cipherAlgorithm: "RC4", keyBits: 40, hashAlgorithm: "MD5", spinCount: 0
             )
         }
-        var keyBits = 128
-        if recLen >= 28 {
-            let loWord = UInt32(bytes[offset + 24]) | (UInt32(bytes[offset + 25]) << 8)
-            let hiWord = (UInt32(bytes[offset + 26]) << 16) | (UInt32(bytes[offset + 27]) << 24)
-            let rawBits = loWord | hiWord
-            if rawBits >= 40 && rawBits <= 256 { keyBits = Int(rawBits) }
-        }
+        // The header starts at 14, and its fifth number is the size. As when decrypting, 0 means 40 bits, and more than
+        // 128 are not used.
+        let sizeOffset = offset + 14 + 16
+        guard recLen >= 34 else { return nil }
+        let rawBits = (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[sizeOffset + $1]) << UInt32(8 * $1) }
+        let keyBits = Int(min(max(rawBits, 40), 128))
         return EncryptionMetadata(
             scheme: .standard, cipherAlgorithm: "RC4-CryptoAPI", keyBits: keyBits, hashAlgorithm: "SHA-1", spinCount: 0
         )

@@ -372,8 +372,9 @@ enum DocumentSanitizer {
                 pres.slides[idx].notes = notes
             }
 
-            if options.removesComments, !pres.slides[idx].comments.isEmpty {
-                report.removedComments += pres.slides[idx].comments.count
+            // The scrubber takes out modern comments with their part.
+            if options.removesComments {
+                report.removedComments += pres.slides[idx].comments.count + pres.modernComments(on: pres.slides[idx]).count
                 pres.slides[idx].comments.removeAll()
             }
 

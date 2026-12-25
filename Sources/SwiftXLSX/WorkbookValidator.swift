@@ -14,6 +14,7 @@ extension Workbook {
     /// file.
     public func validate(limits: SecurityLimits = .standard) -> ValidationReport {
         var issues = importIssues
+        issues += source?.package.missingRelationshipIssues(code: "XLSX_MISSING_RELATIONSHIP", limits: limits) ?? []
 
         let hasVisibleTab = source?.tabs.contains(where: \.isVisibleSheet) == true
         if sheets.isEmpty && !hasVisibleTab {

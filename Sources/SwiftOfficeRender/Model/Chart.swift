@@ -27,6 +27,9 @@ public enum ChartKind: String, Sendable, Hashable, Codable, CaseIterable {
     case radarFilled
 
     /// Whether both axes have numbers.
+    var isPercent: Bool {
+        [.columnPercentStacked, .barPercentStacked, .linePercentStacked, .areaPercentStacked].contains(self)
+    }
     var isXY: Bool { self == .scatter || self == .scatterLines || self == .bubble }
 }
 
@@ -112,19 +115,18 @@ struct FromFile<Value: Sendable>: Sendable, Hashable {
 }
 
 extension OfficeChart {
-    /// Gives everything without a colour of its own a shade of `base`: the points of a pie or of an only series whose
-    /// points differ, otherwise the series.
-    package func shaded(in base: OfficeColor) -> OfficeChart {
-        var chart = self
+    /// Gives everything without a colour of its own a shade of the style of the chart: the points of a pie or of an only
+    /// series whose points differ, otherwise the series.
+    mutating func shadeByStyle() {
+        guard let base = look.styleColor else { return }
         let variesPoints = kind == .pie || kind == .doughnut || VisualElements.variesBars(of: self)
-        for index in chart.series.indices where chart.series[index].color == nil {
+        for index in series.indices {
             if variesPoints {
-                chart.series[index].looks.styleColor = base
+                series[index].looks.styleColor = base
             } else {
-                chart.series[index].color = base.styleShade(index, of: chart.series.count)
+                series[index].looks.automaticColor = base.styleShade(index, of: series.count)
             }
         }
-        return chart
     }
 }
 
@@ -266,6 +268,11 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         set { fileAxes.value = newValue }
     }
     private var fileAxes = FromFile(value: ChartAxisLayout())
+    package var look: ChartLook {
+        get { fileLook.value ?? ChartLook(new: kind) }
+        set { fileLook.value = newValue }
+    }
+    private var fileLook = FromFile<ChartLook?>(value: nil)
     private var fileLabels = FromFile<ChartLabelState?>(value: nil)
 
     private var labelState: ChartLabelState {

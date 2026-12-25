@@ -44,7 +44,7 @@ WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.r
 
 Text that you copy from one Word document to another brings its styles, table settings and content controls along. The data that a control is linked to and its placeholder text belong to the other document and stay there.
 
-When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
+When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. `search` and `replaceText` include the text of modern comments. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
 `appendSlides(of:)` brings the layouts, masters, media, tags, custom XML and sections of the added slides. What belongs to the other presentation as a whole, such as its properties and its own custom XML, stays out. Slides, layouts and masters of another size are scaled to fit the page. Text keeps its size, so long text can need more room than before.
 
@@ -81,7 +81,7 @@ Errors keep their type. LibreOffice writes them in the language of the user, suc
 
 Call `document.conversionIssues(to: .odt)` before converting. This runs the writer and discards the bytes. A warning identifies a kind of loss and its section, sheet, slide or package part when known. The command `swiftoffice convert` prints the same warnings to standard error. Warnings alone leave the exit status at zero. If writing fails, the query returns the error `CONVERSION_FAILED` with the reason, and `convertData` throws it.
 
-When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. `IMPORT_SHEET_RENAMED` names a sheet whose name Excel does not allow, for example because it is longer than 31 characters. It gets a shorter one, and formulas, names and links follow. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
+When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. `IMPORT_SHEET_RENAMED` names a sheet whose name Excel does not allow, for example because it is longer than 31 characters. It gets a shorter one, and formulas, names and links follow. In Word files, it says that another file stands inside the text (`w:altChunk`). SwiftOffice does not read such files, so pages, exports and searches leave them out, but saving keeps them. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
 
 The table above describes **reading**. When writing OpenDocument, the following limits apply.
 

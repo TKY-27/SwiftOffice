@@ -223,21 +223,26 @@ struct SpreadsheetStyles {
     }
 
     /// The entries of a table such as `cellXfs` in the order that indices count, which includes the selected branches.
-    private static func entries(_ table: String, _ name: String, in root: SwiftOfficeCore.XMLElement?) -> [SwiftOfficeCore.XMLElement] {
+    static func entries(_ table: String, _ name: String, in root: SwiftOfficeCore.XMLElement?) -> [SwiftOfficeCore.XMLElement] {
         guard let root, let group = root.firstChild(localName: table) else { return [] }
         guard group.firstChild(localName: "AlternateContent") != nil else { return group.children(localName: name) }
         return MarkupCompatibility.unwrap(group, inScopeNamespaces: MarkupCompatibility.collectNamespaces(on: root))
             .first?.children(localName: name) ?? []
     }
 
-    static func read(_ root: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette) -> [CellStyle] {
-        guard let root else { return [CellStyle()] }
+    static func numberFormatCodes(in root: SwiftOfficeCore.XMLElement) -> [Int: String] {
         var codes = [Int: String]()
         for node in root.firstChild(localName: "numFmts")?.children(localName: "numFmt") ?? [] {
             if let id = node[attribute: "numFmtId"].flatMap(Int.init) {
                 codes[id] = node[attribute: "formatCode"]
             }
         }
+        return codes
+    }
+
+    static func read(_ root: SwiftOfficeCore.XMLElement?, themePalette: [String] = defaultThemePalette) -> [CellStyle] {
+        guard let root else { return [CellStyle()] }
+        let codes = numberFormatCodes(in: root)
         let indexed = resolvedIndexedPalette(root)
         let fonts = entries("fonts", "font", in: root)
         let fills = entries("fills", "fill", in: root)

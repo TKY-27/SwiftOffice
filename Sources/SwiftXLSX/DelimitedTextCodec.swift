@@ -23,8 +23,8 @@ public struct DelimitedTextOptions: Sendable, Hashable {
 
     /// One character other than a quote or line break. Others throw `OfficeError.invalidArgument`.
     public var separator: Character
-    /// Turns numbers, TRUE and FALSE, ISO 8601 dates and error codes into values. Numbers that would change, such as
-    /// `007` or those with more than 15 digits, stay text. If `false`, everything stays text.
+    /// Infers numbers, booleans, ISO 8601 dates and errors. Integers with leading zeros or more than 15 digits
+    /// and decimals that would lose significant digits stay text. If `false`, everything stays text.
     public var infersTypes: Bool
     /// Removes the apostrophe that `formulaEscaping` adds.
     public var unescapesProtectedFormulas: Bool
@@ -165,17 +165,28 @@ enum DelimitedTextCodec {
         let count = bytes.count
         guard count >= 4 && count.isMultiple(of: 2) else { return nil }
         let pairCount = min(count, 512) / 2
-        var evenZeroCount = 0
-        var oddZeroCount = 0
+        var evenZeroCount = 0, oddZeroCount = 0
+        var littleSeparators = 0, bigSeparators = 0
+        func separator(_ byte: UInt8) -> Bool {
+            byte == 44 || byte == 9 || byte == 59 || byte == 10 || byte == 13
+        }
         // pairCount <= count / 2, so pairIdx * 2 + 1 < count for every pairIdx in 0..<pairCount.
         for pairIdx in 0..<pairCount {
-            if bytes[pairIdx * 2] == 0 { evenZeroCount += 1 }
-            if bytes[pairIdx * 2 + 1] == 0 { oddZeroCount += 1 }
+            let a = bytes[pairIdx * 2], b = bytes[pairIdx * 2 + 1]
+            if a == 0 {
+                evenZeroCount += 1
+                if separator(b) { bigSeparators += 1 }
+            }
+            if b == 0 {
+                oddZeroCount += 1
+                if separator(a) { littleSeparators += 1 }
+            }
         }
-        if oddZeroCount > pairCount / 2 && evenZeroCount == 0 {
+        // In a CJK table the delimiters and line breaks may be the only ASCII characters.
+        if littleSeparators >= 2 && bigSeparators == 0 || oddZeroCount > pairCount / 2 && evenZeroCount == 0 {
             return decodeUTF16(bytes, littleEndian: true)
         }
-        if evenZeroCount > pairCount / 2 && oddZeroCount == 0 {
+        if bigSeparators >= 2 && littleSeparators == 0 || evenZeroCount > pairCount / 2 && oddZeroCount == 0 {
             return decodeUTF16(bytes, littleEndian: false)
         }
         return nil
@@ -327,7 +338,7 @@ enum DelimitedTextCodec {
             idx += 1
         }
         if intDigits > 1 && utf8[sigStart] == 0x30 { return nil }
-        guard intDigits <= 15 else { return nil }
+        if intDigits > 15 && idx == end { return nil }
 
         var fracDigits = 0
         if idx < end && utf8[idx] == 0x2E {
@@ -348,7 +359,6 @@ enum DelimitedTextCodec {
             return isNegative ? -absVal : absVal
         }
 
-        let mantissaEnd = idx
         if idx < end && (utf8[idx] == 0x65 || utf8[idx] == 0x45) {
             idx += 1
             if idx < end && (utf8[idx] == 0x2B || utf8[idx] == 0x2D) { idx += 1 }
@@ -360,20 +370,18 @@ enum DelimitedTextCodec {
         let raw = String(decoding: utf8, as: UTF8.self)
         guard let val = Double(raw), val.isFinite else { return nil }
         if intDigits + fracDigits > 15 || !val.isNormal {
-            var firstNonZero = -1
-            var lastNonZero = -1
-            var digitPos = 0
-            for pos in sigStart..<mantissaEnd where utf8[pos] != 0x2E {
-                if utf8[pos] != 0x30 {
-                    if firstNonZero < 0 { firstNonZero = digitPos }
-                    lastNonZero = digitPos
-                }
-                digitPos += 1
-            }
-            guard firstNonZero >= 0 else { return 0 }
-            guard val.isNormal, lastNonZero - firstNonZero < 15 else { return nil }
+            guard significantDigits(raw) == significantDigits(String(val)) else { return nil }
         }
         return val
+    }
+
+    // The parsed value fixes the scale. Compare the digits independently of decimal point and exponent spelling.
+    private static func significantDigits(_ text: String) -> [UInt8] {
+        let mantissa = text.utf8.prefix { $0 != 69 && $0 != 101 }
+        guard let first = mantissa.firstIndex(where: { (49...57).contains($0) }),
+              let last = mantissa.lastIndex(where: { (49...57).contains($0) }) else { return [] }
+        // The shortest Double has at most 17 digits. Keep one extra to detect longer inputs, plus a possible dot.
+        return mantissa[first...last].prefix(19).filter { $0 != 46 }
     }
 
     /// Write only populated cells and intervening separators, including for sparse sheets.
@@ -489,7 +497,9 @@ enum DelimitedTextCodec {
             }
             return str
         case .number(let num):
-            return StreamingDateCodec.formatCleanNumber(num)
+            if num.isZero && num.sign == .minus { return "-0" }
+            if let integer = Int64(exactly: num) { return String(integer) }
+            return SpreadsheetFormat.losslessXMLNumberString(num)
         case .boolean(let flag):
             return flag ? "TRUE" : "FALSE"
         case .date(let date):
@@ -506,25 +516,13 @@ enum DelimitedTextCodec {
 // MARK: - Deterministic UTC Date Codec
 
 enum StreamingDateCodec {
-    static func formatCleanNumber(_ num: Double) -> String {
-        guard num.isFinite else { return "#NUM!" }
-        if num.rounded(.towardZero) == num, abs(num) < 9_007_199_254_740_992.0 {
-            return String(Int64(num))
-        }
-        return SpreadsheetFormat.canonicalNumberString(num)
-    }
-
     static func parseISO8601Date(_ text: String) -> Date? {
-        guard let date = parseISO8601(text) else { return nil }
+        guard let date = ExcelDateEngine.parseISO8601Date(text) else { return nil }
         if let dot = text.utf8.firstIndex(of: 46) {
             let digits = text.utf8[text.utf8.index(after: dot)...].prefix { (48...57).contains($0) }
             if digits.dropFirst(6).contains(where: { $0 != 48 }) { return nil }
         }
         return date
-    }
-
-    static func parseISO8601(_ text: String) -> Date? {
-        ExcelDateEngine.parseISO8601Date(text)
     }
 }
 

@@ -204,10 +204,14 @@ enum PackageReader {
             preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
             preservedPresentationNodes: preservedPresentationNodes, customTableStyles: customTableStyles
         )
+        preservedStore.importedPackage = package
         preservedStore.originalSlides = originals
         preservedStore.originalSlidePaths = slideEntries.map(\.partPath)
         preservedStore.originalSlideSize = slideSize
         preservedStore.propertyParts = propertyParts
+        if package.isFromOffice2007(limits: limits) {
+            preservedStore.office2007Charts = Set(package.partPaths.filter(package.isChart).map(OPCPackage.canonicalKey))
+        }
         preservedStore.originalSections = sections
         preservedStore.originalPresentation = try originalPart(presPath, in: package, limits: limits)
         preservedStore.originalCommentAuthors = try originalPart(consumedCommentAuthorPart, in: package, limits: limits)

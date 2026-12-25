@@ -203,6 +203,7 @@ extension OPCPackage {
         limits: SecurityLimits = .standard
     ) throws(OfficeError) {
         let rootRels = relationships(for: "/")
+        let wasFromOffice2007 = isFromOffice2007(limits: limits)
         try writeCorePropertiesPart(props, rootRels: rootRels, limits: limits)
         try writeExtendedPropertiesPart(
             props,
@@ -211,11 +212,12 @@ extension OPCPackage {
             limits: limits
         )
         try writeCustomPropertiesPart(props, rootRels: rootRels, limits: limits)
+        if wasFromOffice2007, !isFromOffice2007(limits: limits) { try fillInOffice2007Charts(partPaths, limits: limits) }
     }
 
     // MARK: - Property Part Readers and Writers
 
-    private static func resolveDocPropPartPath(
+    static func resolveDocPropPartPath(
         rootRels: [OPCRelationship],
         suffix: String,
         fallback: String

@@ -556,6 +556,9 @@ private extension StreamingXLSXWriter {
             buffer.append(contentsOf: (flag ? "<v>1</v></c>" : "<v>0</v></c>").utf8)
         case .date(let date):
             let serial = SpreadsheetFormat.serial(date, epoch1904: uses1904DateSystem)
+            guard serial.isFinite else {
+                throw OfficeError.invalidContent("The date in \(name) is infinite or not a number.", code: "XLSX_INVALID_NUMBER")
+            }
             buffer.append(contentsOf: "<c r=\"\(cellRef)\" s=\"1\">".utf8)
             buffer.append(contentsOf: (formulaXML ?? "").utf8)
             // Date -> serial conversion is inexact, so dates keep the 15-digit form instead of float noise.

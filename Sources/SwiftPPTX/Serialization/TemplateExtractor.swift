@@ -5,7 +5,8 @@ import SwiftOfficeRender
 // MARK: - PlainText and GFM Markdown Formatters
 
 enum TemplateExtractor {
-    static func appendPlainText(from element: PageElement, into blocks: inout [String]) {
+    /// Without `repeatsLabels`, the text of a chart has each category once and not beside every value.
+    static func appendPlainText(from element: PageElement, repeatsLabels: Bool = true, into blocks: inout [String]) {
         switch element {
         case .textBox(let tb):
             let text = tb.text.plainText
@@ -28,10 +29,11 @@ enum TemplateExtractor {
             if let title = chEl.chart.title, !title.isEmpty {
                 lines.append(title)
             }
+            if !repeatsLabels, !chEl.chart.categories.isEmpty { lines.append(chEl.chart.categories.joined(separator: "\n")) }
             for ser in chEl.chart.series {
                 let pairs = ser.values.enumerated().map { idx, val -> String in
                     let formatted = ser.blankPoints.contains(idx) ? "" : formatNumber(val)
-                    if idx < chEl.chart.categories.count {
+                    if repeatsLabels, idx < chEl.chart.categories.count {
                         return "\(chEl.chart.categories[idx]): \(formatted)"
                     }
                     return formatted
@@ -43,7 +45,7 @@ enum TemplateExtractor {
 
         case .group(let grp):
             for child in grp.elements {
-                appendPlainText(from: child, into: &blocks)
+                appendPlainText(from: child, repeatsLabels: repeatsLabels, into: &blocks)
             }
 
         case .preserved(let pres):
@@ -52,7 +54,7 @@ enum TemplateExtractor {
                 blocks.append(xmlText)
             } else {
                 for child in pres.fallbackElements {
-                    appendPlainText(from: child, into: &blocks)
+                    appendPlainText(from: child, repeatsLabels: repeatsLabels, into: &blocks)
                 }
                 if !pres.undrawnText.isEmpty { blocks.append(pres.undrawnText.joined(separator: "\n")) }
             }
