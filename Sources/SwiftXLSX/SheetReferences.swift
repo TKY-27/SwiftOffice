@@ -69,6 +69,32 @@ struct SheetRenames {
     var tables: [String: TableRename] = [:]
     var isEmpty: Bool { names.isEmpty && tables.isEmpty }
 
+    /// Reserve existing names first, even if the copy was inserted before its original.
+    static func nameCopiedTables(in sheets: inout [Worksheet], existing: Set<String>, names: [String: String]) {
+        let incoming = sheets.indices.filter { !sheets[$0].tables.isEmpty && !existing.contains(sheets[$0].name) }
+        guard !incoming.isEmpty else { return }
+        var reserved = Set(names.keys.map { $0.lowercased() })
+        var owners = [String: Int]()
+        for index in sheets.indices {
+            for table in sheets[index].tables {
+                let key = table.name.lowercased()
+                reserved.insert(key)
+                if existing.contains(sheets[index].name) { owners[key] = index }
+            }
+        }
+        for index in incoming.filter({ sheets[$0].previousName == nil }) + incoming.filter({ sheets[$0].previousName != nil }) {
+            for i in sheets[index].tables.indices {
+                let name = sheets[index].tables[i].name
+                let key = name.lowercased()
+                guard let owner = owners[key], owner != index else { owners[key] = index; continue }
+                let base = Workbook.sanitizeTableIdentifier(name, fallbackIndex: i + 1)
+                var suffix = 2
+                while !reserved.insert("\(base)_\(suffix)".lowercased()).inserted { suffix += 1 }
+                sheets[index].tables[i].name = "\(base)_\(suffix)"
+            }
+        }
+    }
+
     /// The renames of a workbook, and those that only hold inside one sheet: what a sheet says about itself goes along with
     /// it, also when it is a copy and the original, or another sheet of that name, is there as well.
     static func take(from sheets: inout [Worksheet], epoch1904: Bool) -> (all: Self, own: [Int: Self]) {

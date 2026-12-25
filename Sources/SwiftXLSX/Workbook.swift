@@ -485,6 +485,8 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
 /// `==` and JSON cover only the public properties. Nothing is recalculated on its own: call `recalculate()`.
 public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     /// The worksheets in tab order. Chart sheets are kept when saving but are not listed.
+    /// A copied sheet follows its own tables. References to other sheets such as `Other!A1`
+    /// use this workbook's tabs, even when copied from another file. `validate()` warns about missing tabs.
     public var sheets: [Worksheet] {
         get { sheetStorage }
         set {
@@ -498,12 +500,23 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         }
     }
     private var sheetStorage: [Worksheet] = []
+    // Remember the owners without keeping a second copy of the cells across in-place writes.
+    private var sheetOrder: [String] = []
 
     @inline(__always)
     private mutating func finishSheetEdit() {
-        guard sheetStorage.indices.contains(where: {
-            sheetStorage[$0].previousName != nil || sheetStorage[$0].previousTables != nil || !sheetStorage[$0].editedHeaders.isEmpty
+        guard sheetOrder.count != sheetStorage.count || sheetStorage.indices.contains(where: {
+            sheetStorage[$0].previousName != nil || sheetStorage[$0].previousTables != nil
+                || !sheetStorage[$0].editedHeaders.isEmpty || sheetOrder[$0] != sheetStorage[$0].name
         }) else { return }
+        let names = sheetStorage.map(\.name)
+        if sheetOrder != names {
+            if !sheetOrder.isEmpty {
+                let reserved = allNames
+                SheetRenames.nameCopiedTables(in: &sheetStorage, existing: Set(sheetOrder), names: reserved)
+            }
+            sheetOrder = names
+        }
         let (changes, own) = SheetRenames.take(from: &sheetStorage, epoch1904: uses1904DateSystem)
         guard !changes.isEmpty || !own.isEmpty else { return }
         definedNames = definedNames.mapValues(changes.formula)
@@ -556,6 +569,8 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         pivotTables: [PivotTable] = []
     ) {
         self.sheetStorage = sheets
+        sheetOrder = sheets.map(\.name)
+        SheetRenames.nameCopiedTables(in: &sheetStorage, existing: [], names: definedNames)
         // Sheets that were renamed before belong together already, but each still has to know its own name.
         for (i, rename) in SheetRenames.take(from: &self.sheetStorage, epoch1904: uses1904DateSystem).own {
             sheetStorage[i].updateSheetReferences(rename)
