@@ -113,7 +113,7 @@ Slides show what their master and layout contain. Titles that are too long shrin
 
 SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafiles (`.wmf`, `.emf`) are drawn from their classic records. EMF+ records are ignored.
 
-Shapes take their fills and lines from the theme if they have none of their own. Objects that are switched off in the selection pane are not drawn. Office does not publish its patterns, so single dots of a pattern fill can differ. Grayscale pictures lose their colors. Other changes of picture colors, such as two shades or more contrast, are not drawn.
+Shapes take their fills and lines from the theme if they have none of their own. Objects that are switched off in the selection pane are not drawn. Grayscale pictures lose their colors. Other changes of picture colors, such as two shades or more contrast, are not drawn.
 
 ## Charts
 

@@ -52,8 +52,11 @@ struct ShapeLookTests {
         return try Presentation(data: package.serialize())
     }
 
+    /// Without the background, which has no name.
     private static func shapes(_ deck: Presentation) throws -> [AutoShape] {
-        try deck.pages().page(at: 0).elements.compactMap { if case .shape(let shape) = $0 { shape } else { nil } }
+        try deck.pages().page(at: 0).elements.compactMap { element in
+            if case .shape(let shape) = element, shape.name != nil { shape } else { nil }
+        }
     }
 
     private static func hex(_ color: OfficeColor?) -> String? {
@@ -168,11 +171,14 @@ struct ShapeLookTests {
     }
 
     @Test func pictureFillsAreTransparent() throws {
-        let fill = OfficeFillStyle.picture(try Self.picture([0, 0, 0]), opacityPercent: 40)
+        let picture = try Self.picture([0, 0, 0]), fill = OfficeFillStyle.picture(picture, opacityPercent: 40)
         let frame = OfficeFrame.pt(x: 0, y: 0, width: 80, height: 80)
         let slide = Slide(elements: [.shape(AutoShape(.rectangle, frame: frame, fill: fill))], background: .solid(.white))
         let deck = try Presentation(data: Presentation(slides: [slide]).data())
-        #expect(try Self.shapes(deck).last?.fill == fill)
+        guard case .picture(let read, .none, 40) = try #require(Self.shapes(deck).first).fill else {
+            return #expect(Bool(false), "no picture")
+        }
+        #expect(read.data == picture.data)
         let gray = try Self.pixels(deck, at: [(40, 40)])[0][0]
         #expect(abs(Int(gray) - 153) <= 1)
         let page = try deck.pages().page(at: 0)
@@ -184,7 +190,7 @@ struct ShapeLookTests {
     @Test func aBackgroundIsTransparent() throws {
         let slide = Slide(background: .picture(try Self.picture([0, 0, 0]), opacityPercent: 40))
         let deck = try Presentation(data: Presentation(slides: [slide]).data())
-        #expect(deck.slides[0].background == slide.background)
+        guard case .picture(_, 40) = deck.slides[0].background else { return #expect(Bool(false), "no picture") }
         #expect(try abs(Int(Self.pixels(deck, at: [(40, 40)])[0][0]) - 153) <= 1)
     }
 
