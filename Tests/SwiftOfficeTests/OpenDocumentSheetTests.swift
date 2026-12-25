@@ -95,7 +95,7 @@ struct OpenDocumentSheetTests {
         ("number", "", "<number:number number:decimal-places=\"3\" number:min-decimal-places=\"1\" number:min-integer-digits=\"2\"/>"
             + "<style:map style:condition=\"value()&gt;=100\" style:apply-style-name=\"P\"/>", "[>=100][$€-407]#,##0.00;00.0##"),
         ("number", "", "<number:number number:min-integer-digits=\"1\"/>", "General"),
-        ("number", "", "<number:fraction number:min-numerator-digits=\"1\" number:min-denominator-digits=\"1\"/>", "0")
+        ("number", "", "<number:fraction number:min-numerator-digits=\"1\" number:min-denominator-digits=\"1\"/>", "?/?")
     ] as [(String, String, String, String?)])
     func formatsAreRead(kind: String, attributes: String, body: String, expected: String?) throws {
         let styles = "<number:\(kind)-style style:name=\"N\"\(attributes)>\(body)</number:\(kind)-style>"
@@ -127,6 +127,113 @@ struct OpenDocumentSheetTests {
             let other = try result.displayText(at: place, uses1904DateSystem: false).filter { $0 != " " }
             #expect(other == shown, "\(values[index]) as \(result[index + 1, 1]?.style.numberFormat ?? "")")
         }
+    }
+
+    /// These are written as LibreOffice writes them, and come back as they were.
+    @Test(arguments: [
+        ("d/m/yyyy",
+         "<number:day/><number:text>/</number:text><number:month/><number:text>/</number:text><number:year number:style=\"long\"/>"),
+        ("dddd, mmmm dd yy", "<number:day-of-week number:style=\"long\"/><number:text>, </number:text><number:month number:style=\"long\""
+            + " number:textual=\"true\"/><number:text> </number:text>"
+            + "<number:day number:style=\"long\"/><number:text> </number:text><number:year/>"),
+        ("[$-407]d. mmm", "number:country=\"DE\" number:language=\"de\""),
+        ("[$-411]ggge\"年 \"m\"月 \"d\"日 \"aaa", "<number:year number:calendar=\"gengou\"/>"),
+        ("[$-404]e/m/d", "<number:year number:calendar=\"ROC\"/>"), ("m/d/yy", "number:automatic-order=\"true\""),
+        ("m/d/yy h:mm", "number:automatic-order=\"true\""), ("[$-F800]dddd, mmmm d, yyyy", "number:format-source=\"language\""),
+        ("yyyy-mm-dd hh:mm:ss.000", "<number:seconds number:style=\"long\" number:decimal-places=\"3\"/>"),
+        ("h:mm AM/PM", "<number:time-style"), ("[h]:mm:ss", "number:truncate-on-overflow=\"false\""), ("[mm]:ss", "truncate-on-overflow"),
+        ("[ss].00", "truncate-on-overflow"), ("mm:ss.0", "<number:minutes number:style=\"long\"/>"), ("[Red]d/m;@", "fo:color=\"#ff0000\""),
+        ("[<40000]d/m/yyyy;yyyy", "value()&lt;40000"), ("ddd", "<number:day-of-week/>"), ("h\"h \"m\"min\"", "<number:minutes/>"),
+        ("# ?/?",
+         "<number:fraction number:max-denominator-value=\"9\" number:min-denominator-digits=\"1\" number:min-integer-digits=\"0\""),
+        ("?/???", "number:min-denominator-digits=\"3\" number:min-numerator-digits=\"1\"/>"), ("0 ??/16", "number:denominator-value=\"16\"")
+    ])
+    func datesTimesAndFractionsKeepTheirLook(format: String, element: String) throws {
+        let sheet = Worksheet(name: "S", rows: [[Cell(.number(45_360.5678), style: CellStyle(numberFormat: format))]])
+        let book = Workbook(sheets: [sheet])
+        #expect(try content(book).contains(element))
+        let back = try workbook(OfficeDocument(book).convertData(to: .ods)).sheets[0]["A1"]?.style.numberFormat
+        #expect(back == format.replacingOccurrences(of: ";@", with: ""))
+    }
+
+    /// Days before March 1900 have other numbers in OpenDocument, so a time that is written as a date gets 24 hours more. More
+    /// than 24 days have too many milliseconds for 32 bits.
+    @Test(arguments: [
+        (1.4065, "[h]:mm:ss", "PT33H45M21.6S"), (0.75, "h:mm", "PT18H0M0S"), (33.5, "[h]:mm", "PT804H0M0S"),
+        (45_360.5678, "h:mm AM/PM", "PT1088653H37M37.92S"), (-1.25, "[h]:mm", "-PT30H0M0S"), (0, "h:mm", "PT0H0M0S"),
+        (59.999, "[mm]:ss", "PT1439H58M33.6S"), (0.25, "[Red]h:mm;@", "PT6H0M0S")
+    ])
+    func timesKeepTheirValueAndFormat(days: Double, format: String, expected: String) throws {
+        let sheet = Worksheet(name: "S", rows: [[Cell(.number(days), style: CellStyle(numberFormat: format))]])
+        let book = try Workbook(data: Workbook(sheets: [sheet]).data())
+        #expect(try content(book).contains("office:time-value=\"\(expected)\""))
+        let back = try workbook(OfficeDocument(book).convertData(to: .ods)).sheets[0]["A1"]
+        #expect(back?.value == book.sheets[0]["A1"]?.value)
+        #expect(back?.style.numberFormat == format.replacingOccurrences(of: ";@", with: ""))
+    }
+
+    @Test func everyNumberSurvivesAsADuration() throws {
+        var values = [0, 1, 1e-9, 1e-300, 0.1, 1.0 / 3, 2.0 / 86_400, 1e6 + 1.0 / 7, 24.855, 59.999_999_999, 0.1.nextUp, 0.1.nextDown,
+                      0.000_115_740_740_740_740_73]
+        for step in 1...2_000 { values.append(Double(step) * 0.123_456_789_012_345) }
+        for value in values + values.map({ -$0 }) {
+            let text = try #require(ODFNumberFormats.duration(days: value))
+            #expect(text.allSatisfy { "-PTHMS.0123456789".contains($0) })
+            let read = try #require(ODFNumberFormats.days(in: text))
+            // Less than a femtosecond has no digits here.
+            #expect(read == value || abs(value) < 1e-8 && abs(read - value) < 1e-19, "\(value) as \(text)")
+        }
+        #expect(ODFNumberFormats.duration(days: 1e300) == nil && ODFNumberFormats.duration(days: .infinity) == nil)
+    }
+
+    /// What Excel cannot show is a plain date or time, as before. So is a minute that Excel would take for a month.
+    @Test(arguments: [
+        ("date", "", "<number:quarter/><number:text> </number:text><number:year/>", "yyyy-mm-dd"),
+        ("date", "", "<number:week-of-year/>", "yyyy-mm-dd"),
+        ("date", "", "<number:year number:calendar=\"buddhist\"/>", "yyyy-mm-dd"), ("time", "", "<number:minutes/>", "hh:mm:ss"),
+        ("date", "", "<number:hours/><number:text> </number:text><number:month/>", "yyyy-mm-dd"),
+        ("date", " number:language=\"fr\" number:country=\"FR\"", "<number:day/><number:text> </number:text>"
+            + "<number:month number:textual=\"true\" number:possessive-form=\"true\"/>", "[$-40C]d mmm"),
+        ("date", " number:automatic-order=\"true\"", "<number:month/><number:text>/</number:text><number:day/>", "m/d"),
+        ("time", "",
+         "<number:hours/><number:text>:</number:text><number:minutes number:style=\"long\"/><number:text> </number:text><number:am-pm/>",
+         "h:mm AM/PM"),
+        ("text", "",
+         "<number:text-content/><style:map style:condition=\"value()&lt;=1.7976931348623157E+308\" style:apply-style-name=\"P\"/>",
+         "[$€-407]#,##0.00;@")
+    ])
+    func otherDatesStayPlain(kind: String, attributes: String, body: String, expected: String) throws {
+        try formatsAreRead(kind: kind, attributes: attributes, body: body, expected: expected)
+    }
+
+    // MARK: Operators between references
+
+    @Test(arguments: [
+        ("SUM(A1:B2 B1:C2)", "SUM([.A1:.B2]![.B1:.C2])"), ("SUM((A1,B2))", "SUM(([.A1]~[.B2]))"),
+        ("SUM(S!A1:B2 'Other Sheet'!B1:C2)", "SUM([$S.A1:.B2]![$'Other Sheet'.B1:.C2])"), ("SUM(A:B B:C)", "SUM([.A:.B]![.B:.C])"),
+        ("SUM(1:2 A:A)", "SUM([.1:.2]![.A:.A])"), ("SUM(Alpha Beta)", "SUM(Alpha!Beta)"),
+        ("SUM((A1:B2 B1:C2,C3))", "SUM(([.A1:.B2]![.B1:.C2]~[.C3]))"),
+        ("SUM((A1:B2,C3) B1:C3)", "SUM(([.A1:.B2]~[.C3])![.B1:.C3])"),
+        ("SUM(OFFSET(A1,0,0,2,2) B1:C2)", "SUM(OFFSET([.A1];0;0;2;2)![.B1:.C2])"),
+        ("INDEX((A1:B2,C1:C2),1,1,2)", "INDEX(([.A1:.B2]~[.C1:.C2]);1;1;2)"), ("-A1:B2 B2:C3", "-[.A1:.B2]![.B2:.C3]"),
+        // These spaces and signs are no operators.
+        ("SUM( A1 , B2 )", "SUM( [.A1] ; [.B2] )"), ("IF(A1 >0, B1 , 1 )", "IF([.A1] >0; [.B1] ; 1 )"), ("A1 + B2", "[.A1] + [.B2]"),
+        ("\"a b! ~\"&A1&\" ! \"", "\"a b! ~\"&[.A1]&\" ! \""), ("IF(TRUE,#REF!,1)", "IF(TRUE;#REF!;1)"),
+        ("SUM({1,2;3,4})", "SUM({1;2|3;4})")
+    ])
+    func referenceOperators(excel: String, open: String) throws {
+        #expect(OpenFormulaConverter.toOpenFormula(excel, upperNames: ["ALPHA", "BETA"]) == "of:=" + open)
+        #expect(OpenFormulaConverter.toExcelFormula("of:=" + open) == excel)
+    }
+
+    @Test func operatorsInOtherSpellings() {
+        #expect(OpenFormulaConverter.toExcelFormula("of:=SUM([.A1:.B2] ! [.B1:.C2])") == "SUM(A1:B2 B1:C2)")
+        #expect(OpenFormulaConverter.toExcelFormula("of:=#ref!+#DIV/0!") == "#REF!+#DIV/0!")
+        #expect(OpenFormulaConverter.toExcelFormula("msoxl:=S!A1") == "S!A1")
+        #expect(OpenFormulaConverter.toOpenFormula("SUM('a b':'c d'!A1:B2)") == "of:=SUM([$'a b'.A1:$'c d'.B2])")
+        #expect(OpenFormulaConverter.toOpenFormula("'no reference' + 1") == "of:='no reference' + 1")
+        // In a name, a comma joins references without parentheses.
+        #expect(OpenFormulaConverter.toOpenFormula("$A$1,$C$3") == "of:=[.$A$1]~[.$C$3]")
     }
 
     @Test func currenciesNameTheirCountryInOpenDocument() throws {

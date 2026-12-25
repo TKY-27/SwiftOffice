@@ -19,7 +19,7 @@ SwiftOffice treats every file as untrusted. It never opens a network connection 
 
 | Control | `.standard` | `.strict` | `.maximum` |
 |---|---|---|---|
-| Clear core, extended and custom properties and the thumbnail; the author's file path and sharing user in workbooks | Yes | Yes | Yes |
+| Clear core, extended and custom properties and the thumbnail; the author's file path and sharing user in workbooks; Word's numbers of editing sessions (`rsid`); printer settings | Yes | Yes | Yes |
 | Remove comments with their authors, accept tracked changes, drop co-authoring and shared-workbook logs | Yes | Yes | Yes |
 | Remove PowerPoint speaker notes | Yes | Yes | Yes |
 | Remove external relationships and active references (below) | No | Yes | Yes |
@@ -34,7 +34,7 @@ SwiftOffice treats every file as untrusted. It never opens a network connection 
 - PowerPoint: slide actions that run a program or macro or open a file, linked media, linked objects and HTML publishing targets.
 - Any format: web extensions, addresses written directly into VML, and scripts, event handlers and references that leave the file in SVG images.
 
-**Hidden content.** Word text hidden by `vanish` or `webHidden`, directly or through styles, hidden table rows, and the glossary document. Excel hidden and very hidden sheets of every kind, hidden rows and columns, hidden defined names, shared strings that no cell uses, and pivot and chart caches that still hold removed cells. PowerPoint hidden slides with their notes and media.
+**Hidden content.** Word text hidden by `vanish` or `webHidden`, directly or through styles, hidden table rows, and the glossary document. Excel hidden and very hidden sheets of every kind, hidden rows and columns, hidden defined names, shared strings that no cell uses, and pivot and chart caches that still hold removed cells. PowerPoint hidden slides with their notes and media. Document variables of Word and tags that add-ins put into presentations.
 
 **Embedded documents.** An embedded `.docx`, `.xlsx` or `.pptx` file is sanitized with the same options, up to four levels deep; deeper nesting and an embedded document that cannot be read throw.
 

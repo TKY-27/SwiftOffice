@@ -221,7 +221,7 @@ private struct CodeReader {
             section = Section(rawValue: String(code)) ?? .center
             style = Self.plainStyle(appearance, scale)
         case "P": pending += String(facts.number + readOffset())
-        case "N": pending += String(facts.total)
+        case "N": pending += String(facts.total + readOffset())
         case "A": pending += facts.sheetName
         case "F": pending += facts.fileName ?? ""
         // The folder of the file. Printing it would publish the paths of the machine that makes the pages.
@@ -233,8 +233,8 @@ private struct CodeReader {
         case "I": change { $0.isItalic = $0.isItalic != true }
         case "U", "E": change { $0.isUnderlined = $0.isUnderlined != true }
         case "S": change { $0.isStrikethrough = $0.isStrikethrough != true }
-        case "X": change { $0.baselineOffsetPercent = $0.baselineOffsetPercent == nil ? 35 : nil }
-        case "Y": change { $0.baselineOffsetPercent = $0.baselineOffsetPercent == nil ? -20 : nil }
+        case "X": toggleBaseline(35)
+        case "Y": toggleBaseline(-20)
         case "K": readColor()
         case "\u{22}": readFont()
         case "0"..."9":
@@ -242,6 +242,17 @@ private struct CodeReader {
             let size = min(409, max(1, Double(readDigits(3)) ?? 1)) * scale
             change { $0.fontSize = size }
         default: break
+        }
+    }
+
+    /// Of superscript and subscript, the one that is on stays until its own code comes again.
+    private mutating func toggleBaseline(_ percent: Double) {
+        change { style in
+            if style.baselineOffsetPercent == nil {
+                style.baselineOffsetPercent = percent
+            } else if style.baselineOffsetPercent == percent {
+                style.baselineOffsetPercent = nil
+            }
         }
     }
 
@@ -255,7 +266,7 @@ private struct CodeReader {
         return digits
     }
 
-    /// `&P+2` counts from another page.
+    /// `&P+2` and `&N+2` count from another page.
     private mutating func readOffset() -> Int {
         guard position + 1 < characters.count, "+-".contains(characters[position]),
               "0123456789".contains(characters[position + 1]) else { return 0 }
