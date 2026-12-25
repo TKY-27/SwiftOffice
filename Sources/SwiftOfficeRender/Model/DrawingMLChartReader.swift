@@ -39,9 +39,8 @@ package enum DrawingMLChartReader {
             return nil
         }
 
-        // Without the attribute it is `zero` (ECMA-376-1 §21.2.2.42). Without the element, Office leaves gaps.
-        let blanks = chartEl.firstChild(localName: "dispBlanksAs").map { $0[attribute: "val"] ?? "zero" }
-            .flatMap(ChartBlanks.init) ?? .gap
+        // PowerPoint takes `zero` without the element too, as without its attribute (ECMA-376-1 §21.2.2.42).
+        let blanks = chartEl.firstChild(localName: "dispBlanksAs")?[attribute: "val"].flatMap(ChartBlanks.init) ?? .zero
         let resolver = ValueResolver(values: values, preferReferenced: preferReferencedValues,
                                      worksheetValues: worksheetValues, markGaps: markGaps && blanks != .zero)
         let titleNode = chartEl.firstChild(localName: "title")

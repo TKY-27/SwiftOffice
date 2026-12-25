@@ -125,7 +125,7 @@ Categories with dates stand at their dates, by day, month or year. Office does t
 
 Labels of points show what the file asks for: value, percentage, names, text of its own, with number format, separator and position. Places that someone dragged by hand, and fonts and fills of labels, are ignored. Labels that cover each other shrink, and then disappear.
 
-Points without a value leave a gap, count as zero, or are bridged by the line, as the file says. As in Office, stacks have no gaps, and without a word in the file there is a gap.
+Points without a value leave a gap, count as zero, or are bridged by the line, as the file says. As in Office, stacks have no gaps, and without a word in the file the point counts as zero.
 
 ## Limits
 

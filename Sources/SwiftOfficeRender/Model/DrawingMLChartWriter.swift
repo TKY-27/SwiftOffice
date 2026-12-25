@@ -79,7 +79,7 @@ package enum DrawingMLChartWriter {
         }
 
         chartChildren.append(SwiftOfficeCore.XMLElement("c:plotVisOnly", [("val", "1")]))
-        chartChildren.append(SwiftOfficeCore.XMLElement("c:dispBlanksAs", [("val", "gap")]))
+        chartChildren.append(SwiftOfficeCore.XMLElement("c:dispBlanksAs", [("val", chart.axes.blanks.rawValue)]))
 
         var chartSpaceChildren: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement("c:date1904", [("val", "0")]),

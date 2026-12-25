@@ -286,11 +286,11 @@ struct ChartScaleTests {
             #expect(read.series[0].blankPoints == [2] && read.series[0].values == [1, 2, 0, 3, 4])
             return try Drawn(read)
         }
-        // Without its attribute the element means zero, and without the element Office leaves gaps.
-        for blanks in [nil, "", "<c:dispBlanksAs val=\"gap\"/>"] {
-            #expect(try drawn(blanks).count("LineSeg_") == 2 && drawn(blanks).count("Marker_") == 4)
+        #expect(try drawn(nil).count("LineSeg_") == 2 && drawn(nil).count("Marker_") == 4)
+        // PowerPoint draws zero without the element and without its attribute.
+        for blanks in ["", "<c:dispBlanksAs/>", "<c:dispBlanksAs val=\"zero\"/>"] {
+            #expect(try drawn(blanks).count("LineSeg_") == 4 && drawn(blanks).count("Marker_") == 5)
         }
-        #expect(try drawn("<c:dispBlanksAs/>").count("LineSeg_") == 4 && drawn("<c:dispBlanksAs val=\"zero\"/>").count("Marker_") == 5)
         let span = try drawn("<c:dispBlanksAs val=\"span\"/>")
         #expect(span.count("LineSeg_") == 3 && span.frames["LineSeg_0_1"] != nil && span.frames["Marker_0_2"] == nil)
         // Stacks have no gaps ([MS-OI29500] 2.1.1452).
