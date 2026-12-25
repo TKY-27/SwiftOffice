@@ -112,7 +112,7 @@ Rules follow Excel. The one with the lowest number decides on each part of the l
 
 Slides show what their master and layout contain. Titles that are too long shrink into their place. Animations are not played: a slide shows all its objects.
 
-A single line is 1.2 times as high as its largest letters, and distances between paragraphs in percent count from that height. The space before the first and after the last paragraph of a text is left out, unless the file asks for it.
+A single line is 1.2 times as high as its largest letters, and distances between paragraphs in percent count from that height. The space before the first and after the last paragraph of a text is left out, unless the file asks for it. These rules, and the places of bullets, were measured in PowerPoint for Mac 16. No specification has them.
 
 SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafiles (`.wmf`, `.emf`) are drawn from their classic records. EMF+ records are ignored.
 

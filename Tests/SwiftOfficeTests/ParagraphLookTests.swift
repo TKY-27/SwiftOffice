@@ -68,13 +68,38 @@ struct ParagraphLookTests {
         #expect(abs(hanging.indentPoints - 28.346) < 0.01)
         // Without room before the margin, text follows directly behind the bullet.
         let tight = try Self.lines(Self.deck(Self.paragraph(look, attributes: " marL=\"254000\" indent=\"127000\"")))[0]
-        #expect(tight.bulletOffsetPoints == 30 && abs(tight.indentPoints - 30 - tight.bullet[0].widthPoints) < 0.01)
+        #expect(tight.bulletOffsetPoints == 20 && tight.indentPoints == max(30, 20 + tight.bullet[0].widthPoints))
+        let close = try Self.lines(Self.deck(Self.paragraph(look, attributes: " marL=\"254000\"")))[0]
+        #expect(close.bulletOffsetPoints == 20 && abs(close.indentPoints - 20 - close.bullet[0].widthPoints) < 0.01)
+        let right = try Self.lines(Self.deck(Self.paragraph(look, attributes: " marL=\"254000\" indent=\"-254000\" algn=\"r\"")))[0]
+        #expect(abs(right.bulletStartPoints - (300 - 20 - right.textWidthPoints)) < 0.01)
         let list = "<a:lvl1pPr marL=\"508000\" indent=\"-254000\"><a:buClr><a:srgbClr val=\"00B050\"/></a:buClr><a:buSzPts val=\"1200\"/>"
             + "<a:buChar char=\"–\"/></a:lvl1pPr>"
         let inherited = try Self.lines(Self.deck(Self.paragraph("<a:buClrTx/>") + Self.paragraph(""), list: list))
         #expect(inherited.map(\.indentPoints) == [40, 40] && inherited.map(\.bulletOffsetPoints) == [20, 20])
         #expect(inherited.map(\.bullet[0].fontSize) == [12, 12] && inherited[0].bullet[0].style.color != .hex("00B050"))
         #expect(inherited[1].bullet[0].style.color == .hex("00B050"))
+    }
+
+    /// In PowerPoint, the first line of 16 points ends 21.6 points below the top with 150 %, and 17.6 with 24 points.
+    @Test func higherLinesHaveTheirTextFurtherDown() throws {
+        for (spacing, baseline) in [("Pct val=\"150000\"", 27.6), ("Pts val=\"3000\"", 23.1), ("Pct val=\"100000\"", 18.6)] {
+            #expect(try abs(Self.lines(Self.deck(Self.paragraph("<a:lnSpc><a:spc\(spacing)/></a:lnSpc>")))[0].baselinePoints - baseline) < 0.01)
+        }
+    }
+
+    /// A placeholder on a colored shape has the text color of the shape, not that of the master.
+    @Test func placeholdersTakeTheColorOfTheirShape() throws {
+        var package = try OPCPackage(data: Presentation(slides: [Slide(layout: .titleOnly, title: "T")]).data())
+        let slide = String(decoding: try #require(package.partData("/ppt/slides/slide1.xml")), as: UTF8.self)
+        let color = "<a:schemeClr val=\"accent2\"/>"
+        let style = "<p:style><a:lnRef idx=\"0\">\(color)</a:lnRef><a:fillRef idx=\"0\">\(color)</a:fillRef>"
+            + "<a:effectRef idx=\"0\">\(color)</a:effectRef><a:fontRef idx=\"minor\">\(color)</a:fontRef></p:style>"
+        let end = try #require(slide.range(of: "<p:txBody>"))
+        package.setBinaryPart("/ppt/slides/slide1.xml", data: Data(slide.replacingCharacters(in: end, with: style + "<p:txBody>").utf8))
+        let page = try Presentation(data: package.serialize()).pages().page(at: 0)
+        let boxes = page.elements.compactMap { if case .textBox(let box) = $0 { box } else { nil } }
+        #expect(boxes.first?.text.paragraphs[0].runs[0].style.color == .scheme(.accent2))
     }
 
     @Test func onlyTheFirstLineIsIndented() throws {
@@ -155,6 +180,10 @@ struct ParagraphLookTests {
         // A row without a height of its own grows with it.
         let grown = try Self.box(90, height: nil).frame.height.points
         #expect(abs(grown - up.frame.width.points) < 2)
+        #expect(try abs(Self.box(255, height: nil).frame.height.points - 19 * 15) < 1)
+        // Without an alignment, falling text ends at the right side, and upright text stands on its bottom.
+        #expect(try Self.box(-30).text.paragraphs[0].style.alignment == .trailing && Self.box(90).text.verticalAnchor == .bottom)
+        #expect(try Self.box(90, .leading).text.verticalAnchor == .top && Self.box(-90, .leading).text.verticalAnchor == .bottom)
         #expect(try Self.box(45, height: nil).frame.midY.points - half >= cell.y.points)
     }
 }

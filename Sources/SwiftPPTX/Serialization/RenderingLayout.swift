@@ -322,7 +322,9 @@ extension Presentation {
             func style(_ properties: SwiftOfficeCore.XMLElement?) -> TextStyle? {
                 properties?.firstChild(localName: "defRPr").map { PackageReader.parseRunProperties($0, context: &context).0 }
             }
-            let defaults = own.compactMap(style) + [body.shapeStyle, style(levels(base))].compactMap { $0 }
+            // The color that the shape names for its text goes before the styles of the layout and the master.
+            let defaults = [style(levels(body.listStyle)), body.shapeStyle.map { TextStyle(color: $0.color) }].compactMap { $0 }
+                + lists.compactMap(levels).compactMap(style) + [body.shapeStyle, style(levels(base))].compactMap { $0 }
 
             if paragraph.style.alignment == nil {
                 paragraph.style.alignment = properties.lazy.compactMap {

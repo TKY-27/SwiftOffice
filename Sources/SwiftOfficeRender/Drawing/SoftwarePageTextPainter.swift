@@ -90,7 +90,7 @@ extension SoftwarePagePainter {
             }
             curY += line.spacingBefore
             let originX = rect.x + Double(col) * (colWidth + spacing)
-            let baselineY = rect.y + curY + line.lineHeightPoints * 0.5 + line.maxFontSize * 0.33
+            let baselineY = rect.y + curY + line.baselinePoints
             paintLaidOutLine(
                 line,
                 originX: originX,
@@ -149,7 +149,7 @@ extension SoftwarePagePainter {
         into canvas: inout SoftwareCanvas
     ) {
         if !line.bullet.isEmpty {
-            var cursorX = originX + line.bulletOffsetPoints
+            var cursorX = originX + line.bulletStartPoints
             for span in line.visualBullet {
                 cursorX += paintSpan(
                     span,

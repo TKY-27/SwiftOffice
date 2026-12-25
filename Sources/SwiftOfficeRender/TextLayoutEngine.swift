@@ -36,6 +36,22 @@ package struct KinsokuLaidOutLine: Sendable {
     package var hadTrailingWhitespace: Bool = false
     /// The line is justified to its full available width.
     package var isStretched: Bool = false
+
+    /// From the top of the line. What a line is higher or lower than usual is above the text for three quarters, as measured
+    /// in PowerPoint for Mac 16.
+    package var baselinePoints: Double { lineHeightPoints * ParagraphStyle.shareAboveText + maxFontSize * 0.03 }
+
+    /// Where the bullet starts. It goes with text that is centered or on the other side.
+    package var bulletStartPoints: Double {
+        let slack = availableWidthPoints - textWidthPoints
+        let shift: Double = switch alignment {
+        case .center: isRightToLeft ? -slack / 2 : slack / 2
+        case .trailing: isRightToLeft ? 0 : slack
+        case .leading: isRightToLeft ? -slack : 0
+        case .justified, .distributed: 0
+        }
+        return bulletOffsetPoints + shift
+    }
 }
 
 package enum KinsokuTextLayout {

@@ -211,6 +211,7 @@ struct AppleText {
             }
             let bulletWidth = bulletLine.map { CTLineGetTypographicBounds($0, nil, nil, nil) }
             let starts = style.starts(bulletWidth: bulletWidth)
+            var bulletShift: CGFloat = 0
 
             let segments = Self.splitAtLineBreaks(TextRun.directed(paragraph.runs, isRightToLeft: isRightToLeft))
             var paragraphLines: [Line] = []
@@ -257,14 +258,17 @@ struct AppleText {
                     let x = (isRightToLeft ? 0 : lineStart) + Self.offset(of: side, slack: available - lineWidth)
                     paragraphLines.append(Line(
                         ctLine: ctLine, x: x, spaceBefore: 0, height: height,
-                        baseline: ascent + (height - natural) / 2, spaceAfter: 0
+                        baseline: ascent + (height - natural) * CGFloat(ParagraphStyle.shareAboveText), spaceAfter: 0
                     ))
+                    // The bullet goes with text that is centered or on the other side.
+                    if paragraphLines.count == 1 { bulletShift = isRightToLeft ? x - max(0, available - lineWidth) : x - lineStart }
                     start += count
                 }
             }
 
             if let bulletLine, !paragraphLines.isEmpty {
-                paragraphLines[0].bullet = (bulletLine, isRightToLeft ? width - starts.bullet - (bulletWidth ?? 0) : starts.bullet)
+                let place = isRightToLeft ? width - CGFloat(starts.bullet + (bulletWidth ?? 0)) : CGFloat(starts.bullet)
+                paragraphLines[0].bullet = (bulletLine, place + bulletShift)
             }
             if !paragraphLines.isEmpty {
                 let space = style.space(around: paragraph.largestSize(default: Self.defaultFontSize) * fontScale, scale: fontScale)

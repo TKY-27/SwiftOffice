@@ -419,10 +419,10 @@ struct SheetLayout {
                 let styled = looks[address]?.applied(to: cell) ?? cell
                 let body = styled.renderedBody(width: width, room: (0, 0), zoom: 1, epoch1904: epoch1904, appearance: appearance)
                 needed = max(needed, KinsokuTextLayout.size(of: body, width: width, defaultFontSize: 11).height + 1)
-            } else if (-90...90).contains(cell.style.textRotation ?? 0), cell.style.textRotation ?? 0 != 0 {
+            } else if cell.style.textRotation ?? 0 != 0 {
                 let styled = looks[address]?.applied(to: cell) ?? cell
                 let body = styled.renderedBody(width: width, room: (0, 0), zoom: 1, epoch1904: epoch1904, appearance: appearance)
-                needed = max(needed, styled.reach(of: body, zoom: 1).y * 2 + 1)
+                needed = max(needed, styled.turnedHeight(of: body) ?? 0)
             }
             if needed > heights[address.row] ?? standard { heights[address.row] = min(page.height, needed) }
         }

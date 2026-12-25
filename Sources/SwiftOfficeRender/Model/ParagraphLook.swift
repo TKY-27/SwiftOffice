@@ -129,14 +129,16 @@ extension ParagraphStyle {
     }
 
     /// Where lines start, and the bullet: distances from the side at which the text begins.
+    static let shareAboveText = 0.75
+
     package func starts(bulletWidth: Double?) -> (margin: Double, first: Double, bullet: Double) {
         let hasBullet = bulletWidth != nil
         // What the package writes for bullets and levels without a place of their own.
         var (margin, indent) = (Double(indentLevel) * 27 + (hasBullet ? 18 : 0), hasBullet ? -18.0 : 0)
         if look?.margin != nil || look?.indent != nil { (margin, indent) = (look?.margin ?? 0, look?.indent ?? 0) }
-        let start = max(0, margin + indent)
-        // PowerPoint puts text directly behind a bullet that has no room before the margin.
-        return (max(0, margin), bulletWidth.map { max(margin, start + $0) } ?? start, start)
+        let start = max(0, margin + indent), bullet = min(start, max(0, margin))
+        // PowerPoint puts text directly behind a bullet that has no room of its own.
+        return (max(0, margin), bulletWidth.map { max(margin, start, bullet + $0) } ?? start, bullet)
     }
 
     /// The bullet beside text of `size` points in the style `text`.

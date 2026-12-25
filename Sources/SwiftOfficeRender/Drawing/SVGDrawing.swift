@@ -814,11 +814,11 @@ extension SVGDrawing {
             }
             y += line.spacingBefore
             let colOriginX = Double(col) * (colWidth + colGap)
-            let baselineY = y + line.lineHeightPoints * 0.5 + line.maxFontSize * 0.34
+            let baselineY = y + line.baselinePoints
 
             if let bullet = line.bullet.first {
                 let bulletAttrs = [
-                    ("x", number(colOriginX + line.bulletOffsetPoints)),
+                    ("x", number(colOriginX + line.bulletStartPoints)),
                     ("y", number(baselineY)),
                     ("xml:space", "preserve")
                 ] + spanAttributes(bullet.style, size: bullet.fontSize, hasHyperlink: false, usesMajor: usesMajorFont)

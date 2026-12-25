@@ -95,27 +95,16 @@ extension Cell {
             ?? [CellTextRun(text: formatted.text, style: font)]
         for index in runs.indices { runs[index].text = SymbolFont.text(runs[index].text, font: runs[index].style.fonts.latin) }
         var autofit = TextAutofit.none
-        if turn != nil {
+        if let turn {
+            // Without an alignment, text that falls ends at the right side of the cell.
             var body = TextBody(
-                paragraphs: CellTextRun.paragraphs(runs, alignment: alignment), insets: .zero, verticalAnchor: verticalAnchor
+                paragraphs: CellTextRun.paragraphs(runs, alignment: style.alignment == nil ? turn < 0 ? .trailing : .leading : alignment),
+                insets: .zero, verticalAnchor: verticalAnchor
             )
             body.wrapsText = false
             return body
         } else if let direction = rotatedDirection {
-            // Along the turned line, the bottom of the cell is where text that runs upwards starts.
-            let isUpwards = direction == .rotate270
-            let along: OfficeTextAlignment = switch verticalAnchor {
-            case .top: isUpwards ? .trailing : .leading
-            case .middle: .center
-            case .bottom: isUpwards ? .leading : .trailing
-            }
-            var body = TextBody(
-                formatted.text, style: font, alignment: along, verticalAnchor: .middle, insets: .zero,
-                autofit: wraps ? .shrinkText() : .none
-            )
-            body.direction = direction
-            body.wrapsText = wraps
-            return body
+            return uprightBody(formatted.text, font: font, direction: direction, alignment: alignment, anchor: verticalAnchor, wraps: wraps)
         } else if wraps {
             autofit = .shrinkText()
         } else {
@@ -151,6 +140,38 @@ extension Cell {
         return body
     }
 
+    /// Text that is turned by 90 degrees, or whose letters stand below each other.
+    private func uprightBody(
+        _ text: String, font: TextStyle, direction: TextDirection, alignment: OfficeTextAlignment, anchor: VerticalTextAnchor, wraps: Bool
+    ) -> TextBody {
+        let padding = 5 * 0.75 / 2 * (font.fontSize ?? 11) / (style.fontSize ?? 11)
+        // Along the turned line, the bottom of the cell is where text that runs upwards starts.
+        let isUpwards = direction == .rotate270
+        let along: OfficeTextAlignment = switch anchor {
+        case .top: isUpwards ? .trailing : .leading
+        case .middle: .center
+        case .bottom: isUpwards ? .leading : .trailing
+        }
+        // Across the turned line, the bottom of the text is on the right if it runs upwards. Without an alignment, it
+        // stands on its bottom.
+        let across: VerticalTextAnchor = switch (direction, style.alignment == nil ? nil : alignment) {
+        case (.stacked, _), (_, .center): .middle
+        case (_, .leading): isUpwards ? .top : .bottom
+        case (_, .trailing): isUpwards ? .bottom : .top
+        default: style.alignment == nil ? .bottom : .middle
+        }
+        var font = font
+        if direction == .stacked { font.characterSpacing = Self.stackedGap * (font.fontSize ?? 11) }
+        var body = TextBody(
+            text, style: font, alignment: along, verticalAnchor: across,
+            insets: OfficeInsets(top: .pt(padding), leading: .zero, bottom: .pt(padding), trailing: .zero),
+            autofit: wraps ? .shrinkText() : .none
+        )
+        body.direction = direction
+        body.wrapsText = wraps
+        return body
+    }
+
     var isRotated: Bool { rotatedDirection != nil }
 
     /// Degrees counterclockwise for text that is neither level nor upright.
@@ -176,6 +197,17 @@ extension Cell {
             body, frame: .pt(x: x - reach.width / 2, y: y - reach.height / 2, width: reach.width, height: reach.height),
             fill: .none, rotation: -turn
         )
+    }
+
+    /// Between letters that stand below each other. Excel gives each the height of a line.
+    private static let stackedGap = 4.0 / 11
+
+    /// The height of a row that shows turned text of a cell. `nil` for level text.
+    func turnedHeight(of body: TextBody) -> Double? {
+        if style.textRotation == 255 {
+            return Double(body.plainText.count) * (style.fontSize ?? 11) * (1 + Self.stackedGap)
+        }
+        return (-90...90).contains(style.textRotation ?? 0) && style.textRotation ?? 0 != 0 ? reach(of: body, zoom: 1).y * 2 + 1 : nil
     }
 
     /// The size of the text on one line, and how far it goes from its middle to the sides once it is turned.
