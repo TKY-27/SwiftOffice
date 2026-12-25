@@ -468,7 +468,8 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
     /// nothing.
     ///
     /// Finds text wherever `replaceText(_:)` changes it: in Word also in tables, text boxes, headers, footers, notes
-    /// and comments. Cells are searched as Excel shows them, and slides together with their notes. A sign of a font such as
+    /// and comments. Cells are searched as Excel shows them, also numbers and results of formulas, which `replaceText(_:)`
+    /// leaves alone, and slides together with their notes. A sign of a font such as
     /// Wingdings is found by the letter that the file has for it.
     public func search(_ query: String, caseSensitive: Bool = false) -> [DocumentTextMatch] {
         SymbolFont.$keepsLetters.withValue(true) { matches(of: query, caseSensitive: caseSensitive) }

@@ -76,6 +76,7 @@ enum SlideThreats {
     // MARK: Metadata, comments, notes
 
     static let shared: [Threat] = [
+        Threat(name: "printer settings", promise: .everyProfile, forbidden: ["printerSettings"]) { $0.addPrinterSettings(from: deck) },
         Threat(name: "document properties and thumbnail", promise: .everyProfile) { $0.addProperties() },
         Threat(name: "legacy comments and authors", promise: .everyProfile) { pkg in
             pkg.add("/ppt/commentAuthors.xml", OOX.slideType + "commentAuthors+xml",
@@ -183,6 +184,14 @@ enum SlideThreats {
     // MARK: Hidden content
 
     static let hidden: [Threat] = [
+        Threat(name: "tags of add-ins", promise: .linksAndHidden, forbidden: ["custDataLst", "p:tags"], kept: ["KEPT"]) { pkg in
+            pkg.add("/ppt/tags/tag1.xml", OOX.slideType + "tags+xml",
+                    "<p:tagLst xmlns:p=\"\(OOX.slide)\"><p:tag name=\"THREAT\" val=\"THREAT\"/></p:tagLst>")
+            pkg.link(slide, "tags", id: "rIdTag", to: "../tags/tag1.xml")
+            let list = "<p:custDataLst><p:tags r:id=\"rIdTag\"/></p:custDataLst>"
+            let shape = box("KEPT").replacingOccurrences(of: "<p:nvPr/>", with: "<p:nvPr>\(list)</p:nvPr>")
+            try pkg.insert(shape, before: "</p:spTree>", in: slide)
+        },
         Threat(name: "hidden slide with its notes and picture", promise: .linksAndHidden) { pkg in
             let second = "/ppt/slides/slide2.xml"
             try pkg.replace("<p:sld ", with: "<p:sld show=\"0\" ", in: second)
