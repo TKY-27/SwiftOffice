@@ -58,12 +58,12 @@ public struct DocumentTextMatch: Sendable, Hashable, Codable {
     public let place: String
     /// The occurrence as it is written in the document.
     public let match: String
-    /// The text of the paragraph, cell, slide, note or comment in front of the occurrence.
+    /// Up to 200 characters in front of the occurrence, from the same paragraph, cell, slide, note or comment.
     public let before: String
-    /// The text behind the occurrence.
+    /// Up to 200 characters behind the occurrence.
     public let after: String
 
-    /// The whole text of the paragraph, cell, slide, note or comment.
+    /// The occurrence with the text around it.
     public var text: String { before + match + after }
 }
 
@@ -483,8 +483,8 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
             var rest = text.startIndex..<text.endIndex
             while let range = text.range(of: query, options: options, range: rest) {
                 matches.append(DocumentTextMatch(
-                    location: location, place: place, match: String(text[range]), before: String(text[..<range.lowerBound]),
-                    after: String(text[range.upperBound...])
+                    location: location, place: place, match: String(text[range]),
+                    before: String(text[..<range.lowerBound].suffix(200)), after: String(text[range.upperBound...].prefix(200))
                 ))
                 rest = range.upperBound..<text.endIndex
             }
