@@ -496,7 +496,7 @@ extension SoftwarePagePainter {
             guard rect.width > 0, rect.height > 0 else { return }
             canvas.saveState()
             canvas.clip(to: path, rule: .evenOdd)
-            drawAssetInRect(asset, rect: rect, crop: crop, opacity: opacity / 100, into: &canvas)
+            drawAssetInRect(asset, rect: rect, crop: crop, opacity: OfficeFillStyle.share(opacity), into: &canvas)
             canvas.restoreState()
         }
     }

@@ -116,7 +116,7 @@ extension PDFPageContext {
             let picture = fill.patternPicture(width: rect.width, height: rect.height, theme: theme)
             fillSubpath(subpath, in: rect, fill: picture, doc: &doc)
         case .picture(let asset, let crop, let opacityPercent):
-            let opacity = opacityPercent / 100
+            let opacity = OfficeFillStyle.share(opacityPercent)
             guard rect.width > 0, rect.height > 0 else { return }
             if MetafileDecoder.isEMF(asset.data) || MetafileDecoder.isWMF(asset.data),
                let cmds = try? MetafileDecoder.decode(asset.data, targetWidthPt: rect.width, targetHeightPt: rect.height) {

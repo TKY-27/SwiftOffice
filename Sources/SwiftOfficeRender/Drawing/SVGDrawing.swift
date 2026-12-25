@@ -565,7 +565,7 @@ extension SVGDrawing {
             return applyFillAttributes(to: &element, fill: picture, width: w, height: h, defID: defID)
         case .picture(let asset, let crop, let opacity):
             if let pat = makePicturePatternDef(
-                asset: asset, crop: crop, opacity: opacity, width: w, height: h, defID: defID
+                asset: asset, crop: crop, opacity: OfficeFillStyle.share(opacity), width: w, height: h, defID: defID
             ) {
                 defs.append(pat)
                 element[attribute: "fill"] = "url(#\(defID))"
@@ -648,7 +648,7 @@ extension SVGDrawing {
                     ("width", number(imgW)),
                     ("height", number(imgH)),
                     ("preserveAspectRatio", "none")
-                ] + (opacity < 100 ? [("opacity", number(opacity / 100))] : []) + [
+                ] + (opacity < 1 ? [("opacity", number(opacity))] : []) + [
                     ("href", "data:\(meta.format.mimeType);base64,\(asset.data.base64EncodedString())")
                 ])
             ]

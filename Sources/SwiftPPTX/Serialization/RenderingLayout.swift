@@ -106,14 +106,13 @@ extension Presentation {
             }
             context.slidePath = layer.path
             context.relsById = layer.relationships
-            context.hiddenShapeIDs = []
             if let shapes = try? PackageReader.parseShapeTree(
                 layer.artwork,
                 slide: &result,
                 context: &context,
                 isTopLevel: false
             ) {
-                artwork += Self.visible(shapes, hidden: context.hiddenShapeIDs)
+                artwork += Self.visible(shapes)
             }
         }
 
@@ -132,7 +131,7 @@ extension Presentation {
         }
 
         let customStyles = preservedStore?.customTableStyles ?? [:]
-        result.elements = (artwork + Self.visible(slide.elements, hidden: slide.hiddenShapeIDs)).map { rawElement in
+        result.elements = (artwork + Self.visible(slide.elements)).map { rawElement in
             resolveInheritedElement(
                 rawElement,
                 on: slide,
@@ -259,12 +258,11 @@ extension Presentation {
         }
     }
 
-    private static func visible(_ elements: [PageElement], hidden: Set<UInt32>) -> [PageElement] {
-        guard !hidden.isEmpty else { return elements }
-        return elements.compactMap { element in
-            if let id = element.shapeID, hidden.contains(id) { return nil }
+    private static func visible(_ elements: [PageElement]) -> [PageElement] {
+        elements.compactMap { element in
+            if element.isHidden { return nil }
             guard case .group(var group) = element else { return element }
-            group.elements = visible(group.elements, hidden: hidden)
+            group.elements = visible(group.elements)
             return .group(group)
         }
     }

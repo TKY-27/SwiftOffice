@@ -34,8 +34,8 @@ extension DrawingMLShapeReader {
 
         let autofit: TextAutofit
         if let norm = bodyPr?.firstChild(localName: "normAutofit") {
-            let scaleRaw = Double(norm.attribute(localName: "fontScale") ?? "100000") ?? 100_000
-            let reductionRaw = Double(norm.attribute(localName: "lnSpcReduction") ?? "0") ?? 0
+            let scaleRaw = DrawingMLColorReader.number(norm.attribute(localName: "fontScale")) ?? 100_000
+            let reductionRaw = DrawingMLColorReader.number(norm.attribute(localName: "lnSpcReduction")) ?? 0
             autofit = .shrinkText(
                 fontScalePercent: clampedInt(scaleRaw / 1_000.0, min: 1, max: 100, fallback: 100),
                 lineSpaceReductionPercent: clampedInt(reductionRaw / 1_000.0, min: 0, max: 99, fallback: 0)
@@ -69,7 +69,7 @@ extension DrawingMLShapeReader {
             .firstChild(localName: "lnSpc")?
             .firstChild(localName: "spcPct")?
             .attribute(localName: "val")
-            .flatMap(Double.init)
+            .flatMap { DrawingMLColorReader.number($0) }
             .map { $0 / 100_000.0 }
 
         let spaceBefore = parseSpacingPoints(pPr?.firstChild(localName: "spcBef"))
@@ -132,7 +132,7 @@ extension DrawingMLShapeReader {
 
     private static func parseSpacingPoints(_ container: SwiftOfficeCore.XMLElement?) -> Double? {
         guard let valStr = container?.firstChild(localName: "spcPts")?.attribute(localName: "val"),
-              let val = Double(valStr) else {
+              let val = DrawingMLColorReader.number(valStr) else {
             return nil
         }
         return val / 100.0
@@ -145,15 +145,15 @@ extension DrawingMLShapeReader {
         guard let rPr else { return (TextStyle(), nil) }
 
         // The schema allows 1 to 4,000 points.
-        let fontSize = rPr.attribute(localName: "sz").flatMap(Double.init).flatMap { size in
+        let fontSize = rPr.attribute(localName: "sz").flatMap { DrawingMLColorReader.number($0) }.flatMap { size in
             size.isFinite ? min(max(size / 100, 1), 4_000) : nil
         }
         let isBold = parseOptionalBool(rPr.attribute(localName: "b"))
         let isItalic = parseOptionalBool(rPr.attribute(localName: "i"))
         let isUnderlined: Bool? = rPr.attribute(localName: "u").map { $0 != "none" }
         let isStrikethrough: Bool? = rPr.attribute(localName: "strike").map { $0 != "noStrike" }
-        let charSpacing = rPr.attribute(localName: "spc").flatMap(Double.init).map { $0 / 100.0 }
-        let baseline = rPr.attribute(localName: "baseline").flatMap(Double.init).map { $0 / 1_000.0 }
+        let charSpacing = rPr.attribute(localName: "spc").flatMap { DrawingMLColorReader.number($0) }.map { $0 / 100.0 }
+        let baseline = rPr.attribute(localName: "baseline").flatMap { DrawingMLColorReader.number($0) }.map { $0 / 1_000.0 }
         let isKumimoji = parseOptionalBool(rPr.attribute(localName: "kumimoji")) == true
         let language = nonEmpty(rPr.attribute(localName: "lang"))
 
@@ -278,7 +278,7 @@ extension DrawingMLShapeReader {
         var stops: [GradientStop] = []
         if let gsLst = gradEl.firstChild(localName: "gsLst") {
             for gs in gsLst.children(localName: "gs") {
-                let posRaw = Double(gs.attribute(localName: "pos") ?? "0") ?? 0
+                let posRaw = DrawingMLColorReader.number(gs.attribute(localName: "pos")) ?? 0
                 if let color = DrawingMLColorReader.read(gs) {
                     stops.append(GradientStop(position: posRaw / 100_000.0, color: color))
                 }
@@ -289,15 +289,15 @@ extension DrawingMLShapeReader {
             let (cx, cy) = parseRadialFillCenter(pathEl.firstChild(localName: "fillToRect"))
             return .radialGradient(stops: stops, centerX: cx, centerY: cy)
         }
-        let angRaw = gradEl.firstChild(localName: "lin")?.attribute(localName: "ang").flatMap(Double.init) ?? 5_400_000.0
+        let angRaw = DrawingMLColorReader.number(gradEl.firstChild(localName: "lin")?.attribute(localName: "ang")) ?? 5_400_000.0
         return .linearGradient(stops: stops, angleDegrees: angRaw / 60_000.0)
     }
 
     private static func parseRadialFillCenter(_ fillRect: SwiftOfficeCore.XMLElement?) -> (Double, Double) {
-        let l = (fillRect?.attribute(localName: "l").flatMap(Double.init) ?? 50_000.0) / 100_000.0
-        let t = (fillRect?.attribute(localName: "t").flatMap(Double.init) ?? 50_000.0) / 100_000.0
-        let r = (fillRect?.attribute(localName: "r").flatMap(Double.init) ?? 50_000.0) / 100_000.0
-        let b = (fillRect?.attribute(localName: "b").flatMap(Double.init) ?? 50_000.0) / 100_000.0
+        let l = (DrawingMLColorReader.number(fillRect?.attribute(localName: "l")) ?? 50_000.0) / 100_000.0
+        let t = (DrawingMLColorReader.number(fillRect?.attribute(localName: "t")) ?? 50_000.0) / 100_000.0
+        let r = (DrawingMLColorReader.number(fillRect?.attribute(localName: "r")) ?? 50_000.0) / 100_000.0
+        let b = (DrawingMLColorReader.number(fillRect?.attribute(localName: "b")) ?? 50_000.0) / 100_000.0
         return (min(max((l + (1.0 - r)) * 0.5, 0), 1), min(max((t + (1.0 - b)) * 0.5, 0), 1))
     }
 
@@ -354,13 +354,13 @@ extension DrawingMLShapeReader {
     }
 
     private static func position(of stop: SwiftOfficeCore.XMLElement) -> Double {
-        stop.attribute(localName: "pos").flatMap(Double.init) ?? 0
+        DrawingMLColorReader.number(stop.attribute(localName: "pos")) ?? 0
     }
 
     /// The part of a picture that fills a shape, after `a:srcRect` and after `a:fillRect`, which can reach beyond the shape.
     package static func parseCrop(of fill: SwiftOfficeCore.XMLElement) -> ImageCrop {
         func sides(_ node: SwiftOfficeCore.XMLElement?) -> [Double] {
-            ["l", "t", "r", "b"].map { (node?.attribute(localName: $0).flatMap(Double.init) ?? 0) / 1_000 }
+            ["l", "t", "r", "b"].map { (DrawingMLColorReader.number(node?.attribute(localName: $0)) ?? 0) / 1_000 }
         }
         let own = sides(fill.firstChild(localName: "srcRect"))
         let place = sides(fill.firstChild(localName: "stretch")?.firstChild(localName: "fillRect")).map { min($0, 0) }
@@ -373,7 +373,7 @@ extension DrawingMLShapeReader {
 
     /// In percent.
     package static func parseOpacity(of blip: SwiftOfficeCore.XMLElement) -> Double {
-        let amount = blip.firstChild(localName: "alphaModFix")?.attribute(localName: "amt").flatMap(Double.init)
+        let amount = DrawingMLColorReader.number(blip.firstChild(localName: "alphaModFix")?.attribute(localName: "amt"))
         return min(max((amount ?? 100_000) / 1_000, 0), 100)
     }
 
@@ -381,7 +381,7 @@ extension DrawingMLShapeReader {
         guard let outer = effectLst?.firstChild(localName: "outerShdw") else { return nil }
         let blur = outer.attribute(localName: "blurRad").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(4)
         let dist = outer.attribute(localName: "dist").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(2)
-        let dirRaw = outer.attribute(localName: "dir").flatMap(Double.init) ?? 5_400_000.0
+        let dirRaw = DrawingMLColorReader.number(outer.attribute(localName: "dir")) ?? 5_400_000.0
         let parsedColor = DrawingMLColorReader.read(outer) ?? .black
 
         var baseColor = parsedColor

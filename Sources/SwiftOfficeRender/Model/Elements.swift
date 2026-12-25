@@ -214,6 +214,8 @@ package struct PreservedRelationship: Sendable, Hashable, Codable {
 /// An object that SwiftOffice keeps but cannot edit, such as SmartArt. It is saved as it was read.
 public struct PreservedElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     /// Position on the slide, or `nil` when the file does not give one. Setting it moves the object.
     public var frame: OfficeFrame? {
@@ -287,6 +289,8 @@ public struct TextBox: Sendable, Hashable, Codable {
     /// Number of the shape on its slide, which animations refer to. `nil` gets one when the file is saved, and
     /// duplicates are renumbered.
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     /// Shown in the Selection Pane of Office. `nil` gets a name such as `TextBox 3`.
     public var name: String?
     /// `.zero` in a placeholder means the position of the layout.
@@ -300,6 +304,10 @@ public struct TextBox: Sendable, Hashable, Codable {
     public var altText: String?
     public var hyperlink: OfficeHyperlink?
     public var placeholder: PlaceholderDescriptor?
+
+    private enum CodingKeys: String, CodingKey {
+        case shapeID, name, frame, text, fill, stroke, rotation, altText, hyperlink, placeholder
+    }
 
     public init(
         _ text: TextBody,
@@ -353,6 +361,8 @@ public struct TextBox: Sendable, Hashable, Codable {
 /// A shape with an outline, a fill and optional text.
 public struct AutoShape: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     public var frame: OfficeFrame
     /// Ignored when `customGeometry` is set.
@@ -374,6 +384,11 @@ public struct AutoShape: Sendable, Hashable, Codable {
     public var isDecorative: Bool
     public var hyperlink: OfficeHyperlink?
     public var placeholder: PlaceholderDescriptor?
+
+    private enum CodingKeys: String, CodingKey {
+        case shapeID, name, frame, geometry, customGeometry, adjustments, fill, stroke, shadow, text, rotation
+        case isFlippedHorizontally, isFlippedVertically, altText, isDecorative, hyperlink, placeholder
+    }
 
     public init(
         _ geometry: PresetGeometry = .rectangle,
@@ -514,6 +529,8 @@ public struct PictureMedia: Sendable, Hashable, Codable {
 /// A picture on a slide or page.
 public struct Picture: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     public var frame: OfficeFrame
     public var image: ImageAsset
@@ -594,6 +611,8 @@ public struct Picture: Sendable, Hashable, Codable {
 /// A line between two points. It does not stick to shapes when they move.
 public struct Connector: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     /// Rectangle around the line. The line runs from the top-left to the bottom-right corner unless it is flipped.
     public var frame: OfficeFrame
@@ -700,6 +719,8 @@ public struct Connector: Sendable, Hashable, Codable {
 /// Shapes that move and scale together.
 public struct ShapeGroup: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     public var frame: OfficeFrame
     /// The area, in the coordinates of `elements`, that is scaled into `frame`. `nil` means that the elements use the
@@ -786,10 +807,16 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
 /// A table with its place on the slide.
 public struct SlideTableElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     public var frame: OfficeFrame
     public var table: SlideTable
     public var altText: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case shapeID, name, frame, table, altText
+    }
 
     /// Rows and columns are scaled to a `frame` with a size. Rows still grow with their text.
     public init(
@@ -821,6 +848,8 @@ public struct SlideTableElement: Sendable, Hashable, Codable {
 /// `PPTX_CHART_WORKBOOK_NOT_UPDATED`: the slide shows your change, and "Edit Data" the data from before.
 public struct ChartElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
+    /// Switched off in the selection pane of the file.
+    var hiddenMark = FromFile(value: false)
     public var name: String?
     public var frame: OfficeFrame
     public var chart: OfficeChart
@@ -934,6 +963,34 @@ public indirect enum PageElement: Sendable, Hashable, Codable {
         case .connector(let v): return v.name
         case .group(let v): return v.name
         case .preserved(let v): return v.name
+        }
+    }
+
+    /// Hidden elements stay in the file and are not drawn.
+    package var isHidden: Bool {
+        get {
+            switch self {
+            case .textBox(let v): return v.hiddenMark.value
+            case .shape(let v): return v.hiddenMark.value
+            case .picture(let v): return v.hiddenMark.value
+            case .table(let v): return v.hiddenMark.value
+            case .chart(let v): return v.hiddenMark.value
+            case .connector(let v): return v.hiddenMark.value
+            case .group(let v): return v.hiddenMark.value
+            case .preserved(let v): return v.hiddenMark.value
+            }
+        }
+        set {
+            switch self {
+            case .textBox(var v): v.hiddenMark.value = newValue; self = .textBox(v)
+            case .shape(var v): v.hiddenMark.value = newValue; self = .shape(v)
+            case .picture(var v): v.hiddenMark.value = newValue; self = .picture(v)
+            case .table(var v): v.hiddenMark.value = newValue; self = .table(v)
+            case .chart(var v): v.hiddenMark.value = newValue; self = .chart(v)
+            case .connector(var v): v.hiddenMark.value = newValue; self = .connector(v)
+            case .group(var v): v.hiddenMark.value = newValue; self = .group(v)
+            case .preserved(var v): v.hiddenMark.value = newValue; self = .preserved(v)
+            }
         }
     }
 

@@ -93,6 +93,46 @@ struct ShapeLookTests {
         #expect(abs((Theme.office.resolveColor(color)?.alpha ?? 0) - 0.5) < 0.001)
     }
 
+    /// Swift reads `nan` and `inf` as numbers, and long chains of factors get there by themselves.
+    @Test(arguments: ["nan", "inf", "-inf", "1e308", "-1e308", "1e999"])
+    func strangeNumbersDoNotStopAnExport(number: String) throws {
+        let names = ["tint", "shade", "lumMod", "lumOff", "satMod", "satOff", "hueMod", "hueOff", "alpha", "alphaMod", "alphaOff"]
+        let chain = [number, "9e9"].map { String(repeating: "<a:hueMod val=\"\($0)\"/>", count: 50) }.joined()
+        let colors = (names.map { "<a:\($0) val=\"\(number)\"/>" } + [chain]).map { "<a:srgbClr val=\"4472C4\">\($0)</a:srgbClr>" }
+        let fills = colors.flatMap { color in
+            [
+                "<a:solidFill>\(color)</a:solidFill>", "<a:pattFill prst=\"pct50\"><a:fgClr>\(color)</a:fgClr></a:pattFill>",
+                "<a:gradFill><a:gsLst><a:gs pos=\"\(number)\">\(color)</a:gs><a:gs pos=\"100000\">\(color)</a:gs></a:gsLst>"
+                    + "<a:lin ang=\"\(number)\"/></a:gradFill>"
+            ]
+        }
+        let shapes = fills.enumerated().map { index, fill in
+            Self.shape(fill + "<a:ln w=\"25400\">\(fill)</a:ln>", id: 40 + index, x: index * 10)
+        }.joined()
+        let deck = try Self.deck(shapes), page = try deck.pages().page(at: 0)
+        for format in [OfficeExportFormat.pdf, .svg, .html, .png(scale: 0.5)] { #expect(try !page.export(format).isEmpty) }
+        #expect(try !page.softwarePNGData(scale: 0.5).isEmpty)
+    }
+
+    @Test func strangeNumbersOfPicturesDoNotStopAnExport() throws {
+        let frame = OfficeFrame.pt(x: 0, y: 0, width: 80, height: 80)
+        for number in ["nan", "inf", "-inf", "1e308", "-1e308"] {
+            let blip = "<f><blip><alphaModFix amt=\"\(number)\"/></blip><srcRect l=\"\(number)\" t=\"\(number)\"/>"
+                + "<stretch><fillRect l=\"\(number)\" b=\"\(number)\"/></stretch></f>"
+            let root = try XMLTreeParser.parse(Data(blip.utf8), partName: "f", limits: .standard).root
+            let opacity = ShapeReader.parseOpacity(of: try #require(root.firstChild(localName: "blip")))
+            #expect((0...100).contains(opacity))
+            for percent in [opacity, Double(number) ?? 0] {
+                let fill = OfficeFillStyle.picture(try Self.picture([9, 9, 9]), crop: ShapeReader.parseCrop(of: root), opacityPercent: percent)
+                let page = OfficePage(size: OfficeSize(width: .pt(99), height: .pt(99)), elements: [
+                    .shape(AutoShape(.rectangle, frame: frame, fill: fill))
+                ])
+                for format in [OfficeExportFormat.pdf, .svg, .html, .png(scale: 0.5)] { #expect(try !page.export(format).isEmpty) }
+                #expect(try !page.softwarePNGData(scale: 0.5).isEmpty)
+            }
+        }
+    }
+
     // MARK: Styles of the theme
 
     @Test func stylesTakeFillsAndLinesOfTheTheme() throws {
@@ -242,10 +282,15 @@ struct ShapeLookTests {
         let deck = try Self.deck(
             Self.shape(red, id: 20, attributes: hidden) + group(21, hidden, Self.shape(red, id: 22, x: 100))
                 + group(23, "", Self.shape(red, id: 24, x: 200, attributes: hidden) + Self.shape(red, id: 25, x: 300)) + title
+                // Real files use a number twice. This shape has that of the first one and is not hidden.
+                + Self.shape(red, id: 20, x: 500)
         )
-        let drawn = try Self.pixels(deck, at: [(40, 40), (140, 40), (240, 40), (340, 40), (440, 40)])
-        #expect(drawn.map { $0 == [255, 0, 0] } == [false, false, false, true, false])
-        #expect(deck.slides[0].elements.count == 4 && deck.slides[0].title == "Hidden title")
+        let places = [(40, 40), (140, 40), (240, 40), (340, 40), (440, 40), (540, 40)]
+        #expect(try Self.pixels(deck, at: places).map { $0 == [255, 0, 0] } == [false, false, false, true, false, true])
+        // Elements that are written anew stay hidden.
+        let copy = try Presentation(data: Presentation(slides: [Slide(elements: deck.slides[0].elements)]).data())
+        #expect(try Self.pixels(copy, at: places).map { $0 == [255, 0, 0] } == [false, false, false, true, false, true])
+        #expect(deck.slides[0].elements.count == 5 && deck.slides[0].title == "Hidden title")
         #expect(try !String(decoding: deck.pages().page(at: 0).export(.svg), as: UTF8.self).contains("Hidden title"))
     }
 }

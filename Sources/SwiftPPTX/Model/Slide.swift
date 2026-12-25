@@ -261,8 +261,6 @@ public struct Slide: Sendable, Hashable, Codable, CustomStringConvertible {
     public var showsMasterShapes: Bool
     var preservedRootAttributes: [SwiftOfficeCore.XMLAttribute] = []
     var preservedSlideNodes: [SwiftOfficeCore.XMLElement] = []
-    /// Elements that are switched off in the file. They stay there and are not drawn.
-    var hiddenShapeIDs: Set<UInt32> = []
     var sourcePartPath: String?
     var sourceIdentity: UUID?
     var isSourceCopy = false

@@ -44,12 +44,15 @@ package struct RGBColor: Hashable, Sendable {
     }
 
     fileprivate func with(alpha: Double) -> RGBColor {
-        RGBColor(r: r, g: g, b: b, alpha: min(max(alpha, 0), 1))
+        RGBColor(r: r, g: g, b: b, alpha: Self.unit(alpha))
     }
+
+    /// From 0 to 1, also for what huge factors leave: `min` and `max` let NaN through.
+    private static func unit(_ value: Double) -> Double { value.isNaN ? 0 : min(max(value, 0), 1) }
 
     fileprivate func inLinearLight(_ change: (Double) -> Double) -> RGBColor {
         func changed(_ stored: Double) -> Double {
-            let light = change(Self.light(stored))
+            let light = Self.unit(change(Self.light(stored)))
             return light <= 0.003_130_8 ? light * 12.92 : 1.055 * pow(light, 1 / 2.4) - 0.055
         }
         return RGBColor(r: changed(r), g: changed(g), b: changed(b), alpha: alpha)
@@ -58,8 +61,8 @@ package struct RGBColor: Hashable, Sendable {
     fileprivate func inHSL(_ change: (inout (hue: Double, saturation: Double, lightness: Double)) -> Void) -> RGBColor {
         var color = Theme.rgbToHSL(r, g, b)
         change(&color)
-        let turn = color.hue - color.hue.rounded(.down)
-        let changed = Theme.hslToRGB(turn, min(max(color.saturation, 0), 1), min(max(color.lightness, 0), 1))
+        let turn = color.hue.isFinite ? color.hue - color.hue.rounded(.down) : 0
+        let changed = Theme.hslToRGB(turn, Self.unit(color.saturation), Self.unit(color.lightness))
         return RGBColor(r: changed.0, g: changed.1, b: changed.2, alpha: alpha)
     }
 

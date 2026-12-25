@@ -423,7 +423,7 @@ extension AppleDrawing {
             fillPath(path, fill.patternPicture(width: box.width, height: box.height, theme: theme), boundsOverride: box)
         case .picture(let asset, let crop, let opacity):
             context.saveGState()
-            context.setAlpha(CGFloat(opacity / 100))
+            context.setAlpha(CGFloat(OfficeFillStyle.share(opacity)))
             drawPictureFill(path: path, asset: asset, crop: crop, boundsOverride: boundsOverride)
             context.restoreGState()
         }

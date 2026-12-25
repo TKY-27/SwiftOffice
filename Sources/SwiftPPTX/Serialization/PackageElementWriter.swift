@@ -49,6 +49,31 @@ extension PackageSerializer {
         sourceSlidePartPath: String?,
         groupDepth: Int = 0
     ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
+        var node = try serializeContent(
+            element, idAllocator: &idAllocator, slidePartPath: slidePartPath, sourceSlidePartPath: sourceSlidePartPath,
+            groupDepth: groupDepth
+        )
+        if element.isHidden { Self.hide(&node) }
+        return node
+    }
+
+    private static func hide(_ node: inout SwiftOfficeCore.XMLElement) {
+        guard case .element(var properties)? = node.children.first,
+              let index = properties.children.firstIndex(where: { child in
+                  if case .element(let inner) = child { inner.localName == "cNvPr" } else { false }
+              }), case .element(var named) = properties.children[index] else { return }
+        named[attribute: "hidden"] = "1"
+        properties.children[index] = .element(named)
+        node.children[0] = .element(properties)
+    }
+
+    private mutating func serializeContent(
+        _ element: PageElement,
+        idAllocator: inout SlideShapeIDAllocator,
+        slidePartPath: String,
+        sourceSlidePartPath: String?,
+        groupDepth: Int
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement {
         switch element {
         case .textBox(let tb):
             let id = idAllocator.allocate(preferred: tb.shapeID)

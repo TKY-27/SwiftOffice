@@ -75,8 +75,6 @@ enum PackageReader {
         var shapeNamespaces: [String: String] = [:]
         var referencedTimingShapeIDs: Set<UInt32> = []
         var foldedShapes: [Int: TextBody] = [:]
-        /// Shapes that a user has switched off in the selection pane.
-        var hiddenShapeIDs: Set<UInt32> = []
         /// Fills and lines of the theme, which styles of shapes refer to.
         lazy var formatScheme: SwiftOfficeCore.XMLElement? = (try? package.xmlPart(themePath ?? "/ppt/theme/theme1.xml", limits: limits))?
             .root.firstChild(localName: "themeElements")?.firstChild(localName: "fmtScheme")
@@ -582,7 +580,6 @@ extension PackageReader {
                 if let spTree = child.firstChild(localName: "spTree") {
                     context.shapeNamespaces = MarkupCompatibility.collectNamespaces(on: child)
                     slide.elements = try parseShapeTree(spTree, slide: &slide, context: &context, isTopLevel: true)
-                    slide.hiddenShapeIDs = context.hiddenShapeIDs
                 }
             case "clrMapOvr":
                 if child.firstChild(localName: "overrideClrMapping") != nil

@@ -15,6 +15,9 @@ extension OfficeFillStyle {
         }
     }
 
+    /// A percentage as a share from 0 to 1. A picture without a number for it is opaque.
+    static func share(_ percent: Double) -> Double { percent.isNaN ? 1 : min(max(percent / 100, 0), 1) }
+
     /// A pattern as a picture for an area of this size in points, so that all formats draw the same. Other fills stay.
     func patternPicture(width: Double, height: Double, theme: Theme) -> OfficeFillStyle {
         guard case .pattern(let name, let front, let back) = self else { return self }
@@ -26,7 +29,7 @@ extension OfficeFillStyle {
         let scale = min(max(Int((1_000_000 / Double(columns * rows)).squareRoot()), 1), 4)
         let colors = [back, front].map { color -> [UInt8] in
             let value = theme.resolveRGBA(color)
-            return [value.red, value.green, value.blue, value.alpha].map { UInt8((min(max($0, 0), 1) * 255).rounded()) }
+            return [value.red, value.green, value.blue, value.alpha].map { UInt8(clampedInt(($0 * 255).rounded(), min: 0, max: 255)) }
         }
         let tile = Self.tiles[name] ?? Self.tiles["pct50"] ?? 0
         var pixels: [UInt8] = []

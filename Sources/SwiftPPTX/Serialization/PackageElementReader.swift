@@ -23,6 +23,11 @@ extension PackageReader {
         return id
     }
 
+    private static func isHidden(_ element: SwiftOfficeCore.XMLElement) -> Bool {
+        let properties = element.elementChildren.first?.firstChild(localName: "cNvPr")
+        return parseOptionalBool(properties?.attribute(localName: "hidden")) == true
+    }
+
     static func parseShapeTree(
         _ container: SwiftOfficeCore.XMLElement,
         slide: inout Slide,
@@ -40,10 +45,8 @@ extension PackageReader {
             context.hasSeveralSubtitles = roles.count { $0 == .subtitle } > 1
         }
         for (position, child) in container.elementChildren.enumerated() {
-            let properties = child.elementChildren.first?.firstChild(localName: "cNvPr")
-            if parseOptionalBool(properties?.attribute(localName: "hidden")) == true, let id = parseShapeID(properties) {
-                context.hiddenShapeIDs.insert(id)
-            }
+            let count = elements.count
+            defer { if elements.count > count, isHidden(child) { elements[count].isHidden = true } }
             switch child.localName {
             case "nvGrpSpPr", "grpSpPr":
                 continue
@@ -136,7 +139,7 @@ extension PackageReader {
                 adjustments: adjustments, fill: fill, stroke: stroke, shadow: shadow,
                 rotation: rotation, flipH: flipH, flipV: flipV, hyperlink: hyperlink,
                 // The property stands for one placeholder only, so with several of them each stays an element.
-                keepElement: isTargetedByTiming || shapeID.map { context.hiddenShapeIDs.contains($0) } ?? false
+                keepElement: isTargetedByTiming || isHidden(sp)
                     || (SlideTextRole(ph) == .title ? context.hasSeveralTitles : context.hasSeveralSubtitles)
             )
             if folded {
