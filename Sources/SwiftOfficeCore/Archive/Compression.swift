@@ -126,6 +126,34 @@ package enum Compression {
 }
 
 extension Compression {
+    private static func pumpDeflate(
+        stream: inout z_stream,
+        scratch: inout [UInt8],
+        flush: Int32,
+        output: inout Data
+    ) throws(OfficeError) -> Int32 {
+        // scratch has fixed count == chunkSize, so avail_out == outBuf.count is always in bounds.
+        let status: Int32 = scratch.withUnsafeMutableBufferPointer { outBuf in
+            stream.next_out = outBuf.baseAddress
+            stream.avail_out = uInt(chunkSize)
+            return c_deflate(&stream, flush)
+        }
+        let produced = chunkSize - Int(stream.avail_out)
+        if produced > 0 && produced <= chunkSize {
+            // 0 < produced <= chunkSize == outBuf.count, so [base, base + produced) is in bounds.
+            scratch.withUnsafeBufferPointer { outBuf in
+                if let base = outBuf.baseAddress { output.append(base, count: produced) }
+            }
+        }
+        if status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR {
+            throw .damaged("Compression failed (status \(status))")
+        }
+        if flush == Z_FINISH && produced == 0 && status == Z_BUF_ERROR {
+            throw .damaged("Compressed stream terminated unexpectedly")
+        }
+        return status
+    }
+
     private static func compress(
         _ data: Data,
         level: Int32,
@@ -133,28 +161,20 @@ extension Compression {
     ) throws(OfficeError) -> Data {
         var stream = z_stream()
         let initStatus = deflateInit2_(
-            &stream,
-            level,
-            Z_DEFLATED,
-            windowBits,
-            8,
-            Z_DEFAULT_STRATEGY,
-            ZLIB_VERSION,
-            Int32(MemoryLayout<z_stream>.size)
+            &stream, level, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)
         )
         guard initStatus == Z_OK else {
             throw .damaged("Failed to initialize compressor (status \(initStatus))")
         }
-        defer {
-            deflateEnd(&stream)
-        }
+        defer { deflateEnd(&stream) }
 
         if let singleShot = trySingleShotCompress(data, stream: &stream) {
             return singleShot
         }
 
         var output = Data()
-        output.reserveCapacity(max(64, data.count / 2))
+        output.reserveCapacity(max(64, min(data.count / 4, 256 * 1024)))
         var scratch = [UInt8](repeating: 0, count: chunkSize)
 
         try data.withTypedUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) throws(OfficeError) in
@@ -170,31 +190,9 @@ extension Compression {
                     stream.avail_in = uInt(feed)
                     inputOffset += feed
                 }
-
                 let flush: Int32 = inputOffset >= inputTotal ? Z_FINISH : Z_NO_FLUSH
-                let status: Int32 = scratch.withUnsafeMutableBufferPointer { outBuf in
-                    stream.next_out = outBuf.baseAddress
-                    stream.avail_out = uInt(chunkSize)
-                    return c_deflate(&stream, flush)
-                }
-
-                let produced = chunkSize - Int(stream.avail_out)
-                if produced > 0 {
-                    scratch.withUnsafeBufferPointer { outBuf in
-                        if let base = outBuf.baseAddress {
-                            output.append(base, count: produced)
-                        }
-                    }
-                }
-
-                if status == Z_STREAM_END {
+                if try pumpDeflate(stream: &stream, scratch: &scratch, flush: flush, output: &output) == Z_STREAM_END {
                     break
-                }
-                if status != Z_OK && status != Z_BUF_ERROR {
-                    throw .damaged("Compression failed (status \(status))")
-                }
-                if flush == Z_FINISH && produced == 0 && status == Z_BUF_ERROR {
-                    throw .damaged("Compressed stream terminated unexpectedly")
                 }
             }
         }
@@ -203,7 +201,7 @@ extension Compression {
     }
 
     private static func trySingleShotCompress(_ data: Data, stream: inout z_stream) -> Data? {
-        let maxSingleShot = Int(min(UInt64(uInt.max) - 1024, UInt64(Int.max)))
+        let maxSingleShot = 256 * 1024
         guard data.count <= maxSingleShot else { return nil }
         let bound = Int(deflateBound(&stream, uLong(data.count))) + 32
         guard bound <= maxSingleShot else { return nil }
@@ -229,6 +227,71 @@ extension Compression {
         }
         deflateReset(&stream)
         return nil
+    }
+
+    package static func deflateStream(
+        level: Int32 = Z_DEFAULT_COMPRESSION,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio,
+        produce: ((UnsafeRawBufferPointer) throws -> Void) throws -> Void
+    ) throws -> CompressedEntrySlice {
+        var stream = z_stream()
+        let initStatus = deflateInit2_(
+            &stream, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else {
+            throw OfficeError.damaged("Failed to initialize compressor (status \(initStatus))")
+        }
+        defer { deflateEnd(&stream) }
+
+        var crc: uLong = crc32(0, nil, 0)
+        var uncompressedSize = 0
+        var output = Data()
+        var scratch = [UInt8](repeating: 0, count: chunkSize)
+        let maxFeed = Int(min(UInt64(uInt.max), UInt64(Int.max)))
+
+        try produce { raw in
+            // Bytef is UInt8 (size 1, alignment 1), so binding any non-empty raw buffer is valid.
+            guard !raw.isEmpty, let base = raw.baseAddress?.assumingMemoryBound(to: Bytef.self) else { return }
+            let (nextSize, overflow) = uncompressedSize.addingReportingOverflow(raw.count)
+            guard !overflow else { throw OfficeError.damaged("Uncompressed stream size overflow") }
+            uncompressedSize = nextSize
+            var offset = 0
+            while offset < raw.count {
+                let step = min(raw.count - offset, maxFeed)
+                // 0 <= offset < raw.count and offset + step <= raw.count, so [ptr, ptr + step) is in bounds.
+                let ptr = UnsafeMutablePointer(mutating: base.advanced(by: offset))
+                crc = crc32(crc, ptr, uInt(step))
+                stream.next_in = ptr
+                stream.avail_in = uInt(step)
+                offset += step
+                while stream.avail_in > 0 {
+                    _ = try pumpDeflate(stream: &stream, scratch: &scratch, flush: Z_NO_FLUSH, output: &output)
+                }
+            }
+        }
+
+        if uncompressedSize == 0 {
+            return CompressedEntrySlice(
+                rawCompressed: Data(), method: ZIPArchive.methodStored, crc32: 0,
+                uncompressedSize: 0, maxCompressionRatio: maxCompressionRatio
+            )
+        }
+        stream.next_in = nil
+        stream.avail_in = 0
+        while try pumpDeflate(stream: &stream, scratch: &scratch, flush: Z_FINISH, output: &output) != Z_STREAM_END {}
+
+        let finalPacked = try enforceCompressionRatio(
+            packed: output,
+            uncompressedSize: uncompressedSize
+        ) { () throws(OfficeError) -> Data in
+            try inflate(output, maxUncompressedSize: uncompressedSize, maxCompressionRatio: 0)
+        }
+        return CompressedEntrySlice(
+            rawCompressed: finalPacked, method: ZIPArchive.methodDeflate,
+            crc32: UInt32(crc & 0xFFFF_FFFF), uncompressedSize: uncompressedSize,
+            maxCompressionRatio: maxCompressionRatio
+        )
     }
 
     private static func decompress(
@@ -536,5 +599,67 @@ package enum Compression {
             maxCompressionRatio: maxCompressionRatio
         )
     }
+
+    package static func deflateStream(
+        level: Int32 = -1,
+        maxCompressionRatio: Int = SecurityLimits.standard.maxCompressionRatio,
+        produce: ((UnsafeRawBufferPointer) throws -> Void) throws -> Void
+    ) throws -> CompressedEntrySlice {
+        _ = level
+        var buffer = Data()
+        try produce { raw in
+            // UInt8 has size 1 and alignment 1, so binding raw.count bytes from raw.baseAddress is in bounds.
+            if !raw.isEmpty, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                buffer.append(base, count: raw.count)
+            }
+        }
+        if buffer.isEmpty {
+            return CompressedEntrySlice(
+                rawCompressed: Data(), method: ZIPArchive.methodStored, crc32: 0,
+                uncompressedSize: 0, maxCompressionRatio: maxCompressionRatio
+            )
+        }
+        return CompressedEntrySlice(
+            rawCompressed: try deflateWithinRatio(buffer),
+            method: ZIPArchive.methodDeflate,
+            crc32: PureCRC32.checksum(buffer),
+            uncompressedSize: buffer.count,
+            maxCompressionRatio: maxCompressionRatio
+        )
+    }
 }
 #endif
+
+extension Compression {
+    /// Readers, this one included, refuse content that unpacks to far more than its packed size: Apache POI from 100:1.
+    /// Repetitive XML can get there, so its first bytes go into stored blocks, which are not compressed.
+    package static func deflateWithinRatio(_ data: Data) throws(OfficeError) -> Data {
+        let packed = try deflate(data)
+        return try enforceCompressionRatio(packed: packed, uncompressedSize: data.count) { data }
+    }
+
+    static func enforceCompressionRatio(
+        packed: Data,
+        uncompressedSize: Int,
+        uncompressedData: () throws(OfficeError) -> Data
+    ) throws(OfficeError) -> Data {
+        let storedCount = uncompressedSize / 100
+        guard packed.count < storedCount else { return packed }
+        let data = try uncompressedData()
+        var output = Data()
+        var rest = data.prefix(storedCount)
+        while !rest.isEmpty {
+            let block = rest.prefix(65_535)
+            let length = UInt16(block.count)
+            output.append(0) // a stored block that is not the last one
+            for field in [length, ~length] {
+                // field.littleEndian is a 2-byte UInt16 value, so withUnsafeBytes exposes 2 valid bytes.
+                withUnsafeBytes(of: field.littleEndian) { output.append(contentsOf: $0) }
+            }
+            output.append(block)
+            rest = rest.dropFirst(block.count)
+        }
+        output.append(try deflate(Data(data.dropFirst(storedCount))))
+        return output
+    }
+}

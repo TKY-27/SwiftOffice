@@ -24,88 +24,90 @@ extension Worksheet {
         nextCommentsID: inout Int,
         formulas: DynamicFormulas,
         hasDynamicArray: inout Bool
-    ) throws -> Data {
+    ) throws -> ZIPEntryPayload {
         try checkArrayParts()
         let normPart = OPCPackage.normalizePartPath(part)
         var effectiveCells = cells
         // Some imported query tables have names in the definition but empty header cells.
         for table in tables where table.hasHeaderRow { table.syncHeaders(in: &effectiveCells) }
         effectiveCells = withDynamicFormulas(effectiveCells, formulas: formulas)
-        let sourceRoot: SwiftOfficeCore.XMLElement?
-        var rows: Data
-        let end: CellAddress
-        (sourceRoot, rows, end) = try writeSheetRows(
-            package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
-            styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch, externalLinks: externalLinks,
-            dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex, richErrors: richErrors, hasDynamicArray: &hasDynamicArray
-        )
-        var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
-        if root[attribute: "xmlns"] == nil { root[attribute: "xmlns"] = SpreadsheetXML.namespace }
-        if root[attribute: "xmlns:r"] == nil { root[attribute: "xmlns:r"] = OPCNamespaces.relationships }
-        try writeSheetTabColor(root: &root, original: original)
-        writeSheetFreezePane(root: &root, original: original)
+        let plan = try prepareSheetRowPlan(effectiveCells: effectiveCells)
 
+        func applyPostSheetData(_ root: inout SwiftOfficeCore.XMLElement) throws {
+            try writeFilterMergesFormattingAndValidations(
+                root: &root, part: normPart, original: original, styles: &styles, package: &package
+            )
+            writeHyperlinksSection(
+                part: part, normPart: normPart, root: &root, original: original,
+                effectiveCells: effectiveCells, package: &package
+            )
+            try writeDrawingSection(
+                part: part, normPart: normPart, root: &root, original: original, limits: limits,
+                package: &package, nextMediaID: &nextMediaID, nextChartID: &nextChartID, nextDrawingID: &nextDrawingID
+            )
+            try writeCommentsAndVMLSection(
+                part: part, normPart: normPart, root: &root, original: original, limits: limits,
+                package: &package, nextCommentsID: &nextCommentsID
+            )
+            try writeTablesSection(
+                part: part, normPart: normPart, root: &root, original: original, package: &package,
+                nextTableFileID: &nextTableFileID, usedTableNumericIDs: &usedTableNumericIDs,
+                usedTableNamesLower: &usedTableNamesLower
+            )
+            try writeSparklinesSection(root: &root, original: original)
+        }
+
+        if original == nil && !plan.rows.isEmpty {
+            let marker = UUID().uuidString
+            var root = SwiftOfficeCore.XMLElement("worksheet")
+            try applyPreSheetData(&root, original: nil, end: plan.end, marker: marker)
+            let preXML = try XMLWriter.serialize(SwiftOfficeCore.XMLDocument(root: root))
+            guard let preSlot = preXML.range(of: Data(marker.utf8)) else {
+                throw OfficeError.invalidWorkbook("Missing sheetData in worksheet")
+            }
+            let slice = try Compression.deflateStream(maxCompressionRatio: limits.maxCompressionRatio) { write in
+                var chunk = [UInt8]()
+                chunk.reserveCapacity(65_536)
+                func flush() throws {
+                    guard !chunk.isEmpty else { return }
+                    // chunk.withUnsafeBytes passes a valid buffer covering exactly chunk.count bytes.
+                    try chunk.withUnsafeBytes(write)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+                chunk.append(contentsOf: preXML[..<preSlot.lowerBound])
+                _ = try writeSheetRows(
+                    package: package, part: part, limits: limits, original: nil, effectiveCells: effectiveCells,
+                    plan: plan, styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch,
+                    externalLinks: externalLinks, dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex,
+                    richErrors: richErrors, hasDynamicArray: &hasDynamicArray
+                ) { rowXML in
+                    chunk.append(contentsOf: rowXML.utf8)
+                    if chunk.count >= 65_536 { try flush() }
+                }
+                try applyPostSheetData(&root)
+                let postXML = try XMLWriter.serialize(SwiftOfficeCore.XMLDocument(root: root))
+                guard let postSlot = postXML.range(of: Data(marker.utf8)) else {
+                    throw OfficeError.invalidWorkbook("Missing sheetData in worksheet")
+                }
+                chunk.append(contentsOf: postXML[postSlot.upperBound...])
+                try flush()
+            }
+            return .compressed(slice)
+        }
+
+        var rows = Data()
+        rows.reserveCapacity(min(effectiveCells.count, 2_000_000) * 32)
+        let sourceRoot = try writeSheetRows(
+            package: package, part: part, limits: limits, original: original, effectiveCells: effectiveCells,
+            plan: plan, styles: &styles, sst: &sst, epoch1904: epoch1904, sameEpoch: sameEpoch,
+            externalLinks: externalLinks, dynamicArrayCellMetaIndex: dynamicArrayCellMetaIndex,
+            richErrors: richErrors, hasDynamicArray: &hasDynamicArray
+        ) { rows.append(contentsOf: $0.utf8) }
+        var root = sourceRoot ?? SwiftOfficeCore.XMLElement("worksheet")
         // A vendor extension can contain a nested <sheetData/>. Only splice into our own slot.
         let marker = rows.isEmpty ? "" : UUID().uuidString
-        let content: [XMLChild] = rows.isEmpty ? [] : [.text(marker)]
-        root.replaceOrderedChild(
-            "sheetData", with: SwiftOfficeCore.XMLElement("sheetData", children: content), order: SpreadsheetSchemaOrder.worksheet
-        )
-        root.replaceOrderedChild(
-            "dimension", with: SwiftOfficeCore.XMLElement("dimension", [("ref", "A1:\(end)")]), order: SpreadsheetSchemaOrder.worksheet
-        )
-
-        // 4. cols, 5. autoFilter, 6. mergeCells, 7. conditionalFormatting, 8. dataValidations
-        try writeColsElement(root: &root, original: original)
-        try writeFilterMergesFormattingAndValidations(
-            root: &root, part: normPart, original: original, styles: &styles, package: &package
-        )
-
-        // 9. hyperlinks & 10. pageMargins / pageSetup
-        writeHyperlinksSection(
-            part: part,
-            normPart: normPart,
-            root: &root,
-            original: original,
-            effectiveCells: effectiveCells,
-            package: &package
-        )
-        writePageMarginsAndSetup(root: &root, original: original)
-
-        // 11. drawings (pictures & charts) & 12. comments + VML legacyDrawing
-        try writeDrawingSection(
-            part: part,
-            normPart: normPart,
-            root: &root,
-            original: original,
-            limits: limits,
-            package: &package,
-            nextMediaID: &nextMediaID,
-            nextChartID: &nextChartID,
-            nextDrawingID: &nextDrawingID
-        )
-        try writeCommentsAndVMLSection(
-            part: part,
-            normPart: normPart,
-            root: &root,
-            original: original,
-            limits: limits,
-            package: &package,
-            nextCommentsID: &nextCommentsID
-        )
-
-        // 13. tables (tableParts) & 14. sparklineGroups (extLst)
-        try writeTablesSection(
-            part: part,
-            normPart: normPart,
-            root: &root,
-            original: original,
-            package: &package,
-            nextTableFileID: &nextTableFileID,
-            usedTableNumericIDs: &usedTableNumericIDs,
-            usedTableNamesLower: &usedTableNamesLower
-        )
-        try writeSparklinesSection(root: &root, original: original)
+        try applyPreSheetData(&root, original: original, end: plan.end, marker: marker)
+        try applyPostSheetData(&root)
 
         let xml = try XMLWriter.serialize(SwiftOfficeCore.XMLDocument(root: root))
         if !rows.isEmpty {
@@ -114,9 +116,75 @@ extension Worksheet {
             }
             rows.insert(contentsOf: xml[..<slot.lowerBound], at: rows.startIndex)
             rows.append(xml[slot.upperBound...])
-            return rows
+            return .uncompressed(rows)
         }
-        return xml
+        return .uncompressed(xml)
+    }
+
+    private func applyPreSheetData(
+        _ root: inout SwiftOfficeCore.XMLElement,
+        original: Worksheet?,
+        end: CellAddress,
+        marker: String
+    ) throws {
+        if root[attribute: "xmlns"] == nil { root[attribute: "xmlns"] = SpreadsheetXML.namespace }
+        if root[attribute: "xmlns:r"] == nil { root[attribute: "xmlns:r"] = OPCNamespaces.relationships }
+        try writeSheetTabColor(root: &root, original: original)
+        writeSheetFreezePane(root: &root, original: original)
+        let content: [XMLChild] = marker.isEmpty ? [] : [.text(marker)]
+        root.replaceOrderedChild(
+            "sheetData",
+            with: SwiftOfficeCore.XMLElement("sheetData", children: content),
+            order: SpreadsheetSchemaOrder.worksheet
+        )
+        root.replaceOrderedChild(
+            "dimension",
+            with: SwiftOfficeCore.XMLElement("dimension", [("ref", "A1:\(end)")]),
+            order: SpreadsheetSchemaOrder.worksheet
+        )
+        try writeColsElement(root: &root, original: original)
+        writePageMarginsAndSetup(root: &root, original: original)
+    }
+
+    private struct SheetRowPlan {
+        let sortedAddrs: [CellAddress]
+        let rows: [(row: Int, range: Range<Int>)]
+        let end: CellAddress
+    }
+
+    private func prepareSheetRowPlan(effectiveCells: [CellAddress: Cell]) throws -> SheetRowPlan {
+        var sortedAddrs = Array(effectiveCells.keys)
+        sortedAddrs.sort()
+        var rowMax = sortedAddrs.last?.row ?? 1
+        var colMax = 1
+        for addr in sortedAddrs where addr.column > colMax { colMax = addr.column }
+        for merge in mergedRanges {
+            let norm = merge.normalized
+            if norm.end.row > rowMax { rowMax = norm.end.row }
+            if norm.end.column > colMax { colMax = norm.end.column }
+        }
+        let extraRows: [Int] = (rowHeights.isEmpty && hiddenRows.isEmpty)
+            ? []
+            : Set(rowHeights.keys).union(hiddenRows).sorted()
+
+        var rows: [(row: Int, range: Range<Int>)] = []
+        rows.reserveCapacity(min(sortedAddrs.count, rowMax) + extraRows.count)
+        var addrIdx = 0
+        var extraIdx = 0
+        while addrIdx < sortedAddrs.count || extraIdx < extraRows.count {
+            let nextAddrRow = addrIdx < sortedAddrs.count ? sortedAddrs[addrIdx].row : Int.max
+            let nextExtraRow = extraIdx < extraRows.count ? extraRows[extraIdx] : Int.max
+            if nextAddrRow <= nextExtraRow {
+                let start = addrIdx
+                while addrIdx < sortedAddrs.count && sortedAddrs[addrIdx].row == nextAddrRow { addrIdx += 1 }
+                rows.append((nextAddrRow, start..<addrIdx))
+                if nextAddrRow == nextExtraRow { extraIdx += 1 }
+            } else {
+                rows.append((nextExtraRow, 0..<0))
+                extraIdx += 1
+            }
+        }
+        return SheetRowPlan(sortedAddrs: sortedAddrs, rows: rows, end: try CellAddress(row: rowMax, column: colMax))
     }
 
     private struct SheetRowWriteState {
@@ -150,6 +218,7 @@ extension Worksheet {
         limits: SecurityLimits,
         original: Worksheet?,
         effectiveCells: [CellAddress: Cell],
+        plan: SheetRowPlan,
         styles: inout SpreadsheetStyles,
         sst: inout SharedStringTable,
         epoch1904: Bool,
@@ -157,23 +226,11 @@ extension Worksheet {
         externalLinks: Int,
         dynamicArrayCellMetaIndex: Int,
         richErrors: RichErrorWriter,
-        hasDynamicArray: inout Bool
-    ) throws -> (SwiftOfficeCore.XMLElement?, Data, CellAddress) {
-        var rowBuckets: [Int: [CellAddress]] = [:]
-        var rowMax = 1
-        var colMax = 1
-        for addr in effectiveCells.keys {
-            rowBuckets[addr.row, default: []].append(addr)
-            if addr.row > rowMax { rowMax = addr.row }
-            if addr.column > colMax { colMax = addr.column }
-        }
-        for merge in mergedRanges {
-            let norm = merge.normalized
-            if norm.end.row > rowMax { rowMax = norm.end.row }
-            if norm.end.column > colMax { colMax = norm.end.column }
-        }
-
-        let modelRows = Set(rowBuckets.keys).union(rowHeights.keys).union(hiddenRows).sorted()
+        hasDynamicArray: inout Bool,
+        emitRow: (String) throws -> Void
+    ) throws -> SwiftOfficeCore.XMLElement? {
+        let sortedAddrs = plan.sortedAddrs
+        let modelRows = plan.rows
         var retainedGroups = Set<String>()
         if let original {
             for (address, group) in original.sourceSharedMasters.values.joined() {
@@ -196,17 +253,16 @@ extension Worksheet {
             retainedSharedFormulaGroups: retainedGroups,
             externalLinks: externalLinks
         )
-        var rows = Data()
-        rows.reserveCapacity(min(effectiveCells.count, 2_000_000) * 32)
-        func emit(_ index: Int, oldRow: SwiftOfficeCore.XMLElement?) throws {
+        func emit(_ index: Int, range: Range<Int>, oldRow: SwiftOfficeCore.XMLElement?) throws {
             guard (1...CellAddress.maxRow).contains(index) else {
                 throw OfficeError.invalidAddress(String(index))
             }
+            let rowAddrs = sortedAddrs[range]
             let xml: String
             if original == nil {
                 xml = try freshRowXML(
                     index: index,
-                    rowAddrs: rowBuckets[index],
+                    rowAddrs: rowAddrs,
                     state: state,
                     styles: &styles,
                     sst: &sst,
@@ -216,7 +272,7 @@ extension Worksheet {
                 let rowEl = try buildMergedRowElement(
                     index: index,
                     oldRow: oldRow,
-                    rowAddrs: rowBuckets[index],
+                    rowAddrs: rowAddrs,
                     state: state,
                     styles: &styles,
                     sst: &sst,
@@ -224,19 +280,19 @@ extension Worksheet {
                 )
                 xml = try XMLWriter.serializeElement(rowEl)
             }
-            rows.append(contentsOf: xml.utf8)
+            try emitRow(xml)
         }
         var next = 0
         func merge(_ index: Int, _ row: SwiftOfficeCore.XMLElement) throws {
-            while next < modelRows.count, modelRows[next] < index {
-                try emit(modelRows[next], oldRow: nil)
+            while next < modelRows.count, modelRows[next].row < index {
+                try emit(modelRows[next].row, range: modelRows[next].range, oldRow: nil)
                 next += 1
             }
-            if next < modelRows.count, modelRows[next] == index {
-                try emit(index, oldRow: row)
+            if next < modelRows.count, modelRows[next].row == index {
+                try emit(index, range: modelRows[next].range, oldRow: row)
                 next += 1
             } else if row[attribute: "s"] != nil {
-                try emit(index, oldRow: row)
+                try emit(index, range: 0..<0, oldRow: row)
             }
         }
         var previous = 0
@@ -250,13 +306,13 @@ extension Worksheet {
             }
         }
         for (index, row) in unordered.sorted(by: { $0.key < $1.key }) { try merge(index, row) }
-        for index in modelRows[next...] { try emit(index, oldRow: nil) }
-        return (root, rows, try CellAddress(row: rowMax, column: colMax))
+        for entry in modelRows[next...] { try emit(entry.row, range: entry.range, oldRow: nil) }
+        return root
     }
 
     private func freshRowXML(
         index: Int,
-        rowAddrs: [CellAddress]?,
+        rowAddrs: ArraySlice<CellAddress>,
         state: SheetRowWriteState,
         styles: inout SpreadsheetStyles,
         sst: inout SharedStringTable,
@@ -270,10 +326,10 @@ extension Worksheet {
             }
             xml += " ht=\"\(height)\" customHeight=\"1\""
         }
-        guard let rowAddrs, !rowAddrs.isEmpty else { return xml + "/>" }
+        guard !rowAddrs.isEmpty else { return xml + "/>" }
         xml.reserveCapacity(rowAddrs.count * 36)
         xml += ">"
-        for address in rowAddrs.sorted() {
+        for address in rowAddrs {
             guard let cell = state.effectiveCells[address] else { continue }
             if dataTable(at: address) == nil, let simple = cell.simpleXML(address, sst: &sst) {
                 xml += simple
@@ -295,7 +351,7 @@ extension Worksheet {
     private func buildMergedRowElement(
         index: Int,
         oldRow: SwiftOfficeCore.XMLElement?,
-        rowAddrs: [CellAddress]?,
+        rowAddrs: ArraySlice<CellAddress>,
         state: SheetRowWriteState,
         styles: inout SpreadsheetStyles,
         sst: inout SharedStringTable,
@@ -328,9 +384,8 @@ extension Worksheet {
         }
         let extra = row.elementChildren.filter { $0.localName != "c" }
         row.children = []
-        if var sortedAddrs = rowAddrs {
-            sortedAddrs.sort()
-            for address in sortedAddrs {
+        if !rowAddrs.isEmpty {
+            for address in rowAddrs {
                 guard let cell = state.effectiveCells[address] else { continue }
                 let old = state.original?.cells[address]
                 let sameContent = Self.isUnchanged(cell.looking(like: old), from: old, sameEpoch: state.sameEpoch)
