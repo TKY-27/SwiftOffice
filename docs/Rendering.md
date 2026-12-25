@@ -116,6 +116,8 @@ A single line is 1.2 times as high as its largest letters, and distances between
 
 SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafiles (`.wmf`, `.emf`) are drawn from their classic records. EMF+ records are ignored.
 
+Shapes take their fills and lines from the theme if they have none of their own. Objects that are switched off in the selection pane are not drawn. Grayscale pictures lose their colors. Other changes of picture colors, such as two shades or more contrast, are not drawn.
+
 ## Charts
 
 Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Single points of other charts look like their series.

@@ -453,6 +453,7 @@ extension VisualElements {
         case .solid(let own): own
         case .none: .scheme(.background1)
         case .linearGradient(let stops, _), .radialGradient(let stops, _, _): stops.first?.color ?? color
+        case .pattern(_, let front, _): front
         case .picture: color
         }
         return PointPaint(fill: fill, line: look.line ?? line, color: ground, explosion: look.explosion ?? 0)

@@ -112,7 +112,7 @@ extension Presentation {
                 context: &context,
                 isTopLevel: false
             ) {
-                artwork += shapes
+                artwork += Self.visible(shapes)
             }
         }
 
@@ -131,7 +131,7 @@ extension Presentation {
         }
 
         let customStyles = preservedStore?.customTableStyles ?? [:]
-        result.elements = (artwork + slide.elements).map { rawElement in
+        result.elements = (artwork + Self.visible(slide.elements)).map { rawElement in
             resolveInheritedElement(
                 rawElement,
                 on: slide,
@@ -263,6 +263,15 @@ extension Presentation {
             return .shape(shape)
         default:
             return element
+        }
+    }
+
+    private static func visible(_ elements: [PageElement]) -> [PageElement] {
+        elements.compactMap { element in
+            if element.isHidden { return nil }
+            guard case .group(var group) = element else { return element }
+            group.elements = visible(group.elements)
+            return .group(group)
         }
     }
 }

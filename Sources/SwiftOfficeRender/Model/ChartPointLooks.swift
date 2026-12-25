@@ -65,7 +65,7 @@ private struct ChartShapeReader: DrawingMLShapeReader {}
 private extension ChartPointLooks.Look {
     init(_ node: SwiftOfficeCore.XMLElement) {
         let properties = node.firstChild(localName: "spPr")
-        if ["noFill", "solidFill", "gradFill"].contains(where: { properties?.firstChild(localName: $0) != nil }) {
+        if ["noFill", "solidFill", "gradFill", "pattFill"].contains(where: { properties?.firstChild(localName: $0) != nil }) {
             fill = ChartShapeReader.parseFill(in: properties, styleEl: nil)
         }
         // A line without a fill of its own only has a width or a dash.

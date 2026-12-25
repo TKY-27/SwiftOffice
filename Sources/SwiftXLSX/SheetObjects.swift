@@ -135,6 +135,7 @@ extension SheetLayout {
 
     func appendObjectElements(in grid: Grid, references: WorksheetReferences, into tiles: inout [Tile: [PageElement]]) throws {
         var charts: [Int: (OfficeChart, SwiftOfficeCore.XMLElement?)] = [:]
+        let theme = formatScheme()
         for part in grid.parts {
             let object = grid.objects[part.object]
             let corner = corner(of: part.tile, in: grid)
@@ -164,10 +165,22 @@ extension SheetLayout {
                     )))
                 }
             case .shape(let shape, let links):
-                let reader = SheetShapeReader(zoom: grid.zoom, links: links, package: package, limits: limits)
+                let reader = SheetShapeReader(zoom: grid.zoom, links: links, package: package, limits: limits, theme: theme)
                 reader.element(shape, frame: frame).map(append)
             }
         }
+    }
+
+    /// Fills and lines of the theme of the workbook.
+    private func formatScheme() -> SwiftOfficeCore.XMLElement? {
+        guard let package else { return nil }
+        func target(_ kind: String, from part: String) -> String? {
+            package.relationships(for: part).first { !$0.isExternal && $0.type.hasSuffix("/" + kind) }
+                .map { OPCPackage.resolveTarget($0.target, relativeTo: part) }
+        }
+        return target("officeDocument", from: "/").flatMap { target("theme", from: $0) }
+            .flatMap { try? package.xmlPart($0, limits: limits) }?.root
+            .firstChild(localName: "themeElements")?.firstChild(localName: "fmtScheme")
     }
 
     /// The element without what lies on other pages.
@@ -210,6 +223,8 @@ struct SheetShapeReader: DrawingMLShapeReader {
     let links: [PreservedPartRelationship]
     let package: OPCPackage?
     let limits: SecurityLimits
+    /// Fills and lines of the theme, which styles of shapes refer to.
+    let theme: SwiftOfficeCore.XMLElement?
 
     func element(_ node: SwiftOfficeCore.XMLElement, frame anchor: OfficeFrame, depth: Int = 0) -> PageElement? {
         let properties = node.firstChild(localName: node.localName == "grpSp" ? "grpSpPr" : "spPr")
@@ -231,7 +246,7 @@ struct SheetShapeReader: DrawingMLShapeReader {
         let geometry = properties?.firstChild(localName: "prstGeom")
         let preset = geometry?[attribute: "prst"] ?? "rect"
         let adjustments = Self.parseAdjustments(geometry?.firstChild(localName: "avLst"))
-        var stroke = Self.parseStroke(properties?.firstChild(localName: "ln"), styleEl: style)
+        var stroke = Self.parseStroke(properties?.firstChild(localName: "ln"), styleEl: style, theme: theme)
         if let width = stroke?.width.points { stroke?.width = .pt(width * zoom) }
         if node.localName == "cxnSp" || ["line", "straightConnector1"].contains(preset) {
             guard let stroke else { return nil }
@@ -242,11 +257,11 @@ struct SheetShapeReader: DrawingMLShapeReader {
             (line.name, line.adjustments) = (name, adjustments)
             return .connector(line)
         }
-        let picture = properties?.firstChild(localName: "blipFill").flatMap(image).map { OfficeFillStyle.picture($0) }
+        let picture = properties?.firstChild(localName: "blipFill").flatMap(pictureFill)
         var shape = AutoShape(
             PresetGeometry(preset),
             customGeometry: properties?.firstChild(localName: "custGeom").flatMap { try? CustomGeometry(xmlElement: $0) },
-            frame: frame, fill: picture ?? Self.parseFill(in: properties, styleEl: style), stroke: stroke,
+            frame: frame, fill: picture ?? Self.parseFill(in: properties, styleEl: style, theme: theme), stroke: stroke,
             text: node.firstChild(localName: "txBody").flatMap { text($0, style: style) }, rotation: transform.rotation
         )
         (shape.name, shape.altText, shape.adjustments) = (name, altText, adjustments)
@@ -261,7 +276,7 @@ struct SheetShapeReader: DrawingMLShapeReader {
         let properties = chart.firstChild(localName: "spPr")
         var stroke = properties?.firstChild(localName: "ln").flatMap { parseStroke($0, styleEl: nil) }
         if let width = stroke?.width.points { stroke?.width = .pt(width * zoom) }
-        let hasFill = ["noFill", "solidFill", "gradFill"].contains { properties?.firstChild(localName: $0) != nil }
+        let hasFill = ["noFill", "solidFill", "gradFill", "pattFill"].contains { properties?.firstChild(localName: $0) != nil }
         let fill = hasFill ? parseFill(in: properties, styleEl: nil) : .solid(.white)
         return fill == .none && stroke == nil ? nil : .shape(AutoShape(.rectangle, frame: frame, fill: fill, stroke: stroke))
     }
@@ -292,6 +307,13 @@ struct SheetShapeReader: DrawingMLShapeReader {
             frame: frame, childCoordinateFrame: area, elements: children, rotation: transform.rotation,
             isFlippedHorizontally: transform.flipH, isFlippedVertically: transform.flipV, name: name, altText: altText
         ))
+    }
+
+    private func pictureFill(_ fill: SwiftOfficeCore.XMLElement) -> OfficeFillStyle? {
+        image(fill).map { image in
+            let opacity = fill.firstChild(localName: "blip").map(Self.parseOpacity) ?? 100
+            return .picture(image, crop: Self.parseCrop(of: fill), opacityPercent: opacity)
+        }
     }
 
     private func image(_ fill: SwiftOfficeCore.XMLElement) -> ImageAsset? {

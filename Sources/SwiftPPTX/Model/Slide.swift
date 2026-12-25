@@ -96,8 +96,8 @@ public struct Slide: Sendable, Hashable, Codable, CustomStringConvertible {
         /// Starts at the center, which is given as a fraction of the slide: 0 is the left or top edge, 1 the right or
         /// bottom.
         case radialGradient(stops: [GradientStop], centerX: Double = 0.5, centerY: Double = 0.5)
-        /// Stretched to the size of the slide.
-        case picture(ImageAsset)
+        /// Stretched to the size of the slide. The opacity goes from 0 (invisible) to 100.
+        case picture(ImageAsset, opacityPercent: Double = 100)
     }
 
     /// How a slide appears during a slide show, and when the next one follows.

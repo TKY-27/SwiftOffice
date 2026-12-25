@@ -147,7 +147,7 @@ extension PresentationValidator {
             )
         }
 
-        if case .picture(let bgAsset) = slide.background {
+        if case .picture(let bgAsset, _) = slide.background {
             validateImageAsset(bgAsset, slideIndex: slideIdx, elementName: "Slide Background", into: &issues)
         }
 

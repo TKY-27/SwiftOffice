@@ -163,6 +163,9 @@ extension ODFWriterRegistry {
         case .linearGradient(let stops, _), .radialGradient(let stops, _, _):
             dropped("Color gradients")
             if let first = stops.first { paint(first.color, into: &properties) }
+        case .pattern(_, let front, _):
+            dropped("Pattern fills")
+            paint(front, into: &properties)
         case .picture: dropped("Picture fills")
         }
         if let stroke, stroke.width > .zero, let color = theme.resolveColor(stroke.color) {

@@ -458,7 +458,7 @@ extension PresentationValidator {
                 return c.composited(over: slideBG)
             }
             return c
-        case .linearGradient, .radialGradient, .picture:
+        case .linearGradient, .radialGradient, .picture, .pattern:
             return nil
         }
     }
