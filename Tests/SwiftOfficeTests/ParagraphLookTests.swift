@@ -132,10 +132,10 @@ struct ParagraphLookTests {
 
     // MARK: Cells
 
-    private static func box(_ angle: Int, _ alignment: CellStyle.Alignment? = nil) throws -> TextBox {
+    private static func box(_ angle: Int, _ alignment: CellStyle.Alignment? = nil, height: Double? = 90) throws -> TextBox {
         var sheet = Worksheet(name: "S")
         try sheet.set(Cell(.text("Heading of a column"), style: CellStyle(alignment: alignment, textRotation: angle)), at: "B2")
-        sheet.rowHeights[2] = 90
+        if let height { sheet.rowHeights[2] = height }
         let page = try Workbook(sheets: [sheet]).pages(ofSheetAt: 0).page(at: 0)
         return try #require(page.elements.lazy.compactMap { element -> TextBox? in
             if case .textBox(let box) = element, !box.text.plainText.isEmpty { box } else { nil }
@@ -152,5 +152,9 @@ struct ParagraphLookTests {
         #expect(abs(up.frame.midY.points + half - cell.maxY.points) < 0.1)
         #expect(up.frame.midX.points - half > cell.x.points && up.frame.midX.points - half < cell.x.points + 3)
         #expect(try abs((Self.box(45, .center).frame.midX - cell.midX).points) < 0.1)
+        // A row without a height of its own grows with it.
+        let grown = try Self.box(90, height: nil).frame.height.points
+        #expect(abs(grown - up.frame.width.points) < 2)
+        #expect(try Self.box(45, height: nil).frame.midY.points - half >= cell.y.points)
     }
 }

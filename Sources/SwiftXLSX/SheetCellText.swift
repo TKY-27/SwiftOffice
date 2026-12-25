@@ -160,9 +160,7 @@ extension Cell {
     /// Excel, it runs beyond the others.
     func turnedBox(_ body: TextBody, in cell: OfficeFrame, zoom: Double) -> TextBox? {
         guard let turn, !body.plainText.isEmpty else { return nil }
-        let size = KinsokuTextLayout.size(of: body, width: 1_000_000, defaultFontSize: 11 * zoom)
-        let (width, height) = (size.width + 1, size.height), angle = turn * .pi / 180
-        let reach = (x: (width * cos(angle) + height * abs(sin(angle))) / 2, y: (width * abs(sin(angle)) + height * cos(angle)) / 2)
+        let reach = reach(of: body, zoom: zoom)
         let padding = 5 * 0.75 / 2 * zoom
         let x = switch body.paragraphs[0].style.alignment {
         case .center: cell.midX.points
@@ -175,7 +173,20 @@ extension Cell {
         case .bottom: cell.maxY.points - reach.y
         }
         return TextBox(
-            body, frame: .pt(x: x - width / 2, y: y - height / 2, width: width, height: height), fill: .none, rotation: -turn
+            body, frame: .pt(x: x - reach.width / 2, y: y - reach.height / 2, width: reach.width, height: reach.height),
+            fill: .none, rotation: -turn
+        )
+    }
+
+    /// The size of the text on one line, and how far it goes from its middle to the sides once it is turned.
+    func reach(of body: TextBody, zoom: Double) -> (width: Double, height: Double, x: Double, y: Double) {
+        var level = body
+        (level.direction, level.wrapsText) = (.horizontal, false)
+        let size = KinsokuTextLayout.size(of: level, width: 1_000_000, defaultFontSize: 11 * zoom)
+        let (width, height) = (size.width + 1, size.height), angle = Double(style.textRotation ?? 0) * .pi / 180
+        return (
+            width, height, x: (width * cos(angle) + height * abs(sin(angle))) / 2,
+            y: (width * abs(sin(angle)) + height * cos(angle)) / 2
         )
     }
 
