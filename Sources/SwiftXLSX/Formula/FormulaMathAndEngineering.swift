@@ -496,13 +496,13 @@ extension FormulaEvaluationEngine {
     }
 
     mutating func extractPairedMatrixNumbers(
-        _ astA: FormulaAST, _ astB: FormulaAST, requireSameShape: Bool, context: EvaluationContext
+        _ astA: FormulaAST, _ astB: FormulaAST, requireSameShape: Bool, mismatch: ExcelError = .na, context: EvaluationContext
     ) throws(ExcelError) -> [(Double, Double)] {
         let aMat = valueToMatrix(evaluateAST(astA, context: context))
         let bMat = valueToMatrix(evaluateAST(astB, context: context))
-        if requireSameShape { guard aMat.count == bMat.count && aMat[0].count == bMat[0].count else { throw .na } }
+        if requireSameShape { guard aMat.count == bMat.count && aMat[0].count == bMat[0].count else { throw mismatch } }
         let aFlat = aMat.flatMap { $0 }, bFlat = bMat.flatMap { $0 }
-        guard aFlat.count == bFlat.count else { throw .na }
+        guard aFlat.count == bFlat.count else { throw mismatch }
         let uses1904 = workbook.uses1904DateSystem
         var pairs: [(Double, Double)] = []
         for idx in aFlat.indices {
