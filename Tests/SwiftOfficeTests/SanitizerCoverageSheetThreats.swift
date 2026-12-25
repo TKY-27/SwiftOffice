@@ -68,6 +68,10 @@ enum SheetThreats {
     // MARK: Metadata, comments, revisions
 
     static let shared: [Threat] = [
+        Threat(name: "printer settings", promise: .everyProfile, forbidden: ["printerSettings", "rIdPrinter"]) { pkg in
+            pkg.addPrinterSettings(from: sheet)
+            try atSheetEnd("<pageSetup xmlns:r=\"\(OOX.rel)\" paperSize=\"9\" r:id=\"rIdPrinter\"/>")(&pkg)
+        },
         Threat(name: "document properties and thumbnail", promise: .everyProfile) { $0.addProperties() },
         Threat(name: "author path and sharing user in the workbook part", promise: .everyProfile) { pkg in
             try pkg.insert("<fileSharing userName=\"THREAT\"/><mc:AlternateContent xmlns:mc=\"\(OOX.mc)\"><mc:Choice Requires=\"x15\""
