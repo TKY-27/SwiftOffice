@@ -173,7 +173,8 @@ struct OpenDocumentSheetTests {
     }
 
     @Test func everyNumberSurvivesAsADuration() throws {
-        var values = [0, 1, 1e-9, 1e-300, 0.1, 1.0 / 3, 2.0 / 86_400, 1e6 + 1.0 / 7, 24.855, 59.999_999_999, 0.1.nextUp, 0.1.nextDown]
+        var values = [0, 1, 1e-9, 1e-300, 0.1, 1.0 / 3, 2.0 / 86_400, 1e6 + 1.0 / 7, 24.855, 59.999_999_999, 0.1.nextUp, 0.1.nextDown,
+                      0.000_115_740_740_740_740_73]
         for step in 1...2_000 { values.append(Double(step) * 0.123_456_789_012_345) }
         for value in values + values.map({ -$0 }) {
             let text = try #require(ODFNumberFormats.duration(days: value))

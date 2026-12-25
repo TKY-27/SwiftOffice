@@ -195,18 +195,18 @@ extension ODFNumberFormats {
         let length = abs(days), total = length * 86_400
         guard total < 1e12 else { return nil }
         // `Int` has 32 bits on some platforms, and 25 days have more milliseconds than that.
-        var minutes = Int64(total / 60)
+        var whole = Int64(total)
         // With what the product has lost, so that every number has a text of its own.
-        var exact = total - Double(minutes * 60) + (-total).addingProduct(length, 86_400)
-        if exact < 0, minutes > 0 { (minutes, exact) = (minutes - 1, exact + 60) }
-        func text(_ minutes: Int64, _ seconds: Double) -> String {
-            let shown = seconds == seconds.rounded() ? String(Int64(seconds)) : String(seconds)
-            let digits = shown.contains("e") ? String(format: "%.18f", seconds) : shown
-            return "\(days < 0 ? "-" : "")PT\(minutes / 60)H\(minutes % 60)M\(digits)S"
+        var fraction = total - Double(whole) + (-total).addingProduct(length, 86_400)
+        if fraction < 0, whole > 0 { (whole, fraction) = (whole - 1, fraction + 1) }
+        func text(_ whole: Int64, _ fraction: Double) -> String {
+            let shown = String(fraction), digits = shown.contains("e") ? String(format: "%.18f", fraction) : shown
+            let end = fraction > 0 ? String(digits.dropFirst()) : ""
+            return "\(days < 0 ? "-" : "")PT\(whole / 3_600)H\(whole / 60 % 60)M\(whole % 60)\(end)S"
         }
-        let short = (exact * 1_000).rounded() / 1_000
-        let result = short < 60 ? text(minutes, short) : text(minutes + 1, 0)
-        return Self.days(in: result) == days ? result : text(minutes, max(0, exact))
+        let short = (fraction * 1_000).rounded() / 1_000
+        let result = short < 1 ? text(whole, short) : text(whole + 1, 0)
+        return Self.days(in: result) == days || fraction >= 1 ? result : text(whole, fraction)
     }
 
     /// The days of a time value, which is a duration. Hours can exceed 24.
@@ -215,7 +215,7 @@ extension ODFNumberFormats {
         var rest = text.dropFirst(negative ? 1 : 0)
         guard rest.first == "P" else { return nil }
         rest = rest.dropFirst()
-        var seconds = 0.0, lastSeconds = 0.0
+        var seconds = 0.0, fraction = 0.0
         if let day = rest.firstIndex(of: "D") {
             guard let days = UInt(rest[..<day]) else { return nil }
             seconds = Double(days) * 86_400
@@ -226,13 +226,19 @@ extension ODFNumberFormats {
         rest = rest.dropFirst()
         for (unit, factor) in [("H" as Character, 3600.0), ("M", 60.0), ("S", 1.0)] {
             guard let index = rest.firstIndex(of: unit) else { continue }
-            guard let value = Double(rest[..<index]), value >= 0 else { return nil }
-            if unit == "S" { lastSeconds = value } else { seconds += value * factor }
+            // The fraction on its own keeps all its digits, and `9.99999999999999999` does not become 10.
+            let digits = rest[..<index], point = digits.firstIndex(of: ".") ?? digits.endIndex
+            guard digits.first?.isNumber == true, let value = Double(digits[..<point]) else { return nil }
+            seconds += value * factor
+            if point < digits.endIndex {
+                guard let part = Double("0" + digits[point...] + "0") else { return nil }
+                fraction += part * factor
+            }
             rest = rest[rest.index(after: index)...]
         }
-        guard rest.isEmpty, seconds.isFinite, lastSeconds.isFinite else { return nil }
+        guard rest.isEmpty, seconds.isFinite else { return nil }
         // Rounded once, not after each step.
-        let days = seconds / 86_400, exact = days + (seconds.addingProduct(-days, 86_400) + lastSeconds) / 86_400
+        let days = seconds / 86_400, exact = days + (seconds.addingProduct(-days, 86_400) + fraction) / 86_400
         return negative ? -exact : exact
     }
 
