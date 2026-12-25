@@ -402,21 +402,20 @@ extension FormulaEvaluationEngine {
     }
 
     private static func computeBinomDist(args a: ScalarArgs) throws(ExcelError) -> ScalarValue {
-        let s = try a.int(0), n = try a.int(1), p = try a.num(2), cum = try a.bool(3)
-        guard s >= 0 && n >= s && p >= 0.0 && p <= 1.0 else { throw .num }
+        // Counts stay floating-point numbers: a 32-bit `Int` holds too few of them.
+        let s = trunc(try a.num(0)), n = trunc(try a.num(1)), p = try a.num(2), cum = try a.bool(3)
+        guard s >= 0, n >= s, n < 0x1p53, p >= 0.0, p <= 1.0 else { throw .num }
         if p == 0.0 { return .number(cum || s == 0 ? 1.0 : 0.0) }
         if p == 1.0 { return .number(s == n ? 1.0 : 0.0) }
-        let result = try cum ? SpecialMath.binomialCDF(Double(s), trials: Double(n), p: p)
-            : SpecialMath.binomialMass(Double(s), trials: Double(n), p: p)
+        let result = try cum ? SpecialMath.binomialCDF(s, trials: n, p: p) : SpecialMath.binomialMass(s, trials: n, p: p)
         return .number(result)
     }
 
     private static func computePoissonDist(args a: ScalarArgs) throws(ExcelError) -> ScalarValue {
-        let k = try a.int(0), mean = try a.num(1), cum = try a.bool(2)
-        guard k >= 0 && mean >= 0.0 else { throw .num }
+        let k = trunc(try a.num(0)), mean = try a.num(1), cum = try a.bool(2)
+        guard k >= 0, k < 0x1p53, mean >= 0.0 else { throw .num }
         if mean == 0.0 { return .number(cum || k == 0 ? 1.0 : 0.0) }
-        let result = try cum ? SpecialMath.incompleteGammaQ(a: Double(k) + 1, x: mean)
-            : SpecialMath.poissonMass(Double(k), mean: mean)
+        let result = try cum ? SpecialMath.incompleteGammaQ(a: k + 1, x: mean) : SpecialMath.poissonMass(k, mean: mean)
         return .number(result)
     }
 
