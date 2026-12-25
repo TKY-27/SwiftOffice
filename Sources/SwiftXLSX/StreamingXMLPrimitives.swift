@@ -162,8 +162,10 @@ enum XMLByteSliceDecoder {
 
     static func parseNonNegativeInt(_ bytes: UnsafeBufferPointer<UInt8>, range: Range<Int>) -> Int? {
         guard !range.isEmpty else { return nil }
+        let start = bytes[range.lowerBound] == 43 ? range.lowerBound + 1 : range.lowerBound
+        guard start < range.upperBound else { return nil }
         var value = 0
-        for pos in range {
+        for pos in start..<range.upperBound {
             let byte = bytes[pos]
             guard byte >= 0x30, byte <= 0x39 else { return nil }
             if value > 100_000_000 { return nil }

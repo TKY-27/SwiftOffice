@@ -508,40 +508,13 @@ private enum StreamingPackageMetadataLoader {
               let stylesDoc = try archive.readSmallXMLDocument(path) else {
             return []
         }
-        var customFormats: [Int: String] = [:]
-        var xfElements: [XMLElement] = []
-
-        for child in stylesDoc.root.children {
-            guard case .element(let section) = child else { continue }
-            let sectionTag = localTagName(section.name)
-            if sectionTag == "numFmts" {
-                for fmtChild in section.children {
-                    guard case .element(let fmtElem) = fmtChild,
-                          localTagName(fmtElem.name) == "numFmt" else {
-                        continue
-                    }
-                    if let idStr = fmtElem.attribute(localName: "numFmtId"),
-                       let fmtId = Int(idStr),
-                       let code = fmtElem.attribute(localName: "formatCode") {
-                        customFormats[fmtId] = code
-                    }
-                }
-            } else if sectionTag == "cellXfs" {
-                for xfChild in section.children {
-                    if case .element(let xfElem) = xfChild,
-                       localTagName(xfElem.name) == "xf" {
-                        xfElements.append(xfElem)
-                    }
-                }
-            }
-        }
-
-        return xfElements.map { xfElem in
-            guard let idText = xfElem.attribute(localName: "numFmtId"),
-                  let fmtId = Int(idText) else {
-                return nil
-            }
-            return (customFormats[fmtId] ?? SpreadsheetFormat.code(for: fmtId)).map(ParsedFormat.parse)
+        let root = stylesDoc.root.withDefaultNamespace()
+        let codes = SpreadsheetStyles.numberFormatCodes(in: root)
+        return SpreadsheetStyles.entries("cellXfs", "xf", in: root).map { xf in
+            let id = xf[attribute: "numFmtId"].flatMap(Int.init) ?? 0
+            guard let format = (codes[id] ?? SpreadsheetFormat.code(for: id)).map(ParsedFormat.parse),
+                  format.canBeCalendarDate else { return nil }
+            return format
         }
     }
 

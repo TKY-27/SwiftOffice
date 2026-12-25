@@ -67,5 +67,10 @@ import Testing
         }
         #expect(loaded["B5"]?.value == .number(-10))
         #expect(loaded["A1"] == nil)
+        let stream = try StreamingXLSXReader(data: pkg.serialize()).rows()
+        let row = try #require(try stream.nextRow())
+        #expect(row.rowIndex == 5)
+        #expect(row.value(atColumn: 1) == loaded["A5"]?.value)
+        #expect(row.value(atColumn: 2) == .number(-10))
     }
 }
