@@ -8,6 +8,23 @@ struct FormulaAndFormattingTests {
         base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     )!
 
+    @Test func uniqueKeepsEachKindOfErrorAndBlankCells() throws {
+        // Excel counts 4: #N/A, #DIV/0!, the empty cell and the text.
+        var book = Workbook(sheets: [Worksheet(name: "S", rows: [
+            [Cell(formula: "NA()"), Cell(formula: "ROWS(UNIQUE(A1:A5))")], [Cell(formula: "1/0")], [], [Cell(formula: "NA()")], ["x"]
+        ])])
+        book.recalculate()
+        #expect(book.sheets[0]["B1"]?.value == .number(4))
+    }
+
+    @Test func replacingTextLeavesResultsOfFormulasAlone() throws {
+        var book = Workbook(sheets: [Worksheet(name: "S", rows: [["name", Cell(formula: "\"name\"&1")]])])
+        book.recalculate()
+        #expect(book.replaceText("name", with: "title") == 1)
+        #expect(book.sheets[0]["A1"]?.value == .text("title"))
+        #expect(book.sheets[0]["B1"]?.value == .text("name1"))
+    }
+
     @Test func dynamicArraysXlookupFilterUniqueSortAndSpillCollisions() throws {
         var sheet = Worksheet(name: "Sales")
         let rows: [[Cell]] = [

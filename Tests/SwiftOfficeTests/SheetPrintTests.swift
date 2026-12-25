@@ -50,6 +50,18 @@ struct SheetPrintTests {
         #expect(runs[5].style.isUnderlined == true)
     }
 
+    /// [MS-OI29500] 2.1.38
+    @Test func theFirstOfSuperscriptAndSubscriptWinsAndTotalsHaveOffsets() throws {
+        let header = "&amp;L&amp;X&amp;Yup&amp;C&amp;Y&amp;Xdown&amp;R&amp;P/&amp;N+4"
+        let page = try PrintFixture(
+            sheet: PrintFixture.rows(1) + "<headerFooter><oddHeader>\(header)</oddHeader></headerFooter>"
+        ).workbook().checkedPages()[0]
+        #expect(page.marginTexts == ["up", "down", "1/5"])
+        let shifts = page.marginBoxes.map { $0.text.paragraphs[0].runs[0].style.baselineOffsetPercent ?? 0 }
+        try #require(shifts.count == 3)
+        #expect(shifts[0] > 0 && shifts[1] < 0 && shifts[2] == 0)
+    }
+
     @Test func firstEvenAndOddPagesHaveHeadersOfTheirOwn() throws {
         func headers(_ flags: String, setup: String = "") throws -> [String] {
             try PrintFixture(sheet: PrintFixture.rows(180) + setup + """
