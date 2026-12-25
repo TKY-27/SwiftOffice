@@ -176,6 +176,7 @@ extension OPCPackage {
             }
             relationshipsByPart[target] = relationships
         }
+        if source.isFromOffice2007(limits: limits) { try fillInOffice2007Charts(Array(paths.values), limits: limits) }
     }
 
     /// `/ppt/media/image7.png` for `/ppt/media/image1.png` when that and those between are taken.

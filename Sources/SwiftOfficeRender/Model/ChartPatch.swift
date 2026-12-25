@@ -318,12 +318,6 @@ extension XMLElement {
     /// The texts in a name, categories or values, as the reader gives them.
     var points: [String] { DrawingMLChartReader.parseChartStringPoints(self) }
 
-    /// Inserts a child behind the last one with one of these names, or as the first.
-    mutating func insert(_ node: XMLElement, after names: Set<String>) {
-        let index = children.lastIndex { if case .element(let child) = $0 { names.contains(child.localName) } else { false } }
-        children.insert(.element(node), at: index.map { $0 + 1 } ?? 0)
-    }
-
     mutating func removeChildren(_ names: String...) { removeChildren(names) }
 
     mutating func removeChildren(_ names: [String]) {

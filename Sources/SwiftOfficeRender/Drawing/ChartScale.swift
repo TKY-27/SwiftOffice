@@ -47,29 +47,35 @@ extension VisualElements {
     }
 
     /// The scale for data from `minData` to `maxData`. `positive` is the smallest value above 0, for logarithmic axes.
+    /// `room` is how many steps the length of the axis allows. `isPadded` leaves some room beyond the data.
     static func computeAxisScale(
         minData: Double, maxData: Double, positive: Double? = nil, options: ChartAxisScale = ChartAxisScale(),
-        minorGrid: ChartAxisLayout.MinorGrid? = nil, targetTicks: Int = 5
+        minorGrid: ChartAxisLayout.MinorGrid? = nil, room: Double = 10, isPadded: Bool = true
     ) -> AxisScale {
         let options = options.checked
         if let base = options.logarithmBase {
             return logarithmicScale(base: base, maxData: maxData, positive: positive, options: options, minorGrid: minorGrid)
         }
         let usual = AxisScale(min: 0, max: 1, step: 0.25, ticks: [0, 0.25, 0.5, 0.75, 1.0])
-        var lo = options.minimum ?? (minData.isFinite ? min(0.0, minData) : 0.0)
-        var hi = options.maximum ?? (maxData.isFinite ? max(0.0, maxData) : 0.0)
+        let data = automaticLimits(from: minData.isFinite ? minData : 0, to: maxData.isFinite ? maxData : 0, isPadded: isPadded)
+        var (lo, hi) = (options.minimum ?? data.low, options.maximum ?? data.high)
         if hi - lo < 1e-12 {
-            // All data is beyond a limit of the file, or there is none.
+            // All data is beyond a limit of the file.
             if options.maximum != nil { lo = hi - (options.majorUnit ?? 1) } else { hi = lo + (options.majorUnit ?? 1) }
         }
-        let rawRange = hi - lo
-        guard rawRange.isFinite, rawRange > 0 else { return usual }
-        var step = niceStep(rawRange / Double(max(2, targetTicks)))
+        guard (hi - lo).isFinite, hi > lo else { return usual }
+
+        /// The limits in whole steps. Steps count from a limit that the file sets.
+        func limits(_ step: Double) -> (first: Double, last: Double) {
+            let first = options.minimum ?? floor(lo / step + 1e-9) * step
+            if let last = options.maximum { return (first, last) }
+            return (first, options.minimum == nil ? ceil(hi / step - 1e-9) * step : first + ceil((hi - first) / step - 1e-9) * step)
+        }
+        var step = automaticStep(for: hi - lo, room: room) { (limits($0).last - limits($0).first) / $0 }
         // A tiny unit in a file must not make millions of lines.
-        if let unit = options.majorUnit, rawRange / unit <= 1_000 { step = unit }
+        if let unit = options.majorUnit, (hi - lo) / unit <= 1_000 { step = unit }
         guard step.isFinite, step > 0 else { return usual }
-        let first = options.minimum ?? floor(lo / step + 1e-9) * step
-        let last = options.maximum ?? ceil(hi / step - 1e-9) * step
+        let (first, last) = limits(step)
         guard first.isFinite, last.isFinite, (last - first).isFinite, last > first else { return usual }
 
         func places(_ step: Double) -> [Double] {
@@ -84,6 +90,32 @@ extension VisualElements {
             scale.minorTicks = places(unit).filter { value in !scale.ticks.contains { abs($0 - value) < unit * 1e-6 } }
         }
         return scale
+    }
+
+    /// Where Office ends an axis before it rounds to whole steps: 5 % beyond the data, and at 0 unless all data is far from it.
+    private static func automaticLimits(from low: Double, to high: Double, isPadded: Bool) -> (low: Double, high: Double) {
+        if low == 0, high == 0 { return (0, 1) }
+        if high <= 0 {
+            let (first, last) = automaticLimits(from: -high, to: -low, isPadded: isPadded)
+            return (-last, -first)
+        }
+        let margin = isPadded ? 0.05 : 0
+        if low < 0 { return (low - (high - low) * margin, high + (high - low) * margin) }
+        let isFar = low < high && (high - low) / high <= 1.0 / 6
+        return isFar ? (low - (high - low) / 2, high + (high - low) * margin) : (0, high * (1 + margin))
+    }
+
+    /// The smallest step of 1, 2 or 5 and zeros that makes at most ten of them and leaves room for the labels.
+    private static func automaticStep(for range: Double, room: Double, steps: (Double) -> Double) -> Double {
+        let start = floor(log10(range)) - 2
+        for exponent in stride(from: start, through: start + 5, by: 1) {
+            for digit in [1.0, 2, 5] {
+                let step = digit * pow(10, exponent)
+                guard step.isFinite, step > 0, range / step <= 10 + 1e-9 else { continue }
+                if steps(step) <= max(1, room) + 1e-9 { return step }
+            }
+        }
+        return range
     }
 
     private static func logarithmicScale(
@@ -106,16 +138,11 @@ extension VisualElements {
         return scale
     }
 
-    private static func niceStep(_ raw: Double) -> Double {
-        guard raw.isFinite, raw > 0 else { return 1.0 }
-        let pow10 = pow(10.0, floor(log10(raw)))
-        guard pow10.isFinite, pow10 > 0 else { return 1.0 }
-        let fraction = raw / pow10
-        return ([1.0, 2.0, 2.5, 5.0].first { fraction <= $0 } ?? 10.0) * pow10
-    }
-
     /// The scale of the main or the second value axis for data between two values.
-    static func valueScale(of chart: OfficeChart, from low: Double, to high: Double, isSecondary: Bool) -> AxisScale {
+    static func valueScale(
+        of chart: OfficeChart, from low: Double, to high: Double, isSecondary: Bool, length: Length, in room: Length? = nil,
+        isHorizontal: Bool = false
+    ) -> AxisScale {
         var (low, high) = (low, high)
         if let at = isSecondary ? chart.secondaryAxisCrossesAt : chart.primaryAxisCrossesAt, at.isFinite {
             (low, high) = (min(low, at), max(high, at))
@@ -124,7 +151,8 @@ extension VisualElements {
         var scale = computeAxisScale(
             minData: low, maxData: high, positive: (series.isEmpty ? chart.series : series).lazy.flatMap(\.values).filter { $0 > 0 }.min(),
             options: isSecondary ? chart.secondaryValueAxisScale : chart.valueAxisScale,
-            minorGrid: isSecondary ? chart.axes.secondaryMinorGrid : chart.axes.minorGrid
+            minorGrid: isSecondary ? chart.axes.secondaryMinorGrid : chart.axes.minorGrid,
+            room: chart.look.steps(along: length, in: room, isHorizontal: isHorizontal), isPadded: !chart.kind.isPercent
         )
         scale.isReversed = isSecondary ? chart.axes.reversesSecondaryValues : chart.axes.reversesValues
         return scale

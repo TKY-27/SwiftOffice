@@ -99,7 +99,7 @@ package enum DrawingMLChartWriter {
             )
         }
 
-        let root = SwiftOfficeCore.XMLElement(
+        var root = SwiftOfficeCore.XMLElement(
             "c:chartSpace",
             [
                 ("xmlns:c", OPCNamespaces.chartML),
@@ -108,6 +108,8 @@ package enum DrawingMLChartWriter {
             ],
             elements: chartSpaceChildren
         )
+        // What Office reads differently in files of Office 2007 must not be missing.
+        root.fillInOffice2007Chart()
         return SwiftOfficeCore.XMLDocument(root: root)
     }
 

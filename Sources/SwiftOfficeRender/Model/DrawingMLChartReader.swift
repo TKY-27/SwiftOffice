@@ -92,6 +92,14 @@ package enum DrawingMLChartReader {
             xAxisScale: axisMeta.xScale
         )
         chart.axes = axisMeta.layout
+        let valueAxes = valueAxisIndices(in: plotArea, isXY: primaryKind.isXY).compactMap { index in
+            if case .element(let axis) = plotArea.children[index] { axis } else { nil }
+        }
+        chart.look = ChartLook(
+            of: chartSpaceRoot, plotArea: plotArea,
+            category: primaryKind.isXY ? valueAxes.first : plotArea.elementChildren.first { ["catAx", "dateAx"].contains($0.localName) },
+            value: primaryKind.isXY ? valueAxes.dropFirst().first : valueAxes.first
+        )
         chart.keepLabelsOfFile()
         return chart
     }
@@ -204,7 +212,7 @@ package enum DrawingMLChartReader {
         axis?.firstChild(localName: "scaling")?.firstChild(localName: "orientation")?.attribute(localName: "val") == "maxMin"
     }
 
-    private static func labels(of axis: SwiftOfficeCore.XMLElement?) -> ChartAxisLayout.Labels {
+    static func labels(of axis: SwiftOfficeCore.XMLElement?) -> ChartAxisLayout.Labels {
         let delete = axis?.firstChild(localName: "delete")
         if let delete, parseOptionalBool(delete.attribute(localName: "val")) ?? true { return .deleted }
         return axis?.firstChild(localName: "tickLblPos")?.attribute(localName: "val").flatMap(ChartAxisLayout.Labels.init) ?? .nextTo
@@ -442,7 +450,7 @@ extension DrawingMLChartReader {
                     usesSecondaryAxis: usesSecondary, blankPoints: Set(numbers.indices.filter { numbers[$0] == nil })
                 )
                 if isXY { readXValuesAndSizes(of: serEl, resolver: resolver, into: &item, result: &result) }
-                if !isXY { item.looks = ChartPointLooks(series: serEl, color: serColor, isVaried: isVaried) }
+                item.looks = ChartPointLooks(series: serEl, color: serColor, isVaried: isVaried && !isXY, kind: nodeKind)
                 item.labels = ChartPointLabels(series: serEl, plot: chartNode, sourceFormat: points.format)
                 result.series.append(item)
             }

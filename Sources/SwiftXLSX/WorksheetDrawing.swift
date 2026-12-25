@@ -218,7 +218,8 @@ extension Worksheet {
                       let chart = frame.firstChild(localName: "graphic")?.firstChild(localName: "graphicData")?
                         .firstChild(localName: "chart"), let id = chart.attribute(localName: "id") {
                 let (part, data) = try resource(id, kind: "chart")
-                let xml = try XMLTreeParser.parse(data, partName: part, limits: limits).root
+                var xml = try XMLTreeParser.parse(data, partName: part, limits: limits).root
+                if package.isFromOffice2007(limits: limits) { xml.fillInOffice2007Chart() }
                 guard let model = try references.chart(xml, on: self) else { continue }
                 metadata = frame.firstChild(localName: "nvGraphicFramePr")?.firstChild(localName: "cNvPr")
                 chartXML = xml

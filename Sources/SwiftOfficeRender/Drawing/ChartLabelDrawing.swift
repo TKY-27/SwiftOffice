@@ -55,7 +55,7 @@ extension VisualElements {
         return [
             look.showsSeries ? series.name : nil, look.showsCategory ? category : nil, look.showsValue ? number(point.value) : nil,
             look.showsPercent ? share : nil, look.showsSize ? point.size.map(number) : nil
-        ].compactMap { $0 }.joined(separator: look.separator)
+        ].compactMap { $0 }.joined(separator: look.separator ?? (chart.kind == .pie || chart.kind == .doughnut ? "\n" : ", "))
     }
 
     /// The text in lines that are no longer than `width`, as far as spaces allow.
@@ -84,9 +84,9 @@ extension VisualElements {
     /// The label of a line, an area or a scatter chart. `gap` is the distance from the middle of the point.
     static func pointLabel(
         _ look: ChartPointLabels.Look, of point: LabelledPoint, at place: OfficePoint, gap: Double, usual position: String,
-        in series: ChartSeries, chart: OfficeChart, fontSize: Double, color: OfficeColor = .scheme(.text1), name: String
+        in series: ChartSeries, chart: OfficeChart, fontSize usualSize: Double, name: String
     ) -> PageElement? {
-        let text = labelText(look, of: point, in: series, chart: chart)
+        let text = labelText(look, of: point, in: series, chart: chart), fontSize = look.fontSize.map(chart.look.points) ?? usualSize
         guard !text.isEmpty else { return nil }
         let (width, height) = labelSize(text, fontSize: fontSize)
         let (x, y) = (place.x.points, place.y.points)
@@ -98,18 +98,20 @@ extension VisualElements {
         default: (x - width / 2, y - height / 2, .center)
         }
         return makeLabel(
-            text, frame: .pt(x: left, y: top, width: width, height: height), fontSize: fontSize, bold: false, color: color,
+            text, frame: .pt(x: left, y: top, width: width, height: height), fontSize: fontSize, bold: look.isBold,
+            color: look.color ?? .scheme(.text1),
             alignment: alignment, wraps: false, name: name
         )
     }
 
-    /// The label of a bar. `isUp` says whether the bar runs up, or to the right.
+    /// The label of a bar. `isUp` says whether the bar runs up, or to the right. Labels of columns are not wider than `slot`.
     static func barLabel(
-        _ look: ChartPointLabels.Look, of point: LabelledPoint, bar: OfficeFrame, isUp: Bool, isHorizontal: Bool, usual position: String,
-        in series: ChartSeries, chart: OfficeChart, fontSize: Double, inside color: OfficeColor, name: String
+        _ look: ChartPointLabels.Look, of point: LabelledPoint, bar: OfficeFrame, slot: Double, isUp: Bool, isHorizontal: Bool,
+        usual position: String, in series: ChartSeries, chart: OfficeChart, fontSize usualSize: Double, name: String
     ) -> PageElement? {
-        let text = labelText(look, of: point, in: series, chart: chart)
-        guard !text.isEmpty else { return nil }
+        let whole = labelText(look, of: point, in: series, chart: chart), fontSize = look.fontSize.map(chart.look.points) ?? usualSize
+        guard !whole.isEmpty else { return nil }
+        let text = isHorizontal ? whole : wrapped(whole, to: slot, fontSize: fontSize)
         let (width, height) = labelSize(text, fontSize: fontSize)
         let position = look.position ?? position
         let isOutside = position == "outEnd"
@@ -131,7 +133,7 @@ extension VisualElements {
             ? OfficeFrame.pt(x: along, y: bar.midY.points - height / 2, width: width, height: height)
             : OfficeFrame.pt(x: bar.midX.points - width / 2, y: along, width: width, height: height)
         return makeLabel(
-            text, frame: frame, fontSize: fontSize, bold: false, color: isOutside ? .scheme(.text1) : color,
+            text, frame: frame, fontSize: fontSize, bold: look.isBold, color: look.color ?? .scheme(.text1),
             alignment: isHorizontal && isOutside ? (isAtEnd ? .leading : .trailing) : .center, wraps: false, name: name
         )
     }
