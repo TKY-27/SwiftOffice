@@ -13,7 +13,7 @@ enum XMLByteSliceDecoder {
         var needsSlow = false
         for pos in range {
             let b = bytes[pos]
-            if b == 0x26 || b == 0x0D {
+            if b == 0x26 || b == 0x0D || b == 0x3C {
                 needsSlow = true
                 break
             }
@@ -37,8 +37,23 @@ enum XMLByteSliceDecoder {
         decoded.reserveCapacity(range.count)
         var cursor = range.lowerBound
 
+        var literalEnd = 0
         while cursor < range.upperBound {
             let b = bytes[cursor]
+            if cursor >= literalEnd, b == 0x3C,
+               let end = WorksheetByteScannerPrimitives.skipSpecialConstruct(bytes, at: cursor, limit: range.upperBound) {
+                if end - cursor >= 12, bytes[cursor + 1] == 0x21, bytes[cursor + 2] == 0x5B {
+                    cursor += 9 // <![CDATA[
+                    literalEnd = end - 3
+                } else {
+                    cursor = end
+                }
+                continue
+            }
+            if cursor == literalEnd, literalEnd != 0 {
+                cursor += 3
+                continue
+            }
             if b == 0x0D {
                 decoded.append(0x0A)
                 if cursor + 1 < range.upperBound && bytes[cursor + 1] == 0x0A {
@@ -48,7 +63,7 @@ enum XMLByteSliceDecoder {
                 }
                 continue
             }
-            if b == 0x26,
+            if b == 0x26, cursor >= literalEnd,
                let semiPos = findSemicolon(bytes, from: cursor + 1, limit: min(range.upperBound, cursor + 12)) {
                 if appendResolvedEntity(bytes, entityRange: (cursor + 1)..<semiPos, into: &decoded) {
                     cursor = semiPos + 1
@@ -155,48 +170,6 @@ enum XMLByteSliceDecoder {
             value = value * 10 + Int(byte - 0x30)
         }
         return value
-    }
-
-    static func parsePositiveInt(_ bytes: UnsafeBufferPointer<UInt8>, range: Range<Int>) -> Int? {
-        guard let val = parseNonNegativeInt(bytes, range: range), val > 0 else { return nil }
-        return val
-    }
-
-    static func parseA1Coordinates(
-        _ bytes: UnsafeBufferPointer<UInt8>,
-        range: Range<Int>
-    ) -> (row: Int?, column: Int)? {
-        var col = 0
-        var pos = range.lowerBound
-        while pos < range.upperBound {
-            let byte = bytes[pos]
-            if byte == 0x24 {
-                pos += 1
-                continue
-            }
-            if byte >= 0x41, byte <= 0x5A {
-                col = col * 26 + Int(byte - 0x41) + 1
-            } else if byte >= 0x61, byte <= 0x7A {
-                col = col * 26 + Int(byte - 0x61) + 1
-            } else {
-                break
-            }
-            if col > 16_384 { return nil }
-            pos += 1
-        }
-        guard col > 0 else { return nil }
-        while pos < range.upperBound && bytes[pos] == 0x24 {
-            pos += 1
-        }
-        if pos < range.upperBound {
-            let rowVal = parsePositiveInt(bytes, range: pos..<range.upperBound)
-            return (rowVal, col)
-        }
-        return (nil, col)
-    }
-
-    static func parseColumnFromA1Ref(_ bytes: UnsafeBufferPointer<UInt8>, range: Range<Int>) -> Int? {
-        parseA1Coordinates(bytes, range: range)?.column
     }
 }
 

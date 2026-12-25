@@ -165,17 +165,28 @@ enum DelimitedTextCodec {
         let count = bytes.count
         guard count >= 4 && count.isMultiple(of: 2) else { return nil }
         let pairCount = min(count, 512) / 2
-        var evenZeroCount = 0
-        var oddZeroCount = 0
+        var evenZeroCount = 0, oddZeroCount = 0
+        var littleSeparators = 0, bigSeparators = 0
+        func separator(_ byte: UInt8) -> Bool {
+            byte == 44 || byte == 9 || byte == 59 || byte == 10 || byte == 13
+        }
         // pairCount <= count / 2, so pairIdx * 2 + 1 < count for every pairIdx in 0..<pairCount.
         for pairIdx in 0..<pairCount {
-            if bytes[pairIdx * 2] == 0 { evenZeroCount += 1 }
-            if bytes[pairIdx * 2 + 1] == 0 { oddZeroCount += 1 }
+            let a = bytes[pairIdx * 2], b = bytes[pairIdx * 2 + 1]
+            if a == 0 {
+                evenZeroCount += 1
+                if separator(b) { bigSeparators += 1 }
+            }
+            if b == 0 {
+                oddZeroCount += 1
+                if separator(a) { littleSeparators += 1 }
+            }
         }
-        if oddZeroCount > pairCount / 2 && evenZeroCount == 0 {
+        // In a CJK table the delimiters and line breaks may be the only ASCII characters.
+        if littleSeparators >= 2 && bigSeparators == 0 || oddZeroCount > pairCount / 2 && evenZeroCount == 0 {
             return decodeUTF16(bytes, littleEndian: true)
         }
-        if evenZeroCount > pairCount / 2 && oddZeroCount == 0 {
+        if bigSeparators >= 2 && littleSeparators == 0 || evenZeroCount > pairCount / 2 && oddZeroCount == 0 {
             return decodeUTF16(bytes, littleEndian: false)
         }
         return nil
@@ -489,7 +500,7 @@ enum DelimitedTextCodec {
             }
             return str
         case .number(let num):
-            return StreamingDateCodec.formatCleanNumber(num)
+            return SpreadsheetFormat.losslessXMLNumberString(num)
         case .boolean(let flag):
             return flag ? "TRUE" : "FALSE"
         case .date(let date):
@@ -506,25 +517,13 @@ enum DelimitedTextCodec {
 // MARK: - Deterministic UTC Date Codec
 
 enum StreamingDateCodec {
-    static func formatCleanNumber(_ num: Double) -> String {
-        guard num.isFinite else { return "#NUM!" }
-        if num.rounded(.towardZero) == num, abs(num) < 9_007_199_254_740_992.0 {
-            return String(Int64(num))
-        }
-        return SpreadsheetFormat.canonicalNumberString(num)
-    }
-
     static func parseISO8601Date(_ text: String) -> Date? {
-        guard let date = parseISO8601(text) else { return nil }
+        guard let date = ExcelDateEngine.parseISO8601Date(text) else { return nil }
         if let dot = text.utf8.firstIndex(of: 46) {
             let digits = text.utf8[text.utf8.index(after: dot)...].prefix { (48...57).contains($0) }
             if digits.dropFirst(6).contains(where: { $0 != 48 }) { return nil }
         }
         return date
-    }
-
-    static func parseISO8601(_ text: String) -> Date? {
-        ExcelDateEngine.parseISO8601Date(text)
     }
 }
 

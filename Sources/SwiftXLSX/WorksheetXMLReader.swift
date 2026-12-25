@@ -749,12 +749,12 @@ extension Worksheet {
         dateFormat: ParsedFormat?,
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
-        let raw = node.firstChild(localName: "v")?.textContent ?? ""
-        let value = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
-            ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        let raw = node.firstChild(localName: "v")?.textContent
         let invalid = OfficeError.invalidCell(node[attribute: "r"] ?? "unknown")
-        switch node[attribute: "t"] ?? "n" {
+        let type = node[attribute: "t"] ?? "n"
+        switch type {
         case "s":
+            let value = SpreadsheetXML.trimmedValue(raw ?? "")
             guard !value.isEmpty else { return (.blank, nil, nil) }
             guard let id = Int(value), strings.indices.contains(id) else { throw invalid }
             let ph = phonetics.indices.contains(id) ? phonetics[id] : nil
@@ -762,7 +762,7 @@ extension Worksheet {
             return (.text(strings[id]), ph, rich)
         case "inlineStr":
             // LibreOffice writes the result of a formula like this, in <v>.
-            guard let isNode = node.firstChild(localName: "is") else { return (.text(SpreadsheetXML.unescape(raw)), nil, nil) }
+            guard let isNode = node.firstChild(localName: "is") else { return (.text(SpreadsheetXML.unescape(raw ?? "")), nil, nil) }
             if isNode.children.count == 1, case .element(let t) = isNode.children[0], t.localName == "t" {
                 return (.text(SpreadsheetXML.unescape(t.textContent)), nil, nil)
             }
@@ -774,26 +774,10 @@ extension Worksheet {
                 if isNode.prefix == nil { rich?.name = "si" }
             }
             return (.text(parsed.text), parsed.phonetic, rich)
-        case "str":
-            return (.text(SpreadsheetXML.unescape(raw)), nil, nil)
-        case "b":
-            let lower = value.lowercased()
-            guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else { throw invalid }
-            return (.boolean(lower == "1" || lower == "true"), nil, nil)
-        case "e":
-            return (.error(ExcelError(cellText: value)), nil, nil)
-        case "d":
-            guard let date = ExcelDateEngine.parseISO8601Date(value) else { throw invalid }
-            return (.date(date), nil, nil)
-        case "n":
-            guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let number = Double(value), number.isFinite else { throw invalid }
-            if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-                return (.date(date), nil, nil)
-            }
-            return (.number(number), nil, nil)
         default:
-            throw invalid
+            let value = raw ?? (node.firstChild(localName: "f") == nil || node[attribute: "vm"] != nil ? "" : nil)
+            guard let scalar = SpreadsheetXML.scalar(type, value, dateFormat: dateFormat, epoch1904: epoch1904) else { throw invalid }
+            return (scalar, nil, nil)
         }
     }
 }

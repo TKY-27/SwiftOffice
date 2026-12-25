@@ -460,7 +460,7 @@ extension SpreadsheetFormat {
         return sign + integer + (places == 0 ? "" : "." + fraction.map(String.init).joined())
     }
 
-    /// 15-significant-digit serializer for CSV and chart caches.
+    /// 15-significant-digit serializer for display and chart caches.
     package static func canonicalNumberString(_ value: Double) -> String {
         guard value.isFinite else { return "#NUM!" }
         if value == 0.0 { return "0" }

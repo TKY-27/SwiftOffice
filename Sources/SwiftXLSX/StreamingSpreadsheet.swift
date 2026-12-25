@@ -106,7 +106,7 @@ public final class StreamingRowStream: AsyncSequence, AsyncIteratorProtocol, @un
 public struct StreamingXLSXReader: Sendable {
     private let archive: LockedStreamingArchive
     private let limits: SecurityLimits
-    /// In tab order.
+    /// Worksheets in tab order, excluding chart, dialog and macro sheets.
     public let sheetNames: [String]
     private let sheetPartPaths: [String]
     public let uses1904DateSystem: Bool
@@ -354,13 +354,6 @@ private struct LoadedStreamingMetadata: Sendable {
 }
 
 private enum StreamingPackageMetadataLoader {
-    private struct ParsedRel {
-        let id: String
-        let type: String
-        let target: String
-        let isExternal: Bool
-    }
-
     static func load(
         from archive: LockedStreamingArchive,
         limits: SecurityLimits
@@ -372,22 +365,7 @@ private enum StreamingPackageMetadataLoader {
         guard workbookDoc.root.localName == "workbook" else { throw .wrongFileType("Expected a workbook") }
 
         let wbRels = try readRelationships(for: workbookPath, in: archive)
-        var relTargetsById: [String: String] = [:]
-        var externalRelIds: Set<String> = []
-        for rel in wbRels {
-            if rel.isExternal || rel.target.contains("://") {
-                externalRelIds.insert(rel.id)
-            } else {
-                relTargetsById[rel.id] = OPCPackage.resolveTarget(rel.target, relativeTo: workbookPath)
-            }
-        }
-
-        let workbookInfo = try parseWorkbookRoot(
-            workbookDoc.root,
-            workbookPath: workbookPath,
-            relTargetsById: relTargetsById,
-            externalRelIds: externalRelIds
-        )
+        let workbookInfo = try parseWorkbookRoot(workbookDoc.root, workbookPath: workbookPath, relationships: wbRels)
 
         let sstPath = findPartPath(
             relationships: wbRels,
@@ -456,12 +434,12 @@ private enum StreamingPackageMetadataLoader {
     private static func readRelationships(
         for partPath: String,
         in archive: LockedStreamingArchive
-    ) throws(OfficeError) -> [ParsedRel] {
+    ) throws(OfficeError) -> [OPCRelationship] {
         let relsPath = relationshipsPartPath(for: partPath)
         guard let relsDoc = try archive.readSmallXMLDocument(relsPath) else {
             return []
         }
-        var list: [ParsedRel] = []
+        var list: [OPCRelationship] = []
         for child in relsDoc.root.children {
             guard case .element(let elem) = child,
                   localTagName(elem.name) == "Relationship" else {
@@ -474,13 +452,13 @@ private enum StreamingPackageMetadataLoader {
             }
             let mode = elem.attribute(localName: "TargetMode") ?? ""
             let isExt = mode.caseInsensitiveCompare("External") == .orderedSame
-            list.append(ParsedRel(id: id, type: type, target: target, isExternal: isExt))
+            list.append(OPCRelationship(id: id, type: type, target: target, isExternal: isExt))
         }
         return list
     }
 
     private static func findPartPath(
-        relationships: [ParsedRel],
+        relationships: [OPCRelationship],
         relativeTo basePath: String,
         typeSuffix: String
     ) -> String? {
@@ -493,48 +471,33 @@ private enum StreamingPackageMetadataLoader {
     private static func parseWorkbookRoot(
         _ root: XMLElement,
         workbookPath: String,
-        relTargetsById: [String: String],
-        externalRelIds: Set<String>
+        relationships: [OPCRelationship]
     ) throws(OfficeError) -> (names: [String], paths: [String], uses1904: Bool) {
-        var uses1904 = false
-        var names: [String] = []
-        var paths: [String] = []
-
-        let wbDir: String = {
-            if let slashIdx = workbookPath.lastIndex(of: "/") {
-                let prefix = String(workbookPath[..<slashIdx])
-                return prefix.isEmpty ? "/xl" : prefix
-            }
-            return "/xl"
-        }()
-
-        for child in root.children {
-            guard case .element(let element) = child else { continue }
-            let tag = localTagName(element.name)
-            if tag == "workbookPr" {
-                if let dateAttr = element.attribute(localName: "date1904") {
-                    uses1904 = dateAttr == "1" || dateAttr.lowercased() == "true"
-                }
-            } else if tag == "sheets" {
-                var fallbackIndex = 1
-                for sheetChild in element.children {
-                    guard case .element(let sheetElem) = sheetChild,
-                          localTagName(sheetElem.name) == "sheet" else {
-                        continue
-                    }
-                    let sheetName = sheetElem.attribute(localName: "name") ?? "Sheet\(fallbackIndex)"
-                    let relId = sheetElem.attribute(localName: "id") ?? ""
-                    if externalRelIds.contains(relId) {
-                        throw .damaged("Worksheet '\(sheetName)' cannot reference external relationship '\(relId)'", part: workbookPath)
-                    }
-                    let resolved = relTargetsById[relId] ?? "\(wbDir)/worksheets/sheet\(fallbackIndex).xml"
-                    names.append(sheetName)
-                    paths.append(resolved)
-                    fallbackIndex += 1
-                }
-            }
+        let epoch = SpreadsheetXML.flag(root.firstChild(localName: "workbookPr")?[attribute: "date1904"])
+        var byID: [String: OPCRelationship] = [:]
+        for rel in relationships {
+            guard byID.updateValue(rel, forKey: rel.id) == nil else { throw .invalidWorkbook("Duplicate relationship \(rel.id)") }
         }
-        return (names, paths, uses1904)
+        var names: [String] = [], paths: [String] = []
+        var seen = Set<String>()
+        var visibleTab = false
+        for node in root.firstChild(localName: "sheets")?.children(localName: "sheet") ?? [] {
+            if node.attribute(localName: "id") == "", node[attribute: "name"] != nil { continue }
+            guard let id = node.attribute(localName: "id"), let name = node[attribute: "name"], let rel = byID[id] else {
+                throw .invalidWorkbook("Missing worksheet relationship")
+            }
+            if WorkbookTab.isPreservedRelationship(rel.type) {
+                if WorkbookTab.preserved(node).isVisibleSheet { visibleTab = true }
+                continue
+            }
+            guard rel.type.hasSuffix("/worksheet") else { throw .invalidWorkbook("Expected a worksheet for \(name)") }
+            let path = try SpreadsheetXML.path(rel, from: workbookPath)
+            guard seen.insert(path).inserted else { throw .invalidWorkbook("Duplicate worksheet part") }
+            names.append(name)
+            paths.append(path)
+        }
+        guard !names.isEmpty || visibleTab else { throw .invalidWorkbook("No worksheets") }
+        return (names, paths, epoch)
     }
 
     private static func loadDateFormats(

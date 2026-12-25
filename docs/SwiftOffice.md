@@ -341,7 +341,9 @@ Text is stored in each row. `StreamingXLSXReader` reads rows the same way, but k
 
 SwiftOffice detects numbers, dates and the text encoding. A number that would lose digits, such as a 19-digit ID, stays text. Files with data outside Excel's grid, or with a quote that is never closed, are refused.
 
-UTF-8 and UTF-16 are recognized reliably. Without a mark in the file, Shift_JIS and Windows-1252 can only be told apart by how the text looks. Very short fields can be ambiguous. If you know the encoding, decode the text yourself:
+CSV and TSV export enough digits to recover the stored number, even when Excel displays fewer. For example, `0.1 + 0.2` stored as `0.30000000000000004` keeps those digits. On import, a number with more than 15 significant digits stays text. For formatted values use `plainText()`.
+
+A byte order mark identifies UTF-8 and UTF-16. Without one, SwiftOffice uses zero bytes and the alignment of separators and line breaks to detect UTF-16. It distinguishes Shift_JIS and Windows-1252 by how the text looks. Very short fields can be ambiguous. If you know the encoding, decode the text yourself:
 
 ```swift
 let text = String(decoding: csvBytes, as: UTF8.self)

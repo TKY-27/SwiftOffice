@@ -10,6 +10,11 @@ package enum XMLTreeParser {
         case utf16BE
     }
 
+    package static func validateUTF8Declaration(_ bytes: UnsafeBufferPointer<UInt8>, limits: SecurityLimits) throws(OfficeError) {
+        var scanner = Scanner(buf: bytes, partName: "xml", limits: limits, sourceEncoding: .utf8, allowInertPublicDoctype: false)
+        _ = try scanner.parseOptionalDeclaration()
+    }
+
     package static func parse(
         _ data: Data,
         partName: String = "xml",
@@ -458,13 +463,7 @@ extension XMLTreeParser {
                 pos = 3
             }
 
-            var standalone = true
-            if matchesASCII("<?xml")
-                && (pos + 5 < buf.count
-                    && (XMLTreeParser.isXMLWhitespaceByte(buf[pos + 5]) || buf[pos + 5] == 0x3F)) {
-                standalone = try parseXMLDeclaration()
-            }
-
+            let standalone = try parseOptionalDeclaration()
             try scanProlog()
             guard !isEOF, buf[pos] == 0x3C else {
                 throw .damaged("Missing root element", part: partName)
@@ -473,6 +472,12 @@ extension XMLTreeParser {
             let root = try parseRootTree(stream: stream, body)
             try scanEpilog()
             return XMLDocument(root: root, standalone: standalone)
+        }
+
+        mutating func parseOptionalDeclaration() throws(OfficeError) -> Bool {
+            guard matchesASCII("<?xml"), pos + 5 < buf.count,
+                  XMLTreeParser.isXMLWhitespaceByte(buf[pos + 5]) || buf[pos + 5] == 0x3F else { return true }
+            return try parseXMLDeclaration()
         }
 
         private mutating func scanProlog() throws(OfficeError) {

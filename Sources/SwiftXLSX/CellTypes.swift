@@ -109,62 +109,64 @@ public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomString
 
     private static func parseA1UTF8(_ text: String, trimWhitespace: Bool) -> ParsedA1? {
         var copy = text
-        return copy.withUTF8 { buf in
-            var i = 0
-            var end = buf.count
-            if trimWhitespace {
-                while i < end && (buf[i] == 32 || buf[i] == 9) { i += 1 }
-                while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9) { end -= 1 }
-            }
-            guard i < end else { return nil }
+        return copy.withUTF8 { parseA1UTF8($0, trimWhitespace: trimWhitespace) }
+    }
 
-            var colAbs = false
-            if buf[i] == 36 {
-                colAbs = true
-                i += 1
-            }
-
-            var col = 0
-            var colLen = 0
-            while i < end {
-                let b = buf[i]
-                let upper: UInt8
-                if b >= 65 && b <= 90 {
-                    upper = b
-                } else if b >= 97 && b <= 122 {
-                    upper = b - 32
-                } else {
-                    break
-                }
-                colLen += 1
-                if colLen > 3 { return nil }
-                col = col * 26 + Int(upper - 64)
-                i += 1
-            }
-            guard colLen >= 1 && col >= 1 && col <= Self.maxColumn else { return nil }
-
-            var rowAbs = false
-            if i < end && buf[i] == 36 {
-                rowAbs = true
-                i += 1
-            }
-
-            guard i < end && buf[i] >= 49 && buf[i] <= 57 else { return nil }
-            var row = 0
-            while i < end {
-                let b = buf[i]
-                guard b >= 48 && b <= 57 else { return nil }
-                row = row * 10 + Int(b - 48)
-                if row > Self.maxRow { return nil }
-                i += 1
-            }
-            guard row >= 1 else { return nil }
-            return ParsedA1(
-                address: CellAddress(uncheckedRow: row, column: col),
-                isColumnAbsolute: colAbs,
-                isRowAbsolute: rowAbs
-            )
+    static func parseA1UTF8(_ buf: UnsafeBufferPointer<UInt8>, trimWhitespace: Bool) -> ParsedA1? {
+        var i = 0
+        var end = buf.count
+        if trimWhitespace {
+            while i < end && (buf[i] == 32 || buf[i] == 9) { i += 1 }
+            while end > i && (buf[end - 1] == 32 || buf[end - 1] == 9) { end -= 1 }
         }
+        guard i < end else { return nil }
+
+        var colAbs = false
+        if buf[i] == 36 {
+            colAbs = true
+            i += 1
+        }
+
+        var col = 0
+        var colLen = 0
+        while i < end {
+            let b = buf[i]
+            let upper: UInt8
+            if b >= 65 && b <= 90 {
+                upper = b
+            } else if b >= 97 && b <= 122 {
+                upper = b - 32
+            } else {
+                break
+            }
+            colLen += 1
+            if colLen > 3 { return nil }
+            col = col * 26 + Int(upper - 64)
+            i += 1
+        }
+        guard colLen >= 1 && col >= 1 && col <= Self.maxColumn else { return nil }
+
+        var rowAbs = false
+        if i < end && buf[i] == 36 {
+            rowAbs = true
+            i += 1
+        }
+
+        guard i < end && buf[i] >= 49 && buf[i] <= 57 else { return nil }
+        var row = 0
+        while i < end {
+            let b = buf[i]
+            guard b >= 48 && b <= 57 else { return nil }
+            row = row * 10 + Int(b - 48)
+            if row > Self.maxRow { return nil }
+            i += 1
+        }
+        guard row >= 1 else { return nil }
+        return ParsedA1(
+            address: CellAddress(uncheckedRow: row, column: col),
+            isColumnAbsolute: colAbs,
+            isRowAbsolute: rowAbs
+        )
     }
 
     private struct A1StackBuffer16 {

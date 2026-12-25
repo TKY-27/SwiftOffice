@@ -90,6 +90,42 @@ enum SpreadsheetXML {
         return true
     }
 
+    static func trimmedValue(_ raw: String) -> String {
+        guard let first = raw.utf8.first, let last = raw.utf8.last,
+              first <= 32 || first >= 128 || last <= 32 || last >= 128 else { return raw }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A missing formula cache is blank. An explicit empty string is a saved result.
+    static func scalar(_ type: String, _ raw: String?, dateFormat: ParsedFormat?, epoch1904: Bool) -> CellValue? {
+        guard let raw else {
+            switch type {
+            case "n", "b", "d", "e", "str": return .blank
+            default: return nil
+            }
+        }
+        if type == "str" { return .text(unescape(raw)) }
+        let value = trimmedValue(raw)
+        switch type {
+        case "n":
+            guard !value.isEmpty else { return .blank }
+            guard let number = Double(value), number.isFinite else { return nil }
+            if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+                return .date(date)
+            }
+            return .number(number)
+        case "b":
+            switch value.lowercased() {
+            case "0", "false": return .boolean(false)
+            case "1", "true": return .boolean(true)
+            default: return nil
+            }
+        case "d": return ExcelDateEngine.parseISO8601Date(value).map(CellValue.date)
+        case "e": return .error(ExcelError(cellText: value))
+        default: return nil
+        }
+    }
+
     static func flag(_ value: String?) -> Bool {
         guard let value else { return false }
         if value == "1" { return true }
@@ -139,7 +175,7 @@ enum SpreadsheetXML {
         guard remaining >= 0 else { throw .limitExceeded("Workbook contents exceed the memory budget") }
     }
 
-    static func path(_ relationship: OPCRelationship, from source: String) throws -> String {
+    static func path(_ relationship: OPCRelationship, from source: String) throws(OfficeError) -> String {
         guard !relationship.isExternal, !relationship.target.contains("://") else {
             throw OfficeError.invalidWorkbook("Expected an internal part for \(relationship.id)")
         }
