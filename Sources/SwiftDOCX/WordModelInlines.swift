@@ -15,13 +15,11 @@ public struct WordField: Sendable, Hashable, Codable {
 
     public var kind: Kind
     public var cachedResult: String?
-    // Several Word instructions share a model kind but use different fields in OpenDocument.
-    var sourceField = WordOpaque<(kind: Kind, instruction: String, locked: Bool)>()
-    package var originalInstruction: String? {
-        guard let source = sourceField.value, source.kind == kind else { return nil }
-        return source.instruction
-    }
-    package var isLocked: Bool { sourceField.value?.locked == true }
+    var sourceField = WordOpaque<WordFieldSource>()
+    /// The source of a field that still has the kind that was read.
+    var currentSource: WordFieldSource? { sourceField.value.flatMap { $0.kind == kind ? $0 : nil } }
+    package var originalInstruction: String? { currentSource?.instruction }
+    package var isLocked: Bool { sourceField.value?.isLocked == true }
     private enum CodingKeys: String, CodingKey { case kind, cachedResult, format }
     public var format: WordRunFormat
 
@@ -112,6 +110,23 @@ public struct WordField: Sendable, Hashable, Codable {
     /// Also false for text that only differs in how its characters are encoded.
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.kind == rhs.kind && lhs.cachedResult.isExactly(rhs.cachedResult) && lhs.format == rhs.format
+    }
+}
+
+/// What a field was read from. The model has no place for locks, form fields, switches and other fields in the instruction,
+/// and several Word instructions share a kind.
+final class WordFieldSource: Sendable {
+    let kind: WordField.Kind
+    let format: WordRunFormat
+    let instruction: String
+    let isLocked: Bool
+    /// The runs up to the one that separates the instruction from the result, or a `w:fldSimple` without its result.
+    let code: [SwiftOfficeCore.XMLElement]
+    let token: WordImportToken?
+
+    init(_ field: WordField, instruction: String, isLocked: Bool, code: [SwiftOfficeCore.XMLElement], token: WordImportToken?) {
+        (kind, format) = (field.kind, field.format)
+        (self.instruction, self.isLocked, self.code, self.token) = (instruction, isLocked, code, token)
     }
 }
 

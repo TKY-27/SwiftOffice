@@ -581,3 +581,81 @@ struct WordCombiningTests {
         #expect(try !Self.reread(document).hasDifferentEvenPages)
     }
 }
+
+// MARK: - Tables and Content Controls
+
+extension WordCombiningTests {
+    private static func savedPart(_ document: WordDocument) throws -> String {
+        String(decoding: try #require(OPCPackage(data: document.data()).partData("/word/document.xml")), as: UTF8.self)
+    }
+
+    @Test func aCopiedTableKeepsItsGridStyleAndSettings() throws {
+        let look = "<w:tblLook w:val=\"0620\" w:firstRow=\"1\" w:lastRow=\"0\" w:noHBand=\"1\"/>"
+        let table = "<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/><w:tblW w:w=\"5000\" w:type=\"pct\"/>\(look)"
+            + "<w:tblPrChange w:id=\"9\" w:author=\"A\"><w:tblPr/></w:tblPrChange></w:tblPr>"
+            + "<w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid>"
+            + "<w:tr><w:trPr><w:ins w:id=\"7\" w:author=\"A\"/><w:gridAfter w:val=\"0\"/></w:trPr>"
+            + "<w:tc><w:tcPr><w:tcW w:w=\"4000\" w:type=\"dxa\"/><w:noWrap/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"
+        let borders = "<w:tblPr><w:tblBorders><w:top w:val=\"double\" w:sz=\"8\"/></w:tblBorders></w:tblPr>"
+        let source = try Self.styled(Self.style("table", "TableGrid", "Table Grid", borders), body: table)
+        let host = try Self.styled(Self.style("paragraph", "Own", "Own", ""), body: "<w:p/>")
+        for var document in [WordDocument(blocks: []), host] {
+            document.append(contentsOf: source.blocks)
+            let xml = try Self.savedPart(document)
+            #expect(xml.contains("<w:tblStyle w:val=\"TableGrid\"/>") && !xml.contains("tblBorders"))
+            #expect(xml.contains(look) && xml.contains("w:w=\"5000\" w:type=\"pct\"") && xml.contains("<w:noWrap/>"))
+            #expect(!xml.contains("w:author"))
+            let styles = String(decoding: try #require(OPCPackage(data: document.data()).partData("/word/styles.xml")), as: UTF8.self)
+            #expect(styles.contains("w:val=\"double\""))
+        }
+        // Without a style, a table has no lines.
+        let plain = try Self.styled("", body: "<w:tbl><w:tblPr/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>")
+        let saved = try Self.reread(WordDocument(blocks: plain.blocks))
+        guard case .table(let copy) = saved.blocks[0] else { throw OfficeError.invalidArgument("No table") }
+        #expect(!copy.hasBorders)
+    }
+
+    @Test func aCopiedContentControlKeepsItsSettings() throws {
+        func control(_ properties: String, _ content: String) -> String {
+            "<w:sdt><w:sdtPr>\(properties)</w:sdtPr><w:sdtContent>\(content)</w:sdtContent></w:sdt>"
+        }
+        let word = "xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\" xmlns:my=\"urn:mine\""
+        let list = "<w:comboBox><w:listItem w:displayText=\"Shown\" w:value=\"stored\"/></w:comboBox>"
+        let combo = "<w:rPr><w:rStyle w:val=\"Hint\"/></w:rPr><w:id w:val=\"11\"/><w:lock w:val=\"sdtLocked\"/>"
+            + "<w:placeholder><w:docPart w:val=\"Part\"/></w:placeholder><w:showingPlcHdr/>"
+            + "<w:dataBinding w:xpath=\"/a\" w:storeItemID=\"{1}\"/>\(list)<w15:color \(word) w:val=\"FF0000\"/><my:own \(word)/>"
+        let date = "<w:date w:fullDate=\"2026-01-02T00:00:00Z\"><w:dateFormat w:val=\"d.M.yyyy\"/><w:lid w:val=\"de-DE\"/></w:date>"
+        let cell = control("<w:id w:val=\"12\"/><w:group/>", "<w:tc><w:p/></w:tc>")
+        let body = control(combo, "<w:p><w:r><w:t>Choose</w:t></w:r></w:p>")
+            + "<w:p>\(control(date, "<w:r><w:t>2.1.2026</w:t></w:r>"))</w:p><w:tbl><w:tblPr/><w:tr>\(cell)</w:tr></w:tbl><w:p/>"
+        let source = try Self.styled(Self.style("character", "Hint", "Hint", ""), body: body)
+        let document = WordDocument(blocks: source.blocks), xml = try Self.savedPart(document)
+        let settings = ["w:val=\"11\"", "w:val=\"12\"", "sdtLocked", "<w:showingPlcHdr/>", list, date]
+        for kept in settings + ["w15:color", "<w:group/>", "\"Hint\""] {
+            #expect(xml.contains(kept), "\(kept)")
+        }
+        // The data and the building block stay in the other document.
+        for dropped in ["dataBinding", "placeholder", "my:own"] { #expect(!xml.contains("<\(dropped)") && !xml.contains(":\(dropped)")) }
+        // A control without a number gets one.
+        let copies = try Self.reread(document).contentControls
+        #expect(copies.map(\.kind) == source.contentControls.map(\.kind) && copies.allSatisfy { $0.id != 0 })
+    }
+
+    /// A part with a prefix that it does not declare is not XML, and Word refuses the file.
+    @Test func copiedMarkupDeclaresItsPrefixes() throws {
+        let extensions = "xmlns:wp14=\"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing\" xmlns:my=\"urn:mine\""
+        let shape = "<w:p><w:r><w:pict><v:shape wp14:kind=\"12\" my:note=\"x\"><my:own/></v:shape></w:pict></w:r></w:p>"
+        let xml = WordFixtures.wrap(shape).replacingOccurrences(
+            of: "<w:document ", with: "<w:document xmlns:v=\"urn:schemas-microsoft-com:vml\" \(extensions) "
+        )
+        let source = try WordDocument(data: WordFixtures.package(document: xml))
+        let copy = try Self.savedPart(WordDocument(blocks: source.blocks))
+        #expect(copy.contains("wp14:kind=\"12\"") && copy.contains("xmlns:wp14=") && copy.contains("mc:Ignorable=\"wp14\""))
+        #expect(!copy.contains("my:"))
+        // At home, everything stays.
+        var document = source
+        document.append(.paragraph("Appended"))
+        let own = try Self.savedPart(document)
+        #expect(own.contains("<my:own/>") && own.contains("xmlns:my=\"urn:mine\""))
+    }
+}
