@@ -211,6 +211,8 @@ struct OpenDocumentSheetTests {
         #expect(OpenFormulaConverter.toExcelFormula("of:=SUM([.A1:.B2] ! [.B1:.C2])") == "SUM(A1:B2 B1:C2)")
         #expect(OpenFormulaConverter.toExcelFormula("of:=#ref!+#DIV/0!") == "#REF!+#DIV/0!")
         #expect(OpenFormulaConverter.toExcelFormula("msoxl:=S!A1") == "S!A1")
+        #expect(OpenFormulaConverter.toOpenFormula("SUM('a b':'c d'!A1:B2)") == "of:=SUM([$'a b'.A1:$'c d'.B2])")
+        #expect(OpenFormulaConverter.toOpenFormula("'no reference' + 1") == "of:='no reference' + 1")
         // In a name, a comma joins references without parentheses.
         #expect(OpenFormulaConverter.toOpenFormula("$A$1,$C$3") == "of:=[.$A$1]~[.$C$3]")
     }

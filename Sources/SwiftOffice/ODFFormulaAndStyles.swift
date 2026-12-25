@@ -334,8 +334,9 @@ package enum OpenFormulaConverter {
                     out += match.openFormula
                     idx = match.nextIndex
                 } else {
-                    out.append(chr)
-                    idx += 1
+                    let start = idx
+                    if quotedName(chars, at: &idx) == nil { idx = chars.count }
+                    out += chars[start..<idx]
                 }
             } else if chr == "{" || chr == "}" {
                 inArray = chr == "{"
@@ -413,10 +414,16 @@ package enum OpenFormulaConverter {
     ) -> (openFormula: String, nextIndex: Int)? {
         guard isTokenBoundary(chars, before: start), chars[start] == "'" else { return nil }
         var pos = start
-        guard let rawInside = quotedName(chars, at: &pos), !rawInside.isEmpty,
-              pos < chars.count, chars[pos] == "!" else { return nil }
+        guard let rawInside = quotedName(chars, at: &pos), !rawInside.isEmpty else { return nil }
+        var sheetPair = split3DSheetSpec(rawInside)
+        // LibreOffice writes `'a b':'c d'!A1` for the `'a b:c d'!A1` of Excel.
+        if pos < chars.count, chars[pos] == ":", sheetPair.end == nil {
+            pos += 1
+            guard let last = quotedName(chars, at: &pos) else { return nil }
+            sheetPair.end = last
+        }
+        guard pos < chars.count, chars[pos] == "!" else { return nil }
         let cellStart = pos + 1
-        let sheetPair = split3DSheetSpec(rawInside)
         // Sheets are always absolute in Excel. Without the dollar sign, a name would mean another sheet in each sheet.
         let quotedStart = "$" + formatODFSheetName(sheetPair.start, forceQuote: true)
         let quotedEnd = sheetPair.end.map { "$" + formatODFSheetName($0, forceQuote: true) }
