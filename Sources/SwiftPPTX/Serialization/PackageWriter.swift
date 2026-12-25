@@ -252,6 +252,11 @@ extension PackageSerializer {
 
         try writeRootRelationshipsAndDocumentProperties(presentationPart: presentationPart)
         pruneUnreachableParts()
+        if let charts = presentation.preservedStore?.office2007Charts, !charts.isEmpty,
+           !package.isFromOffice2007(limits: options.limits) {
+            let paths = package.partPaths.filter { charts.contains(OPCPackage.canonicalKey($0)) }
+            try package.fillInOffice2007Charts(paths, limits: options.limits)
+        }
         try package.repairChartReferences(keepsFileLinks: false, limits: options.limits)
 
         package.removeMacros(savingAs: presentation.variant)

@@ -409,6 +409,9 @@ extension PreservedPackageMerger {
             let isInherited = type?.hasSuffix(".slideMaster+xml") == true || type?.hasSuffix(".slideLayout+xml") == true
             baseStore.rawParts[destNorm] = isInherited ? fit?.applied(to: bytes, path: norm) ?? bytes : bytes
             if type != baseStore.contentType(for: destNorm) { baseStore.contentTypesByPart[destNorm] = type }
+            if otherStore.office2007Charts.contains(OPCPackage.canonicalKey(norm)) {
+                baseStore.office2007Charts.insert(OPCPackage.canonicalKey(destNorm))
+            }
 
             if let oldRels = otherStore.preservedRelationshipsByPart[norm], !oldRels.isEmpty {
                 let remappedRels = oldRels.map { rel -> OPCRelationship in

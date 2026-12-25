@@ -49,6 +49,8 @@ struct PreservedPackageStore: Sendable, Equatable {
     var originalSlidePaths: [String] = []
     var originalSlideSize: OfficeSize?
     var propertyParts: [PropertyPart] = []
+    /// The parts of charts from files of Office 2007, as keys. They leave out what these files take for granted.
+    var office2007Charts: Set<String> = []
 
     var originalSlides: [String: OriginalSlide] = [:]
     var sourcePackage: OPCPackage?

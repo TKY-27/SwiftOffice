@@ -131,6 +131,7 @@ Where a file leaves the choice to the program, charts follow PowerPoint. Its rul
 - A value axis ends 5% beyond the data, and then at the next whole step. It starts at 0 unless all data lies in the upper sixth. Steps are 1, 2 or 5 with zeros. There are at most ten, and fewer if the labels need the room.
 - Bars are 1.5 bars apart. The parts of a stack stand on each other only if the file says so with `c:overlap`.
 - A line without `c:symbol` gets the marker of its number, and one without `c:smooth` is a curve. Negative bars without `c:invertIfNegative` are white.
+- In files that Office 2007 wrote, by the name and version in `docProps/app.xml`, lines without `c:smooth` are straight and negative bars keep their color.
 - Text has 10 points. Names below the chart wrap, then turn by 45° or 90°, and then every second one is left out.
 
 With a chart too small for its text, PowerPoint cuts the text off. Here it shrinks.
