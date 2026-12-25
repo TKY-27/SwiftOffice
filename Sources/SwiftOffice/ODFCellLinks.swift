@@ -3,6 +3,46 @@ import SwiftOfficeCore
 import SwiftXLSX
 
 extension OpenFormulaConverter {
+    static func unquoteSheetToken(_ token: String) -> String {
+        if token.count >= 2, token.hasPrefix("'"), token.hasSuffix("'") {
+            let body = String(token.dropFirst().dropLast())
+            return body.replacingOccurrences(of: "''", with: "'")
+        }
+        return token
+    }
+
+    static func sheetNeedsQuotes(_ name: String) -> Bool {
+        guard let first = name.first else { return true }
+        if first.isNumber || isValidExcelA1Token(name) { return true }
+        for ch in name where !(ch.isLetter || ch.isNumber || ch == "_") {
+            return true
+        }
+        return false
+    }
+
+    static func formatExcelSheetName(_ name: String) -> String {
+        guard sheetNeedsQuotes(name) else { return name }
+        let escaped = name.replacingOccurrences(of: "'", with: "''")
+        return "'\(escaped)'"
+    }
+
+    static func formatExcel3DSheetRange(_ start: String, _ end: String) -> String {
+        if sheetNeedsQuotes(start) || sheetNeedsQuotes(end) {
+            let s1 = start.replacingOccurrences(of: "'", with: "''")
+            let s2 = end.replacingOccurrences(of: "'", with: "''")
+            return "'\(s1):\(s2)'"
+        }
+        return "\(start):\(end)"
+    }
+
+    static func formatODFSheetName(_ name: String, forceQuote: Bool = false) -> String {
+        if forceQuote || sheetNeedsQuotes(name) {
+            let escaped = name.replacingOccurrences(of: "'", with: "''")
+            return "'\(escaped)'"
+        }
+        return name
+    }
+
     /// The target of a link in OpenDocument for one in Excel: `#Data.B1` for `Data!B1`. A name stays a name.
     static func toOpenLink(_ target: String, sheet: String) -> String {
         guard !Worksheet.isExternalLink(target) else { return target }
