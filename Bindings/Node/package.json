@@ -1,6 +1,6 @@
 {
   "name": "@swiftoffice/sdk",
-  "version": "1.0.0-dev",
+  "version": "1.0.0",
   "description": "Read, change, calculate, convert and export Word, Excel and PowerPoint files",
   "license": "MIT",
   "type": "module",

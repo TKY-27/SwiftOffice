@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (not released yet)
+## 1.0.0
 
 SwiftPPTX is now SwiftOffice. The package still writes presentations and also opens, edits, calculates, converts and draws Word documents and Excel workbooks. It has a command-line tool and libraries for C, Python and Node.js. Only version 0.1.0 of SwiftPPTX was published before.
 
@@ -12,7 +12,7 @@ SwiftPPTX is now SwiftOffice. The package still writes presentations and also op
 - **PowerPoint.** A save changes only the shapes and text you edit. The rest of each slide keeps its original XML. Slides can have sections, comments, transitions and embedded media.
 - **Pages.** Every document exports to PDF, SVG, PNG, JPEG, HTML and Markdown without Office, on every platform. Arabic, Hebrew, Thai and Hindi text is shaped and ordered.
 - **Search, compare and validate.** `search(_:)`, `placeholders()`, `diff(against:)` and `validate()` work on all formats and say where they found something.
-- **Passwords, signatures and sanitizing.** Files with a password can be opened and written. `OfficeDocument.inspect(data:)` checks digital signatures. `sanitize(options:)` removes metadata, comments, macros and external links.
+- **Passwords, signatures and sanitizing.** Files with a password can be opened and written. `OfficeDocument.inspect(data:)` checks digital signatures. `sanitize(options:)` removes metadata, comments, external links and hidden content, and with `.maximum` also macros.
 - **Command line, C, Python and Node.js.** `swiftoffice --help` lists the commands. The three languages share one native library.
 - **More platforms.** Windows and WebAssembly.
 
