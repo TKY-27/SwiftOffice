@@ -335,6 +335,40 @@ struct SanitizerCoverageTests {
         }
     }
 
+    /// Word uses a hidden mark to put a heading and the text behind it into one line. The text is visible.
+    @Test("Text in a paragraph with a hidden mark stays", arguments: [Profile.strict, .maximum])
+    func hiddenParagraphMark(profile: Profile) throws {
+        for mark in ["<w:vanish/>", "<w:vanish/><w:specVanish/>"] {
+            var package = try Fixture.word()
+            let text = WordThreats.run("KEPT") + WordThreats.run("THREAT", "<w:vanish/>")
+            try package.insert("<w:p><w:pPr><w:rPr>\(mark)</w:rPr></w:pPr>\(text)</w:p>", before: "<w:sectPr", in: WordThreats.main)
+            let (clean, _) = try OfficeDocument(data: package.serialize()).sanitized(options: profile.options)
+            #expect(clean.plainText().contains("KEPT") && !clean.plainText().contains("THREAT"))
+        }
+    }
+
+    @Test("Parts that nothing refers to go", arguments: [Profile.standard, .strict, .maximum])
+    func unreferencedParts(profile: Profile) throws {
+        for var package in [try Fixture.word(), try Fixture.workbook(), try Fixture.deck()] {
+            package.setBinaryPart("/customXml/orphan.xml", contentType: "application/xml", data: Data("<a>THREAT</a>".utf8))
+            let (clean, _) = try OfficeDocument(data: package.serialize()).sanitized(options: profile.options)
+            #expect(try !OPCPackage(data: clean.data()).hasPart("/customXml/orphan.xml"))
+        }
+    }
+
+    @Test("A rebuilt workbook limits widths and heights that Excel reads but does not allow") func sizesBeyondTheLimits() throws {
+        var package = try OPCPackage(data: Workbook(sheets: [Worksheet(name: "S", rows: [["a"]])]).data())
+        let path = "/xl/worksheets/sheet1.xml"
+        let xml = String(decoding: try #require(package.partData(path)), as: UTF8.self)
+        let wide = xml.replacingOccurrences(of: "<sheetData><row r=\"1\"", with:
+            "<cols><col min=\"1\" max=\"1\" width=\"255.7109375\" customWidth=\"1\"/></cols><sheetData><row r=\"1\" ht=\"409.6\"")
+        #expect(wide != xml)
+        package.setBinaryPart(path, contentType: nil, data: Data(wide.utf8))
+        let (clean, _) = try OfficeDocument(data: package.serialize()).sanitized(options: .maximum)
+        guard case .spreadsheet(let book) = try OfficeDocument(data: clean.data()) else { return }
+        #expect(book.sheets[0].columnWidths[1] == 255 && book.sheets[0].rowHeights[1] == 409.5)
+    }
+
     @Test("Structured references with workbook-like column names are not external links")
     func structuredReferencesAreLocal() {
         for local in [

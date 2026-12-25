@@ -13,6 +13,7 @@ struct PublicAPITests {
         }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func convertingToAFile() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -28,6 +29,7 @@ struct PublicAPITests {
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 3)
     }
+    #endif
 
     @Test func typedConversionsAndInspection() throws {
         let document = OfficeDocument.word(WordDocument(blocks: [.paragraph("Text")]))

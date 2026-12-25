@@ -673,7 +673,7 @@ extension MediaHeaderParser {
         } else if size32 == 0 {
             (headerSize, totalSize) = (8, reader.count - offset)
         } else {
-            guard size32 >= 8, Int(size32) <= reader.count - offset else { return nil }
+            guard size32 >= 8, UInt64(size32) <= UInt64(reader.count - offset) else { return nil }
             (headerSize, totalSize) = (8, Int(size32))
         }
         guard let payload = reader.slice(offset: offset + headerSize, length: totalSize - headerSize) else {

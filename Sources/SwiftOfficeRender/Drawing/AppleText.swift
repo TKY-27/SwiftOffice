@@ -346,7 +346,7 @@ struct AppleText {
         let baseLevel = isRightToLeft ? 1 : 0
         var openOverrides = 0
         for run in runs {
-            let text = run.plainText
+            let text = Self.glyphText(run)
             guard !text.isEmpty else { continue }
             let style = run.style
             var controls = ""
@@ -399,6 +399,19 @@ struct AppleText {
             }
         }
         return result
+    }
+
+    /// CoreText finds the glyphs of a picture font only where the font has them, so its signs go back there.
+    private static func glyphText(_ run: TextRun) -> String {
+        let text = run.shownText
+        guard let font = run.style.fonts.latin?.lowercased(), SymbolFont.isPictureFont(font) else { return text }
+        guard OfficeFontRegistry.shared.resolveCustomFont(family: font, bold: false, italic: false) != nil
+            || OfficeFontRegistry.shared.installedFont(family: font, bold: false, italic: false) != nil else {
+            return SymbolFont.widespread(text, font: font)
+        }
+        return String(String.UnicodeScalarView(text.unicodeScalars.map { sign in
+            SymbolFont.fonts(with: sign).first { $0.font == font }.flatMap { Unicode.Scalar($0.place) } ?? sign
+        }))
     }
 
     private func makeBulletLine(

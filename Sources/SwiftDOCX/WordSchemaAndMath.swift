@@ -587,7 +587,7 @@ enum WordNumberingFormatter {
         if list.kind == .bullet {
             if let levelDef {
                 if levelDef.numFmt == "none" { return ("", levelDef) }
-                let glyph = normalizeBulletGlyph(levelDef.levelText)
+                let glyph = bullet(levelDef.levelText, font: levelDef.fontName ?? levelDef.markerStyle?.fontName)
                 return (glyph.isEmpty ? defaultBullets[level % 3] : glyph, levelDef)
             }
             return (defaultBullets[level % 3], nil)
@@ -615,27 +615,16 @@ enum WordNumberingFormatter {
         return (text, levelDef)
     }
 
-    static func normalizeBulletGlyph(_ raw: String) -> String {
-        raw.unicodeScalars.map { scalar in
-            // "o" is Courier New's hollow bullet; other symbol font glyphs show as a plain one.
-            scalar == "o" ? "◦" : symbolGlyph(scalar)
-                ?? ((0xF000...0xF0FF).contains(scalar.value) ? "•" : String(scalar))
+    /// `font` is that of the level, if the file names one.
+    static func bullet(_ raw: String, font: String?) -> String {
+        // "o" is Courier New's hollow bullet.
+        if raw == "o", !SymbolFont.isPictureFont(font) { return "◦" }
+        return raw.unicodeScalars.map { scalar in
+            if let sign = SymbolFont.unicode(scalar, font: font) { return String(sign) }
+            guard (0xF000...0xF0FF).contains(scalar.value) else { return String(scalar) }
+            // Files without a font mean one of these two. Signs of other fonts show as a plain bullet.
+            let usual = scalar.value == 0xF0B7 ? "Symbol" : "Wingdings"
+            return font == nil ? SymbolFont.unicode(scalar, font: usual).map(String.init) ?? "•" : "•"
         }.joined()
-    }
-
-    /// Unicode counterpart of a Symbol or Wingdings character in the private use area.
-    static func symbolGlyph(_ scalar: UnicodeScalar) -> String? {
-        switch scalar.value {
-        case 0xF0B7, 0xF06C: "•"
-        case 0xF06F: "◦"
-        case 0xF0A7, 0xF06E: "▪"
-        case 0xF076: "❖"
-        case 0xF0D8, 0xF0E8: "➢"
-        case 0xF0FC: "✓"
-        case 0xF0A8: "☐"
-        case 0xF0FE: "☑"
-        case 0xF0FD: "☒"
-        default: nil
-        }
     }
 }

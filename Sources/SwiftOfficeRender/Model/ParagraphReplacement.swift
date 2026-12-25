@@ -189,7 +189,7 @@ extension XMLElement {
         let (oldEnd, newEnd) = (old.count - end, new.count - end)
         let width = newEnd - start + 1
         // shortcut: larger differences count as one, because the table below would need too much memory.
-        if (oldEnd - start) * width > 4_000_000 { return [(start..<oldEnd, start..<newEnd)] }
+        if Int64(oldEnd - start) * Int64(width) > 4_000_000 { return [(start..<oldEnd, start..<newEnd)] }
 
         /// How many letters can stay from a position in `old` (rows) and in `new` (columns) on.
         var common = [Int32](repeating: 0, count: (oldEnd - start + 1) * width)

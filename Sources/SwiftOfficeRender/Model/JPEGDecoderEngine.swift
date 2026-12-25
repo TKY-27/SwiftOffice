@@ -525,7 +525,7 @@ extension JPEGDecoderEngine {
             let (coeffsCount, o2) = blocks.multipliedReportingOverflow(by: 64)
             let (cBytes, o3) = coeffsCount.multipliedReportingOverflow(by: 2)
             let (acc, o4) = totalCoeffBytes.addingReportingOverflow(cBytes)
-            guard !o1, !o2, !o3, !o4, acc <= max(limits.maxEntryUncompressedSize * 2, 67_108_864) else {
+            guard !o1, !o2, !o3, !o4, acc <= 67_108_864 || acc / 2 <= limits.maxEntryUncompressedSize else {
                 throw .limitExceeded("JPEG coefficient buffer exceeds memory limit")
             }
             totalCoeffBytes = acc

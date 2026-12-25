@@ -298,6 +298,9 @@ public struct TextRun: Sendable, Hashable, Codable {
         case .field(_, _, let display): return display
         }
     }
+
+    /// `plainText` with the signs that a font such as Wingdings shows instead of its letters.
+    package var shownText: String { SymbolFont.text(plainText, font: style.fonts.latin, symbols: style.fonts.symbol) }
 }
 
 /// A paragraph made of runs.
@@ -347,7 +350,7 @@ public struct TextParagraph: Sendable, Hashable, Codable, ExpressibleByStringLit
     }
 
     public var plainText: String {
-        runs.map(\.plainText).joined()
+        runs.map(\.shownText).joined()
     }
 }
 

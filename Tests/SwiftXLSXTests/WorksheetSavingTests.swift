@@ -30,6 +30,7 @@ func officeError(of work: () throws -> Void) -> OfficeError? {
         }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func aMissingFolderIsNamed() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let error = officeError {
@@ -38,6 +39,7 @@ func officeError(of work: () throws -> Void) -> OfficeError? {
         #expect(error?.description.contains(folder.lastPathComponent) == true)
         #expect(error?.description.lowercased().contains("temporary file") == false)
     }
+    #endif
 }
 
 /// The XML that Excel needs for links, page setup and conditional formats, and what saving refuses.
@@ -193,8 +195,9 @@ struct WorksheetSavingTests {
         })
     ]
 
-    @Test("validate() reports everything that saving refuses", arguments: refused)
-    func validationMatchesSaving(code: String, damage: @Sendable (inout Worksheet) -> Void) throws {
+    @Test("validate() reports everything that saving refuses", arguments: refused.indices)
+    func validationMatchesSaving(index: Int) throws { // Xcode mixes up arguments that are functions.
+        let (code, damage) = Self.refused[index]
         var sheet = Worksheet(name: "Sheet1")
         damage(&sheet)
         let book = Workbook(sheets: [sheet])
@@ -215,6 +218,7 @@ struct WorksheetSavingTests {
         #expect(throws: OfficeError.self) { try book.data() }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test("The streaming writer refuses invalid formulas")
     func streamedInvalidFormula() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".xlsx")
@@ -223,6 +227,7 @@ struct WorksheetSavingTests {
             try writer.writeRow([StreamingCell(column: 1, value: .blank, formula: "SUM(A2:A3")])
         }
     }
+    #endif
 
     @Test("Values at the limits are valid and can be saved")
     func limitsAreAllowed() throws {
@@ -273,10 +278,7 @@ struct WorksheetSavingTests {
         }
         let html = String(decoding: try book.pages().export(.html), as: UTF8.self)
         #expect(html.contains("<svg"))
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).xlsx")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try book.data().write(to: url)
-        let stream = try StreamingXLSXReader(url: url).rows()
+        let stream = try StreamingXLSXReader(data: book.data()).rows()
         var values: [CellValue] = []
         while let row = try stream.nextRow() { values += row.cells.map(\.value) }
         #expect(values == (1...7).map { book.sheets[0][$0, 1]?.value ?? .blank })
@@ -306,6 +308,7 @@ struct WorksheetSavingTests {
         #expect(throws: Never.self) { try saved.data() }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test("The streaming writer refuses text that is too long and can go on")
     func streamingTextLimit() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).xlsx")
@@ -316,4 +319,5 @@ struct WorksheetSavingTests {
         try writer.finish()
         #expect(try Workbook(contentsOf: url).sheets[0].cells.count == 1)
     }
+    #endif
 }

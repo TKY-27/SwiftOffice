@@ -419,7 +419,7 @@ enum WordPlainText {
             case .text(let run) where run.format.isHidden == true:
                 break
             case .text(let run):
-                result += run.text
+                result += run.shownText
             case .tab:
                 result += "\t"
             case .lineBreak, .pageBreak, .columnBreak:
@@ -606,8 +606,9 @@ enum WordMarkdown {
     }
 
     private static func run(_ run: WordRun) -> String {
-        let core = run.text.trimmingCharacters(in: .whitespaces)
-        guard !core.isEmpty else { return run.text }
+        let shown = run.shownText
+        let core = shown.trimmingCharacters(in: .whitespaces)
+        guard !core.isEmpty else { return shown }
         var text = escape(core)
         if run.format.isStrikethrough == true { text = "~~\(text)~~" }
         if run.format.isItalic == true { text = "*\(text)*" }
@@ -615,8 +616,8 @@ enum WordMarkdown {
         if let link = run.hyperlink, link.hasPrefix("#") || LinkSafety.exportAddress(link) != nil {
             text = "[\(collapseNewlines(text))](\(encodeURLTarget(link)))"
         }
-        let leading = run.text.prefix { $0 == " " || $0 == "\t" }
-        let trailing = run.text.reversed().prefix { $0 == " " || $0 == "\t" }
+        let leading = shown.prefix { $0 == " " || $0 == "\t" }
+        let trailing = shown.reversed().prefix { $0 == " " || $0 == "\t" }
         return String(leading) + text + String(trailing)
     }
 

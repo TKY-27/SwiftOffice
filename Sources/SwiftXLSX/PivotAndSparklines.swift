@@ -135,7 +135,7 @@ public struct PivotTable: Sendable, Hashable, Codable {
         case showsRowGrandTotals
         case showsColumnGrandTotals
         case styleName
-        case namedSource
+        case namedSource, hiddenAxisItems
     }
 
     public var name: String
@@ -149,6 +149,8 @@ public struct PivotTable: Sendable, Hashable, Codable {
         didSet { if sourceRange != oldValue { namedSource = nil } }
     }
     var namedSource: NamedSource?
+    // Axis items are exclusions. New values remain visible, unlike a page selection.
+    var hiddenAxisItems: [String: Set<String>] = [:]
     public var targetSheetName: String
     /// Top-left cell of the result.
     public var targetOrigin: CellAddress
@@ -205,6 +207,7 @@ public struct PivotTable: Sendable, Hashable, Codable {
         self.showsRowGrandTotals = try container.decode(Bool.self, forKey: .showsRowGrandTotals)
         self.showsColumnGrandTotals = try container.decode(Bool.self, forKey: .showsColumnGrandTotals)
         self.styleName = try container.decode(String.self, forKey: .styleName)
+        hiddenAxisItems = try container.decodeIfPresent([String: Set<String>].self, forKey: .hiddenAxisItems) ?? [:]
         namedSource = try container.decodeIfPresent(NamedSource.self, forKey: .namedSource)
     }
 
@@ -222,6 +225,7 @@ public struct PivotTable: Sendable, Hashable, Codable {
         try container.encode(showsRowGrandTotals, forKey: .showsRowGrandTotals)
         try container.encode(showsColumnGrandTotals, forKey: .showsColumnGrandTotals)
         try container.encode(styleName, forKey: .styleName)
+        if !hiddenAxisItems.isEmpty { try container.encode(hiddenAxisItems, forKey: .hiddenAxisItems) }
         try container.encodeIfPresent(namedSource, forKey: .namedSource)
     }
 }
@@ -395,23 +399,26 @@ package enum PivotTableEngine {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable"
 
     /// Evaluates `pivot` against `workbook` and writes the live aggregated summary grid
-    /// onto `pivot.targetSheetName` at `pivot.targetOrigin`. Returns whether that changed any value.
-    @discardableResult
-    package static func refresh(_ pivot: PivotTable, in workbook: inout Workbook) throws -> Bool {
+    /// onto `pivot.targetSheetName` at `pivot.targetOrigin`.
+    package static func refresh(_ pivot: PivotTable, in workbook: inout Workbook, replacing saved: CellRange? = nil) throws {
         guard !pivot.valueFields.isEmpty else {
             throw OfficeError.damaged("PivotTable '\(pivot.name)' must define at least one ValueField", part: "pivotTable")
         }
         let snapshot = try buildSnapshot(for: pivot, in: workbook)
         let targetIndex = ensureWorksheetIndex(named: pivot.targetSheetName, in: &workbook)
         let range = try computeLayoutBounds(for: pivot, snapshot: snapshot).range
-        let before = workbook.sheets[targetIndex].values(in: range)
+        let previous = workbook.sheets[targetIndex].pivotRanges[pivot.targetOrigin] ?? saved
+        if let previous {
+            let stale = workbook.sheets[targetIndex].cells.keys.filter { previous.contains($0) && !range.contains($0) }
+            for address in stale { workbook.sheets[targetIndex].cells[address] = nil }
+        }
         _ = try writeSummaryGrid(
             for: pivot,
             snapshot: snapshot,
             uses1904: workbook.uses1904DateSystem,
             into: &workbook.sheets[targetIndex]
         )
-        return before != workbook.sheets[targetIndex].values(in: range)
+        workbook.sheets[targetIndex].pivotRanges[pivot.targetOrigin] = range
     }
 
     /// Serializes ECMA-376 PivotCache and PivotTable XML parts and relationships into `package`.
@@ -490,9 +497,11 @@ extension PivotTableEngine {
             columns: minCol...maxCol,
             uses1904: uses1904
         )
+        var excluded: [Int: Set<String>] = [:]
+        for index in rowIndices + colIndices { excluded[index] = pivot.hiddenAxisItems[headers[index]] }
         let filteredRecords = filterRecords(
             allRecords,
-            filters: pivot.filterFields,
+            excluded: excluded, filters: pivot.filterFields,
             filterIndices: filterIndices,
             uses1904: uses1904
         )
@@ -605,14 +614,15 @@ extension PivotTableEngine {
 
     private static func filterRecords(
         _ records: [[PivotBucketKey]],
-        filters: [PivotTable.FilterField],
+        excluded: [Int: Set<String>], filters: [PivotTable.FilterField],
         filterIndices: [Int],
         uses1904: Bool
     ) -> [[PivotBucketKey]] {
         let filters = zip(filterIndices, filters).compactMap { index, filter in filter.selectedKeys.map { (index, $0) } }
-        guard !filters.isEmpty else { return records }
+        guard !filters.isEmpty || !excluded.isEmpty else { return records }
         return records.filter { record in
-            filters.allSatisfy { $1.contains(record[$0].filterToken(uses1904: uses1904).lowercased()) }
+            excluded.allSatisfy { !$1.contains(record[$0].filterToken(uses1904: uses1904).lowercased()) }
+                && filters.allSatisfy { $1.contains(record[$0].filterToken(uses1904: uses1904).lowercased()) }
         }
     }
 

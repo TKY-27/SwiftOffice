@@ -323,7 +323,7 @@ extension WordIdentityTests {
                 document.comments = copied(document.comments)
             }
         default:
-            let number = [Int.max, Int(Int32.max), Int(Int32.max) + 1, -1, Int.min, 0][random.next(6)]
+            let number = [Int.max, Int(Int32.max), Int(Int32.max) &+ 1, -1, Int.min, 0][random.next(6)]
             guard !document.footnotes.contains(where: { $0.id == number }) else { return }
             document.footnotes.append(WordNote(id: number, text: "note \(number)"))
             document.append(.paragraph(WordParagraph(content: [.text(WordRun("numbered")), .footnoteReference(number)])))

@@ -8,6 +8,8 @@ struct SanitizerFailureTests {
         let word = WordDocument(blocks: [.paragraph("Visible")], properties: DocumentProperties(author: "Author"))
         var package = try OPCPackage(data: word.data())
         package.setBinaryPart(extraPart, contentType: "application/xml", data: bytes)
+        // Parts that nothing refers to are removed without reading them.
+        package.addRelationship(from: "/word/document.xml", type: OPCNamespaces.relationships + "/customXml", target: extraPart)
         return try OfficeDocument(data: package.serialize(limits: limits), limits: limits)
     }
 

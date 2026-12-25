@@ -572,7 +572,7 @@ extension Workbook {
         let themePalette: [String]
         let home: SpreadsheetImport
         let styles: [CellStyle]
-        let isDateStyles: [Bool]
+        let dateFormats: [ParsedFormat?]
         let dxfStyles: [CellStyle]
         let strings: [String]
         let phonetics: [Int: String]
@@ -739,7 +739,7 @@ extension Workbook {
                 sheetPath: sheetPath,
                 package: package,
                 styles: resources.styles,
-                isDateStyles: resources.isDateStyles,
+                dateFormats: resources.dateFormats,
                 dxfStyles: resources.dxfStyles,
                 home: resources.home,
                 strings: resources.strings,
@@ -801,7 +801,10 @@ extension Workbook {
             throw OfficeError.invalidWorkbook("The styles part has other content")
         }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
-        let isDateStyles = styles.map { SpreadsheetFormat.isDate($0.numberFormat) }
+        let dateFormats: [ParsedFormat?] = styles.map {
+            guard let fmt = $0.numberFormat.map(ParsedFormat.parse), fmt.canBeCalendarDate else { return nil }
+            return fmt
+        }
         let home = SpreadsheetImport(
             package: package, theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot)
         )
@@ -857,7 +860,7 @@ extension Workbook {
             themePalette: themePalette,
             home: home,
             styles: styles,
-            isDateStyles: isDateStyles,
+            dateFormats: dateFormats,
             dxfStyles: dxfStyles,
             strings: strings,
             phonetics: phonetics,

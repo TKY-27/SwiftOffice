@@ -7,7 +7,7 @@ extension Worksheet {
         let sheetPath: String
         let package: OPCPackage
         let styles: [CellStyle]
-        let isDateStyles: [Bool]
+        let dateFormats: [ParsedFormat?]
         let dxfStyles: [CellStyle]
         let themePalette: [String]
         let strings: [String]
@@ -73,7 +73,7 @@ extension Worksheet {
         sheetPath: String,
         package: OPCPackage,
         styles: [CellStyle],
-        isDateStyles: [Bool],
+        dateFormats: [ParsedFormat?],
         dxfStyles: [CellStyle],
         home: SpreadsheetImport,
         strings: [String],
@@ -90,7 +90,7 @@ extension Worksheet {
             sheetPath: sheetPath,
             package: package,
             styles: styles,
-            isDateStyles: isDateStyles,
+            dateFormats: dateFormats,
             dxfStyles: dxfStyles,
             themePalette: home.theme,
             strings: strings,
@@ -307,7 +307,7 @@ extension Worksheet {
             default: break
             }
         }
-        let index = rAttr.flatMap(parseASCIINonNegativeInt) ?? state.previousRow + 1
+        let index = rAttr.flatMap(parseASCIIInt) ?? state.previousRow + 1
         guard (1...CellAddress.maxRow).contains(index) else {
             throw OfficeError.invalidAddress(String(index))
         }
@@ -323,10 +323,10 @@ extension Worksheet {
         }
         if SpreadsheetXML.flag(hiddenAttr) { result.hiddenRows.insert(index) }
 
-        let rowStyleID: Int? = rowStyleAttr.flatMap(parseASCIINonNegativeInt)
+        let rowStyleID: Int? = rowStyleAttr.flatMap(parseASCIIInt)
         let hasRowStyleAttr = rowStyleAttr != nil
         let defaultStyle = ctx.styles[0]
-        let defaultIsDate = ctx.isDateStyles[0]
+        let defaultDateFormat = ctx.dateFormats[0]
         var column = 0
         for case .element(let cell) in row.children where cell.hasLocalName("c") {
             let attrs = CellAttrs(cell.attributes)
@@ -357,11 +357,11 @@ extension Worksheet {
             }
 
             if fNode == nil && state.spills.isEmpty && (attrs.t == nil || attrs.t == "s" || attrs.t == "n") {
-                let isDate = styleID == 0 ? defaultIsDate : ctx.isDateStyles[styleID]
+                let dateFormat = styleID == 0 ? defaultDateFormat : ctx.dateFormats[styleID]
                 let parsedVal = try fastCellValue(
                     vNode: vNode, typeAttr: attrs.t, cellRef: attrs.r,
                     strings: ctx.strings, phonetics: ctx.phonetics, richSIs: ctx.richSIs,
-                    isDateStyle: isDate, epoch1904: ctx.epoch1904
+                    dateFormat: dateFormat, epoch1904: ctx.epoch1904
                 )
                 var textBytes = 0
                 if case .text(let string) = parsedVal.value { textBytes = string.utf8.count }
@@ -393,13 +393,13 @@ extension Worksheet {
         address: CellAddress
     ) throws -> Int {
         if let cellS {
-            guard let parsed = parseASCIINonNegativeInt(cellS), parsed < styleCount else {
+            guard let parsed = parseASCIIInt(cellS), parsed >= 0 && parsed < styleCount else {
                 throw OfficeError.invalidCell("Invalid style for \(address)")
             }
             return parsed
         }
         if hasRowStyleAttr {
-            guard let rowStyleID, rowStyleID < styleCount else {
+            guard let rowStyleID, rowStyleID >= 0 && rowStyleID < styleCount else {
                 throw OfficeError.invalidCell("Invalid style for \(address)")
             }
             return rowStyleID
@@ -422,7 +422,7 @@ extension Worksheet {
         remaining: inout Int,
         into result: inout Worksheet
     ) throws {
-        let parsedCM = attrs.cm.flatMap(parseASCIINonNegativeInt)
+        let parsedCM = attrs.cm.flatMap(parseASCIIInt)
         if let fNode, fNode[attribute: "t"] == "shared", fNode[attribute: "ref"] != nil,
            let group = fNode[attribute: "si"], attrs.r != nil {
             result.sourceSharedMasters[rowIndex, default: []].append((address, group))
@@ -442,7 +442,7 @@ extension Worksheet {
             strings: ctx.strings,
             phonetics: ctx.phonetics,
             richSIs: ctx.richSIs,
-            isDateStyle: ctx.isDateStyles[styleID],
+            dateFormat: ctx.dateFormats[styleID],
             epoch1904: ctx.epoch1904
         )
         // Shared formulas are expanded per cell, so their size is not bounded by the size of the file.
@@ -504,7 +504,10 @@ extension Worksheet {
             return (nil, nil, nil)
         }
         if fNode[attribute: "t"] == "dataTable" {
-            state.dataTables[address] = fNode
+            // A copied sheet declares SpreadsheetML as its default namespace, without the source prefix.
+            var formula = fNode
+            formula.name = "f"
+            state.dataTables[address] = formula
             return (nil, nil, nil)
         }
         if fNode[attribute: "t"] == "array" {
@@ -540,7 +543,7 @@ extension Worksheet {
             guard let ref = linkNode[attribute: "ref"],
                   let target = hyperlinkTarget(of: linkNode, relationships: sheetRels) else { continue }
             let targetAddrs: [CellAddress]
-            if let range = try? CellRange(ref), range.rowCount * range.columnCount > 4096 {
+            if let range = try? CellRange(ref), range.cellCount > 4096 {
                 result.hyperlinkRanges[range.start] = range
                 targetAddrs = [range.start]
             } else {
@@ -569,7 +572,7 @@ extension Worksheet {
             return [single]
         }
         guard let range = try? CellRange(ref),
-              range.rowCount * range.columnCount <= 4096 else {
+              range.cellCount <= 4096 else {
             return []
         }
         var addrs: [CellAddress] = []
@@ -866,19 +869,14 @@ extension Worksheet {
         return rule
     }
 
-    private static func parseASCIINonNegativeInt(_ text: String) -> Int? {
+    static func parseASCIIInt(_ text: String) -> Int? {
         var copy = text
-        return copy.withUTF8 { buf in
-            // Invariant 0 <= i <= end <= buf.count ensures buf[i] and buf[end - 1] stay in bounds while i < end.
-            var i = 0
-            var end = buf.count
-            while i < end && (buf[i] == 0x20 || buf[i] == 0x09 || buf[i] == 0x0A || buf[i] == 0x0D) { i += 1 }
-            while end > i && (buf[end - 1] == 0x20 || buf[end - 1] == 0x09 || buf[end - 1] == 0x0A || buf[end - 1] == 0x0D) {
-                end -= 1
-            }
-            guard i < end else { return nil }
+        let fast: Int? = copy.withUTF8 { buf in
+            // Empty buffers return nil; loop enforces 0 <= i < buf.count before every buf[i] access.
+            guard !buf.isEmpty else { return nil }
             var val = 0
-            while i < end {
+            var i = 0
+            while i < buf.count {
                 let b = buf[i]
                 guard b >= 0x30 && b <= 0x39 else { return nil }
                 let (next, ov1) = val.multipliedReportingOverflow(by: 10)
@@ -889,6 +887,8 @@ extension Worksheet {
             }
             return val
         }
+        if let fast { return fast }
+        return Int(text)
     }
 
     @inline(__always)
@@ -920,26 +920,26 @@ extension Worksheet {
         strings: [String],
         phonetics: [Int: String],
         richSIs: [Int: SwiftOfficeCore.XMLElement],
-        isDateStyle: Bool,
+        dateFormat: ParsedFormat?,
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
         let raw = singleTextChild(vNode)
+        let value = trimASCIIOrUnicodeWhitespace(raw)
         if typeAttr == "s" {
-            let value = trimASCIIOrUnicodeWhitespace(raw)
             guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let id = parseASCIINonNegativeInt(value), strings.indices.contains(id) else {
+            guard let id = parseASCIIInt(value), strings.indices.contains(id) else {
                 throw OfficeError.invalidCell(cellRef ?? "unknown")
             }
             let ph = phonetics.isEmpty ? nil : phonetics[id]
             let rich = richSIs.isEmpty ? nil : richSIs[id]
             return (.text(strings[id]), ph, rich)
         }
-        let value = trimASCIIOrUnicodeWhitespace(raw)
         guard !value.isEmpty else { return (.blank, nil, nil) }
         guard let number = Double(value), number.isFinite else {
             throw OfficeError.invalidCell(cellRef ?? "unknown")
         }
-        if isDateStyle, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+        if let dateFormat, dateFormat.isCalendarDate(number),
+           let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
             return (.date(date), nil, nil)
         }
         return (.number(number), nil, nil)
@@ -953,19 +953,23 @@ extension Worksheet {
         strings: [String],
         phonetics: [Int: String],
         richSIs: [Int: SwiftOfficeCore.XMLElement],
-        isDateStyle: Bool,
+        dateFormat: ParsedFormat?,
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
-        let raw = singleTextChild(vNode)
-        let value = trimASCIIOrUnicodeWhitespace(raw)
         switch typeAttr ?? "n" {
-        case "s":
-            guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let id = parseASCIINonNegativeInt(value), strings.indices.contains(id) else {
-                throw OfficeError.invalidCell(cellRef ?? "unknown")
-            }
-            return (.text(strings[id]), phonetics.isEmpty ? nil : phonetics[id], richSIs.isEmpty ? nil : richSIs[id])
+        case "s", "n":
+            return try fastCellValue(
+                vNode: vNode,
+                typeAttr: typeAttr,
+                cellRef: cellRef,
+                strings: strings,
+                phonetics: phonetics,
+                richSIs: richSIs,
+                dateFormat: dateFormat,
+                epoch1904: epoch1904
+            )
         case "inlineStr":
+            let raw = singleTextChild(vNode)
             // LibreOffice writes the result of a formula like this, in <v>.
             guard let isNode else { return (.text(SpreadsheetXML.unescape(raw)), nil, nil) }
             if isNode.children.count == 1, case .element(let t) = isNode.children[0], t.localName == "t" {
@@ -980,29 +984,21 @@ extension Worksheet {
             }
             return (.text(parsed.text), parsed.phonetic, rich)
         case "str":
-            return (.text(SpreadsheetXML.unescape(raw)), nil, nil)
+            return (.text(SpreadsheetXML.unescape(singleTextChild(vNode))), nil, nil)
         case "b":
-            let lower = value.lowercased()
+            let lower = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)).lowercased()
             guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else {
                 throw OfficeError.invalidCell(cellRef ?? "unknown")
             }
             return (.boolean(lower == "1" || lower == "true"), nil, nil)
         case "e":
-            return (.error(ExcelError(cellText: value)), nil, nil)
+            return (.error(ExcelError(cellText: trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)))), nil, nil)
         case "d":
+            let value = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode))
             guard let date = ExcelDateEngine.parseISO8601Date(value) else {
                 throw OfficeError.invalidCell(cellRef ?? "unknown")
             }
             return (.date(date), nil, nil)
-        case "n":
-            guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let number = Double(value), number.isFinite else {
-                throw OfficeError.invalidCell(cellRef ?? "unknown")
-            }
-            if isDateStyle, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-                return (.date(date), nil, nil)
-            }
-            return (.number(number), nil, nil)
         default:
             throw OfficeError.invalidCell(cellRef ?? "unknown")
         }

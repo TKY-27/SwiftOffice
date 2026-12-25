@@ -171,6 +171,10 @@ extension Worksheet {
             if var xml = tables[i].sourceTableElement, changes.patch(&xml) { tables[i].sourceTableElement = xml }
         }
         for i in drawings.indices {
+            if var properties = drawings[i].nonVisualProperties {
+                for j in properties.relationships.indices { properties.relationships[j].renameLink(changes) }
+                drawings[i].nonVisualProperties = properties
+            }
             if let name = drawings[i].chartSource?.sheet { drawings[i].chartSource?.sheet = changes.name(name) }
             if var xml = drawings[i].chartXML, changes.patch(&xml) { drawings[i].chartXML = xml }
         }
