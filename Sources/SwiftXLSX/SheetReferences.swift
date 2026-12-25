@@ -121,7 +121,10 @@ struct SheetRenames {
             retained.formUnion(sheets[index].tables.map { $0.name.lowercased() }.filter { !renamed.contains($0) })
             guard !edits.isEmpty else { continue }
             own[index, default: Self()].tables = edits
-            result.tables.merge(edits) { first, _ in first }
+            // A column edit on the original outranks a local rename on a copy, in either tab order.
+            result.tables.merge(edits) { first, next in
+                next.name.caseInsensitiveCompare(next.oldName) == .orderedSame ? next : first
+            }
         }
         for key in retained { result.tables.removeValue(forKey: key) }
         return (result, own)

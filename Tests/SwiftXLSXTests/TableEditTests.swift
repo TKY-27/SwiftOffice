@@ -94,6 +94,31 @@ import Testing
         #expect(book.validate().issues.contains { $0.code == "XLSX_MISSING_TABLE_COLUMN" })
     }
 
+    @Test func columnEditAndCopyInOneAssignmentHaveDifferentScopes() throws {
+        var book = try Workbook(sheets: [data()], definedNames: ["Total": "SUM(Tax[Qty])"])
+        var original = book.sheets[0], copy = original
+        copy.name = "Copy"
+        original.tables[0].columnNames[0] = "Amount"
+        book.sheets = [copy, original]
+        #expect(book.definedNames["Total"] == "SUM(Tax[Amount])")
+        #expect(book.sheets[0]["H1"]?.formula == "SUM(Tax_2[Qty])")
+        #expect(book.sheets[1]["H1"]?.formula == "SUM(Tax[Amount])")
+    }
+
+    @Test func sourcePartWinsWhenNamesExchange() throws {
+        var sheet = try data()
+        sheet.tables.append(SpreadsheetTable(name: "VAT", sheetName: "Data", range: try CellRange("D1:E3"),
+                                             columnNames: ["Qty", "Price"]))
+        var book = try Workbook(data: Workbook(sheets: [sheet]).data())
+        var tables = book.sheets[0].tables
+        tables[0].name = "VAT"
+        tables[1].name = "Tax"
+        tables.reverse()
+        book.sheets[0].tables = tables
+        let saved = try Workbook(data: book.data())
+        #expect(saved.sheets[0]["H1"]?.formula == "SUM(VAT[Qty])")
+    }
+
     @Test(arguments: [false, true])
     func tableIdentityAcrossEdits(imported: Bool) throws {
         var sheet = try data()
