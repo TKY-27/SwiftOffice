@@ -79,7 +79,7 @@ package enum DrawingMLChartWriter {
         }
 
         chartChildren.append(SwiftOfficeCore.XMLElement("c:plotVisOnly", [("val", "1")]))
-        chartChildren.append(SwiftOfficeCore.XMLElement("c:dispBlanksAs", [("val", "gap")]))
+        chartChildren.append(SwiftOfficeCore.XMLElement("c:dispBlanksAs", [("val", chart.axes.blanks.rawValue)]))
 
         var chartSpaceChildren: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement("c:date1904", [("val", "0")]),
@@ -156,7 +156,7 @@ package enum DrawingMLChartWriter {
     ) -> SwiftOfficeCore.XMLElement {
         let (_, colLayout) = DrawingMLChartWorkbookCodec.columnLayout(for: chart)
         let isPrimaryRadial = chart.kind == .pie || chart.kind == .doughnut
-        let isPrimaryXY = chart.kind == .scatter || chart.kind == .scatterLines || chart.kind == .bubble
+        let isPrimaryXY = chart.kind.isXY
         let groups = groupPlotSeries(for: chart, isPrimaryRadial: isPrimaryRadial, isPrimaryXY: isPrimaryXY)
         let hasSecondaryAxis = groups.contains(where: \.usesSecondaryAxis)
         var plotChildren: [SwiftOfficeCore.XMLElement] = [SwiftOfficeCore.XMLElement("c:layout")]
@@ -212,7 +212,7 @@ package enum DrawingMLChartWriter {
         var groups: [PlotGroup] = []
         for (idx, ser) in chart.series.enumerated() {
             let effectiveKind = (isPrimaryRadial || isPrimaryXY) ? chart.kind : (ser.seriesKind ?? chart.kind)
-            let secondary = (!isPrimaryRadial && !isPrimaryXY) ? ser.usesSecondaryAxis : false
+            let secondary = !isPrimaryRadial && ser.usesSecondaryAxis
             if let gIdx = groups.firstIndex(where: { $0.kind == effectiveKind && $0.usesSecondaryAxis == secondary }) {
                 groups[gIdx].series.append((idx, ser))
             } else {
@@ -240,6 +240,7 @@ package enum DrawingMLChartWriter {
                 isArea: false,
                 showGridlines: false,
                 formatCode: "General",
+                scale: chart.xAxisScale,
                 isReversed: chart.reversesCategories,
                 labels: chart.axes.categoryLabels,
                 title: chart.categoryAxisTitle,
@@ -254,11 +255,23 @@ package enum DrawingMLChartWriter {
                 isArea: false,
                 showGridlines: true,
                 formatCode: formatCode,
+                scale: chart.valueAxisScale,
                 isReversed: chart.axes.reversesValues,
                 labels: chart.axes.valueLabels,
                 title: chart.valueAxisTitle,
                 defaultLanguage: defaultLanguage
             ))
+            if hasSecondaryAxis {
+                // Without a second X axis to be seen, Office puts all series on the first one.
+                plotChildren.append(buildValueAxis(
+                    axisID: secondaryCategoryAxisID, crossAxisID: secondaryValueAxisID, position: "b",
+                    crosses: chart.secondaryAxisCrosses.rawValue, crossesAt: chart.secondaryAxisCrossesAt, isArea: false,
+                    showGridlines: false, formatCode: "General", scale: ChartAxisScale(),
+                    isReversed: chart.reversesCategories, labels: .deleted, title: nil,
+                    defaultLanguage: defaultLanguage
+                ))
+                plotChildren.append(buildSecondaryValueAxis(chart, position: "r", crosses: "max", defaultLanguage: defaultLanguage))
+            }
             return
         }
 
@@ -288,6 +301,7 @@ package enum DrawingMLChartWriter {
             isArea: isArea,
             showGridlines: true,
             formatCode: valFormat,
+            scale: chart.valueAxisScale,
             isReversed: chart.axes.reversesValues,
             labels: chart.axes.valueLabels,
             title: chart.valueAxisTitle,
@@ -309,21 +323,30 @@ package enum DrawingMLChartWriter {
                 title: nil,
                 defaultLanguage: defaultLanguage
             ))
-            plotChildren.append(buildValueAxis(
-                axisID: secondaryValueAxisID,
-                crossAxisID: secondaryCategoryAxisID,
-                position: isHorizontalBar ? "t" : "r",
-                crosses: secValCrosses,
-                crossesAt: nil,
-                isArea: false,
-                showGridlines: false,
-                formatCode: "General",
-                isReversed: chart.axes.reversesSecondaryValues,
-                labels: chart.axes.secondaryValueLabels,
-                title: chart.secondaryValueAxisTitle,
-                defaultLanguage: defaultLanguage
+            plotChildren.append(buildSecondaryValueAxis(
+                chart, position: isHorizontalBar ? "t" : "r", crosses: secValCrosses, defaultLanguage: defaultLanguage
             ))
         }
+    }
+
+    private static func buildSecondaryValueAxis(
+        _ chart: OfficeChart, position: String, crosses: String, defaultLanguage: String
+    ) -> SwiftOfficeCore.XMLElement {
+        buildValueAxis(
+            axisID: secondaryValueAxisID,
+            crossAxisID: secondaryCategoryAxisID,
+            position: position,
+            crosses: crosses,
+            crossesAt: nil,
+            isArea: false,
+            showGridlines: false,
+            formatCode: "General",
+            scale: chart.secondaryValueAxisScale,
+            isReversed: chart.axes.reversesSecondaryValues,
+            labels: chart.axes.secondaryValueLabels,
+            title: chart.secondaryValueAxisTitle,
+            defaultLanguage: defaultLanguage
+        )
     }
 
 }
@@ -599,7 +622,7 @@ extension DrawingMLChartWriter {
             }
             children.append(buildNumericDataNode(
                 tagName: "c:yVal", formula: "Sheet1!$\(yColLetter)$2:$\(yColLetter)$\(xEndRow)",
-                values: series.values, formatCode: formatCode
+                values: series.values, blanks: series.blankPoints, formatCode: formatCode
             ))
             if effectiveKind == .bubble {
                 let bColLetter = excelColumnName(for: columns.bubbleColumn ?? (columns.yColumn + 1))
@@ -622,7 +645,7 @@ extension DrawingMLChartWriter {
             children.append(buildNumericDataNode(
                 tagName: "c:val",
                 formula: "Sheet1!$\(yColLetter)$2:$\(yColLetter)$\(max(2, series.values.count + 1))",
-                values: series.values, formatCode: formatCode
+                values: series.values, blanks: series.blankPoints, formatCode: formatCode
             ))
             if effectiveKind == .line || effectiveKind == .lineStacked || effectiveKind == .linePercentStacked {
                 children.append(SwiftOfficeCore.XMLElement("c:smooth", [("val", "0")]))
@@ -653,6 +676,7 @@ extension DrawingMLChartWriter {
         tagName: String,
         formula: String,
         values: [Double],
+        blanks: Set<Int> = [],
         formatCode: String
     ) -> SwiftOfficeCore.XMLElement {
         guard !values.isEmpty else {
@@ -663,7 +687,7 @@ extension DrawingMLChartWriter {
                 ])
             ])
         }
-        let numPoints = values.enumerated().map { vIdx, val in
+        let numPoints = values.enumerated().filter { !blanks.contains($0.offset) }.map { vIdx, val in
             SwiftOfficeCore.XMLElement("c:pt", [("idx", String(vIdx))], elements: [
                 SwiftOfficeCore.XMLElement("c:v", text: formatNumericValue(val))
             ])
@@ -757,6 +781,7 @@ extension DrawingMLChartWriter {
         isArea: Bool,
         showGridlines: Bool,
         formatCode: String,
+        scale: ChartAxisScale,
         isReversed: Bool,
         labels: ChartAxisLayout.Labels,
         title: String?,
@@ -773,9 +798,7 @@ extension DrawingMLChartWriter {
 
         var elements: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement("c:axId", [("val", axisID)]),
-            SwiftOfficeCore.XMLElement("c:scaling", [], elements: [
-                SwiftOfficeCore.XMLElement("c:orientation", [("val", isReversed ? "maxMin" : "minMax")])
-            ]),
+            buildScaling(scale, isReversed: isReversed),
             SwiftOfficeCore.XMLElement("c:delete", [("val", labels == .deleted ? "1" : "0")]),
             SwiftOfficeCore.XMLElement("c:axPos", [("val", position)])
         ]
@@ -805,7 +828,23 @@ extension DrawingMLChartWriter {
             crossEl,
             SwiftOfficeCore.XMLElement("c:crossBetween", [("val", isArea ? "midCat" : "between")])
         ]
+        if let unit = scale.checked.majorUnit {
+            elements.append(SwiftOfficeCore.XMLElement("c:majorUnit", [("val", formatNumericValue(unit))]))
+        }
         return SwiftOfficeCore.XMLElement("c:valAx", [], elements: elements)
+    }
+
+    /// The order of these elements is fixed.
+    static func buildScaling(_ scale: ChartAxisScale, isReversed: Bool) -> SwiftOfficeCore.XMLElement {
+        let scale = scale.checked
+        func element(_ name: String, _ value: Double?) -> [SwiftOfficeCore.XMLElement] {
+            value.map { [SwiftOfficeCore.XMLElement(name, [("val", formatNumericValue($0))])] } ?? []
+        }
+        return SwiftOfficeCore.XMLElement(
+            "c:scaling", [], elements: element("c:logBase", scale.logarithmBase)
+                + [SwiftOfficeCore.XMLElement("c:orientation", [("val", isReversed ? "maxMin" : "minMax")])]
+                + element("c:max", scale.maximum) + element("c:min", scale.minimum)
+        )
     }
 
     /// The value with the 15 digits that Excel keeps.

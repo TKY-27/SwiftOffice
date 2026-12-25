@@ -14,7 +14,7 @@ import ucrt
 import WASILibc
 #endif
 
-// MARK: - Line, Area, Pie/Doughnut, Scatter/Bubble and Radar Charts
+// MARK: - Line and Area Charts
 
 extension VisualElements {
     static func expandLineOrAreaChart(
@@ -32,9 +32,10 @@ extension VisualElements {
         let pre = computeLineOrAreaPlottedData(chart: chart, isStacked: isStacked, categoryCount: categoryCount)
         let scale = pre.primaryScale
         let secScale = pre.secondaryScale
+        let categories = CategoryAxis(chart, count: categoryCount)
 
         let (plotRect, axisElements) = layoutVerticalAxes(
-            chart: chart, scale: scale, secondaryScale: secScale, categoryCount: categoryCount,
+            chart: chart, scale: scale, secondaryScale: secScale, categories: categories,
             midCategoryAlignment: isArea, in: bounds, axisFontSize: axisFontSize,
             reserveTopForLabels: chart.showsDataLabels && scale.max > 0,
             reserveBottomForLabels: chart.showsDataLabels && scale.min < 0,
@@ -63,10 +64,10 @@ extension VisualElements {
             let activeBaseY = mapPlotValue(activeBaseVal, scale: activeScale, plotRect: plotRect, isHorizontal: false)
 
             renderSingleLineOrAreaSeries(
-                series: series, seriesIndex: sIdx, chart: chart,
+                series: series, seriesIndex: sIdx, chart: chart, rawChart: rawChart, categories: categories,
                 plotted: pre.plottedValues[sIdx], bases: pre.baselineValues[sIdx],
                 activeScale: activeScale, activeBaseVal: activeBaseVal, activeBaseY: activeBaseY,
-                plotRect: plotRect, categoryCount: categoryCount,
+                plotRect: plotRect,
                 isArea: isArea, isStacked: isStacked, dataLabelFontSize: dataLabelFontSize, theme: theme,
                 areaOut: &areaElements, lineOut: &lineElements, markerOut: &markerElements, labelOut: &labelElements
             )
@@ -114,13 +115,9 @@ extension VisualElements {
                 }
                 baselineValues.append(serBase); plottedValues.append(serPlotted)
             }
-            if let at = chart.primaryAxisCrossesAt, at.isFinite {
-                minVal = min(minVal, at); maxVal = max(maxVal, at)
-            }
-            var scale = computeAxisScale(minData: minVal, maxData: maxVal)
-            scale.isReversed = chart.axes.reversesValues
             return LineAreaPrecomputation(
-                plottedValues: plottedValues, baselineValues: baselineValues, primaryScale: scale, secondaryScale: nil
+                plottedValues: plottedValues, baselineValues: baselineValues,
+                primaryScale: valueScale(of: chart, from: minVal, to: maxVal, isSecondary: false), secondaryScale: nil
             )
         }
 
@@ -137,21 +134,10 @@ extension VisualElements {
                 for v in clean { minVal = min(minVal, v); maxVal = max(maxVal, v) }
             }
         }
-        if let at = chart.primaryAxisCrossesAt, at.isFinite {
-            minVal = min(minVal, at); maxVal = max(maxVal, at)
-        }
-        var scale = computeAxisScale(minData: minVal, maxData: maxVal)
-        scale.isReversed = chart.axes.reversesValues
-        var secScale: AxisScale?
-        if hasSec {
-            if let at = chart.secondaryAxisCrossesAt, at.isFinite {
-                secMin = min(secMin, at); secMax = max(secMax, at)
-            }
-            secScale = computeAxisScale(minData: secMin, maxData: secMax)
-            secScale?.isReversed = chart.axes.reversesSecondaryValues
-        }
         return LineAreaPrecomputation(
-            plottedValues: plottedValues, baselineValues: baselineValues, primaryScale: scale, secondaryScale: secScale
+            plottedValues: plottedValues, baselineValues: baselineValues,
+            primaryScale: valueScale(of: chart, from: minVal, to: maxVal, isSecondary: false),
+            secondaryScale: hasSec ? valueScale(of: chart, from: secMin, to: secMax, isSecondary: true) : nil
         )
     }
 
@@ -159,13 +145,14 @@ extension VisualElements {
         series: ChartSeries,
         seriesIndex sIdx: Int,
         chart: OfficeChart,
+        rawChart: OfficeChart,
+        categories: CategoryAxis,
         plotted serPlotted: [Double],
         bases serBase: [Double],
         activeScale: AxisScale,
         activeBaseVal: Double,
         activeBaseY: Length,
         plotRect: OfficeFrame,
-        categoryCount: Int,
         isArea: Bool,
         isStacked: Bool,
         dataLabelFontSize: Double,
@@ -175,103 +162,93 @@ extension VisualElements {
         markerOut: inout [PageElement],
         labelOut: inout [PageElement]
     ) {
-        let count = serPlotted.count
-        guard count > 0 else { return }
+        guard !serPlotted.isEmpty else { return }
         let color = seriesColor(index: sIdx, explicit: series.color)
 
-        func mapX(_ cIdx: Int) -> Length {
-            let place = Double(slot(of: cIdx, count: categoryCount, in: chart, isHorizontal: false))
+        func mapX(_ place: Int) -> Length {
             if isArea {
-                if categoryCount <= 1 { return plotRect.midX }
-                return plotRect.x + Length.pt((place / Double(categoryCount - 1)) * plotRect.width.points)
+                if categories.places <= 1 { return plotRect.midX }
+                return plotRect.x + Length.pt(Double(place) / Double(categories.places - 1) * plotRect.width.points)
             }
-            let slotW = plotRect.width.points / Double(categoryCount)
-            return plotRect.x + Length.pt(slotW * (place + 0.5))
+            return plotRect.x + Length.pt(plotRect.width.points / Double(categories.places) * (Double(place) + 0.5))
         }
-        // Above and below the axis change places on an axis that runs down.
-        let upward = activeScale.isReversed ? -1.0 : 1.0
-
-        let points: [(raw: Double, plotted: Double, pt: OfficePoint, basePt: OfficePoint)] = (0..<count).map { cIdx in
-            let rawV = sanitizeValue(series.values[cIdx])
-            let plotV = serPlotted[cIdx]
-            let baseV = isStacked ? serBase[cIdx] : activeBaseVal
-            let x = mapX(cIdx)
-            let y = mapPlotValue(plotV, scale: activeScale, plotRect: plotRect, isHorizontal: false)
-            let by = mapPlotValue(baseV, scale: activeScale, plotRect: plotRect, isHorizontal: false)
-            return (rawV, plotV, OfficePoint(x: x, y: y), OfficePoint(x: x, y: by))
-        }
-
-        if isArea {
-            let areaFill = OfficeFillStyle.solid(color.withOpacity(isStacked ? 76.0 : 38.0))
-            if points.count == 1 {
-                let (pt, bPt) = (points[0].pt, points[0].basePt)
-                let sliverW = Length.pt(min(14.0, plotRect.width.points * 0.12))
-                let topY = min(pt.y, bPt.y)
-                let sliverFrame = OfficeFrame(
-                    x: pt.x - sliverW / 2, y: topY,
-                    width: sliverW, height: max(.pt(1), max(pt.y, bPt.y) - topY)
-                )
-                areaOut.append(.shape(AutoShape(
-                    .rectangle, frame: sliverFrame,
-                    fill: areaFill, stroke: nil, name: "AreaSingle_\(sIdx)"
-                )))
-            } else if isStacked {
-                if let band = makePolygonBandShape(
-                    upper: points.map(\.pt), lower: points.map(\.basePt),
-                    fill: areaFill, stroke: nil, name: "AreaStackBand_\(sIdx)"
-                ) {
-                    areaOut.append(band)
-                }
-            } else {
-                for idx in 0..<(points.count - 1) {
-                    let (left, right) = chart.reversesCategories ? (points[idx + 1], points[idx]) : (points[idx], points[idx + 1])
-                    areaOut.append(contentsOf: buildAreaSegment(
-                        p0: left.pt, v0: (left.plotted - activeBaseVal) * upward,
-                        p1: right.pt, v1: (right.plotted - activeBaseVal) * upward,
-                        zeroY: activeBaseY, fill: areaFill, namePrefix: "Area_\(sIdx)_\(idx)"
-                    ))
-                }
+        let points: [Int: (pt: OfficePoint, base: OfficePoint)] = Dictionary(uniqueKeysWithValues: serPlotted.indices.compactMap { index in
+            categories.slot(of: index, isHorizontal: false).map { place in
+                let x = mapX(place)
+                func y(_ value: Double) -> Length { openPlotValue(value, scale: activeScale, plotRect: plotRect, isHorizontal: false) }
+                let base = y(isStacked ? serBase[index] : activeBaseVal)
+                return (index, (OfficePoint(x: x, y: y(serPlotted[index])), OfficePoint(x: x, y: base)))
             }
-        }
-
+        })
+        let lines = lines(
+            through: categories.order.filter { points[$0] != nil }, of: series, in: chart, kind: series.seriesKind ?? chart.kind
+        )
         let lineStroke = OfficeStrokeStyle(width: .pt(isArea ? 2.0 : 2.25), color: color)
-        if points.count >= 2 {
-            for idx in 0..<(points.count - 1) {
-                if !isArea && (series.gaps.contains(idx) || series.gaps.contains(idx + 1)) { continue }
+        for line in lines {
+            let upper = line.compactMap { points[$0]?.pt }, lower = line.compactMap { points[$0]?.base }
+            if isArea {
+                areaOut += areaShapes(
+                    upper: upper, lower: lower, isStacked: isStacked, baseY: activeBaseY, plotRect: plotRect,
+                    fill: .solid(color.withOpacity(isStacked ? 76.0 : 38.0)), name: { "\($0)_\(sIdx)\($1.map { "_\(line[$0])" } ?? "")" }
+                )
+            }
+            for (index, (start, end)) in zip(upper, upper.dropFirst()).enumerated() {
+                guard let part = clipped(from: start, to: end, in: plotRect) else { continue }
                 lineOut.append(.connector(Connector(
-                    from: points[idx].pt, to: points[idx + 1].pt, geometry: "line",
-                    stroke: lineStroke, name: "LineSeg_\(sIdx)_\(idx)"
+                    from: part.0, to: part.1, geometry: "line", stroke: lineStroke, name: "LineSeg_\(sIdx)_\(line[index])"
                 )))
             }
         }
 
-        if !isArea || points.count == 1 {
-            let r = Length.pt(min(3.4, max(2.0, min(plotRect.width.points, plotRect.height.points) * 0.018)))
-            let mStroke = OfficeStrokeStyle(width: .pt(0.9), color: .scheme(.background1))
-            for (idx, entry) in points.enumerated() where !series.gaps.contains(idx) {
+        let r = Length.pt(min(3.4, max(2.0, min(plotRect.width.points, plotRect.height.points) * 0.018)))
+        for index in lines.joined() where activeScale.shows(serPlotted[index]) {
+            guard let (pt, base) = points[index] else { continue }
+            if !isArea || lines.count == 1 && lines[0].count == 1 {
                 markerOut.append(.shape(AutoShape(
-                    .ellipse, frame: OfficeFrame(x: entry.pt.x - r, y: entry.pt.y - r, width: r * 2, height: r * 2),
-                    fill: .solid(color), stroke: mStroke, name: "Marker_\(sIdx)_\(idx)"
+                    .ellipse, frame: OfficeFrame(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2), fill: .solid(color),
+                    stroke: OfficeStrokeStyle(width: .pt(0.9), color: .scheme(.background1)), name: "Marker_\(sIdx)_\(index)"
                 )))
             }
+            guard let look = rawChart.labelLook(of: series, at: index) else { continue }
+            // The label of an area stands in the middle of it.
+            let isRoomy = isArea && abs((pt.y - base.y).points) >= dataLabelFontSize * 1.6
+            let label = pointLabel(
+                look, of: LabelledPoint(index: index, value: rawChart.series[sIdx].values[index]),
+                at: isArea ? OfficePoint(x: pt.x, y: (pt.y + base.y) / 2) : pt, gap: r.points + 1, usual: isArea ? "ctr" : "r",
+                in: series, chart: rawChart, fontSize: dataLabelFontSize,
+                color: isStacked && isRoomy ? contrastingTextColor(on: color, theme: theme) : .scheme(.text1),
+                name: "DataLabel_\(sIdx)_\(index)"
+            )
+            if let label { labelOut.append(label) }
         }
+    }
 
-        if chart.showsDataLabels {
-            let lblH = dataLabelFontSize * 1.6
-            let fmt = (!isStacked && series.usesSecondaryAxis) ? "General" : chart.numberFormat
-            for (idx, entry) in points.enumerated() where !series.gaps.contains(idx) {
-                let text = formatNumber(entry.raw, format: fmt)
-                let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
-                let lblY = (isStacked && isArea)
-                    ? ((entry.pt.y.points + entry.basePt.y.points) * 0.5 - lblH / 2.0)
-                    : ((entry.raw - activeBaseVal) * upward < 0 ? (entry.pt.y.points + 4.0) : (entry.pt.y.points - lblH - 3.0))
-                let lblColor: OfficeColor = (isStacked && isArea && abs(entry.pt.y.points - entry.basePt.y.points) >= lblH)
-                    ? contrastingTextColor(on: color, theme: theme) : .scheme(.text1)
-                labelOut.append(makeLabel(
-                    text, frame: OfficeFrame.pt(x: entry.pt.x.points - lblW / 2.0, y: lblY, width: lblW, height: lblH),
-                    fontSize: dataLabelFontSize, bold: false, color: lblColor,
-                    alignment: .center, wraps: false, name: "DataLabel_\(sIdx)_\(idx)"
-                ))
+    /// The area between a line and the one below it, cut off at the edges of the plot.
+    private static func areaShapes(
+        upper: [OfficePoint], lower: [OfficePoint], isStacked: Bool, baseY: Length, plotRect: OfficeFrame, fill: OfficeFillStyle,
+        name: (String, Int?) -> String
+    ) -> [PageElement] {
+        if upper.count == 1 {
+            let (pt, base) = (upper[0], lower[0])
+            let sliverW = Length.pt(min(14.0, plotRect.width.points * 0.12)), topY = max(plotRect.y, min(pt.y, base.y))
+            return [.shape(AutoShape(
+                .rectangle, frame: OfficeFrame(
+                    x: pt.x - sliverW / 2, y: topY, width: sliverW, height: max(.pt(1), min(plotRect.maxY, max(pt.y, base.y)) - topY)
+                ), fill: fill, stroke: nil, name: name("AreaSingle", nil)
+            ))]
+        }
+        if isStacked {
+            let outline = clamped(upper, to: plotRect) + clamped(lower, to: plotRect).reversed()
+            return makePolygonShape(points: outline, fill: fill, stroke: nil, name: name("AreaStackBand", nil)).map { [$0] } ?? []
+        }
+        return zip(upper, upper.dropFirst()).enumerated().flatMap { index, ends -> [PageElement] in
+            let part = clamped([ends.0, ends.1], to: plotRect)
+            return zip(part, part.dropFirst()).flatMap { start, end -> [PageElement] in
+                let (left, right) = start.x <= end.x ? (start, end) : (end, start)
+                return buildAreaSegment(
+                    p0: left, v0: (baseY - left.y).points, p1: right, v1: (baseY - right.y).points, zeroY: baseY, fill: fill,
+                    namePrefix: name("Area", index)
+                )
             }
         }
     }
@@ -304,17 +281,6 @@ extension VisualElements {
             frame: OfficeFrame(x: .emu(minX), y: .emu(minY), width: .emu(w), height: .emu(h)),
             fill: fill, stroke: stroke, name: name
         ))
-    }
-
-    static func makePolygonBandShape(
-        upper: [OfficePoint],
-        lower: [OfficePoint],
-        fill: OfficeFillStyle,
-        stroke: OfficeStrokeStyle?,
-        name: String
-    ) -> PageElement? {
-        guard upper.count >= 2, upper.count == lower.count else { return nil }
-        return makePolygonShape(points: upper + lower.reversed(), fill: fill, stroke: stroke, name: name)
     }
 
     static func buildAreaSegment(
@@ -400,7 +366,7 @@ extension VisualElements {
     }
 }
 
-// MARK: - Pie/Doughnut, Scatter/Bubble and Radar Charts
+// MARK: - Pie, Doughnut and Radar Charts
 
 extension VisualElements {
     private struct RadialSliceLabelSpec {
@@ -429,7 +395,7 @@ extension VisualElements {
         let separator = magnitudes.filter { $0 > 0 }.count > 1 ? OfficeStrokeStyle(width: .pt(1.25), color: .scheme(.background1)) : nil
 
         let (cx, cy) = (bounds.midX, bounds.midY)
-        let hasDataLabels = chart.showsDataLabels || chart.showsPercentDataLabels
+        let hasDataLabels = magnitudes.indices.contains { chart.labelLook(of: firstSeries, at: $0) != nil }
         let paints = magnitudes.indices.map { paint(at: $0, of: firstSeries, automatic: $0, line: separator) }
         // The slices that move out stay in the same square.
         let radius = min(bounds.width, bounds.height) * (hasDataLabels ? 0.78 : 0.88) / 2 / (1 + (paints.map(\.explosion).max() ?? 0))
@@ -482,239 +448,41 @@ extension VisualElements {
             ))
         }
 
-        if hasDataLabels {
-            let lblH = dataLabelFontSize * 1.65
-            for spec in labelSpecs {
-                let text = chart.showsPercentDataLabels
-                    ? formatNumber(spec.fraction, format: "0%")
-                    : formatNumber(spec.value, format: chart.numberFormat)
-                let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8.0
-                let rad = spec.midDeg * .pi / 180.0
-                let placeInside = isDoughnut
-                    ? (spec.sweepDeg >= 20.0 && radius.points >= 42.0)
-                    : (spec.sweepDeg >= 24.0 && radius.points >= 34.0)
-                let distPt = radius.points * (placeInside ? (isDoughnut ? 0.775 : 0.62) : 1.13)
-                let (lx, ly) = ((cx + spec.shift.x).points + distPt * sin(rad), (cy + spec.shift.y).points - distPt * cos(rad))
-                let labelColor: OfficeColor = placeInside ? contrastingTextColor(on: spec.color, theme: theme) : .scheme(.text1)
-                elements.append(makeLabel(
-                    text, frame: OfficeFrame.pt(x: lx - lblW / 2.0, y: ly - lblH / 2.0, width: lblW, height: lblH),
-                    fontSize: dataLabelFontSize, bold: placeInside, color: labelColor,
-                    alignment: .center, wraps: false, name: "PieLabel_\(spec.idx)"
-                ))
-            }
-        }
-        return elements
-    }
-
-    private static func resolveScatterX(
-        series: ChartSeries,
-        pointIndex idx: Int,
-        categories: [String]
-    ) -> Double {
-        if let xv = series.xValues, idx < xv.count {
-            return sanitizeValue(xv[idx])
-        }
-        if idx < categories.count,
-           let parsed = Double(categories[idx].trimmingCharacters(in: .whitespacesAndNewlines)),
-           parsed.isFinite {
-            return parsed
-        }
-        return Double(idx + 1)
-    }
-
-    static func expandScatterOrBubbleChart(
-        chart: OfficeChart,
-        connectLines: Bool,
-        isBubble: Bool,
-        in bounds: OfficeFrame,
-        axisFontSize: Double,
-        dataLabelFontSize: Double,
-        theme: Theme
-    ) -> [PageElement] {
-        var (xMin, xMax) = (Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude)
-        var (yMin, yMax) = (Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude)
-        var maxBubble = 0.0
-
-        for ser in chart.series {
-            for (idx, rawY) in ser.values.enumerated() where !ser.gaps.contains(idx) {
-                let y = sanitizeValue(rawY)
-                let x = resolveScatterX(series: ser, pointIndex: idx, categories: chart.categories)
-                xMin = min(xMin, x); xMax = max(xMax, x)
-                yMin = min(yMin, y); yMax = max(yMax, y)
-                if isBubble {
-                    let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count)
-                        ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
-                    maxBubble = max(maxBubble, b)
-                }
-            }
-        }
-        if !xMin.isFinite || xMin > xMax { xMin = 0; xMax = 1 }
-        if !yMin.isFinite || yMin > yMax { yMin = 0; yMax = 1 }
-        if let at = chart.primaryAxisCrossesAt, at.isFinite {
-            yMin = min(yMin, at); yMax = max(yMax, at)
-        }
-
-        var xScale = computeAxisScale(minData: xMin, maxData: xMax)
-        var yScale = computeAxisScale(minData: yMin, maxData: yMax)
-        (xScale.isReversed, yScale.isReversed) = (chart.reversesCategories, chart.axes.reversesValues)
-        let yFormatted = yScale.ticks.map { formatNumber($0, format: chart.numberFormat) }
-        let maxTickW = yFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
-        let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
-        let bottomMarginPt = min(bounds.height.points * 0.26, axisFontSize * 2.1)
-        let yAxisX = resolveAxisBaseline(scale: xScale, crosses: chart.axes.valueAxisCrosses, crossesAt: chart.axes.valueAxisCrossesAt)
-        let places = axisPlaces(of: chart, scale: yScale, valueAxis: (yAxisX - xScale.min) / xScale.span)
-        func room(_ place: AxisLabelPlace, _ labels: Double, else empty: Double, isReversed: Bool) -> (start: Double, end: Double) {
-            let (low, high) = (place == .low ? labels : empty, place == .high ? labels : empty)
-            return isReversed ? (high, low) : (low, high)
-        }
-        let (left, right) = room(places.valueLabels, leftMarginPt, else: 12, isReversed: xScale.isReversed)
-        let (bottom, top) = room(places.categoryLabels, bottomMarginPt, else: 8, isReversed: yScale.isReversed)
-        let plotRect = OfficeFrame.pt(
-            x: bounds.x.points + left, y: bounds.y.points + top,
-            width: max(0.0, bounds.width.points - left - right),
-            height: max(0.0, bounds.height.points - top - bottom)
-        )
-        guard plotRect.width > .pt(4), plotRect.height > .pt(4) else { return [] }
-
-        var elements = renderScatterAxes(
-            chart: chart, xScale: xScale, yScale: yScale, yFormatted: yFormatted,
-            plotRect: plotRect, places: places, labelWidth: max(8, leftMarginPt - 5),
-            axisFontSize: axisFontSize, theme: theme
-        )
-
-        let maxRadiusPt = min(plotRect.width.points, plotRect.height.points) * 0.11
-        for (sIdx, ser) in chart.series.enumerated() {
-            renderScatterSeriesPoints(
-                series: ser, seriesIndex: sIdx, chart: chart,
-                xScale: xScale, yScale: yScale, plotRect: plotRect,
-                connectLines: connectLines, isBubble: isBubble,
-                maxBubble: maxBubble, maxRadiusPt: maxRadiusPt,
-                dataLabelFontSize: dataLabelFontSize, into: &elements
+        for spec in labelSpecs {
+            guard let look = chart.labelLook(of: firstSeries, at: spec.idx) else { continue }
+            let own = labelText(
+                look, of: LabelledPoint(index: spec.idx, value: spec.value, share: spec.fraction), in: firstSeries, chart: chart
             )
-        }
-        return elements
-    }
-
-    private static func renderScatterAxes(
-        chart: OfficeChart,
-        xScale: AxisScale,
-        yScale: AxisScale,
-        yFormatted: [String],
-        plotRect: OfficeFrame,
-        places: AxisPlaces,
-        labelWidth: Double,
-        axisFontSize: Double,
-        theme: Theme
-    ) -> [PageElement] {
-        var elements: [PageElement] = []
-        let tickH = axisFontSize * 1.65
-        let yCrossVal = resolveAxisBaseline(
-            scale: yScale, crosses: chart.primaryAxisCrosses, crossesAt: chart.primaryAxisCrossesAt
-        )
-
-        for (tIdx, tick) in yScale.ticks.enumerated() {
-            let ty = mapPlotValue(tick, scale: yScale, plotRect: plotRect, isHorizontal: false)
-            let isBase = abs(tick - yCrossVal) < yScale.step * 1e-6
-            elements.append(.connector(Connector(
-                from: OfficePoint(x: plotRect.x, y: ty), to: OfficePoint(x: plotRect.maxX, y: ty),
-                geometry: "line",
-                stroke: isBase ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
-                name: "ScatterHGrid_\(tIdx)"
-            )))
-            guard places.valueLabels != .hidden else { continue }
-            let (frame, alignment) = columnLabelFrame(
-                y: ty.points, width: labelWidth, height: tickH, gap: 5, place: places.valueLabels,
-                axisAt: valueAxisX(places, plotRect: plotRect, chart: chart), isLowLeft: !xScale.isReversed, plotRect: plotRect
-            )
+            guard !own.isEmpty else { continue }
+            let text = wrapped(own, to: max(50, bounds.width.points * 0.22), fontSize: dataLabelFontSize)
+            let (lblW, lblH) = labelSize(text, fontSize: dataLabelFontSize)
+            let rad = spec.midDeg * .pi / 180.0
+            let isWide = isDoughnut
+                ? (spec.sweepDeg >= 20.0 && radius.points >= 42.0)
+                : (spec.sweepDeg >= 24.0 && radius.points >= 34.0)
+            // Where a label stands in a slice, that is about as wide as this.
+            let width = radius.points * (spec.sweepDeg >= 120 ? 1 : 1.24 * sin(spec.sweepDeg / 2 * .pi / 180))
+            let hasRoom = isWide && (lblW < 40 || (lblW - 8 <= width && lblH <= radius.points * 0.7))
+            let placeInside = switch look.position {
+            case "ctr", "inEnd": true
+            case "outEnd": false
+            default: hasRoom
+            }
+            let inner = isDoughnut ? 0.775 : look.position == "ctr" ? 0.5 : look.position == "inEnd" ? 0.8 : 0.62
+            let distPt = radius.points * (placeInside ? inner : 1.13)
+            let (lx, ly) = ((cx + spec.shift.x).points + distPt * sin(rad), (cy + spec.shift.y).points - distPt * cos(rad))
+            // Outside, long texts start beside the slice, and those of several lines above or below it.
+            let along = placeInside ? 0 : max(0, lblW - 30) / 2 * sin(rad)
+            let up = placeInside ? 0 : (lblH - dataLabelFontSize * 1.6) / 2 * cos(rad)
+            let left = clampDouble(lx + along - lblW / 2, min: bounds.x.points, max: max(bounds.x.points, bounds.maxX.points - lblW))
+            let labelColor: OfficeColor = placeInside ? contrastingTextColor(on: spec.color, theme: theme) : .scheme(.text1)
             elements.append(makeLabel(
-                yFormatted[tIdx], frame: frame, fontSize: axisFontSize, bold: false, color: .scheme(.text1),
-                alignment: alignment, wraps: false, name: "ScatterYTick_\(tIdx)"
-            ))
-        }
-        let yCross = mapPlotValue(yCrossVal, scale: yScale, plotRect: plotRect, isHorizontal: false).points
-
-        for (tIdx, tick) in xScale.ticks.enumerated() {
-            let tx = mapPlotValue(tick, scale: xScale, plotRect: plotRect, isHorizontal: true)
-            let isAxis = abs(tick - xScale.min - places.valueAxis * xScale.span) < xScale.step * 1e-6
-            elements.append(.connector(Connector(
-                from: OfficePoint(x: tx, y: plotRect.y), to: OfficePoint(x: tx, y: plotRect.maxY),
-                geometry: "line",
-                stroke: isAxis ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
-                name: "ScatterVGrid_\(tIdx)"
-            )))
-            guard places.categoryLabels != .hidden else { continue }
-            let lbl = formatGeneralNumber(tick)
-            let lblW = max(24.0, estimateTextWidth(lbl, fontSize: axisFontSize) + 8.0)
-            elements.append(makeLabel(
-                lbl,
-                frame: rowLabelFrame(
-                    x: tx.points, width: lblW, height: tickH, place: places.categoryLabels, axisAt: yCross,
-                    isLowBelow: !yScale.isReversed, plotRect: plotRect
-                ),
-                fontSize: axisFontSize, bold: false, color: .scheme(.text1),
-                alignment: .center, wraps: false, name: "ScatterXTick_\(tIdx)"
+                text, frame: OfficeFrame.pt(x: left, y: ly - up - lblH / 2.0, width: lblW, height: lblH),
+                fontSize: dataLabelFontSize, bold: placeInside, color: labelColor,
+                alignment: .center, wraps: false, name: "PieLabel_\(spec.idx)"
             ))
         }
         return elements
-    }
-
-    private static func renderScatterSeriesPoints(
-        series ser: ChartSeries,
-        seriesIndex sIdx: Int,
-        chart: OfficeChart,
-        xScale: AxisScale,
-        yScale: AxisScale,
-        plotRect: OfficeFrame,
-        connectLines: Bool,
-        isBubble: Bool,
-        maxBubble: Double,
-        maxRadiusPt: Double,
-        dataLabelFontSize: Double,
-        into elements: inout [PageElement]
-    ) {
-        let color = seriesColor(index: sIdx, explicit: ser.color)
-        let pts: [(x: Double, y: Double, b: Double, pt: OfficePoint)] = ser.values.enumerated().map { idx, rawY in
-            let y = sanitizeValue(rawY)
-            let x = resolveScatterX(series: ser, pointIndex: idx, categories: chart.categories)
-            let b = (ser.bubbleSizes != nil && idx < ser.bubbleSizes!.count)
-                ? max(0, sanitizeValue(ser.bubbleSizes![idx])) : 1.0
-            let px = mapPlotValue(x, scale: xScale, plotRect: plotRect, isHorizontal: true)
-            let py = mapPlotValue(y, scale: yScale, plotRect: plotRect, isHorizontal: false)
-            return (x, y, b, OfficePoint(x: px, y: py))
-        }
-        if connectLines, pts.count >= 2 {
-            let stroke = OfficeStrokeStyle(width: .pt(2.0), color: color)
-            for idx in 0..<(pts.count - 1) {
-                if ser.gaps.contains(idx) || ser.gaps.contains(idx + 1) { continue }
-                elements.append(.connector(Connector(
-                    from: pts[idx].pt, to: pts[idx + 1].pt, geometry: "line", stroke: stroke,
-                    name: "ScatterLine_\(sIdx)_\(idx)"
-                )))
-            }
-        }
-        for (pIdx, p) in pts.enumerated() where !ser.gaps.contains(pIdx) {
-            let rPt = isBubble
-                ? max(3.5, maxRadiusPt * (maxBubble > 1e-12 ? sqrt(p.b / maxBubble) : 0.5))
-                : 3.5
-            let r = Length.pt(rPt)
-            let fill: OfficeFillStyle = isBubble ? .solid(color.withOpacity(62)) : .solid(color)
-            let stroke = OfficeStrokeStyle(width: .pt(isBubble ? 1.2 : 0.9), color: isBubble ? color : .scheme(.background1))
-            elements.append(.shape(AutoShape(
-                .ellipse, frame: OfficeFrame(x: p.pt.x - r, y: p.pt.y - r, width: r * 2, height: r * 2),
-                fill: fill, stroke: stroke,
-                name: isBubble ? "Bubble_\(sIdx)_\(pIdx)" : "ScatterPt_\(sIdx)_\(pIdx)"
-            )))
-            if chart.showsDataLabels {
-                let text = formatNumber(isBubble ? p.b : p.y, format: chart.numberFormat)
-                let lblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 8
-                let lblH = dataLabelFontSize * 1.5
-                elements.append(makeLabel(
-                    text, frame: .pt(x: p.pt.x.points - lblW / 2, y: p.pt.y.points - rPt - lblH - 1, width: lblW, height: lblH),
-                    fontSize: dataLabelFontSize, bold: false, color: .scheme(.text1),
-                    alignment: .center, wraps: false, name: "ScatterLbl_\(sIdx)_\(pIdx)"
-                ))
-            }
-        }
     }
 
     static func expandRadarChart(
@@ -728,7 +496,7 @@ extension VisualElements {
     ) -> [PageElement] {
         let spokes = max(3, categoryCount)
         let (_, maxVal) = computeVerticalExtents(series: chart.series, categoryCount: spokes, isStacked: false)
-        let scale = computeAxisScale(minData: 0, maxData: max(maxVal, 1e-6), targetTicks: 4)
+        let scale = computeAxisScale(minData: 0, maxData: max(maxVal, 1e-6), options: chart.valueAxisScale, targetTicks: 4)
         let (cx, cy) = (bounds.midX.points, bounds.midY.points)
         let radius = max(8.0, min(bounds.width.points, bounds.height.points) * 0.36)
 
@@ -740,7 +508,7 @@ extension VisualElements {
         var elements: [PageElement] = []
         let gridStroke = gridLineStroke(theme: theme)
         for (rIdx, tick) in scale.ticks.dropFirst().enumerated() {
-            let f = clampDouble((tick - scale.min) / scale.span, min: 0, max: 1)
+            let f = clampDouble(scale.fraction(tick), min: 0, max: 1)
             for idx in 0..<spokes {
                 elements.append(.connector(Connector(
                     from: spokePoint(index: idx, fraction: f), to: spokePoint(index: (idx + 1) % spokes, fraction: f),
@@ -769,18 +537,22 @@ extension VisualElements {
             let stroke = OfficeStrokeStyle(width: .pt(isFilled ? 1.8 : 2.2), color: color)
             let pts: [OfficePoint] = (0..<spokes).map { idx in
                 let raw = idx < ser.values.count ? max(0, sanitizeValue(ser.values[idx])) : 0
-                return spokePoint(index: idx, fraction: clampDouble((raw - scale.min) / scale.span, min: 0, max: 1))
+                return spokePoint(index: idx, fraction: clampDouble(scale.fraction(raw), min: 0, max: 1))
             }
             if isFilled, let poly = makePolygonShape(
                 points: pts, fill: .solid(color.withOpacity(35)), stroke: nil, name: "RadarFill_\(sIdx)"
             ) {
                 elements.append(poly)
             }
-            for idx in 0..<spokes {
-                elements.append(.connector(Connector(
-                    from: pts[idx], to: pts[(idx + 1) % spokes],
-                    geometry: "line", stroke: stroke, name: "RadarEdge_\(sIdx)_\(idx)"
-                )))
+            let blanks = chart.axes.blanks == .zero ? [] : ser.blankPoints
+            let shown = (0..<spokes).filter { !blanks.contains($0) }
+            for (place, idx) in shown.enumerated() {
+                let next = shown[(place + 1) % shown.count]
+                if chart.axes.blanks == .span || next == (idx + 1) % spokes {
+                    elements.append(.connector(Connector(
+                        from: pts[idx], to: pts[next], geometry: "line", stroke: stroke, name: "RadarEdge_\(sIdx)_\(idx)"
+                    )))
+                }
                 let r = Length.pt(2.8)
                 elements.append(.shape(AutoShape(
                     .ellipse, frame: OfficeFrame(x: pts[idx].x - r, y: pts[idx].y - r, width: r * 2, height: r * 2),
@@ -788,22 +560,12 @@ extension VisualElements {
                     name: "RadarPt_\(sIdx)_\(idx)"
                 )))
             }
-            if chart.showsDataLabels {
-                let dLblH = dataLabelFontSize * 1.5
-                for idx in 0..<min(spokes, ser.values.count) {
-                    let text = formatNumber(ser.values[idx], format: chart.numberFormat)
-                    let dLblW = estimateTextWidth(text, fontSize: dataLabelFontSize) + 6.0
-                    let dLblFrame = OfficeFrame.pt(
-                        x: pts[idx].x.points - dLblW / 2,
-                        y: pts[idx].y.points - dLblH - 3,
-                        width: dLblW, height: dLblH
-                    )
-                    elements.append(makeLabel(
-                        text, frame: dLblFrame,
-                        fontSize: dataLabelFontSize, bold: false, color: .scheme(.text1),
-                        alignment: .center, wraps: false, name: "RadarLbl_\(sIdx)_\(idx)"
-                    ))
-                }
+            for idx in shown where idx < ser.values.count {
+                guard let look = chart.labelLook(of: ser, at: idx), let label = pointLabel(
+                    look, of: LabelledPoint(index: idx, value: ser.values[idx]), at: pts[idx], gap: 3, usual: "t", in: ser, chart: chart,
+                    fontSize: dataLabelFontSize, name: "RadarLbl_\(sIdx)_\(idx)"
+                ) else { continue }
+                elements.append(label)
             }
         }
         return elements

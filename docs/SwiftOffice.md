@@ -199,6 +199,16 @@ In Word, put a `WordChart` into the content of a paragraph.
 
 Office draws the first category of a bar chart at the bottom. Set `reversesCategories` to list the categories from top to bottom.
 
+`valueAxisScale` fixes the limits and steps of the value axis, or makes it logarithmic. Whatever stays `nil` is left to Office. A point without a value goes into `blankPoints`, so that a line has a gap there instead of falling to 0:
+
+```swift
+var visits = OfficeChart(
+    .line, title: "Visits", categories: ["Mar", "Apr", "May"],
+    series: [ChartSeries(name: "2026", values: [4_720, 0, 5_025], blankPoints: [1])]
+)
+visits.valueAxisScale = ChartAxisScale(minimum: 4_000, maximum: 5_500, majorUnit: 500)
+```
+
 ## Pictures
 
 ```swift

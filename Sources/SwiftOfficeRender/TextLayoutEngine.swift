@@ -36,11 +36,25 @@ package struct KinsokuLaidOutLine: Sendable {
     package var hadTrailingWhitespace: Bool = false
     /// The line is justified to its full available width.
     package var isStretched: Bool = false
+
+    /// From the top of the line. What a line is higher or lower than usual is above the text for three quarters, as measured
+    /// in PowerPoint for Mac 16.
+    package var baselinePoints: Double { lineHeightPoints * ParagraphStyle.shareAboveText + maxFontSize * 0.03 }
+
+    /// Where the bullet starts. It goes with text that is centered or on the other side.
+    package var bulletStartPoints: Double {
+        let slack = availableWidthPoints - textWidthPoints
+        let shift: Double = switch alignment {
+        case .center: isRightToLeft ? -slack / 2 : slack / 2
+        case .trailing: isRightToLeft ? 0 : slack
+        case .leading: isRightToLeft ? -slack : 0
+        case .justified, .distributed: 0
+        }
+        return bulletOffsetPoints + shift
+    }
 }
 
 package enum KinsokuTextLayout {
-    package static let bulletHangingPoints = 18.0
-    package static let levelStepPoints = 27.0
     /// Invisible, but a line may end behind it, with a hyphen then.
     package static let softHyphen: Character = "\u{00AD}"
 
@@ -204,13 +218,16 @@ package enum KinsokuTextLayout {
 extension KinsokuTextLayout {
     private struct ParagraphLayoutParams {
         let baseSize: Double
-        let marginLeft: Double
+        /// Where the first line starts, and the others.
+        let starts: (first: Double, others: Double)
         let bulletOffset: Double
-        let available: Double
-        let breakLimit: Double
-        let lineMultiple: Double
+        let width: Double
+        let wraps: Bool
+        let lineHeight: (Double) -> Double
         let alignment: OfficeTextAlignment
         let isRightToLeft: Bool
+
+        func available(isFirst: Bool) -> Double { max(1, width - (isFirst ? starts.first : starts.others)) }
     }
 
     package static func layoutLines(
@@ -229,9 +246,8 @@ extension KinsokuTextLayout {
         var allLines: [KinsokuLaidOutLine] = []
         var numbering: [Int: Int] = [:]
 
-        for paragraph in body.paragraphs {
+        for (place, paragraph) in body.paragraphs.enumerated() {
             let pStyle = paragraph.style
-            let level = pStyle.indentLevel
             let firstRunStyle = paragraph.runs.first(where: {
                 if case .lineBreak = $0.content { return false }
                 return true
@@ -243,22 +259,21 @@ extension KinsokuTextLayout {
                 paragraph: paragraph,
                 firstRunStyle: firstRunStyle,
                 baseSize: baseSize,
+                fontScale: fontScale,
                 numbering: &numbering,
                 measure: measure
             )
 
-            let marginLeft = Double(level) * levelStepPoints + (bullet.isEmpty ? 0.0 : bulletHangingPoints)
-            let available = max(1.0, columnWidthPoints - marginLeft)
+            let bulletWidth = bullet.reduce(0) { $0 + $1.widthPoints }
+            let starts = pStyle.starts(bulletWidth: bullet.isEmpty ? nil : bulletWidth)
             let params = ParagraphLayoutParams(
                 baseSize: baseSize,
+                starts: (starts.first, starts.margin),
                 // From right to left, the margin and the bullet in it are on the right.
-                marginLeft: isRightToLeft ? 0 : marginLeft,
-                bulletOffset: isRightToLeft
-                    ? columnWidthPoints - marginLeft + bulletHangingPoints - bullet.reduce(0) { $0 + $1.widthPoints }
-                    : max(0, marginLeft - bulletHangingPoints),
-                available: available,
-                breakLimit: body.wrapsText ? available : .greatestFiniteMagnitude,
-                lineMultiple: max((pStyle.lineSpacingMultiple ?? 1.2) - lineReduction, 0.2),
+                bulletOffset: isRightToLeft ? columnWidthPoints - starts.bullet - bulletWidth : starts.bullet,
+                width: columnWidthPoints,
+                wraps: body.wrapsText,
+                lineHeight: { pStyle.lineHeight(of: $0, scale: fontScale, reduction: lineReduction) },
                 alignment: pStyle.alignment ?? (isRightToLeft ? .trailing : .leading),
                 isRightToLeft: isRightToLeft
             )
@@ -272,11 +287,11 @@ extension KinsokuTextLayout {
                     measure: measure
                 )
                 if segGraphemes.isEmpty {
-                    paragraphLines.append(makeEmptySegmentLine(params: params))
+                    paragraphLines.append(makeEmptySegmentLine(params: params, isFirst: paragraphLines.isEmpty))
                 } else {
                     let tokens = tokenizeWithKinsoku(segGraphemes)
                     paragraphLines.append(contentsOf: wrapSegmentTokens(
-                        tokens: tokens, segRuns: segRuns, params: params
+                        tokens: tokens, segRuns: segRuns, params: params, isFirst: paragraphLines.isEmpty
                     ))
                 }
             }
@@ -285,8 +300,12 @@ extension KinsokuTextLayout {
                 paragraphLines[0].bullet = bullet
             }
             if !paragraphLines.isEmpty {
-                paragraphLines[0].spacingBefore = (pStyle.spacingBefore ?? 0.0) * fontScale
-                paragraphLines[paragraphLines.count - 1].spacingAfter += (pStyle.spacingAfter ?? 0.0) * fontScale
+                let space = pStyle.space(around: paragraph.largestSize(default: defaultFontSize) * fontScale, scale: fontScale)
+                // PowerPoint leaves no space at the ends of a text, unless the file asks for it.
+                if place > 0 || body.spacesEnds == true { paragraphLines[0].spacingBefore = space.before }
+                if place < body.paragraphs.count - 1 || body.spacesEnds == true {
+                    paragraphLines[paragraphLines.count - 1].spacingAfter += space.after
+                }
             }
             if params.alignment == .justified || params.alignment == .distributed {
                 for index in paragraphLines.indices {
@@ -350,6 +369,7 @@ extension KinsokuTextLayout {
         paragraph: TextParagraph,
         firstRunStyle: TextStyle,
         baseSize: Double,
+        fontScale: Double,
         numbering: inout [Int: Int],
         measure: (TextStyle, String, Double, TextContext) -> [Double]
     ) -> [KinsokuStyledSpan] {
@@ -371,19 +391,12 @@ extension KinsokuTextLayout {
         numbering = numbering.filter { $0.key <= level }
 
         guard let bulletString else { return [] }
-        var bStyle = firstRunStyle
-        bStyle.isUnderlined = false
-        bStyle.isStrikethrough = false
-        bStyle.highlightColor = nil
-        bStyle.baselineOffsetPercent = nil
-        if case .character(_, let bFont?) = pStyle.bullet {
-            bStyle.fonts = FontSet(latin: bFont, eastAsian: firstRunStyle.fonts.eastAsian)
-        }
-        bStyle.fontSize = baseSize
+        let bStyle = pStyle.bulletStyle(beside: firstRunStyle, size: baseSize, scale: fontScale)
+        let size = bStyle.fontSize ?? baseSize
         return TextRun.directed([TextRun(bulletString, style: bStyle)], isRightToLeft: pStyle.isRightToLeft).map { run in
             KinsokuStyledSpan(
-                text: run.shownText, style: run.style, hyperlink: nil, fontSize: baseSize,
-                widthPoints: measure(run.style, run.shownText, baseSize, TextContext()).reduce(0, +)
+                text: run.shownText, style: run.style, hyperlink: nil, fontSize: size,
+                widthPoints: measure(run.style, run.shownText, size, TextContext()).reduce(0, +)
             )
         }
     }
@@ -430,16 +443,16 @@ extension KinsokuTextLayout {
         return segGraphemes
     }
 
-    private static func makeEmptySegmentLine(params: ParagraphLayoutParams) -> KinsokuLaidOutLine {
+    private static func makeEmptySegmentLine(params: ParagraphLayoutParams, isFirst: Bool) -> KinsokuLaidOutLine {
         KinsokuLaidOutLine(
             spans: [],
             bullet: [],
-            indentPoints: params.marginLeft,
+            indentPoints: params.isRightToLeft ? 0 : isFirst ? params.starts.first : params.starts.others,
             bulletOffsetPoints: params.bulletOffset,
-            availableWidthPoints: params.available,
+            availableWidthPoints: params.available(isFirst: isFirst),
             textWidthPoints: 0.0,
             maxFontSize: params.baseSize,
-            lineHeightPoints: params.baseSize * params.lineMultiple,
+            lineHeightPoints: params.lineHeight(params.baseSize),
             spacingBefore: 0.0,
             spacingAfter: 0.0,
             alignment: params.alignment,
@@ -451,7 +464,8 @@ extension KinsokuTextLayout {
     private static func wrapSegmentTokens(
         tokens: [BreakToken],
         segRuns: [TextRun],
-        params: ParagraphLayoutParams
+        params: ParagraphLayoutParams,
+        isFirst: Bool
     ) -> [KinsokuLaidOutLine] {
         var lineTokens: [BreakToken] = []
         var lineWidth = 0.0
@@ -473,12 +487,12 @@ extension KinsokuTextLayout {
             segLines.append(KinsokuLaidOutLine(
                 spans: spans,
                 bullet: [],
-                indentPoints: params.marginLeft,
+                indentPoints: params.isRightToLeft ? 0 : isFirst && segLines.isEmpty ? params.starts.first : params.starts.others,
                 bulletOffsetPoints: params.bulletOffset,
-                availableWidthPoints: params.available,
+                availableWidthPoints: params.available(isFirst: isFirst && segLines.isEmpty),
                 textWidthPoints: visibleW,
                 maxFontSize: lineMaxFont,
-                lineHeightPoints: lineMaxFont * params.lineMultiple,
+                lineHeightPoints: params.lineHeight(lineMaxFont),
                 spacingBefore: 0.0,
                 spacingAfter: 0.0,
                 alignment: params.alignment,
@@ -491,7 +505,8 @@ extension KinsokuTextLayout {
             lineMaxFont = params.baseSize
         }
 
-        let breakLimit = params.breakLimit
+        // The first line can have another width than the rest.
+        var breakLimit: Double { params.wraps ? params.available(isFirst: isFirst && segLines.isEmpty) : .greatestFiniteMagnitude }
         for token in tokens {
             // Spaces are dropped where a line wraps, not where the text starts with them.
             if lineTokens.isEmpty && token.isAllWhitespace && !segLines.isEmpty { continue }

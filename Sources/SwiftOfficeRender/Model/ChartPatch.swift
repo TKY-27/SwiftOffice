@@ -60,10 +60,7 @@ struct ChartPatch {
     }
 
     /// Whether the numbers of the chart are days since 1904.
-    var uses1904DateSystem: Bool {
-        guard let node = root.firstChild(localName: "date1904") else { return false }
-        return DrawingMLChartReader.parseOptionalBool(node.attribute(localName: "val")) ?? true
-    }
+    var uses1904DateSystem: Bool { root.uses1904DateSystem }
 
     // MARK: Titles and legend
 
@@ -139,15 +136,26 @@ struct ChartPatch {
                 if case .element(let node) = plotArea.children[index] { names.contains(node.localName) } else { false }
             }
         }
-        let valueAxes = indices(["valAx"]), categoryAxes = family == .values ? valueAxes : indices(["catAx", "dateAx"])
+        // For X and Y values, these are X, Y, and then the second pair.
+        let valueAxes = DrawingMLChartReader.valueAxisIndices(in: plotArea, isXY: family == .values)
+        let categoryAxes = family == .values ? valueAxes : indices(["catAx", "dateAx"])
         let values = family == .values ? Array(valueAxes.dropFirst()) : valueAxes
+        let secondary = values.dropFirst(family == .values ? 2 : 1).first
+        for (index, before, after) in [
+            (values.first, old.valueAxisScale, new.valueAxisScale), (secondary, old.secondaryValueAxisScale, new.secondaryValueAxisScale),
+            (family == .values ? valueAxes.first : nil, old.xAxisScale, new.xAxisScale)
+        ] where before != after {
+            guard let index, case .element(var axis) = plotArea.children[index] else { continue }
+            Self.setScale(after, of: &axis)
+            plotArea.children[index] = .element(axis)
+        }
         let madeValues = made.children(localName: "valAx"), madeCategory = family == .values
             ? madeValues.first : made.firstChild(localName: "catAx")
-        let madeMain = family == .values ? madeValues.last : madeValues.first
+        let madeMain = family == .values ? madeValues.dropFirst().first : madeValues.first
         for (index, before, after, source) in [
             (categoryAxes.first, old.categoryAxisTitle, new.categoryAxisTitle, madeCategory),
             (values.first, old.valueAxisTitle, new.valueAxisTitle, madeMain),
-            (family == .values ? nil : values.dropFirst().first, old.secondaryValueAxisTitle, new.secondaryValueAxisTitle, madeValues.last)
+            (secondary, old.secondaryValueAxisTitle, new.secondaryValueAxisTitle, madeValues.last)
         ] where before != after {
             guard let index, case .element(var axis) = plotArea.children[index] else { continue }
             try updateTitle(
@@ -178,6 +186,24 @@ struct ChartPatch {
                 new.secondaryAxisCrosses, new.secondaryAxisCrossesAt, of: categoryAxes.dropFirst().first, in: &plotArea
             )
         }
+    }
+
+    private static func setScale(_ scale: ChartAxisScale, of axis: inout XMLElement) {
+        let made = DrawingMLChartWriter.buildScaling(scale, isReversed: false)
+        if axis.childIndex("scaling") == nil { axis.insert(XMLElement("c:scaling"), after: ["axId"]) }
+        axis.mapElements { node in
+            guard node.localName == "scaling" else { return }
+            node.removeChildren("logBase", "min", "max")
+            for (name, places) in [("max", ["orientation"]), ("min", ["orientation", "max"]), ("logBase", [])] as [(String, Set<String>)] {
+                if let element = made.firstChild(localName: name) { node.insert(element, after: places) }
+            }
+        }
+        axis.removeChildren("majorUnit")
+        guard let unit = scale.checked.majorUnit else { return }
+        axis.insert(
+            XMLElement("c:majorUnit", [("val", DrawingMLChartWriter.formatNumericValue(unit))]),
+            after: ["crossAx", "crosses", "crossesAt", "crossBetween"]
+        )
     }
 
     static let axes: Set<String> = ["catAx", "valAx", "dateAx", "serAx"]
@@ -240,14 +266,15 @@ struct ChartPatch {
     private func updateNumberFormat(in plotArea: inout XMLElement) {
         guard old.numberFormat != new.numberFormat else { return }
         let format = new.numberFormat.isEmpty ? "General" : new.numberFormat
-        let secondary = Set(plotArea.children(localName: "valAx").dropFirst().compactMap(\.axisID))
         let isXY = Self.axisFamily(new.kind) == .values
+        let axes = DrawingMLChartReader.valueAxisIndices(in: plotArea, isXY: isXY).compactMap { index -> String? in
+            if case .element(let axis) = plotArea.children[index] { axis.axisID } else { nil }
+        }
+        let main = isXY ? axes.dropFirst().first : axes.first, secondary = Set(axes.dropFirst(isXY ? 2 : 1))
         let percent: Set<ChartKind> = [.columnPercentStacked, .barPercentStacked, .linePercentStacked, .areaPercentStacked]
-        var isFirstAxis = !isXY
         plotArea.mapElements { node in
             if node.localName == "valAx" {
-                defer { isFirstAxis = !isFirstAxis && isXY }
-                guard isFirstAxis, !percent.contains(new.kind) else { return }
+                guard node.axisID == main, !percent.contains(new.kind) else { return }
                 node.removeChildren("numFmt")
                 node.insert(
                     XMLElement("c:numFmt", [("formatCode", format), ("sourceLinked", format == "General" ? "1" : "0")]),
@@ -255,9 +282,7 @@ struct ChartPatch {
                 )
                 return
             }
-            guard isXY || secondary.isDisjoint(with: node.children(localName: "axId").compactMap { $0.attribute(localName: "val") }) else {
-                return
-            }
+            guard secondary.isDisjoint(with: node.axisIDs) else { return }
             node.mapElements { child in
                 if child.localName == "dLbls", child.firstChild(localName: "numFmt") != nil {
                     child.mapElements { if $0.localName == "numFmt" { $0[attribute: "formatCode"] = format } }
@@ -282,6 +307,12 @@ struct ChartPatch {
 // MARK: - XML helpers
 
 extension XMLElement {
+    /// Whether the numbers of a chart part are days since 1904.
+    var uses1904DateSystem: Bool {
+        guard let node = firstChild(localName: "date1904") else { return false }
+        return DrawingMLChartReader.parseOptionalBool(node.attribute(localName: "val")) ?? true
+    }
+
     var axisID: String? { firstChild(localName: "axId")?.attribute(localName: "val") }
 
     /// The texts in a name, categories or values, as the reader gives them.

@@ -488,6 +488,7 @@ extension SemanticDiffer {
             var text = "\(item.name)=\(list(item.values))"
             if let values = item.xValues { text += " x=\(list(values))" }
             if let sizes = item.bubbleSizes { text += " size=\(list(sizes))" }
+            if !item.blankPoints.isEmpty { text += " blank=\(item.blankPoints.sorted())" }
             return text
         }.joined(separator: ";")
         let axes = [chart.categoryAxisTitle, chart.valueAxisTitle, chart.secondaryValueAxisTitle].map { $0 ?? "" }

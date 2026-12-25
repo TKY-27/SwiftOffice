@@ -32,7 +32,7 @@ enum TemplateExtractor {
             if !repeatsLabels, !chEl.chart.categories.isEmpty { lines.append(chEl.chart.categories.joined(separator: "\n")) }
             for ser in chEl.chart.series {
                 let pairs = ser.values.enumerated().map { idx, val -> String in
-                    let formatted = formatNumber(val)
+                    let formatted = ser.blankPoints.contains(idx) ? "" : formatNumber(val)
                     if repeatsLabels, idx < chEl.chart.categories.count {
                         return "\(chEl.chart.categories[idx]): \(formatted)"
                     }
@@ -311,7 +311,7 @@ enum TemplateExtractor {
             let cat = rIdx < chart.categories.count ? escapePipeCell(name: chart.categories[rIdx]) : "\(rIdx + 1)"
             var row = [cat]
             for ser in chart.series {
-                let val = rIdx < ser.values.count ? formatNumber(ser.values[rIdx]) : ""
+                let val = rIdx < ser.values.count && !ser.blankPoints.contains(rIdx) ? formatNumber(ser.values[rIdx]) : ""
                 row.append(val)
             }
             tableLines.append("| " + row.joined(separator: " | ") + " |")
