@@ -23,20 +23,47 @@ struct ChartPointLooks: Sendable, Hashable {
     var styleColor: OfficeColor?
     /// `c:varyColors`: the points of an only series have different colors.
     private(set) var isVaried = false
+    /// `nil` for a new series.
+    private(set) var marker: ChartMarker?
+    private(set) var isSmooth = false
+    /// Negative bars are empty, with a black outline.
+    private(set) var invertsNegatives = false
+    /// Points. The line of a series can have a width and no color.
+    private var lineWidth: Double?
 
     static func == (lhs: Self, rhs: Self) -> Bool { true }
     func hash(into hasher: inout Hasher) {}
 
     init() {}
 
-    init(series node: SwiftOfficeCore.XMLElement, color: OfficeColor?, isVaried: Bool) {
-        (seriesColor, self.isVaried, series) = (color, isVaried, Look(node))
+    init(series node: SwiftOfficeCore.XMLElement, color: OfficeColor?, isVaried: Bool, kind: ChartKind) {
+        (seriesColor, self.isVaried, series, marker) = (color, isVaried, Look(node), ChartMarker(series: node))
+        // Office takes both for true if the file says nothing.
+        func flag(_ name: String) -> Bool {
+            node.firstChild(localName: name).map { DrawingMLChartReader.parseOptionalBool($0.attribute(localName: "val")) ?? true } ?? true
+        }
+        switch kind {
+        case .line, .lineStacked, .linePercentStacked, .scatter, .scatterLines: isSmooth = flag("smooth")
+        case .columnClustered, .columnStacked, .columnPercentStacked, .barClustered, .barStacked, .barPercentStacked:
+            invertsNegatives = flag("invertIfNegative")
+        default: break
+        }
+        lineWidth = node.firstChild(localName: "spPr")?.firstChild(localName: "ln")?.attribute(localName: "w").flatMap(Double.init)
+            .map { $0 / 12_700 }
         let properties = node.firstChild(localName: "spPr")
         isOutlineColor = properties?.firstChild(localName: "solidFill") == nil && properties?.firstChild(localName: "ln") != nil
         for point in node.children(localName: "dPt") {
             guard let index = point.firstChild(localName: "idx")?.attribute(localName: "val").flatMap(Int.init) else { continue }
             points[index] = Look(point)
         }
+    }
+
+    /// The line through the points of a series, or `nil` if the file has it without one.
+    func line(color: OfficeColor?, automatic: OfficeColor, width: Double = 2.25) -> OfficeStrokeStyle? {
+        // PowerPoint draws a line without a width of its own thinner than those that it saves.
+        let usual = OfficeStrokeStyle(width: .pt(lineWidth ?? (marker == nil ? width : 1.5)), color: color ?? automatic)
+        guard color == seriesColor, let own = series.line else { return usual }
+        return own.map { OfficeStrokeStyle(width: usual.width, color: $0.color, dash: $0.dash) }
     }
 
     /// The color of areas, if the series has one.
@@ -60,7 +87,7 @@ extension OfficeColor {
     }
 }
 
-private struct ChartShapeReader: DrawingMLShapeReader {}
+struct ChartShapeReader: DrawingMLShapeReader {}
 
 private extension ChartPointLooks.Look {
     init(_ node: SwiftOfficeCore.XMLElement) {

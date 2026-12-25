@@ -115,15 +115,24 @@ SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafi
 
 ## Charts
 
-Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Single points of other charts look like their series.
+Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Single points of other charts look like their series. Tick marks, up and down bars, trend lines and error bars are not drawn.
 
 Axes run as the file says. As in Office, bar charts start at the bottom, unless their categories are in reverse order. The labels of an axis stand beside it, also when it crosses the middle of the chart. A legend at the side lists clustered bars and stacks in the order in which they stand. Axis titles stay at the left and at the bottom.
 
-Limits, units, logarithmic scales and number formats of value axes are those of the file, also for a second axis and for both axes of a scatter chart. Data beyond the limits is cut off. Where the file leaves the choice to the program, the steps can differ from those in Office. The labels of an axis with too little room are thinned out and never turned.
+Limits, units, logarithmic scales and number formats of value axes are those of the file, also for a second axis and for both axes of a scatter chart. Data beyond the limits is cut off.
+
+Where a file leaves the choice to the program, charts follow PowerPoint. Its rules are in no specification, so they were measured in PowerPoint for Mac 16:
+
+- A value axis ends 5% beyond the data, and then at the next whole step. It starts at 0 unless all data lies in the upper sixth. Steps are 1, 2 or 5 with zeros. There are at most ten, and fewer if the labels need the room.
+- Bars are 1.5 bars apart. The parts of a stack stand on each other only if the file says so with `c:overlap`.
+- A line without `c:symbol` gets the marker of its number, and one without `c:smooth` is a curve. Negative bars without `c:invertIfNegative` are white.
+- Text has 10 points. Names below the chart wrap, then turn by 45° or 90°, and then every second one is left out.
+
+With a chart too small for its text, PowerPoint cuts the text off. Here it shrinks.
 
 Categories with dates stand at their dates, by day, month or year. Office does the same if the file names a date axis, or if the data has the format of a date and the axis is automatic.
 
-Labels of points show what the file asks for: value, percentage, names, text of its own, with number format, separator and position. Places that someone dragged by hand, and fonts and fills of labels, are ignored. Labels that cover each other shrink, and then disappear.
+Labels of points show what the file asks for: value, percentage, names, text of its own, with number format, separator and position. Places that someone dragged by hand, the fills of labels and the lines to them are ignored. Labels that cover each other shrink, and then disappear.
 
 Points without a value leave a gap, count as zero, or are bridged by the line, as the file says. As in Office, stacks have no gaps, and without a word in the file the point counts as zero.
 

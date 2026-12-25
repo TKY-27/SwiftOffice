@@ -11,6 +11,7 @@ extension VisualElements {
         let fill: OfficeFillStyle
         var line: OfficeStrokeStyle?
         let isLine: Bool
+        var marker: (symbol: String, size: Double, color: OfficeColor)?
     }
 
     static func expandChart(
@@ -19,7 +20,7 @@ extension VisualElements {
         remaining budget: inout Int
     ) throws -> [PageElement] {
         let frame = chartElement.frame
-        let chart = chartElement.chart
+        var chart = chartElement.chart
         guard frame.width > .zero, frame.height > .zero else { return [] }
 
         let minDimPt = min(frame.width.points, frame.height.points)
@@ -30,16 +31,16 @@ extension VisualElements {
         guard remaining.width > .zero, remaining.height > .zero else { return [] }
 
         var elements: [PageElement] = []
-        let titleFontSize = clampDouble(frame.height.points * 0.055, min: 9.0, max: 16.0)
-        let axisFontSize = clampDouble(minDimPt * 0.036, min: 7.5, max: 11.0)
-        let legendFontSize = clampDouble(minDimPt * 0.034, min: 7.5, max: 10.5)
-        let dataLabelFontSize = clampDouble(minDimPt * 0.033, min: 7.5, max: 10.5)
+        // Office keeps its sizes in a chart that is too small for them, and shows next to nothing. Here they shrink.
+        chart.look.zoom = min(chart.look.zoom, minDimPt * 0.12 / chart.look.fontSize)
+        let titleFontSize = chart.look.points(chart.look.titleSize), axisFontSize = chart.look.points(chart.look.valueSize)
+        let legendFontSize = chart.look.points(chart.look.legendSize), dataLabelFontSize = chart.look.points()
 
         if let title = chart.title, !title.isEmpty {
             let titleH = min(remaining.height * 0.25, Length.pt(titleFontSize * 1.7))
             let titleFrame = OfficeFrame(x: remaining.x, y: remaining.y, width: remaining.width, height: titleH)
             elements.append(makeLabel(
-                title, frame: titleFrame, fontSize: titleFontSize, bold: true,
+                title, frame: titleFrame, fontSize: titleFontSize, bold: chart.look.isTitleBold,
                 color: .scheme(.text1), alignment: .center, wraps: false, name: "ChartTitle"
             ))
             let gap = min(Length.pt(4), max(.zero, remaining.height - titleH))
@@ -253,7 +254,14 @@ extension VisualElements {
             // No point has the index -1, so this is the look of the series itself.
             let look = isLineKind ? nil : ser.looks.look(at: -1, color: ser.color)
             let color = seriesColor(index: idx, explicit: isLineKind ? ser.color : ser.looks.fillColor(ser.color))
-            return LegendEntry(label: label, fill: look?.fill ?? .solid(color), line: look?.line ?? nil, isLine: isLineKind)
+            guard isLineKind || effKind == .scatter || effKind == .radar else {
+                return LegendEntry(label: label, fill: look?.fill ?? .solid(color), line: look?.line ?? nil, isLine: false)
+            }
+            let marker = marker(of: ser, at: idx, kind: effKind)
+            return LegendEntry(
+                label: label, fill: .none, line: lineStroke(of: ser, at: idx, kind: effKind), isLine: true,
+                marker: (marker.symbol(forSeries: idx), marker.size, marker.color ?? color)
+            )
         }
         // A legend at the side lists bars and stacks from top to bottom, as they stand in the chart.
         let isReversed = switch chart.kind {
@@ -292,7 +300,9 @@ extension VisualElements {
         fontSize: Double
     ) -> ([PageElement], OfficeFrame) {
         let (swatchPt, swatchGapPt, itemGapPt, rowHeightPt, marginPt) = (fontSize * 0.85, 4.0, 12.0, fontSize * 1.75, 6.0)
-        let itemWidths = entries.map { swatchPt + swatchGapPt + estimateTextWidth($0.label, fontSize: fontSize) + 4.0 }
+        let itemWidths = entries.map {
+            swatchPt * ($0.isLine ? 2.2 : 1) + swatchGapPt + estimateTextWidth($0.label, fontSize: fontSize) + 4.0
+        }
         let maxRowWidth = max(40.0, bounds.width.points)
 
         var rows: [[Int]] = []
@@ -350,7 +360,8 @@ extension VisualElements {
     ) -> ([PageElement], OfficeFrame) {
         let (swatchPt, swatchGapPt, rowHeightPt, marginPt) = (fontSize * 0.85, 4.0, fontSize * 1.75, 6.0)
         let maxLabelW = entries.map { estimateTextWidth($0.label, fontSize: fontSize) }.max() ?? 40.0
-        let legendW = Length.pt(min(bounds.width.points * 0.30, max(44.0, swatchPt + swatchGapPt + maxLabelW + 10.0)))
+        let widest = entries.contains(where: \.isLine) ? swatchPt * 2.2 : swatchPt
+        let legendW = Length.pt(min(bounds.width.points * 0.35, widest + swatchGapPt + maxLabelW + 4))
         let gap = Length.pt(marginPt)
 
         let legendOriginX = isRight ? (bounds.maxX - legendW) : bounds.x
@@ -363,7 +374,7 @@ extension VisualElements {
         let maxItems = clampedInt(floor(max(rowHeightPt, bounds.height.points) / rowHeightPt), min: 1, max: max(1, entries.count))
         let visibleCount = min(entries.count, maxItems)
         let startY = bounds.y.points + max(0.0, (bounds.height.points - Double(visibleCount) * rowHeightPt) / 2.0)
-        let labelW = max(12.0, legendW.points - swatchPt - swatchGapPt)
+        let labelW = max(12.0, legendW.points - widest - swatchGapPt)
 
         var out: [PageElement] = []
         for idx in 0..<visibleCount {
@@ -387,23 +398,29 @@ extension VisualElements {
         fontSize: Double,
         index: Int
     ) -> [PageElement] {
-        let centerY = rowYPt + rowHeightPt / 2.0
-        let swatchFrame: OfficeFrame = if entry.isLine {
-            OfficeFrame.pt(x: xPt, y: centerY - max(2.0, swatchPt * 0.28) / 2.0, width: swatchPt * 1.15, height: max(2.0, swatchPt * 0.28))
-        } else {
-            OfficeFrame.pt(x: xPt, y: centerY - swatchPt / 2.0, width: swatchPt, height: swatchPt)
-        }
+        let centerY = rowYPt + rowHeightPt / 2.0, width = swatchPt * (entry.isLine ? 2.2 : 1)
         var line = entry.line
-        // The lines of slices are too thick for the small square.
-        if let width = line?.width { line?.width = min(width, .pt(swatchPt / 10)) }
-        let labelFrame = OfficeFrame.pt(x: xPt + swatchPt + swatchGapPt, y: rowYPt, width: labelWidthPt, height: rowHeightPt)
-        return [
-            .shape(AutoShape(.rectangle, frame: swatchFrame, fill: entry.fill, stroke: line, name: "LegendSwatch_\(index)")),
-            makeLabel(
-                entry.label, frame: labelFrame, fontSize: fontSize, bold: false,
-                color: .scheme(.text1), alignment: .leading, wraps: false, name: "LegendLabel_\(index)"
-            )
-        ]
+        var elements: [PageElement] = []
+        if entry.isLine {
+            let ends = [xPt, xPt + width].map { OfficePoint(x: .pt($0), y: .pt(centerY)) }
+            elements += self.line(from: ends[0], to: ends[1], stroke: line, name: "LegendSwatch_\(index)")
+            if let marker = entry.marker {
+                elements += markerElements(
+                    marker.symbol, size: min(marker.size, rowHeightPt), color: marker.color,
+                    at: OfficePoint(x: .pt(xPt + width / 2), y: .pt(centerY)), name: "LegendMarker_\(index)"
+                )
+            }
+        } else {
+            // The lines of slices are too thick for the small square.
+            if let width = line?.width { line?.width = min(width, .pt(swatchPt / 10)) }
+            let frame = OfficeFrame.pt(x: xPt, y: centerY - swatchPt / 2.0, width: swatchPt, height: swatchPt)
+            elements.append(.shape(AutoShape(.rectangle, frame: frame, fill: entry.fill, stroke: line, name: "LegendSwatch_\(index)")))
+        }
+        elements.append(makeLabel(
+            entry.label, frame: .pt(x: xPt + width + swatchGapPt, y: rowYPt, width: labelWidthPt, height: rowHeightPt),
+            fontSize: fontSize, bold: false, color: .scheme(.text1), alignment: .leading, wraps: false, name: "LegendLabel_\(index)"
+        ))
+        return elements
     }
 
     static func expandBarOrColumnChart(
@@ -435,33 +452,36 @@ extension VisualElements {
         let (minVal, maxVal) = computeVerticalExtents(
             series: primaryForExtents.map(\.element), categoryCount: categoryCount, isStacked: isStacked
         )
-        let scale = valueScale(of: chart, from: minVal, to: maxVal, isSecondary: false)
         let categories = CategoryAxis(chart, count: categoryCount)
-
-        var secScale: AxisScale?
-        if !secSeries.isEmpty && !isStacked {
-            let (sMin, sMax) = computeVerticalExtents(
-                series: secSeries.map(\.element), categoryCount: categoryCount, isStacked: false
-            )
-            secScale = valueScale(of: chart, from: sMin, to: sMax, isSecondary: true)
+        let secondary = secSeries.isEmpty || isStacked ? nil : computeVerticalExtents(
+            series: secSeries.map(\.element), categoryCount: categoryCount, isStacked: false
+        )
+        func scales(_ plot: OfficeFrame) -> (AxisScale, AxisScale?) {
+            let length = isHorizontal ? plot.width : plot.height
+            func scale(_ low: Double, _ high: Double, isSecondary: Bool) -> AxisScale {
+                valueScale(
+                    of: chart, from: low, to: high, isSecondary: isSecondary, length: length, in: bounds.width, isHorizontal: isHorizontal
+                )
+            }
+            return (scale(minVal, maxVal, isSecondary: false), secondary.map { scale($0.minVal, $0.maxVal, isSecondary: true) })
         }
 
-        let plotRect: OfficeFrame
-        var elements: [PageElement]
-        if isHorizontal {
-            (plotRect, elements) = layoutHorizontalBarAxes(
-                chart: chart, scale: scale, categories: categories, in: bounds,
-                axisFontSize: axisFontSize, dataLabelFontSize: dataLabelFontSize,
-                isStacked: isStacked, theme: theme
-            )
-        } else {
-            (plotRect, elements) = layoutVerticalAxes(
-                chart: chart, scale: scale, secondaryScale: secScale, categories: categories,
-                midCategoryAlignment: false, in: bounds, axisFontSize: axisFontSize,
-                reserveTopForLabels: chart.showsDataLabels && !isStacked && scale.max > 0,
-                reserveBottomForLabels: chart.showsDataLabels && !isStacked && scale.min < 0,
-                theme: theme
-            )
+        // The steps depend on the size of the plot, which depends on the numbers beside it.
+        var (scale, secScale) = scales(bounds), plotRect = bounds, elements: [PageElement] = []
+        for _ in 0..<2 {
+            if isHorizontal {
+                (plotRect, elements) = layoutHorizontalBarAxes(
+                    chart: chart, scale: scale, categories: categories, in: bounds, axisFontSize: axisFontSize, theme: theme
+                )
+            } else {
+                (plotRect, elements) = layoutVerticalAxes(
+                    chart: chart, scale: scale, secondaryScale: secScale, categories: categories,
+                    midCategoryAlignment: false, in: bounds, axisFontSize: axisFontSize, theme: theme
+                )
+            }
+            let next = scales(plotRect)
+            if next.0.ticks == scale.ticks, next.1?.ticks == secScale?.ticks { break }
+            (scale, secScale) = next
         }
 
         guard plotRect.width > .pt(2), plotRect.height > .pt(2),
@@ -485,10 +505,7 @@ extension VisualElements {
         if (scale.min < 0 && scale.max > 0) || chart.primaryAxisCrosses != .autoZero || chart.primaryAxisCrossesAt != nil {
             let p0 = isHorizontal ? OfficePoint(x: primBaseCoord, y: plotRect.y) : OfficePoint(x: plotRect.x, y: primBaseCoord)
             let p1 = isHorizontal ? OfficePoint(x: primBaseCoord, y: plotRect.maxY) : OfficePoint(x: plotRect.maxX, y: primBaseCoord)
-            elements.append(.connector(Connector(
-                from: p0, to: p1, geometry: "line",
-                stroke: axisLineStroke(theme: theme), name: "ZeroAxisOverlay"
-            )))
+            elements += line(from: p0, to: p1, stroke: chart.look.categoryLine, name: "ZeroAxisOverlay")
         }
 
         if !overlaySeries.isEmpty && !isHorizontal {
@@ -553,7 +570,7 @@ extension VisualElements {
         theme: Theme
     ) -> ([PageElement], [PageElement]) {
         var (barElements, labelElements) = ([PageElement](), [PageElement]())
-        let barBreadth = max(1.5, slotSpan * 0.58)
+        let bars = BarPlaces(chart.look.bars, count: activeBars.count, slot: slotSpan, usualOverlap: 1)
         let variesBars = variesBars(of: chart)
         // A stack starts at 0, also when the axis starts above it.
         let baseAnchor = chart.primaryAxisCrosses == .autoZero && chart.primaryAxisCrossesAt == nil ? 0 : resolveAxisBaseline(
@@ -562,13 +579,15 @@ extension VisualElements {
 
         for cIdx in 0..<categoryCount {
             guard let place = categories.slot(of: cIdx, isHorizontal: isHorizontal) else { continue }
-            let barPos = slotOrigin + slotSpan * (Double(place) + 0.5) - barBreadth / 2.0
             var (posBase, negBase) = (baseAnchor, baseAnchor)
 
-            for (sIdx, series) in activeBars where cIdx < series.values.count {
+            for (localIdx, pair) in activeBars.enumerated() where cIdx < pair.element.values.count {
+                let (sIdx, series) = (pair.offset, pair.element)
+                let localPlace = slot(of: localIdx, count: activeBars.count, in: chart, isHorizontal: isHorizontal)
+                let barPos = slotOrigin + slotSpan * (Double(place) + 0.5) + bars.start(of: localPlace), barBreadth = bars.breadth
                 let v = sanitizeValue(series.values[cIdx])
                 guard abs(v) > 1e-12 else { continue }
-                let paint = paint(at: cIdx, of: series, automatic: variesBars ? cIdx : sIdx)
+                let paint = paint(at: cIdx, of: series, automatic: variesBars ? cIdx : sIdx, isNegative: v < 0)
                 let start = v >= 0 ? posBase : negBase
                 if v >= 0 { posBase += v } else { negBase += v }
                 guard isInPlot(from: start, to: start + v, scale: scale) else { continue }
@@ -586,9 +605,9 @@ extension VisualElements {
                 )))
                 // In a percent chart, bars are shares and labels still values.
                 if let look = rawChart.labelLook(of: series, at: cIdx), let label = barLabel(
-                    look, of: LabelledPoint(index: cIdx, value: rawChart.series[sIdx].values[cIdx]), bar: barFrame,
+                    look, of: LabelledPoint(index: cIdx, value: rawChart.series[sIdx].values[cIdx]), bar: barFrame, slot: slotSpan,
                     isUp: (v >= 0) != scale.isReversed, isHorizontal: isHorizontal, usual: "ctr", in: series, chart: rawChart,
-                    fontSize: dataLabelFontSize, inside: contrastingTextColor(on: paint.color, theme: theme),
+                    fontSize: dataLabelFontSize,
                     name: "DataLabel_\(sIdx)_\(cIdx)"
                 ) {
                     labelElements.append(label)
@@ -619,21 +638,20 @@ extension VisualElements {
         theme: Theme
     ) -> ([PageElement], [PageElement]) {
         var (barElements, labelElements) = ([PageElement](), [PageElement]())
-        let barGroupCount = max(1, activeBars.count)
-        let groupSpan = slotSpan * 0.72
-        let gapRatio = barGroupCount > 1 ? 0.12 : 0.0
-        let barSlotSpan = groupSpan / Double(barGroupCount)
-        let barBreadth = max(1.0, barSlotSpan * (1.0 - gapRatio))
+        // The bars of the second axis have places of their own and stand in front of the others.
+        let onSecond = secScale == nil ? [] : activeBars.filter(\.element.usesSecondaryAxis)
+        let groups = [(chart.look.bars, activeBars.filter { bar in !onSecond.contains { $0.offset == bar.offset } })]
+            + (onSecond.isEmpty ? [] : [(chart.look.secondaryBars, onSecond)])
         let variesBars = variesBars(of: chart)
 
-        for cIdx in 0..<categoryCount {
-            guard let place = categories.slot(of: cIdx, isHorizontal: isHorizontal) else { continue }
-            let groupStart = slotOrigin + slotSpan * (Double(place) + 0.5) - groupSpan / 2.0
-            for (localIdx, pair) in activeBars.enumerated() where cIdx < pair.element.values.count {
+        for (look, group) in groups {
+            let bars = BarPlaces(look, count: group.count, slot: slotSpan, usualOverlap: 0)
+            for cIdx in 0..<categoryCount { for (localIdx, pair) in group.enumerated() where cIdx < pair.element.values.count {
+                guard let place = categories.slot(of: cIdx, isHorizontal: isHorizontal) else { continue }
                 let (sIdx, series) = (pair.offset, pair.element)
                 if chart.axes.blanks != .zero, series.blankPoints.contains(cIdx) { continue }
                 let v = sanitizeValue(series.values[cIdx])
-                let paint = paint(at: cIdx, of: series, automatic: variesBars ? cIdx : sIdx)
+                let paint = paint(at: cIdx, of: series, automatic: variesBars ? cIdx : sIdx, isNegative: v < 0)
                 let activeScale = (series.usesSecondaryAxis ? secScale : nil) ?? scale
                 let baseVal = resolveAxisBaseline(
                     scale: activeScale,
@@ -643,8 +661,8 @@ extension VisualElements {
                 let baseCoord = mapPlotValue(baseVal, scale: activeScale, plotRect: plotRect, isHorizontal: isHorizontal)
                 let valC = mapPlotValue(v, scale: activeScale, plotRect: plotRect, isHorizontal: isHorizontal)
                 let (minC, maxC) = (min(valC, baseCoord), max(valC, baseCoord))
-                let localPlace = slot(of: localIdx, count: barGroupCount, in: chart, isHorizontal: isHorizontal)
-                let barPos = groupStart + Double(localPlace) * barSlotSpan + (barSlotSpan - barBreadth) / 2.0
+                let localPlace = slot(of: localIdx, count: group.count, in: chart, isHorizontal: isHorizontal)
+                let barPos = slotOrigin + slotSpan * (Double(place) + 0.5) + bars.start(of: localPlace), barBreadth = bars.breadth
 
                 let isZero = abs(v - baseVal) <= 1e-12
                 guard isZero || isInPlot(from: baseVal, to: v, scale: activeScale) else { continue }
@@ -659,13 +677,14 @@ extension VisualElements {
                     )))
                 }
                 if let look = chart.labelLook(of: series, at: cIdx), let label = barLabel(
-                    look, of: LabelledPoint(index: cIdx, value: v), bar: barFrame, isUp: (v >= baseVal) != activeScale.isReversed,
+                    look, of: LabelledPoint(index: cIdx, value: v), bar: barFrame, slot: slotSpan,
+                    isUp: (v >= baseVal) != activeScale.isReversed,
                     isHorizontal: isHorizontal, usual: "outEnd", in: series, chart: chart, fontSize: dataLabelFontSize,
-                    inside: contrastingTextColor(on: paint.color, theme: theme), name: "DataLabel_\(sIdx)_\(cIdx)"
+                    name: "DataLabel_\(sIdx)_\(cIdx)"
                 ) {
                     labelElements.append(label)
                 }
-            }
+            } }
         }
         return (barElements, labelElements)
     }
@@ -685,7 +704,7 @@ extension VisualElements {
         let slotSpan = plotRect.width.points / Double(categories.places)
         for (sIdx, series) in overlaySeries {
             let activeScale = (series.usesSecondaryAxis ? secScale : nil) ?? scale
-            let color = seriesColor(index: sIdx, explicit: series.color)
+            let kind = series.seriesKind ?? chart.kind
             let count = min(categoryCount, series.values.count)
             let points: [Int: OfficePoint] = Dictionary(uniqueKeysWithValues: (0..<count).compactMap { cIdx in
                 categories.slot(of: cIdx, isHorizontal: false).map { place in
@@ -693,29 +712,21 @@ extension VisualElements {
                     return (cIdx, OfficePoint(x: plotRect.x + Length.pt(slotSpan * (Double(place) + 0.5)), y: y))
                 }
             })
-            let stroke = OfficeStrokeStyle(width: .pt(2.25), color: color)
-            let lines = lines(
-                through: categories.order.filter { points[$0] != nil }, of: series, in: chart, kind: series.seriesKind ?? chart.kind
-            )
+            let lines = lines(through: categories.order.filter { points[$0] != nil }, of: series, in: chart, kind: kind)
             for line in lines {
-                for (from, to) in zip(line, line.dropFirst()) {
-                    guard let start = points[from], let end = points[to],
-                          let part = clipped(from: start, to: end, in: plotRect) else { continue }
-                    elements.append(.connector(Connector(
-                        from: part.0, to: part.1, geometry: "line", stroke: stroke, name: "ComboLine_\(sIdx)_\(from)"
-                    )))
-                }
+                elements += lineElements(
+                    through: line.compactMap { points[$0] }, of: series, at: sIdx, kind: kind, in: plotRect,
+                    name: { "ComboLine_\(sIdx)_\(line[$0])" }
+                )
             }
-            let r = Length.pt(min(3.2, max(2.0, min(plotRect.width.points, plotRect.height.points) * 0.018)))
-            for idx in lines.joined() where activeScale.shows(series.values[idx]) {
+            for idx in lines.joined() {
                 guard let point = points[idx] else { continue }
-                elements.append(.shape(AutoShape(
-                    .ellipse, frame: OfficeFrame(x: point.x - r, y: point.y - r, width: r * 2, height: r * 2),
-                    fill: .solid(color), stroke: OfficeStrokeStyle(width: .pt(0.9), color: .scheme(.background1)),
-                    name: "ComboMarker_\(sIdx)_\(idx)"
-                )))
+                if activeScale.shows(series.values[idx]) {
+                    elements += markers(of: series, at: sIdx, kind: kind, on: point, name: "ComboMarker_\(sIdx)_\(idx)")
+                }
                 if let look = chart.labelLook(of: series, at: idx), let label = pointLabel(
-                    look, of: LabelledPoint(index: idx, value: series.values[idx]), at: point, gap: 3, usual: "r", in: series, chart: chart,
+                    look, of: LabelledPoint(index: idx, value: series.values[idx]), at: held(point, in: plotRect), gap: 3, usual: "r",
+                    in: series, chart: chart,
                     fontSize: dataLabelFontSize, name: "ComboLabel_\(sIdx)_\(idx)"
                 ) {
                     labels.append(label)

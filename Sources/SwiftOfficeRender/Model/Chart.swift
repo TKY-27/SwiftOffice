@@ -27,6 +27,9 @@ public enum ChartKind: String, Sendable, Hashable, Codable, CaseIterable {
     case radarFilled
 
     /// Whether both axes have numbers.
+    var isPercent: Bool {
+        [.columnPercentStacked, .barPercentStacked, .linePercentStacked, .areaPercentStacked].contains(self)
+    }
     var isXY: Bool { self == .scatter || self == .scatterLines || self == .bubble }
 }
 
@@ -266,6 +269,11 @@ public struct OfficeChart: Sendable, Hashable, Codable {
         set { fileAxes.value = newValue }
     }
     private var fileAxes = FromFile(value: ChartAxisLayout())
+    package var look: ChartLook {
+        get { fileLook.value ?? ChartLook(new: kind) }
+        set { fileLook.value = newValue }
+    }
+    private var fileLook = FromFile<ChartLook?>(value: nil)
     private var fileLabels = FromFile<ChartLabelState?>(value: nil)
 
     private var labelState: ChartLabelState {
