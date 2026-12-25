@@ -71,6 +71,8 @@ On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among th
 
 **Contents.** The entries of a table of contents are those that the file stores, as in Word before you update the field, with the page numbers that SwiftOffice finds. If you add a heading or change its text or style, the entries are made anew.
 
+**HTML** has no pages, so each header and footer is there once: headers where their section starts, and footers where the last section ends that uses them. Those of first and even pages have the classes `first-page` and `even-pages`.
+
 **Footnotes** stand at the bottom of the page in as many columns as its text. A long one goes on on the next pages, and text follows where it ends. As in Word, a page with a footnote ignores the vertical alignment of its section. Where columns differ in width, notes are as wide as the narrowest one. References in headers, footers and text boxes keep their number, but their notes are not shown.
 
 **Text around objects.** Text goes around pictures, shapes and charts as the document says: on both sides, on one side, along the outline, or above and below. This also works in table cells and for objects in headers and footers.
@@ -84,6 +86,7 @@ On a Mac, Microsoft Office keeps many of its fonts, Calibri and Cambria among th
 **Numbers.** Lists and notes support the Latin, Arabic, Hebrew, Thai, Hindi, Japanese, Chinese and Korean number formats. Numbers written as words, such as "First" and "Second", show digits.
 
 - Notes are numbered by their place in the text and can start again in each section or on each page. HTML has no pages, so the numbers continue there.
+- HTML and Markdown show the same numbers as pages. Markdown only has lists with `1.`, `1)` and bullets, so other numbers, such as `iv.` or `2.1`, stand in the text.
 - Page numbers follow the format of their section. A format inside the field, such as `PAGE \* roman`, is ignored.
 
 **Equations** are drawn, not converted to pictures.

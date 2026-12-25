@@ -19,6 +19,11 @@ struct WordTextCascade {
         self.paragraph = sheet.paragraphChain(for: paragraph)
     }
 
+    /// `chain` is what the sheet gives as `paragraphChain(for:)`.
+    init(sheet: WordResolvedStyleSheet, table: [WordResolvedStyle], chain: [WordResolvedStyle]) {
+        (self.sheet, self.table, paragraph) = (sheet, table, chain)
+    }
+
     @inline(__always)
     private func strongest(where matches: (WordResolvedStyle) -> Bool) -> WordResolvedStyle? {
         if let style = paragraph.last(where: matches) { return style }
@@ -51,6 +56,26 @@ struct WordTextCascade {
         let paragraphValue = paragraph.last { read($0) != nil }.flatMap(read) ?? false
         let characterValue = character.last { read($0) != nil }.flatMap(read) ?? false
         return (tableValue != paragraphValue) != characterValue
+    }
+
+    /// What exports without pages show of `appearance(of:)`.
+    func emphasis(of format: WordRunFormat = WordRunFormat()) -> WordRunEmphasis {
+        let character = format.styleID.map { sheet.styleChain(startingAt: $0, readBy: format.source.value?.token) } ?? []
+        var result = WordRunEmphasis(
+            isStrikethrough: toggle({ $0.isStrikethrough }, direct: format.isStrikethrough, character: character),
+            isHidden: toggle({ $0.isHidden }, direct: format.isHidden, character: character)
+        )
+        let isRightToLeft = format.isRightToLeft ?? character.last { $0.isRightToLeft != nil }?.isRightToLeft
+            ?? inherited { $0.isRightToLeft } ?? false
+        if isRightToLeft {
+            let own = WordComplexFormat(format)
+            result.isBold = toggle({ $0.complexBold }, direct: own.bold, character: character)
+            result.isItalic = toggle({ $0.complexItalic }, direct: own.italic, character: character)
+        } else {
+            result.isBold = toggle({ $0.isBold }, direct: format.isBold, character: character)
+            result.isItalic = toggle({ $0.isItalic }, direct: format.isItalic, character: character)
+        }
+        return result
     }
 
     /// How a run with `format` looks here; no format gives the paragraph's own text style.
@@ -162,6 +187,13 @@ private struct WordComplexFormat {
         italic = format.isItalic != source.original.isItalic
             ? format.isItalic : property("iCs").map { WordXML.isOn($0) }
     }
+}
+
+struct WordRunEmphasis {
+    var isBold = false
+    var isItalic = false
+    var isStrikethrough = false
+    var isHidden = false
 }
 
 struct WordRunAppearance {

@@ -538,8 +538,13 @@ public struct WordTableRow: Sendable, Hashable, Codable {
 
 extension WordTableRow {
     /// Grid columns skipped before the first cell (`w:gridBefore`).
-    var gridBefore: Int {
-        guard let value = source.value?.firstChild("trPr")?.firstChild(localName: "gridBefore")?.intValue else { return 0 }
+    var gridBefore: Int { skippedColumns("gridBefore") }
+
+    /// Grid columns left out after the last cell.
+    var gridAfter: Int { skippedColumns("gridAfter") }
+
+    private func skippedColumns(_ name: String) -> Int {
+        guard let value = source.value?.firstChild("trPr")?.firstChild(localName: name)?.intValue else { return 0 }
         return min(256, max(0, value))
     }
 }
