@@ -97,6 +97,7 @@ Sheets look as Excel prints them. Paper size, orientation, margins, print areas,
 - Pictures, charts and shapes that cross the edge of a page continue on the next one.
 - Shapes lie above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not drawn.
 - Pattern fills have their average color.
+- Cells turned by other angles than 90° go over their neighbours. They are not cut at their row, and the best width of a column does not count them.
 
 ### Conditional formats
 
@@ -111,7 +112,11 @@ Rules follow Excel. The one with the lowest number decides on each part of the l
 
 Slides show what their master and layout contain. Titles that are too long shrink into their place. Animations are not played: a slide shows all its objects.
 
+A single line is 1.2 times as high as its largest letters, and distances between paragraphs in percent count from that height. The space before the first and after the last paragraph of a text is left out, unless the file asks for it. These rules, and the places of bullets, were measured in PowerPoint for Mac 16. No specification has them.
+
 SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafiles (`.wmf`, `.emf`) are drawn from their classic records. EMF+ records are ignored.
+
+Shapes take their fills and lines from the theme if they have none of their own. Objects that are switched off in the selection pane are not drawn. Grayscale pictures lose their colors. Other changes of picture colors, such as two shades or more contrast, are not drawn.
 
 ## Charts
 

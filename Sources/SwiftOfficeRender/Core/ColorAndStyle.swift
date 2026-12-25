@@ -49,6 +49,16 @@ public enum ColorTransform: Sendable, Hashable, Codable {
     case luminanceOffset(Double)
     /// Multiplies the saturation: 120 makes the color stronger, 100 keeps it.
     case saturationModulation(Double)
+    /// Adds to the saturation, from -100 to 100. 0 keeps the color.
+    case saturationOffset(Double)
+    /// Multiplies the hue: 100 keeps the color.
+    case hueModulation(Double)
+    /// Turns the hue by degrees.
+    case hueOffset(Double)
+    /// Multiplies the opacity: 50 halves it.
+    case alphaModulation(Double)
+    /// Adds to the opacity, from -100 to 100. 0 keeps it.
+    case alphaOffset(Double)
 
     package var ooxmlTagName: String {
         switch self {
@@ -58,6 +68,11 @@ public enum ColorTransform: Sendable, Hashable, Codable {
         case .luminanceModulation: return "a:lumMod"
         case .luminanceOffset: return "a:lumOff"
         case .saturationModulation: return "a:satMod"
+        case .saturationOffset: return "a:satOff"
+        case .hueModulation: return "a:hueMod"
+        case .hueOffset: return "a:hueOff"
+        case .alphaModulation: return "a:alphaMod"
+        case .alphaOffset: return "a:alphaOff"
         }
     }
 
@@ -66,9 +81,12 @@ public enum ColorTransform: Sendable, Hashable, Codable {
         switch self {
         case .alpha(let v), .tint(let v), .shade(let v):
             percent = min(max(v.isFinite ? v : 100, 0), 100)
-        case .luminanceModulation(let v), .saturationModulation(let v):
+        case .luminanceModulation(let v), .saturationModulation(let v), .hueModulation(let v), .alphaModulation(let v):
             percent = max(v.isFinite ? v : 100, 0)
-        case .luminanceOffset(let v):
+        case .hueOffset(let v):
+            // 60,000 units are one degree.
+            return clampedInt((v.isFinite ? v : 0) * 60_000, min: -21_600_000, max: 21_600_000)
+        case .luminanceOffset(let v), .saturationOffset(let v), .alphaOffset(let v):
             percent = min(max(v.isFinite ? v : 0, -100), 100)
         }
         return clampedInt(percent * 1_000.0, min: -100_000_000, max: 100_000_000)
@@ -268,8 +286,10 @@ public enum OfficeFillStyle: Sendable, Hashable, Codable {
     /// Starts at the center, which is given as a fraction of the shape: 0 is the left or top edge, 1 the right or
     /// bottom.
     case radialGradient(stops: [GradientStop], centerX: Double = 0.5, centerY: Double = 0.5)
-    /// The picture is stretched to the shape after cropping.
-    case picture(ImageAsset, crop: ImageCrop = .none)
+    /// The picture is stretched to the shape after cropping. The opacity goes from 0 (invisible) to 100.
+    case picture(ImageAsset, crop: ImageCrop = .none, opacityPercent: Double = 100)
+    /// Small dots or lines in two colors. The name is a preset of DrawingML, such as `ltDnDiag` or `pct20`.
+    case pattern(String, foreground: OfficeColor = .black, background: OfficeColor = .white)
 
     /// A solid color from six hexadecimal digits. See `OfficeColor.hex(_:)`.
     public static func hex(_ value: String) -> OfficeFillStyle {

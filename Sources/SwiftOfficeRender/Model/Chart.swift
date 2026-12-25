@@ -107,7 +107,7 @@ struct ChartLabelState: Sendable, Hashable {
 }
 
 /// Something that no public property shows and JSON does not keep, so it does not make values different.
-private struct FromFile<Value: Sendable>: Sendable, Hashable {
+struct FromFile<Value: Sendable>: Sendable, Hashable {
     var value: Value
 
     static func == (lhs: Self, rhs: Self) -> Bool { true }

@@ -112,26 +112,26 @@ extension Presentation {
                 context: &context,
                 isTopLevel: false
             ) {
-                artwork += shapes
+                artwork += Self.visible(shapes)
             }
         }
 
         if slide.elementIndex(of: .title) == nil, let title = slide.storedTitle {
             artwork.append(.textBox(TextBox(
-                TextBody.placeholder(title, isTitle: true),
+                foldedBody(of: slide, \.storedTitle) ?? TextBody.placeholder(title, isTitle: true),
                 placeholder: .init(kind: slide.layout == .titleSlide ? .centeredTitle : .title)
             )))
         }
         if slide.elementIndex(of: .subtitle) == nil, let subtitle = slide.storedSubtitle {
             let isTitleSlide = slide.layout == .titleSlide
             artwork.append(.textBox(TextBox(
-                TextBody.placeholder(subtitle, suppressesBullets: !isTitleSlide),
+                foldedBody(of: slide, \.storedSubtitle) ?? TextBody.placeholder(subtitle, suppressesBullets: !isTitleSlide),
                 placeholder: .init(kind: isTitleSlide ? .subtitle : .body, index: 1)
             )))
         }
 
         let customStyles = preservedStore?.customTableStyles ?? [:]
-        result.elements = (artwork + slide.elements).map { rawElement in
+        result.elements = (artwork + Self.visible(slide.elements)).map { rawElement in
             resolveInheritedElement(
                 rawElement,
                 on: slide,
@@ -144,6 +144,14 @@ extension Presentation {
             )
         }
         return (result, resolvedTheme)
+    }
+
+    /// The text that the file has for a title or subtitle which the model keeps as a string only.
+    private func foldedBody(of slide: Slide, _ stored: KeyPath<Slide, String?>) -> TextBody? {
+        guard let text = slide[keyPath: stored], let original = preservedStore?.original(for: slide),
+              let old = original.model[keyPath: stored],
+              let body = original.foldedShapes.values.first(where: { $0.plainText == old }) else { return nil }
+        return text == old ? body : body.replacingText(with: text)
     }
 
     private func resolveRenderingLayers(
@@ -257,6 +265,15 @@ extension Presentation {
             return element
         }
     }
+
+    private static func visible(_ elements: [PageElement]) -> [PageElement] {
+        elements.compactMap { element in
+            if element.isHidden { return nil }
+            guard case .group(var group) = element else { return element }
+            group.elements = visible(group.elements)
+            return .group(group)
+        }
+    }
 }
 
 // MARK: - Placeholder Body Styling and Runtime Field Substitutions
@@ -276,6 +293,9 @@ extension Presentation {
     ) -> TextBody {
         var text = body
         let bodyProps = bodies.compactMap { $0.firstChild(localName: "bodyPr") }
+        text.spacesEnds = text.spacesEnds ?? bodyProps.lazy.compactMap {
+            PackageReader.parseOptionalBool($0.attribute(localName: "spcFirstLastPara"))
+        }.first
         if text.inheritsAutofit, text.autofit == .none {
             let stated = bodyProps.lazy.flatMap(\.elementChildren).first { $0.localName.hasSuffix("utofit") || $0.localName == "spAutoFit" }
             if stated?.localName == "normAutofit" { text.autofit = .shrinkText() }
@@ -311,7 +331,9 @@ extension Presentation {
             func style(_ properties: SwiftOfficeCore.XMLElement?) -> TextStyle? {
                 properties?.firstChild(localName: "defRPr").map { PackageReader.parseRunProperties($0, context: &context).0 }
             }
-            let defaults = own.compactMap(style) + [body.shapeStyle, style(levels(base))].compactMap { $0 }
+            // The color that the shape names for its text goes before the styles of the layout and the master.
+            let defaults = [style(levels(body.listStyle)), body.shapeStyle.map { TextStyle(color: $0.color) }].compactMap { $0 }
+                + lists.compactMap(levels).compactMap(style) + [body.shapeStyle, style(levels(base))].compactMap { $0 }
 
             if paragraph.style.alignment == nil {
                 paragraph.style.alignment = properties.lazy.compactMap {
@@ -323,24 +345,28 @@ extension Presentation {
                     PackageReader.parseOptionalBool($0.attribute(localName: "rtl"))
                 }.first
             }
-            if paragraph.style.lineSpacingMultiple == nil {
-                paragraph.style.lineSpacingMultiple = properties.lazy.compactMap {
-                    parseLineSpacingMultiple($0.firstChild(localName: "lnSpc"))
-                }.first
+            var look = paragraph.style.look ?? ParagraphLook()
+            if paragraph.style.look == nil {
+                // Saving gives such a paragraph these places.
+                switch paragraph.style.bullet {
+                case .character, .numbered:
+                    let starts = paragraph.style.starts(bulletWidth: 0)
+                    (look.margin, look.indent) = (starts.margin, starts.bullet - starts.margin)
+                case .none: look.margin = level > 1 ? paragraph.style.starts(bulletWidth: nil).margin : nil
+                case .inherited: break
+                }
             }
-            if paragraph.style.spacingBefore == nil {
-                paragraph.style.spacingBefore = properties.lazy.compactMap {
-                    parseSpacingPoints($0.firstChild(localName: "spcBef"))
-                }.first
-            }
-            if paragraph.style.spacingAfter == nil {
-                paragraph.style.spacingAfter = properties.lazy.compactMap {
-                    parseSpacingPoints($0.firstChild(localName: "spcAft"))
-                }.first
+            for level in properties { look.inherit(ParagraphLook(level)) }
+            if paragraph.style.lineSpacingMultiple == nil, case .percent(let share)? = look.lineSpacing {
+                paragraph.style.lineSpacingMultiple = share
             }
             if paragraph.style.bullet == .inherited {
                 paragraph.style.bullet = resolveInheritedBullet(from: properties)
             }
+            if case .character(let sign, _) = paragraph.style.bullet, let font = look.bulletFont {
+                paragraph.style.bullet = .character(sign, font: font.isEmpty ? nil : font)
+            }
+            paragraph.style.look = look
             for run in paragraph.runs.indices {
                 for style in defaults {
                     paragraph.runs[run].style.inherit(style)
@@ -471,22 +497,6 @@ extension Presentation {
         default:
             return element
         }
-    }
-
-    private static func parseLineSpacingMultiple(_ element: SwiftOfficeCore.XMLElement?) -> Double? {
-        guard let pct = element?.firstChild(localName: "spcPct")?.attribute(localName: "val"),
-              let val = Int(pct)
-        else { return nil }
-        return Double(val) / 100_000.0
-    }
-
-    private static func parseSpacingPoints(_ element: SwiftOfficeCore.XMLElement?) -> Double? {
-        guard let element else { return nil }
-        if let pts = element.firstChild(localName: "spcPts")?.attribute(localName: "val"),
-           let val = Int(pts) {
-            return Double(val) / 100.0
-        }
-        return nil
     }
 }
 

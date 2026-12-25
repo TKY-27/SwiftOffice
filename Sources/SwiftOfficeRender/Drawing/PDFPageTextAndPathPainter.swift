@@ -29,22 +29,6 @@ extension PDFPageContext {
         ])
     }
 
-    private static func adjustedFill(_ fill: OfficeFillStyle, mode: PathFillMode) -> OfficeFillStyle {
-        switch mode {
-        case .none: return .none
-        case .norm: return fill
-        case .lighten, .lightenLess, .darken, .darkenLess:
-            guard case .solid(let base) = fill else { return fill }
-            switch mode {
-            case .lighten: return .solid(base.tinted(60))
-            case .lightenLess: return .solid(base.tinted(80))
-            case .darken: return .solid(base.shaded(60))
-            case .darkenLess: return .solid(base.shaded(80))
-            default: return fill
-            }
-        }
-    }
-
     mutating func paintSubpaths(
         _ subpaths: [ResolvedSubpath],
         in rect: ResolvedRect,
@@ -58,7 +42,7 @@ extension PDFPageContext {
             drawShadowPass(subpaths: subpaths, in: rect, shadow: shadow, opacityScale: 1.0)
         }
         for sp in subpaths where sp.fillMode != .none {
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             if spFill != .none {
                 fillSubpath(sp, in: rect, fill: spFill, doc: &doc)
             }
@@ -128,20 +112,24 @@ extension PDFPageContext {
         case .radialGradient(let stops, let centerX, let centerY):
             let geometry = Self.radialShading(centerX: centerX, centerY: centerY, in: rect)
             paintShading(geometry, stops: stops, inside: subpath, of: rect, doc: &doc)
-        case .picture(let asset, let crop):
+        case .pattern:
+            let picture = fill.patternPicture(width: rect.width, height: rect.height, theme: theme)
+            fillSubpath(subpath, in: rect, fill: picture, doc: &doc)
+        case .picture(let asset, let crop, let opacityPercent):
+            let opacity = OfficeFillStyle.share(opacityPercent)
             guard rect.width > 0, rect.height > 0 else { return }
             if MetafileDecoder.isEMF(asset.data) || MetafileDecoder.isWMF(asset.data),
                let cmds = try? MetafileDecoder.decode(asset.data, targetWidthPt: rect.width, targetHeightPt: rect.height) {
                 saveState()
                 appendOperations(subpath.operations, offsetX: rect.x, offsetY: rect.y)
                 commands += "W* n\n"
-                drawMetafileCommands(cmds, offsetX: rect.x, offsetY: rect.y, opacity: 1.0, doc: &doc)
+                drawMetafileCommands(cmds, offsetX: rect.x, offsetY: rect.y, opacity: opacity, doc: &doc)
                 restoreState()
             } else if let embedded = doc.embedImage(asset) {
                 saveState()
                 appendOperations(subpath.operations, offsetX: rect.x, offsetY: rect.y)
                 commands += "W* n\n"
-                drawEmbeddedImage(embedded, in: rect, crop: crop, opacity: 1.0)
+                drawEmbeddedImage(embedded, in: rect, crop: crop, opacity: opacity)
                 restoreState()
             } else {
                 saveState()
@@ -547,10 +535,10 @@ extension PDFPageContext {
             }
             curY += line.spacingBefore
             let originX = rect.x + Double(col) * (columnWidth + spacing)
-            let baselineY = rect.y + curY + line.lineHeightPoints * 0.5 + line.maxFontSize * 0.33
+            let baselineY = rect.y + curY + line.baselinePoints
 
             if !line.bullet.isEmpty {
-                var cursorX = originX + line.bulletOffsetPoints
+                var cursorX = originX + line.bulletStartPoints
                 for span in line.visualBullet {
                     drawSpan(
                         span, atX: cursorX, baselineY: baselineY,
@@ -622,9 +610,10 @@ extension PDFPageContext {
         var right = rect.x + rect.width
         for paragraph in body.paragraphs {
             let em = max(1.0, (paragraph.runs.compactMap(\.style.fontSize).max() ?? 18.0) * fontScale)
-            let advance = em * max(0.5, paragraph.style.lineSpacingMultiple ?? 1.2)
+            let advance = paragraph.style.lineHeight(of: em, scale: fontScale)
+            let space = paragraph.style.space(around: em, scale: fontScale)
             var curY = rect.y
-            right -= (paragraph.style.spacingBefore ?? 0.0) * fontScale
+            right -= space.before
 
             for run in paragraph.runs {
                 let size = max(1.0, (run.style.fontSize ?? 18.0) * fontScale)
@@ -649,7 +638,7 @@ extension PDFPageContext {
                     curY += size + tracking
                 }
             }
-            right -= advance + (paragraph.style.spacingAfter ?? 0.0) * fontScale
+            right -= advance + space.after
         }
     }
 

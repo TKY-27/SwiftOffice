@@ -480,22 +480,6 @@ extension SVGDrawing {
         return SwiftOfficeCore.XMLElement("path", [("d", d.isEmpty ? "M 0 0 Z" : d)])
     }
 
-    private static func adjustedFill(_ fill: OfficeFillStyle, mode: PathFillMode) -> OfficeFillStyle {
-        switch mode {
-        case .none: return .none
-        case .norm: return fill
-        case .lighten, .lightenLess, .darken, .darkenLess:
-            guard case .solid(let base) = fill else { return fill }
-            switch mode {
-            case .lighten: return .solid(base.tinted(60))
-            case .lightenLess: return .solid(base.tinted(80))
-            case .darken: return .solid(base.shaded(60))
-            case .darkenLess: return .solid(base.shaded(80))
-            default: return fill
-            }
-        }
-    }
-
     fileprivate func paintedShape(
         preset: PresetGeometry,
         width w: Double,
@@ -525,7 +509,7 @@ extension SVGDrawing {
             let sp = subpaths[0]
             let d = sp.svgPathData()
             var pathEl = SwiftOfficeCore.XMLElement("path", [("d", d.isEmpty ? "M 0 0" : d), ("fill-rule", "evenodd")])
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             nodes.append(contentsOf: applyFillAttributes(to: &pathEl, fill: spFill, width: w, height: h, defID: id))
             if sp.stroke, let stroke { applyStrokeAttributes(to: &pathEl, stroke: stroke) }
             nodes.append(pathEl)
@@ -533,7 +517,7 @@ extension SVGDrawing {
         }
 
         for (spIdx, sp) in subpaths.enumerated() where sp.fillMode != .none {
-            let spFill = Self.adjustedFill(fill, mode: sp.fillMode)
+            let spFill = fill.adjusted(for: sp.fillMode)
             guard spFill != .none else { continue }
             let d = sp.svgPathData()
             guard !d.isEmpty else { continue }
@@ -576,8 +560,13 @@ extension SVGDrawing {
                 stops: stops, centerX: centerX, centerY: centerY, width: w, height: h, defID: defID
             ))
             element[attribute: "fill"] = "url(#\(defID))"
-        case .picture(let asset, let crop):
-            if let pat = makePicturePatternDef(asset: asset, crop: crop, width: w, height: h, defID: defID) {
+        case .pattern:
+            let picture = fill.patternPicture(width: w, height: h, theme: theme)
+            return applyFillAttributes(to: &element, fill: picture, width: w, height: h, defID: defID)
+        case .picture(let asset, let crop, let opacity):
+            if let pat = makePicturePatternDef(
+                asset: asset, crop: crop, opacity: OfficeFillStyle.share(opacity), width: w, height: h, defID: defID
+            ) {
                 defs.append(pat)
                 element[attribute: "fill"] = "url(#\(defID))"
             } else {
@@ -639,7 +628,7 @@ extension SVGDrawing {
     }
 
     private func makePicturePatternDef(
-        asset: ImageAsset, crop: ImageCrop, width w: Double, height h: Double, defID: String
+        asset: ImageAsset, crop: ImageCrop, opacity: Double, width w: Double, height h: Double, defID: String
     ) -> SwiftOfficeCore.XMLElement? {
         guard let meta = try? asset.metadata(), meta.format != .unknown else { return nil }
         let imgW = w * 100 / max(1, 100 - crop.leadingPercent - crop.trailingPercent)
@@ -658,7 +647,8 @@ extension SVGDrawing {
                     ("y", number(-imgH * crop.topPercent / 100)),
                     ("width", number(imgW)),
                     ("height", number(imgH)),
-                    ("preserveAspectRatio", "none"),
+                    ("preserveAspectRatio", "none")
+                ] + (opacity < 1 ? [("opacity", number(opacity))] : []) + [
                     ("href", "data:\(meta.format.mimeType);base64,\(asset.data.base64EncodedString())")
                 ])
             ]
@@ -814,11 +804,11 @@ extension SVGDrawing {
             }
             y += line.spacingBefore
             let colOriginX = Double(col) * (colWidth + colGap)
-            let baselineY = y + line.lineHeightPoints * 0.5 + line.maxFontSize * 0.34
+            let baselineY = y + line.baselinePoints
 
             if let bullet = line.bullet.first {
                 let bulletAttrs = [
-                    ("x", number(colOriginX + line.bulletOffsetPoints)),
+                    ("x", number(colOriginX + line.bulletStartPoints)),
                     ("y", number(baselineY)),
                     ("xml:space", "preserve")
                 ] + spanAttributes(bullet.style, size: bullet.fontSize, hasHyperlink: false, usesMajor: usesMajorFont)
@@ -951,9 +941,10 @@ extension SVGDrawing {
         var right = frame.maxX.points
         for paragraph in body.paragraphs {
             let em = max(1, paragraph.runs.map { $0.style.fontSize ?? 18 }.max() ?? 18) * scale
-            let advance = em * max(0.5, paragraph.style.lineSpacingMultiple ?? 1.2)
+            let advance = paragraph.style.lineHeight(of: em, scale: scale)
+            let space = paragraph.style.space(around: em, scale: scale)
             var y = frame.y.points
-            right -= (paragraph.style.spacingBefore ?? 0) * scale
+            right -= space.before
             for run in paragraph.runs {
                 let size = max(1, run.style.fontSize ?? 18) * scale
                 let attributes = spanAttributes(run.style, size: size, hasHyperlink: run.hyperlink != nil, usesMajor: usesMajorFont)
@@ -976,7 +967,7 @@ extension SVGDrawing {
                     y += size + (run.style.characterSpacing ?? 0) * scale
                 }
             }
-            right -= advance + (paragraph.style.spacingAfter ?? 0) * scale
+            right -= advance + space.after
         }
         return SwiftOfficeCore.XMLElement("g", elements: glyphs)
     }

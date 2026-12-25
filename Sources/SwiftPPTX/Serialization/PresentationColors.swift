@@ -38,6 +38,7 @@ private extension OfficeFillStyle {
         switch self {
         case .solid(let color): color.hasInvalidRGB
         case .linearGradient(let stops, _), .radialGradient(let stops, _, _): stops.contains { $0.color.hasInvalidRGB }
+        case .pattern(_, let front, let back): front.hasInvalidRGB || back.hasInvalidRGB
         case .picture, .none: false
         }
     }

@@ -110,7 +110,12 @@ extension SheetLayout {
         if let icon = look?.icon {
             graphics += icon.elements(in: Self.iconFrame(iconSize, in: frame, style: cell.style, isAlone: look?.hidesValue == true))
         }
-        if !graphics.isEmpty {
+        if var turned = cell.turnedBox(body, in: frame, zoom: grid.zoom) {
+            (turned.name, turned.hyperlink) = (box.name, box.hyperlink)
+            layers.cells.append(.shape(AutoShape(.rectangle, frame: frame, fill: fill, stroke: nil)))
+            layers.cells += graphics
+            layers.overflowing.append(.textBox(turned))
+        } else if !graphics.isEmpty {
             if fill != .none { layers.cells.append(.shape(AutoShape(.rectangle, frame: frame, fill: fill, stroke: nil))) }
             box.fill = .none
             layers.cells += graphics + [.textBox(box)]

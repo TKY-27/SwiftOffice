@@ -1,6 +1,23 @@
 import SwiftOfficeCore
 import Foundation
 
+private extension ImageAsset {
+    /// The picture in shades of gray. One that cannot be read stays as it is.
+    func withoutColors() -> ImageAsset {
+        guard let picture = try? JPEGCodec.decodeToRGBA(data) else { return self }
+        var pixels = picture.rgba
+        for start in stride(from: 0, to: pixels.count - 3, by: 4) {
+            let light = Int(pixels[start]) * 299 + Int(pixels[start + 1]) * 587 + Int(pixels[start + 2]) * 114
+            let gray = UInt8((light + 500) / 1_000)
+            (pixels[start], pixels[start + 1], pixels[start + 2]) = (gray, gray, gray)
+        }
+        let encoded = try? PNGCodec.encodeRGBA(
+            width: picture.width, height: picture.height, rgba: pixels, dpiX: picture.dpiX, dpiY: picture.dpiY
+        )
+        return encoded.map { ImageAsset(data: $0, formatHint: .png) } ?? self
+    }
+}
+
 internal enum VisualElements {
     // Bound sparse table/series expansion before allocating a rectangular grid.
     private static let maxGridEntries = 32_768
@@ -35,6 +52,9 @@ internal enum VisualElements {
                 } else {
                     result.append(element)
                 }
+            case .picture(var picture) where picture.isGrayscale:
+                picture.image = picture.image.withoutColors()
+                result.append(.picture(picture))
             case .textBox, .shape, .picture, .connector:
                 result.append(element)
             }
