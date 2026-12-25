@@ -106,7 +106,7 @@ struct DynamicFormulas {
 
     /// Headers and totals of one column, and the row of the formula.
     private func isOneCell(_ reference: StructuredReference) -> Bool {
-        guard reference.endColumn == nil, reference.startColumn != nil else { return false }
+        guard let column = reference.startColumn, (reference.endColumn ?? column) == column else { return false }
         return reference.items.contains(.thisRow) || reference.items == [.headers] || reference.items == [.totals]
     }
 
