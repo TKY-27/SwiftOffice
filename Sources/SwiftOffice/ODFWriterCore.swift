@@ -54,7 +54,7 @@ struct ODFWriterRegistry {
     var tooDeep = false
     var autoStyles: [SwiftOfficeCore.XMLElement] = []
     var styleKeys: [String: String] = [:]
-    private var timeFormats: [String: Bool] = [:]
+    var timeFormats: [String: Bool] = [:]
     var fontNames: Set<String> = ["Liberation Sans", "Liberation Serif"]
     var mediaEntries: [ODFMediaEntry] = []
 

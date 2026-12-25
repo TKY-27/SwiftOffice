@@ -222,7 +222,7 @@ struct OpenDocumentSheetTests {
         ("SUM({1,2;3,4})", "SUM({1;2|3;4})")
     ])
     func referenceOperators(excel: String, open: String) throws {
-        #expect(OpenFormulaConverter.toOpenFormula(excel, definedNames: ["Alpha", "Beta"]) == "of:=" + open)
+        #expect(OpenFormulaConverter.toOpenFormula(excel, upperNames: ["ALPHA", "BETA"]) == "of:=" + open)
         #expect(OpenFormulaConverter.toExcelFormula("of:=" + open) == excel)
     }
 
