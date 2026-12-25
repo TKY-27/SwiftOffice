@@ -591,10 +591,20 @@ enum WordReader {
         document.resolvedStyles.layout = WordLayoutSettings(settingsRoot)
         if themeRoot != nil { document.resolvedStyles.theme = theme.drawingTheme }
         document.numberingMap = numbering
+        document.importIssues = importedFileIssues(in: package)
         if !data.isEmpty {
             document.importedSnapshot = WordSnapshotBox(WordContentSnapshot(from: document))
         }
         return document
+    }
+
+    private static func importedFileIssues(in package: OPCPackage) -> [ValidationIssue] {
+        let hasFile = package.relationshipsByPart.contains { _, links in links.contains { $0.type.hasSuffix("/aFChunk") } }
+        return hasFile ? [ValidationIssue(
+            severity: .warning, code: "IMPORT_CONTENT_DROPPED",
+            message: "Word shows another file inside the text (w:altChunk). It is not read, so pages, exports and searches "
+                + "leave it out. Saving keeps it."
+        )] : []
     }
 
     private static func parseDocumentSections(

@@ -69,7 +69,7 @@ struct WordExportAndLayoutRegressionTests {
         #expect(!html.contains("<span class=\"shape\"><p>"))
         #expect(html.contains("<span class=\"shape\">BoxPara</span>"))
         #expect(html.contains("<section class=\"footnotes\">\n<ol>\n<li id=\"fn-5\" value=\"1\">"))
-        #expect(html.contains("<section class=\"endnotes\">\n<ol>\n<li id=\"en-2\" value=\"1\">"))
+        #expect(html.contains("<section class=\"endnotes\">\n<ol>\n<li id=\"en-2\" value=\"1\" style=\"list-style-type: lower-roman\">"))
         #expect(!html.contains("colspan=\"2\" rowspan=\"2\""))
         #expect(html.contains("<tr><td></td><td><p>Col2Only</p>\n</td></tr>"))
     }

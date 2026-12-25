@@ -329,38 +329,40 @@ extension WordBlock {
 extension WordDocument {
     /// Body text: one line per paragraph, table cells separated by tabs. `options` add what is not body text.
     public func plainText(options: PlainTextOptions = PlainTextOptions()) -> String {
+        let context = WordExportContext(self)
+        func text(_ blocks: [WordBlock]) -> String { WordPlainText.blocks(blocks, options: options, context: context) }
         var parts: [String] = []
         if options.includesHeadersAndFooters {
             for sec in sections {
                 for hf in [sec.firstPageHeader, sec.header, sec.evenPageHeader].compactMap({ $0 }) {
-                    let text = WordPlainText.blocks(hf, options: options, numbering: numberingMap)
-                    if !text.isEmpty { parts.append(text) }
+                    let content = text(hf)
+                    if !content.isEmpty { parts.append(content) }
                 }
             }
         }
-        parts.append(WordPlainText.blocks(blocks, options: options, numbering: numberingMap))
+        parts.append(text(blocks))
         if options.includesHeadersAndFooters {
             for sec in sections {
                 for hf in [sec.firstPageFooter, sec.footer, sec.evenPageFooter].compactMap({ $0 }) {
-                    let text = WordPlainText.blocks(hf, options: options, numbering: numberingMap)
-                    if !text.isEmpty { parts.append(text) }
+                    let content = text(hf)
+                    if !content.isEmpty { parts.append(content) }
                 }
             }
         }
         if options.includesFootnotesAndEndnotes {
             for note in footnotes {
-                let text = WordPlainText.blocks(note.blocks, options: options, numbering: numberingMap)
-                if !text.isEmpty { parts.append("[\(note.id)] \(text)") }
+                let content = text(note.blocks)
+                if !content.isEmpty { parts.append("[\(note.id)] \(content)") }
             }
             for note in endnotes {
-                let text = WordPlainText.blocks(note.blocks, options: options, numbering: numberingMap)
-                if !text.isEmpty { parts.append("[\(note.id)] \(text)") }
+                let content = text(note.blocks)
+                if !content.isEmpty { parts.append("[\(note.id)] \(content)") }
             }
         }
         if options.includesComments {
             for comment in comments {
-                let text = WordPlainText.blocks(comment.blocks, options: options, numbering: numberingMap)
-                if !text.isEmpty { parts.append("[\(comment.author)] \(text)") }
+                let content = text(comment.blocks)
+                if !content.isEmpty { parts.append("[\(comment.author)] \(content)") }
             }
         }
         return parts.joined(separator: "\n")
@@ -371,44 +373,39 @@ enum WordPlainText {
     static func blocks(
         _ blocks: [WordBlock],
         options: PlainTextOptions = PlainTextOptions(),
-        numbering: WordNumberingMap = WordNumberingMap()
+        context: WordExportContext? = nil
     ) -> String {
-        var counters = WordListCounters()
-        return self.blocks(blocks, options: options, numbering: numbering, counters: &counters)
+        var context = context?.forOtherText
+        return self.blocks(blocks, options: options, context: &context)
     }
 
     private static func blocks(
         _ blocks: [WordBlock],
         options: PlainTextOptions,
-        numbering: WordNumberingMap,
-        counters: inout WordListCounters
+        context: inout WordExportContext?
     ) -> String {
         blocks.map { block in
             switch block {
             case .paragraph(let paragraph):
-                let body = inlines(paragraph.content, options: options)
-                if options.includesListMarkers, let list = paragraph.list {
-                    let marker = WordNumberingFormatter.formatMarker(
-                        for: list,
-                        numbering: numbering,
-                        counters: &counters
-                    ).marker
-                    return marker.isEmpty ? body : "\(marker) \(body)"
-                } else {
-                    counters.endAnonymousLists()
+                let body = inlines(paragraph.content, options: options, context: context, cascade: context?.cascade(for: paragraph))
+                guard options.includesListMarkers, let marker = context?.marker(for: paragraph), !marker.text.isEmpty else {
                     return body
                 }
+                return "\(marker.text) \(body)"
             case .pageBreak:
-                counters.endAnonymousLists()
+                context?.counters.endAnonymousLists()
                 return ""
             case .preserved(let node):
-                counters.endAnonymousLists()
+                context?.counters.endAnonymousLists()
                 return node.plainText
             case .table(let table):
-                counters.endAnonymousLists()
-                return table.rows.map { row in
-                    row.cells.map { cell in
-                        Self.blocks(cell.blocks, options: options, numbering: numbering, counters: &counters)
+                context?.counters.endAnonymousLists()
+                let (outer, conditions) = (context?.tableStyle ?? [], context?.conditions(of: table))
+                defer { context?.tableStyle = outer }
+                return table.rows.enumerated().map { rowIndex, row in
+                    row.cells.enumerated().map { index, cell in
+                        context?.tableStyle = conditions?[rowIndex][index].text ?? []
+                        return Self.blocks(cell.blocks, options: options, context: &context)
                             .replacingOccurrences(of: "\n", with: " ")
                     }.joined(separator: "\t")
                 }.joined(separator: "\n")
@@ -416,10 +413,13 @@ enum WordPlainText {
         }.joined(separator: "\n")
     }
 
-    static func inlines(_ content: [WordInline], options: PlainTextOptions) -> String {
-        content.reduce(into: "") { result, inline in
+    private static func inlines(
+        _ content: [WordInline], options: PlainTextOptions, context: WordExportContext?, cascade: WordTextCascade?
+    ) -> String {
+        func isHidden(_ format: WordRunFormat) -> Bool { cascade?.emphasis(of: format).isHidden ?? (format.isHidden == true) }
+        return content.reduce(into: "") { result, inline in
             switch inline {
-            case .text(let run) where run.format.isHidden == true:
+            case .text(let run) where isHidden(run.format):
                 break
             case .text(let run):
                 result += run.shownText
@@ -427,7 +427,7 @@ enum WordPlainText {
                 result += "\t"
             case .lineBreak, .pageBreak, .columnBreak:
                 result += "\n"
-            case .field(let field) where field.format.isHidden == true:
+            case .field(let field) where isHidden(field.format):
                 break
             case .field(let field):
                 result += field.cachedResult ?? field.evaluatedText(evaluationDate: options.evaluationDate)
@@ -439,10 +439,10 @@ enum WordPlainText {
                 }
             case .revision(let rev):
                 if rev.type == .insertion || options.includesDeletedText {
-                    result += inlines(rev.content, options: options)
+                    result += inlines(rev.content, options: options, context: context, cascade: cascade)
                 }
             case .shape(let shape):
-                let text = blocks(shape.textBlocks, options: options)
+                let text = blocks(shape.textBlocks, options: options, context: context)
                 if !text.isEmpty { result += text }
             case .math(let math):
                 result += math.text
@@ -486,40 +486,31 @@ extension WordDocument {
     /// GitHub-flavored Markdown for the document body and any attached footnotes/endnotes.
     public func markdown() -> String {
         let document = resolvingReferences().document
-        let (footnotes, endnotes) = (document.footnotes, document.endnotes)
-        var md = WordMarkdown.blocks(document.blocks, numbering: numberingMap)
-        if !footnotes.isEmpty {
-            let notesMD = footnotes.map { note in
-                "[^\(note.id)]: \(WordMarkdown.singleLineBlocks(note.blocks))"
-            }.joined(separator: "\n")
-            if !notesMD.isEmpty {
-                md += (md.isEmpty ? "" : "\n\n") + notesMD
-            }
+        let context = WordExportContext(document)
+        var body = WordMarkdown(context: context)
+        var parts = [body.blocks(document.blocks)]
+        for (prefix, notes) in [("", document.footnotes), ("en", document.endnotes)] where !notes.isEmpty {
+            parts.append(notes.map { note in
+                var text = WordMarkdown(context: context)
+                return "[^\(prefix)\(note.id)]: \(text.singleLineBlocks(note.blocks))"
+            }.joined(separator: "\n"))
         }
-        if !endnotes.isEmpty {
-            let notesMD = endnotes.map { note in
-                "[^en\(note.id)]: \(WordMarkdown.singleLineBlocks(note.blocks))"
-            }.joined(separator: "\n")
-            if !notesMD.isEmpty {
-                md += (md.isEmpty ? "" : "\n\n") + notesMD
-            }
-        }
-        return md
+        return parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 }
 
-enum WordMarkdown {
-    static func blocks(_ blocks: [WordBlock], numbering: WordNumberingMap = WordNumberingMap()) -> String {
+struct WordMarkdown {
+    var context: WordExportContext
+
+    mutating func blocks(_ blocks: [WordBlock]) -> String {
         var output = ""
         var previousWasList = false
-        var listCounters = WordListCounters()
 
         for block in blocks {
             if case .preserved(let node) = block, node.plainText.isEmpty {
                 continue
             }
-            let (text, isList) = markdown(block, numbering: numbering, counters: &listCounters)
-            if !isList { listCounters.endAnonymousLists() }
+            let (text, isList) = markdown(block)
             if !output.isEmpty { output += previousWasList && isList ? "\n" : "\n\n" }
             output += text
             previousWasList = isList
@@ -527,89 +518,128 @@ enum WordMarkdown {
         return output
     }
 
-    private static func markdown(
-        _ block: WordBlock,
-        numbering: WordNumberingMap,
-        counters: inout WordListCounters
-    ) -> (String, isList: Bool) {
+    private mutating func markdown(_ block: WordBlock) -> (String, isList: Bool) {
         switch block {
         case .pageBreak:
+            context.counters.endAnonymousLists()
             return ("---", false)
         case .preserved(let node):
-            return (escape(node.plainText), false)
+            context.counters.endAnonymousLists()
+            return (Self.escape(node.plainText), false)
         case .table(let table):
+            context.counters.endAnonymousLists()
             return (self.table(table), false)
         case .paragraph(let paragraph):
-            let text = inlines(paragraph.content)
-            if let list = paragraph.list {
-                let level = min(max(list.level, 0), 8)
-                let indent = String(repeating: "   ", count: level)
-                if list.kind == .bullet {
-                    return (indent + "- " + text, true)
-                }
-                let number = counters.advance(list, level: level, numbering: numbering)[level] ?? 1
-                return (indent + "\(number). " + text, true)
+            let marker = context.marker(for: paragraph)
+            if let level = paragraph.exportedHeadingLevel, paragraph.isExportedHeading(with: marker) {
+                let text = Self.marked(inlines(of: paragraph, isHeading: true), marker?.text)
+                return (String(repeating: "#", count: level) + " " + Self.collapseNewlines(text), false)
             }
-            switch paragraph.style {
-            case .title: return ("# " + text, false)
-            case .heading(let level): return (String(repeating: "#", count: min(max(level, 1), 6)) + " " + text, false)
-            case .normal, .custom: return (text, false)
+            guard let marker, !marker.text.isEmpty else {
+                return (inlines(of: paragraph), false)
             }
+            // Markdown has no other markers than these, so others stand in the text of an item.
+            let own = marker.number == nil ? "-" : Self.isListNumber(marker.text) ? marker.text : "- " + Self.escape(marker.text)
+            let indent = String(repeating: "   ", count: min(max(paragraph.list?.level ?? 0, 0), 8))
+            return (indent + own + " " + inlines(of: paragraph), true)
         }
     }
 
-    static func inlines(_ content: [WordInline]) -> String {
+    /// `1.` or `1)`, with up to nine digits.
+    private static func isListNumber(_ marker: String) -> Bool {
+        let digits = marker.dropLast()
+        return (marker.last == "." || marker.last == ")") && (1...9).contains(digits.count)
+            && digits.allSatisfy { ("0"..."9").contains($0) }
+    }
+
+    /// Text with the marker of a list in it, where Markdown has no lists.
+    private static func marked(_ text: String, _ marker: String?) -> String {
+        guard let marker, !marker.isEmpty else { return text }
+        return escape(marker) + " " + text
+    }
+
+    private mutating func marked(_ paragraph: WordParagraph) -> String {
+        Self.marked(inlines(of: paragraph), context.marker(for: paragraph)?.text)
+    }
+
+    private func inlines(of paragraph: WordParagraph, isHeading: Bool = false) -> String {
+        inlines(paragraph.content, WordExportText(context.cascade(for: paragraph), isHeading: isHeading))
+    }
+
+    private func inlines(_ content: [WordInline], _ look: WordExportText) -> String {
         var output = ""
+        // Neighbouring runs of one look stand between one pair of signs: `**a****b**` is not bold.
+        var pending: (run: WordRun, text: String)?
+        func flush() {
+            if let (run, text) = pending { output += Self.text(text, like: run) }
+            pending = nil
+        }
+        func add(_ run: WordRun) {
+            guard let run = look.shown(run) else { return }
+            if let last = pending?.run, last.hyperlink == run.hyperlink, last.format.isBold == run.format.isBold,
+               last.format.isItalic == run.format.isItalic, last.format.isStrikethrough == run.format.isStrikethrough {
+                pending?.text += run.shownText
+            } else {
+                flush()
+                pending = (run, run.shownText)
+            }
+        }
         for inline in content {
             switch inline {
-            case .text(let run) where run.format.isHidden == true:
-                break
             case .text(let run):
-                output += self.run(run)
+                add(run)
+                continue
+            case .field(let field):
+                add(WordRun(field.cachedResult ?? field.evaluatedText(), format: field.format))
+                continue
+            case .commentReference:
+                continue
+            default:
+                flush()
+            }
+            switch inline {
+            case .text, .field, .commentReference:
+                break
             case .tab:
                 output += " "
             case .lineBreak, .pageBreak, .columnBreak:
                 output += "\\\n"
             case .image(let image):
-                let alt = collapseNewlines(escape(image.altText ?? ""))
-                let target = encodeURLTarget(safeImageTarget(image.image.suggestedFileName))
+                let alt = Self.collapseNewlines(Self.escape(image.altText ?? ""))
+                let target = Self.encodeURLTarget(Self.safeImageTarget(image.image.suggestedFileName))
                 output += "![\(alt)](\(target))"
-            case .field(let field):
-                output += escape(field.cachedResult ?? field.evaluatedText())
             case .ruby(let ruby):
                 if ruby.phonetic.isEmpty {
-                    output += escape(ruby.base)
+                    output += Self.escape(ruby.base)
                 } else {
-                    output += "<ruby>\(escape(ruby.base))<rt>\(escape(ruby.phonetic))</rt></ruby>"
+                    output += "<ruby>\(Self.escape(ruby.base))<rt>\(Self.escape(ruby.phonetic))</rt></ruby>"
                 }
             case .footnoteReference(let reference):
                 output += "[^\(reference.id)]"
             case .endnoteReference(let reference):
                 output += "[^en\(reference.id)]"
-            case .commentReference:
-                break
             case .revision(let rev):
                 if rev.type == .insertion {
-                    output += inlines(rev.content)
+                    output += inlines(rev.content, look)
                 }
             case .shape(let shape):
-                let shapeText = singleLineBlocks(shape.textBlocks)
-                if !shapeText.isEmpty { output += shapeText }
+                var box = WordMarkdown(context: context.forOtherText)
+                output += box.singleLineBlocks(shape.textBlocks)
             case .chart(let wordChart):
-                let label = collapseNewlines(escape(wordChart.chart.title ?? wordChart.altText ?? "Chart"))
+                let label = Self.collapseNewlines(Self.escape(wordChart.chart.title ?? wordChart.altText ?? "Chart"))
                 output += "*[\(label)]*"
             case .math(let math):
                 let tex = math.latex()
                 output += math.isDisplay ? "$$\(tex)$$" : "$\(tex)$"
             case .preserved(let node):
-                if !node.plainText.isEmpty { output += escape(node.plainText) }
+                if !node.plainText.isEmpty { output += Self.escape(node.plainText) }
             }
         }
+        flush()
         return output
     }
 
-    private static func run(_ run: WordRun) -> String {
-        let shown = run.shownText
+    private static func text(_ shown: String, like run: WordRun) -> String {
         let core = shown.trimmingCharacters(in: .whitespaces)
         guard !core.isEmpty else { return shown }
         var text = escape(core)
@@ -633,29 +663,33 @@ enum WordMarkdown {
         return output
     }
 
-    static func singleLineBlocks(_ blocks: [WordBlock]) -> String {
-        blocks.compactMap { block -> String? in
+    mutating func singleLineBlocks(_ blocks: [WordBlock]) -> String {
+        var parts: [String] = []
+        for block in blocks {
             switch block {
             case .pageBreak:
-                return nil
+                break
             case .preserved(let node):
-                let text = collapseNewlines(escape(node.plainText))
-                return text.isEmpty ? nil : text
+                parts.append(Self.collapseNewlines(Self.escape(node.plainText)))
             case .paragraph(let paragraph):
-                let text = collapseNewlines(inlines(paragraph.content))
-                return text.isEmpty ? nil : text
+                parts.append(Self.collapseNewlines(marked(paragraph)))
             case .table(let nested):
-                let rows = nested.rows.compactMap { row -> String? in
-                    let cells = row.cells.compactMap { cell -> String? in
-                        guard cell.verticalMerge != .continue else { return nil }
-                        let value = singleLineBlocks(cell.blocks)
-                        return value.isEmpty ? nil : value
-                    }
-                    return cells.isEmpty ? nil : cells.joined(separator: " ")
-                }
-                return rows.isEmpty ? nil : rows.joined(separator: " ")
+                visitCells(of: nested) { parts.append($0.singleLineBlocks($1.blocks)) }
             }
-        }.joined(separator: " ")
+        }
+        return parts.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// Calls `visit` for the cells that show their text, with what the table style gives to it.
+    private mutating func visitCells(of table: WordTable, _ visit: (inout WordMarkdown, WordTableCell) -> Void) {
+        let (outer, conditions) = (context.tableStyle, context.conditions(of: table))
+        for (rowIndex, row) in table.rows.enumerated() {
+            for (index, cell) in row.cells.enumerated() where cell.verticalMerge != .continue {
+                context.tableStyle = conditions?[rowIndex][index].text ?? []
+                visit(&self, cell)
+            }
+        }
+        context.tableStyle = outer
     }
 
     private static func collapseNewlines(_ text: String) -> String {
@@ -698,26 +732,33 @@ enum WordMarkdown {
         return out
     }
 
-    private static func table(_ table: WordTable) -> String {
-        let columns = max(table.columnCount, 1)
+    private mutating func cellText(_ cell: WordTableCell) -> String {
+        var parts: [String] = []
+        for block in cell.blocks {
+            switch block {
+            case .paragraph(let paragraph):
+                parts.append(marked(paragraph))
+            case .table:
+                parts.append(singleLineBlocks([block]))
+            case .preserved(let node) where !node.plainText.isEmpty:
+                parts.append(Self.escape(node.plainText))
+            case .preserved, .pageBreak:
+                break
+            }
+        }
+        return Self.collapseNewlines(parts.joined(separator: "<br>").replacingOccurrences(of: "\\\n", with: "<br>"))
+    }
+
+    private mutating func table(_ table: WordTable) -> String {
+        var texts: [String] = []
+        visitCells(of: table) { texts.append($0.cellText($1)) }
+        var rest = texts[...]
+        let columns = max(table.gridColumnCount, 1)
         var lines: [String] = []
         for (index, row) in table.rows.enumerated() {
-            var cells: [String] = []
+            var cells = Array(repeating: "", count: row.gridBefore)
             for cell in row.cells {
-                let text = cell.verticalMerge == .continue ? "" : cell.blocks.compactMap { block -> String? in
-                    switch block {
-                    case .paragraph(let paragraph):
-                        return inlines(paragraph.content)
-                    case .table(let nested):
-                        return singleLineBlocks([.table(nested)])
-                    case .preserved(let node) where !node.plainText.isEmpty:
-                        return escape(node.plainText)
-                    default:
-                        return nil
-                    }
-                }.joined(separator: "<br>")
-                    .replacingOccurrences(of: "\\\n", with: "<br>")
-                cells.append(collapseNewlines(text))
+                cells.append(cell.verticalMerge == .continue ? "" : rest.removeFirst())
                 cells += Array(repeating: "", count: cell.columnSpan - 1)
             }
             cells += Array(repeating: "", count: max(columns - cells.count, 0))

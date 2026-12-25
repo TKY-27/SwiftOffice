@@ -644,11 +644,12 @@ package struct WordListNumbers {
 enum WordNumberingFormatter {
     private static let defaultBullets = ["•", "◦", "▪"]
 
+    /// `number` is `nil` for bullets.
     static func formatMarker(
         for list: WordListItem,
         numbering: WordNumberingMap,
         counters: inout WordListCounters
-    ) -> (marker: String, levelDef: WordNumberingLevel?) {
+    ) -> (marker: String, levelDef: WordNumberingLevel?, number: Int?) {
         let level = min(8, max(0, list.level))
         let numID = list.numberingID ?? 0
         let numLevels = numID != 0 ? numbering.levelsByNumID[numID] : nil
@@ -656,24 +657,25 @@ enum WordNumberingFormatter {
 
         if list.kind == .bullet {
             if let levelDef {
-                if levelDef.numFmt == "none" { return ("", levelDef) }
+                if levelDef.numFmt == "none" { return ("", levelDef, nil) }
                 let glyph = bullet(levelDef.levelText, font: levelDef.fontName ?? levelDef.markerStyle?.fontName)
-                return (glyph.isEmpty ? defaultBullets[level % 3] : glyph, levelDef)
+                return (glyph.isEmpty ? defaultBullets[level % 3] : glyph, levelDef, nil)
             }
-            return (defaultBullets[level % 3], nil)
+            return (defaultBullets[level % 3], nil, nil)
         }
 
         let active = counters.advance(list, level: level, numbering: numbering)
+        let number = active[level] ?? 1
         guard let levelDef else {
             let formats = ["decimal", "lowerLetter", "lowerRoman"]
-            let formatted = formatNumber(active[level] ?? 1, format: formats[level % 3])
-            return ("\(formatted).", nil)
+            let formatted = formatNumber(number, format: formats[level % 3])
+            return ("\(formatted).", nil, number)
         }
 
-        if levelDef.numFmt == "none" { return ("", levelDef) }
+        if levelDef.numFmt == "none" { return ("", levelDef, number) }
         var text = levelDef.levelText
         if text.isEmpty {
-            return ("\(formatNumber(active[level] ?? 1, format: levelDef.numFmt)).", levelDef)
+            return ("\(formatNumber(number, format: levelDef.numFmt)).", levelDef, number)
         }
         for idx in 0...8 {
             let token = "%\(idx + 1)"
@@ -682,7 +684,7 @@ enum WordNumberingFormatter {
             let val = active[idx] ?? (numLevels?[idx]?.start ?? 1)
             text = text.replacingOccurrences(of: token, with: formatNumber(val, format: lvlFmt))
         }
-        return (text, levelDef)
+        return (text, levelDef, number)
     }
 
     /// `font` is that of the level, if the file names one.

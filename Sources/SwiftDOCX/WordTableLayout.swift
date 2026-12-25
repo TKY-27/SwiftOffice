@@ -7,7 +7,6 @@ import SwiftOfficeRender
 struct WordTableCellCascadeInput {
     let rowIdx: Int
     let totalRows: Int
-    let isHeaderRow: Bool
     let colStart: Int
     let colEnd: Int
     let totalCols: Int
@@ -80,7 +79,7 @@ struct WordTableStyleCascade {
         if cond.shadingColor == nil { cond.shadingColor = style.shadingColor }
 
         let look = table.tableLook
-        let isFirstRow = pos.rowIdx == 0 && (look.firstRow || pos.isHeaderRow)
+        let isFirstRow = pos.rowIdx == 0 && look.firstRow
         let isLastRow = pos.rowIdx == pos.totalRows - 1 && pos.totalRows > 1 && look.lastRow
         let isFirstCol = pos.colStart == 0 && look.firstColumn
         let isLastCol = pos.colEnd == pos.totalCols && pos.totalCols > 1 && look.lastColumn
@@ -345,7 +344,7 @@ extension WordFlow {
     ) -> (condition: WordResolvedTableCondition, borders: WordBorders) {
         let (rowCount, columnCount) = (geometry.mergeEnds.count, geometry.columnWidths.count)
         let condition = geometry.cascade.resolveCondition(for: WordTableCellCascadeInput(
-            rowIdx: index, totalRows: rowCount, isHeaderRow: row.isHeader,
+            rowIdx: index, totalRows: rowCount,
             colStart: columns.lowerBound, colEnd: columns.upperBound, totalCols: columnCount
         ))
         return (condition, resolveCellBorders(
