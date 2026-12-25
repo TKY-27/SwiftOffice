@@ -21,6 +21,7 @@ package final class SFNTFontFace: Sendable {
     /// The families in which the face is the regular, bold or italic one: name ID 1, and the name it was registered with.
     package let styleFamilyNames: [String]
     package let subfamilyName: String
+    private let isPictureFont: Bool
     package let fullName: String
     package let postScriptName: String
     package let localizedNames: [String]
@@ -147,6 +148,7 @@ package final class SFNTFontFace: Sendable {
 
         let names = Self.parseNames(in: data, nameSlice: dir[0x6E61_6D65], alias: familyAlias)
         self.styleFamilyNames = names.styleFamilies
+        self.isPictureFont = SymbolFont.isPictureFont(names.family)
         (self.familyName, self.typographicFamilyName, self.subfamilyName) = (
             names.family, names.typoFamily, names.subfamily
         )
@@ -399,6 +401,14 @@ extension SFNTFontFace {
     }
 
     package func glyphID(for scalar: UInt32) -> UInt16? {
+        if let known = glyphIDInTable(for: scalar) { return known }
+        // Picture fonts have their signs at places of their own instead of those in Unicode.
+        guard isPictureFont, let sign = Unicode.Scalar(scalar) else { return nil }
+        let name = familyName.lowercased()
+        return SymbolFont.fonts(with: sign).first { $0.font == name }.flatMap { glyphIDInTable(for: $0.place) }
+    }
+
+    private func glyphIDInTable(for scalar: UInt32) -> UInt16? {
         if let off12 = cmapFormat12Offset, let gid = lookupFormat12(scalar: scalar, subtableOffset: off12), gid != 0 {
             return gid
         }

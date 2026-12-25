@@ -430,18 +430,45 @@ extension Workbook {
         }
     }
 
+    /// The cells of a sheet from top to bottom. A file can have a rule for each cell.
+    private struct SortedCells {
+        private let all: [(address: CellAddress, cell: Cell)]
+
+        init(_ sheet: Worksheet) {
+            all = sheet.cells.map { ($0, $1) }.sorted { $0.0 < $1.0 }
+        }
+
+        private func firstIndex(inRow row: Int) -> Int {
+            var low = 0, high = all.count
+            while low < high {
+                let middle = (low + high) / 2
+                if all[middle].address.row < row { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+
+        func inside(_ ranges: [CellRange]) -> [(address: CellAddress, cell: Cell)] {
+            var found: Set<Int> = []
+            for range in ranges.map(\.normalized) {
+                let rows = firstIndex(inRow: range.start.row)..<firstIndex(inRow: range.end.row + 1)
+                found.formUnion(rows.filter { range.contains(all[$0].address) })
+            }
+            return found.sorted().map { all[$0] }
+        }
+    }
+
     /// Evaluates populated worksheet cells against configured `<dataValidation>` rules.
     package func validateDataValidations() -> [ValidationIssue] {
         var issues: [ValidationIssue] = []
         for (sheetIdx, sheet) in sheets.enumerated() where !sheet.dataValidations.isEmpty {
+            let cells = SortedCells(sheet)
             for dv in sheet.dataValidations where dv.type != .none && dv.type != .custom {
                 let severity: ValidationIssue.Severity = switch dv.errorStyle {
                 case .stop, .warning: .warning
                 case .information: .info
                 }
                 let allowedListItems = resolveValidationList(dv.formula1, on: sheet)
-                for (addr, cell) in sheet.cells.sorted(by: { $0.key < $1.key })
-                where dv.ranges.contains(where: { $0.contains(addr) }) {
+                for (addr, cell) in cells.inside(dv.ranges) {
                     let cellLoc = DocumentLocation.sheet(sheetIdx, name: sheet.name, cell: addr.description)
                     if cell.value == .blank {
                         if !dv.allowsBlank {
@@ -649,17 +676,52 @@ extension Workbook {
 extension Worksheet {
     /// The first color that saving refuses, with the cell if it belongs to one.
     func invalidColor(sheetIndex: Int) -> ValidationIssue? {
-        var colors: [OfficeColor?] = [tabColor]
-        for rule in conditionalFormats { colors += (rule.style?.colors ?? []) + rule.colorScaleColors }
-        for group in sparklineGroups { colors += SparklineGroup.colors.map { group[keyPath: $0] } }
-        for drawing in drawings {
-            if case .chart(let chart) = drawing.content { colors += chart.series.map(\.color) }
+        var value = tabColor?.invalidValue
+        if value == nil {
+            for rule in conditionalFormats {
+                if let bad = rule.style?.firstInvalidColorValue
+                    ?? rule.colorScaleColors.lazy.compactMap(\.invalidValue).first {
+                    value = bad
+                    break
+                }
+            }
         }
-        var value = colors.lazy.compactMap { $0?.invalidValue }.first
+        if value == nil {
+            for group in sparklineGroups {
+                if let bad = SparklineGroup.colors.lazy.compactMap({ group[keyPath: $0].invalidValue }).first {
+                    value = bad
+                    break
+                }
+            }
+        }
+        if value == nil {
+            for drawing in drawings {
+                if case .chart(let chart) = drawing.content,
+                   let bad = chart.series.lazy.compactMap({ $0.color?.invalidValue }).first {
+                    value = bad
+                    break
+                }
+            }
+        }
         var address: CellAddress?
         if value == nil {
-            address = cells.filter { $0.value.style.colors.contains { $0?.hasInvalidRGB == true } }.keys.min()
-            value = address.flatMap { cells[$0]?.style.colors.lazy.compactMap { $0?.invalidValue }.first }
+            var validStyles: Set<ObjectIdentifier> = []
+            for (addr, cell) in cells {
+                let style = cell.style
+                if style.isDefaultStorage { continue }
+                let id = style.storageIdentity
+                if validStyles.contains(id) { continue }
+                if style.firstInvalidColorValue != nil {
+                    if let current = address {
+                        if addr < current { address = addr }
+                    } else {
+                        address = addr
+                    }
+                } else {
+                    validStyles.insert(id)
+                }
+            }
+            value = address.flatMap { cells[$0]?.style.firstInvalidColorValue }
         }
         return value.map {
             ValidationIssue(

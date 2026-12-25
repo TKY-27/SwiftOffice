@@ -130,4 +130,27 @@ struct ExportedLinksAndTextTests {
         #expect(Self.links(in: svg) == escaped)
         for address in links.keys { #expect(svg.contains("to \(address)")) }
     }
+
+    /// A quote in an address ended the attribute, and the rest of the cell could have been a script.
+    @Test func nothingInACellLeavesItsPlaceInTheMarkup() throws {
+        let link = "https://example.com/\" onmouseover=\"alert(1)"
+        var sheet = Worksheet(name: "S\"<", rows: [[Cell(.text("a\" onclick=\"x"), hyperlink: link)]])
+        sheet["A2"] = Cell(.text("bell\u{7}\u{1}end"))
+        let book = Workbook(sheets: [sheet])
+        let html = try book.html(), svg = try String(decoding: book.export(.svg), as: UTF8.self)
+        for page in [html, svg] {
+            #expect(!page.contains("\" onmouseover"))
+            #expect(page.contains("bellend"))
+        }
+    }
+
+    @Test func mergedCellsAreOneCellInHTML() throws {
+        var sheet = Worksheet(name: "S", rows: [["a", "", "b"], ["", "", "c"], ["d", "e", "f"]])
+        sheet.mergedRanges = [try CellRange("A1:B2"), try CellRange("B3:XFD1048576")]
+        let html = try Workbook(sheets: [sheet]).html()
+        let rows = html.components(separatedBy: "<tr>").dropFirst().map { $0.components(separatedBy: "</tr>")[0] }
+        #expect(rows == [
+            "<td colspan=\"2\" rowspan=\"2\">a</td><td>b</td>", "<td>c</td>", "<td>d</td><td colspan=\"2\" rowspan=\"65534\">e</td>"
+        ])
+    }
 }

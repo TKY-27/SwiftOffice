@@ -36,10 +36,10 @@ struct DocumentSanitizerPackageScrubber {
     mutating func scrub(_ data: Data) throws -> Data? {
         package = try OPCPackage(data: data, limits: limits)
         format = try package.officeFormat(allowMacros: true)
-        let reachable = package.reachableParts()
         let hiddenTabIDs = try stripsHidden && format == .spreadsheet ? removeHiddenTabs() : [:]
         try removeRelationships(alsoRemoving: hiddenTabIDs)
-        for path in reachable.subtracting(package.reachableParts()) {
+        // Applications ignore parts that nothing refers to, but anyone can read them in the file.
+        for path in Set(package.partPaths).subtracting(package.reachableParts()) {
             package.removePart(path)
             modified = true
         }

@@ -31,7 +31,20 @@ enum WordSchema {
         "o": officeNamespace,
         "w10": vmlWordNamespace,
         "dgm": dgmNamespace,
-        "mc": OPCNamespaces.markupCompatibility
+        "mc": OPCNamespaces.markupCompatibility,
+        "wp14": "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+        "wpi": "http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
+        "wne": "http://schemas.microsoft.com/office/word/2006/wordml",
+        "w16": "http://schemas.microsoft.com/office/word/2018/wordml",
+        "w16cex": "http://schemas.microsoft.com/office/word/2018/wordml/cex",
+        "w16cid": "http://schemas.microsoft.com/office/word/2016/wordml/cid",
+        "w16du": "http://schemas.microsoft.com/office/word/2023/wordml/word16du",
+        "w16sdtdh": "http://schemas.microsoft.com/office/word/2020/wordml/sdtdatahash",
+        "w16sdtfl": "http://schemas.microsoft.com/office/word/2024/wordml/sdtformatlock",
+        "w16se": "http://schemas.microsoft.com/office/word/2015/wordml/symex",
+        "a14": "http://schemas.microsoft.com/office/drawing/2010/main",
+        "sl": "http://schemas.openxmlformats.org/schemaLibrary/2006/main",
+        "lc": "http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas"
     ]
 
     /// Prefixes the writer's own markup depends on. A source may bind others, such as `w14`, to the URIs of a
@@ -203,6 +216,35 @@ enum WordSchema {
         }
     }
 
+    /// The root of a part, with `w:` for the main namespace. Some programs write another prefix, which no other document
+    /// declares, and the content may move there.
+    static func root(
+        of path: String, in package: OPCPackage, limits: SecurityLimits
+    ) throws(OfficeError) -> SwiftOfficeCore.XMLElement? {
+        guard let root = try package.xmlPart(path, limits: limits)?.root else { return nil }
+        let declared = MarkupCompatibility.collectNamespaces(on: root)
+        let prefixes = declared.filter { OPCPackage.transitionalAddress($0.value) == WordNamespaces.w }
+        let others = Set(prefixes.keys).subtracting(["w"])
+        guard !others.isEmpty, prefixes["w"] != nil || declared["w"] == nil else { return root }
+        return renaming(others, in: root)
+    }
+
+    /// An empty prefix stands for elements without one.
+    private static func renaming(_ prefixes: Set<String>, in element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+        var copy = element
+        if prefixes.contains(element.prefix ?? "") { copy.name = "w:" + element.localName }
+        for index in copy.attributes.indices {
+            guard let prefix = copy.attributes[index].prefix, prefixes.contains(prefix) else { continue }
+            copy.attributes[index].name = "w:" + copy.attributes[index].localName
+        }
+        copy.children = element.children.map { child in
+            guard case .element(let inner) = child else { return child }
+            let changesDefault = inner[attribute: "xmlns"] != nil
+            return .element(renaming(changesDefault ? prefixes.subtracting([""]) : prefixes, in: inner))
+        }
+        return copy
+    }
+
     static func finalizeRootNamespaces(
         on root: inout SwiftOfficeCore.XMLElement,
         preserving sourceRoot: SwiftOfficeCore.XMLElement? = nil
@@ -229,6 +271,10 @@ enum WordSchema {
         let declaredPrefixes = Set(attrs.compactMap { attr -> String? in
             attr.prefix == "xmlns" ? attr.localName : nil
         })
+        // Content of another document can use extensions that nobody knows here. With them, no program could read the part.
+        if !usedPrefixes.subtracting(declaredPrefixes).subtracting(["xml", "xmlns"]).isEmpty {
+            root = withoutUndeclaredPrefixes(root, declared: declaredPrefixes.union(["xml", "xmlns"])) ?? root
+        }
 
         var ignorableOrder: [String] = []
         if let existingIgnorable = sourceRoot?.attribute(localName: "Ignorable") {
@@ -238,9 +284,10 @@ enum WordSchema {
             }
         }
         // Producers declare shape prefixes without making them ignorable, because they matter to the content.
-        for extPrefix in ["w14", "w15", "wps", "wpg", "wpc"]
-        where !(extPrefix.hasPrefix("wp") && sourceRoot?.attributes.contains { $0.name == "xmlns:\(extPrefix)" } == true)
-            && usedPrefixes.contains(extPrefix) && declaredPrefixes.contains(extPrefix) && !ignorableOrder.contains(extPrefix) {
+        let extensions: Set<String> = ["w14", "w15", "wp14", "wps", "wpg", "wpc"]
+        for extPrefix in usedPrefixes.sorted() where extensions.contains(extPrefix) || extPrefix.hasPrefix("w16") {
+            guard !(extPrefix.hasPrefix("wp") && sourceRoot?.attributes.contains { $0.name == "xmlns:\(extPrefix)" } == true)
+                && declaredPrefixes.contains(extPrefix) && !ignorableOrder.contains(extPrefix) else { continue }
             ignorableOrder.append(extPrefix)
         }
 
@@ -254,11 +301,34 @@ enum WordSchema {
         root.attributes = attrs
     }
 
+    /// `mc:Choice` names the extensions that a program must know.
+    private static func requiredPrefixes(of element: SwiftOfficeCore.XMLElement) -> [String] {
+        guard element.localName == "Choice" else { return [] }
+        return element.attribute(localName: "Requires")?.split(whereSeparator: \.isWhitespace).map(String.init) ?? []
+    }
+
+    private static func withoutUndeclaredPrefixes(
+        _ element: SwiftOfficeCore.XMLElement,
+        declared: Set<String>
+    ) -> SwiftOfficeCore.XMLElement? {
+        let declared = declared.union(element.attributes.compactMap { $0.prefix == "xmlns" ? $0.localName : nil })
+        func isKnown(_ prefix: String?) -> Bool { prefix.map(declared.contains) ?? true }
+        guard isKnown(element.prefix) else { return nil }
+        var copy = element
+        copy.attributes.removeAll { !isKnown($0.prefix) }
+        copy.children = element.children.compactMap { child in
+            guard case .element(let inner) = child else { return child }
+            return withoutUndeclaredPrefixes(inner, declared: declared).map { .element($0) }
+        }
+        return copy
+    }
+
     private static func collectUsedPrefixes(in element: SwiftOfficeCore.XMLElement, into set: inout Set<String>) {
         if let p = element.prefix { set.insert(p) }
         for attr in element.attributes {
             if let p = attr.prefix, p != "xmlns" { set.insert(p) }
         }
+        set.formUnion(requiredPrefixes(of: element))
         for child in element.elementChildren {
             collectUsedPrefixes(in: child, into: &set)
         }
@@ -587,7 +657,7 @@ enum WordNumberingFormatter {
         if list.kind == .bullet {
             if let levelDef {
                 if levelDef.numFmt == "none" { return ("", levelDef) }
-                let glyph = normalizeBulletGlyph(levelDef.levelText)
+                let glyph = bullet(levelDef.levelText, font: levelDef.fontName ?? levelDef.markerStyle?.fontName)
                 return (glyph.isEmpty ? defaultBullets[level % 3] : glyph, levelDef)
             }
             return (defaultBullets[level % 3], nil)
@@ -615,27 +685,16 @@ enum WordNumberingFormatter {
         return (text, levelDef)
     }
 
-    static func normalizeBulletGlyph(_ raw: String) -> String {
-        raw.unicodeScalars.map { scalar in
-            // "o" is Courier New's hollow bullet; other symbol font glyphs show as a plain one.
-            scalar == "o" ? "◦" : symbolGlyph(scalar)
-                ?? ((0xF000...0xF0FF).contains(scalar.value) ? "•" : String(scalar))
+    /// `font` is that of the level, if the file names one.
+    static func bullet(_ raw: String, font: String?) -> String {
+        // "o" is Courier New's hollow bullet.
+        if raw == "o", !SymbolFont.isPictureFont(font) { return "◦" }
+        return raw.unicodeScalars.map { scalar in
+            if let sign = SymbolFont.unicode(scalar, font: font) { return String(sign) }
+            guard (0xF000...0xF0FF).contains(scalar.value) else { return String(scalar) }
+            // Files without a font mean one of these two. Signs of other fonts show as a plain bullet.
+            let usual = scalar.value == 0xF0B7 ? "Symbol" : "Wingdings"
+            return font == nil ? SymbolFont.unicode(scalar, font: usual).map(String.init) ?? "•" : "•"
         }.joined()
-    }
-
-    /// Unicode counterpart of a Symbol or Wingdings character in the private use area.
-    static func symbolGlyph(_ scalar: UnicodeScalar) -> String? {
-        switch scalar.value {
-        case 0xF0B7, 0xF06C: "•"
-        case 0xF06F: "◦"
-        case 0xF0A7, 0xF06E: "▪"
-        case 0xF076: "❖"
-        case 0xF0D8, 0xF0E8: "➢"
-        case 0xF0FC: "✓"
-        case 0xF0A8: "☐"
-        case 0xF0FE: "☑"
-        case 0xF0FD: "☒"
-        default: nil
-        }
     }
 }

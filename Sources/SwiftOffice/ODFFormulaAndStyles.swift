@@ -302,12 +302,12 @@ package enum OpenFormulaConverter {
         return nil
     }
 
-    package static func toOpenFormula(_ excelFormula: String, definedNames: Set<String> = []) -> String {
+    /// `upperNames` holds the defined names in capitals. One set serves all formulas of a sheet.
+    package static func toOpenFormula(_ excelFormula: String, upperNames: Set<String> = []) -> String {
         var trimmed = excelFormula.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasPrefix("=") { trimmed.removeFirst() }
         guard !trimmed.isEmpty else { return "" }
 
-        let upperDefined = Set(definedNames.map { $0.uppercased() })
         let chars = Array(trimmed)
         var out = "of:="
         var idx = 0
@@ -375,7 +375,7 @@ package enum OpenFormulaConverter {
                     continue
                 }
                 calls.name(word)
-                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined), !calls.isName(word) {
+                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperNames), !calls.isName(word) {
                     out += reference.openFormula
                     idx = reference.nextIndex
                 } else {
@@ -385,7 +385,7 @@ package enum OpenFormulaConverter {
             } else if let sheetMatch = matchUnquotedSheetRef(chars, at: idx) {
                 out += sheetMatch.openFormula
                 idx = sheetMatch.nextIndex
-            } else if let refMatch = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined) {
+            } else if let refMatch = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperNames) {
                 out += refMatch.openFormula
                 idx = refMatch.nextIndex
             } else {

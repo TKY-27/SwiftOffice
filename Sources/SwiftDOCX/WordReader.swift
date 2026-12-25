@@ -499,7 +499,7 @@ enum WordReader {
         let package = package.metered(by: meter)
         let mainPath = try mainDocumentPath(in: package, allowMacros: allowMacros)
         let detectedVariant = (try? package.officeVariant()) ?? .docx
-        guard let root = try package.xmlPart(mainPath, limits: limits)?.root,
+        guard let root = try WordSchema.root(of: mainPath, in: package, limits: limits),
               root.localName == "document" else {
             throw .damaged("Expected a w:document root element", part: mainPath)
         }
@@ -515,7 +515,7 @@ enum WordReader {
 
         func relatedRoot(_ type: String) throws(OfficeError) -> SwiftOfficeCore.XMLElement? {
             guard let path = relatedPath(type) else { return nil }
-            return try package.xmlPart(path, limits: limits)?.root
+            return try WordSchema.root(of: path, in: package, limits: limits)
         }
 
         let themeRoot = try relatedRoot("theme")
@@ -713,7 +713,7 @@ enum WordReader {
                 return nil
             }
             let partPath = OPCPackage.resolveTarget(rel.target, relativeTo: mainPath)
-            guard let partRoot = try package.xmlPart(partPath, limits: limits)?.root else { return nil }
+            guard let partRoot = try WordSchema.root(of: partPath, in: package, limits: limits) else { return nil }
             let parsedBlocks = try readerFactory(partPath).blocks(in: partRoot.elementChildren)
             section.preservedHeaderFooters["\(kind):\(refType)"] = WordPreservedPartSnapshot(
                 partPath: partPath,
@@ -774,7 +774,7 @@ enum WordReader {
         limits: SecurityLimits,
         readerFactory: (String) -> WordPartReader
     ) throws(OfficeError) -> [WordNote] {
-        guard let path, let root = try package.xmlPart(path, limits: limits)?.root else { return [] }
+        guard let path, let root = try WordSchema.root(of: path, in: package, limits: limits) else { return [] }
         let partReader = readerFactory(path)
         var notes: [WordNote] = []
         for el in root.children(localName: tag) {
@@ -796,7 +796,7 @@ enum WordReader {
         limits: SecurityLimits,
         readerFactory: (String) -> WordPartReader
     ) throws(OfficeError) -> [WordComment] {
-        guard let path, let root = try package.xmlPart(path, limits: limits)?.root else { return [] }
+        guard let path, let root = try WordSchema.root(of: path, in: package, limits: limits) else { return [] }
         let partReader = readerFactory(path)
         var comments: [WordComment] = []
         for cmEl in root.children(localName: "comment") {

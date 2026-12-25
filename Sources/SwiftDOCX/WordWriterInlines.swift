@@ -186,24 +186,50 @@ extension WordWriter {
         _ elements: [SwiftOfficeCore.XMLElement],
         info: WordContentControlInfo
     ) -> SwiftOfficeCore.XMLElement {
-        let source = info.source.value.flatMap { $0.token === document.importToken ? $0 : nil }
+        let source = info.source.value
+        let isAtHome = source.map { $0.token === document.importToken } ?? false
         // An imported control without an ID keeps having none.
-        let id = info.id == 0 && source != nil ? nil : allocateSDTID(info.id, isOwn: source != nil)
+        let id = info.id == 0 && isAtHome ? nil : allocateSDTID(info.id, isOwn: isAtHome)
         var properties = Self.contentControlProperties(info, id: id)
         if let source {
             let original = source.original
             properties = WordPropertyPreservation.merged(
-                original: source.properties,
+                original: isAtHome ? source.properties : adoptedControlProperties(source.properties, from: source.token),
                 current: properties,
                 baseline: Self.contentControlProperties(original, id: original.id == 0 ? nil : original.id),
                 order: WordPropertyPreservation.contentControlOrder
             )
         }
+        var endProperties = source?.endProperties
+        if let source, let end = endProperties, !isAtHome {
+            let properties = adoptedControlProperties(end.elementChildren, from: source.token)
+            endProperties = SwiftOfficeCore.XMLElement(end.name, elements: properties)
+        }
         return SwiftOfficeCore.XMLElement("w:sdt", elements: [
             SwiftOfficeCore.XMLElement("w:sdtPr", elements: properties)
-        ] + (source?.endProperties.map { [$0] } ?? []) + [
+        ] + (endProperties.map { [$0] } ?? []) + [
             SwiftOfficeCore.XMLElement("w:sdtContent", elements: elements)
         ])
+    }
+
+    /// The properties of a control from another document. Its data and the text for an empty control stay there.
+    private mutating func adoptedControlProperties(
+        _ properties: [SwiftOfficeCore.XMLElement],
+        from token: WordImportToken
+    ) -> [SwiftOfficeCore.XMLElement] {
+        var result: [SwiftOfficeCore.XMLElement] = []
+        for var property in WordPropertyPreservation.withoutRevisions(properties)
+        where !["dataBinding", "placeholder"].contains(property.localName) && ["w", "w14", "w15"].contains(property.prefix ?? "w") {
+            if property.localName == "rPr" {
+                property.children = property.elementChildren.compactMap { child in
+                    guard child.localName == "rStyle" else { return .element(child) }
+                    guard let id = child.attribute(localName: "val"), let adopted = styles.adopt(id, from: token) else { return nil }
+                    return .element(SwiftOfficeCore.XMLElement(child.name, [("w:val", adopted)]))
+                }
+            }
+            result.append(property)
+        }
+        return result
     }
 
     private static func contentControlProperties(
@@ -755,17 +781,26 @@ extension WordWriter {
     private mutating func fieldRuns(_ field: WordField) -> [SwiftOfficeCore.XMLElement] {
         let rPr = runProperties(field.format, hyperlink: false)
         let rPrList = rPr.map { [$0] } ?? []
-        var elements: [SwiftOfficeCore.XMLElement] = [
-            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
-                SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "begin")])
-            ]),
-            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
-                SwiftOfficeCore.XMLElement("w:instrText", [("xml:space", "preserve")], text: " \(field.instructionText) ")
-            ]),
-            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
-                SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "separate")])
-            ])
+        func run(_ content: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+            SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [content])
+        }
+        func character(_ type: String) -> SwiftOfficeCore.XMLElement {
+            run(SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", type)]))
+        }
+        let source = field.currentSource
+        var elements = source?.code ?? [
+            character("begin"),
+            run(SwiftOfficeCore.XMLElement("w:instrText", [("xml:space", "preserve")], text: " \(field.instructionText) "))
         ]
+        let isSimple = elements.first?.localName == "fldSimple"
+        if !isSimple {
+            if let source, source.token !== document.importToken || source.format != field.format {
+                // Word gives a new result the look of the instruction.
+                elements = elements.flatMap(\.elementChildren).filter { ["fldChar", "instrText"].contains($0.localName) }.map(run)
+            }
+            let last = elements.last?.elementChildren.last
+            if last?.attribute(localName: "fldCharType") != "separate" { elements.append(character("separate")) }
+        }
 
         if case .toc(let maxLvl) = field.kind, field.cachedResult == nil, !tocEntries.isEmpty {
             let matching = tocEntries.filter { $0.level <= maxLvl }
@@ -787,10 +822,12 @@ extension WordWriter {
             let cached = field.cachedResult ?? field.evaluatedText()
             elements += textRuns(WordRun(cached, format: field.format), hyperlink: false, inDeletion: false)
         }
-
-        elements.append(SwiftOfficeCore.XMLElement("w:r", elements: rPrList + [
-            SwiftOfficeCore.XMLElement("w:fldChar", [("w:fldCharType", "end")])
-        ]))
+        guard !isSimple else {
+            var simple = elements[0]
+            simple.children += elements.dropFirst().map { .element($0) }
+            return [simple]
+        }
+        elements.append(character("end"))
         return elements
     }
 

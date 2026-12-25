@@ -98,9 +98,9 @@ enum WordPropertyPreservation {
         pPr.children.insert(.element(sectPr), at: index)
     }
 
-    /// Drops tracked formatting changes and the insertion and deletion marks of paragraph ends.
+    /// Drops tracked formatting changes and the insertion and deletion marks of paragraph ends, rows and cells.
     static func withoutRevisions(_ properties: [SwiftOfficeCore.XMLElement]) -> [SwiftOfficeCore.XMLElement] {
-        let marks: Set<String> = ["ins", "del", "moveFrom", "moveTo"]
+        let marks: Set<String> = ["ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel", "cellMerge"]
         return properties.compactMap { property in
             guard !property.localName.hasSuffix("PrChange"), !marks.contains(property.localName) else { return nil }
             guard property.localName == "rPr" else { return property }

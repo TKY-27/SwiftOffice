@@ -46,11 +46,11 @@ extension WordDocument {
             }
         }
 
-        var count = 0
+        var count = 0, bodyMatches = 0
         var updatedSections = sections
         for idx in updatedSections.indices {
             updatedSections[idx].blocks = updatedSections[idx].blocks.map {
-                $0.replacingText(using: probe, count: &count)
+                $0.replacingText(using: probe, count: &bodyMatches)
             }
             updatedSections[idx].header = updatedSections[idx].header?.map {
                 $0.replacingText(using: probe, count: &count)
@@ -72,6 +72,7 @@ extension WordDocument {
             }
         }
         sections = updatedSections
+        count += bodyMatches
 
         for idx in footnotes.indices {
             footnotes[idx].blocks = footnotes[idx].blocks.map {
@@ -90,7 +91,9 @@ extension WordDocument {
         }
 
         if sourcePackage != nil, count > 0 {
-            substitutions.append(WordSubstitution(replacements: probe.replacements))
+            var substitution = WordSubstitution(replacements: probe.replacements)
+            substitution.bodyMatches = bodyMatches
+            substitutions.append(substitution)
             expectedPostSubstitutionSnapshot = WordSnapshotBox(WordContentSnapshot(from: self))
         }
         return count
@@ -419,7 +422,7 @@ enum WordPlainText {
             case .text(let run) where run.format.isHidden == true:
                 break
             case .text(let run):
-                result += run.text
+                result += run.shownText
             case .tab:
                 result += "\t"
             case .lineBreak, .pageBreak, .columnBreak:
@@ -606,8 +609,9 @@ enum WordMarkdown {
     }
 
     private static func run(_ run: WordRun) -> String {
-        let core = run.text.trimmingCharacters(in: .whitespaces)
-        guard !core.isEmpty else { return run.text }
+        let shown = run.shownText
+        let core = shown.trimmingCharacters(in: .whitespaces)
+        guard !core.isEmpty else { return shown }
         var text = escape(core)
         if run.format.isStrikethrough == true { text = "~~\(text)~~" }
         if run.format.isItalic == true { text = "*\(text)*" }
@@ -615,8 +619,8 @@ enum WordMarkdown {
         if let link = run.hyperlink, link.hasPrefix("#") || LinkSafety.exportAddress(link) != nil {
             text = "[\(collapseNewlines(text))](\(encodeURLTarget(link)))"
         }
-        let leading = run.text.prefix { $0 == " " || $0 == "\t" }
-        let trailing = run.text.reversed().prefix { $0 == " " || $0 == "\t" }
+        let leading = shown.prefix { $0 == " " || $0 == "\t" }
+        let trailing = shown.reversed().prefix { $0 == " " || $0 == "\t" }
         return String(leading) + text + String(trailing)
     }
 

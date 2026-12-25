@@ -123,12 +123,17 @@ extension LegacyTextImportTests {
             return try cfb.serialize()
         }
         #expect(try OfficeDocument(data: file(font: "Symbol", place: 0xF06D)).plainText() == "15 μg(")
-        guard case .word(let document) = try OfficeDocument(data: file(font: "Symbol", place: 0xF06D)),
-              case .text(let run)? = document.paragraphs.first?.content.last else {
+        // A picture font stays with its letters, so that a saved file shows the same.
+        let pictures = try OfficeDocument(data: file(font: "Wingdings", place: 0xF04A))
+        #expect(pictures.plainText() == "15 ☺g(")
+        guard case .word(let document) = pictures else { Issue.record("Missing Word document"); return }
+        #expect(try WordDocument(data: document.data()).plainText() == "15 ☺g(")
+        #expect(try OPCPackage(data: document.data()).xmlPart("/word/document.xml")?.root.textContent.contains("\u{F04A}") == true)
+        guard case .word(let letters) = try OfficeDocument(data: file(font: "Symbol", place: 0xF06D)),
+              case .text(let run)? = letters.paragraphs.first?.content.last else {
             throw OfficeError.invalidArgument("No text")
         }
         #expect(run.format.isAllCaps == true && run.format.isUnderlined == true && run.format.verticalPosition == .superscript)
-        #expect(try OfficeDocument(data: file(font: "Wingdings", place: 0xF04A)).plainText() == "15 \u{F04A}g(")
         #expect { try OfficeDocument(data: file(identifier: 0xA5DC, font: "Symbol", place: 0xF06D)) } throws: { error in
             if case OfficeError.wrongFileType? = error as? OfficeError { true } else { false }
         }

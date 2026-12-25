@@ -80,6 +80,25 @@ struct SearchTests {
         }
     }
 
+    /// With the whole text around each match, a small file with many of them filled the memory.
+    @Test func matchesBringTheTextNextToThem() {
+        let text = (0..<1_000).map { "word\($0) " }.joined()
+        let matches = OfficeDocument(WordDocument(blocks: [.paragraph(WordParagraph(text))])).search("word5")
+        #expect(matches.count == 111)
+        #expect(matches.allSatisfy { $0.before.count <= 200 && $0.after.count <= 200 && text.contains($0.text) })
+        #expect(matches[0].before.hasSuffix("word3 word4 ") && matches[0].after.hasPrefix(" word6 word7 "))
+    }
+
+    @Test func aCellIsCheckedOnceForEachRule() throws {
+        var sheet = Worksheet(name: "S", rows: (1...4).map { [Cell(.number(Double($0))), Cell(.number(9))] })
+        sheet.dataValidations = [
+            DataValidation(ranges: [try CellRange("A2:A9"), try CellRange("A1:B2")], type: .whole, operator: .lessThan, formula1: "3"),
+            DataValidation(ranges: [try CellRange("B4:B4")], type: .whole, operator: .lessThan, formula1: "3")
+        ]
+        let places = Workbook(sheets: [sheet]).validateDataValidations().compactMap(\.elementName)
+        #expect(places == ["S!B1", "S!B2", "S!A3", "S!A4", "S!B4"])
+    }
+
     @Test func differencesAreCountedFromOne() {
         func document(_ first: String, _ second: String, _ footer: String) -> OfficeDocument {
             OfficeDocument(WordDocument(sections: [
