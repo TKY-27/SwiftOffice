@@ -17,12 +17,7 @@ struct DeflateStreamTests {
         // Single byte, 65_535, 65_536, and >256 KB (past trySingleShotCompress limit).
         let sizes = [1, 17, 65_535, 65_536, 300_000]
         for size in sizes {
-            var payload = Data(count: size)
-            payload.withUnsafeMutableBytes { buf in
-                for i in 0..<size {
-                    buf[i] = UInt8((i &* 31 &+ (i >> 8)) & 0xFF)
-                }
-            }
+            let payload = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ ($0 >> 8)) })
             let slice = try Compression.deflateStream { write in
                 // Feed in uneven chunks including an empty chunk to exercise boundary handling.
                 try Data().withUnsafeBytes(write)
