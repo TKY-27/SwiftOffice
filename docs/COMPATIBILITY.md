@@ -44,7 +44,7 @@ WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.r
 
 Text that you copy from one Word document to another brings its styles, table settings and content controls along. The data that a control is linked to and its placeholder text belong to the other document and stay there.
 
-When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
+When you duplicate or merge imported PowerPoint slides, unchanged classic replies and modern comments keep their threads. `search` and `replaceText` include the text of modern comments. Copies have their own comment parts. Editing the classic comment list can still rebuild that list without reply metadata.
 
 `appendSlides(of:)` brings the layouts, masters, media, tags, custom XML and sections of the added slides. What belongs to the other presentation as a whole, such as its properties and its own custom XML, stays out. Slides, layouts and masters of another size are scaled to fit the page. Text keeps its size, so long text can need more room than before.
 

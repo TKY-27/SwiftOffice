@@ -283,7 +283,7 @@ let report = document.validate()
 for issue in report.errors { print(issue.code, issue) }
 ```
 
-Errors are structural problems. Warnings are about links, accessibility and content that other applications may show differently.
+Errors are structural problems. Warnings are about links, accessibility, content that other applications may show differently, and parts of the file that name a missing relationship.
 
 ## Remove what should not leave the building
 

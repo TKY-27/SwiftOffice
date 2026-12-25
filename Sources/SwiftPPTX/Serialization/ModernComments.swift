@@ -110,8 +110,41 @@ package enum ModernComments {
 }
 
 extension Presentation {
-    package func hasModernComments(on slide: Slide) -> Bool {
-        preservedStore?.original(for: slide)?.part.relationships.contains(where: ModernComments.isThread) == true
+    package func hasModernComments(on slide: Slide) -> Bool { threadPath(of: slide) != nil }
+
+    private func threadPath(of slide: Slide) -> String? {
+        guard let part = preservedStore?.original(for: slide)?.part,
+              let link = part.relationships.first(where: ModernComments.isThread) else { return nil }
+        return OPCPackage.resolveTarget(link.target, relativeTo: part.path)
+    }
+
+    /// The text of each modern comment and of each answer to it.
+    package func modernComments(on slide: Slide) -> [String] {
+        guard let path = threadPath(of: slide), let data = preservedStore?.partData(path),
+              let root = try? XMLTreeParser.parse(data, partName: path).root else { return [] }
+        return root.children(localName: "cm").flatMap { comment in
+            [comment] + (comment.firstChild(localName: "replyLst")?.children(localName: "reply") ?? [])
+        }.map { comment in
+            comment.firstChild(localName: "txBody").map(TemplateExtractor.extractPreservedXMLText) ?? ""
+        }
+    }
+
+    /// Copies of a slide share the part until the presentation is saved. It is changed once and counts for each of them.
+    mutating func replaceModernComments(_ engine: CrossRunReplacementEngine) -> Int {
+        var counts: [String: Int] = [:]
+        var total = 0
+        for path in slides.compactMap({ threadPath(of: $0) }) {
+            if counts[path] == nil, let data = preservedStore?.partData(path),
+               var document = try? XMLTreeParser.parse(data, partName: path) {
+                let count = engine.replaceInPreservedXML(&document.root, countMatches: true)
+                if count > 0, let changed = try? XMLWriter.serialize(document) {
+                    preservedStore?.rawParts[path] = changed
+                    counts[path] = count
+                }
+            }
+            total += counts[path, default: 0]
+        }
+        return total
     }
 }
 

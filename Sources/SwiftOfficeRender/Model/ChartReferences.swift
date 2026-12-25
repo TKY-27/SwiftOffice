@@ -50,8 +50,7 @@ private extension XMLElement {
     mutating func removeReferences(exceptTo ids: Set<String>, scope outer: [String: String] = [:]) -> Bool {
         let scope = MarkupCompatibility.collectNamespaces(on: self, inheriting: outer)
         func isLost(_ attribute: XMLAttribute, in scope: [String: String]) -> Bool {
-            guard let prefix = attribute.prefix, let address = scope[prefix], !attribute.value.isEmpty else { return false }
-            return OPCPackage.transitionalAddress(address) == OPCNamespaces.relationships && !ids.contains(attribute.value)
+            attribute.namesRelationship(in: scope) && !ids.contains(attribute.value)
         }
         var changed = false
         children = children.compactMap { child in
