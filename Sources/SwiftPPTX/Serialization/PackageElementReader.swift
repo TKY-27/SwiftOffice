@@ -521,7 +521,7 @@ extension PackageReader {
             return nil
         }
         let chartPath = OPCPackage.resolveTarget(rel.target, relativeTo: context.slidePath)
-        guard let chartDoc = try context.package.xmlPart(chartPath, limits: context.limits) else {
+        guard let chartRoot = try context.package.chartRoot(chartPath, limits: context.limits) else {
             return nil
         }
         var workbookLookup: (@Sendable (String) -> [String])?
@@ -534,7 +534,7 @@ extension PackageReader {
             workbookLookup = DrawingMLChartWorkbookCodec.makeLookup(workbookData: data, limits: context.limits)
         }
         guard let parsedChart = DrawingMLChartReader.read(
-            chartDoc.root, values: workbookLookup, preferReferencedValues: false
+            chartRoot, values: workbookLookup, preferReferencedValues: false
         ) else {
             return nil
         }

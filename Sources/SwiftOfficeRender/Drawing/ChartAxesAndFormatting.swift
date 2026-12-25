@@ -25,25 +25,20 @@ extension VisualElements {
         categories: CategoryAxis,
         in bounds: OfficeFrame,
         axisFontSize: Double,
-        dataLabelFontSize: Double,
-        isStacked: Bool,
         theme: Theme
     ) -> (OfficeFrame, [PageElement]) {
-        let maxCatWidthPt = categories.samples.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 30.0
-        let baseLeftMarginPt = clampDouble(maxCatWidthPt + 12.0, min: 32.0, max: bounds.width.points * 0.28)
-        let negLabelSpacePt = (chart.showsDataLabels && !isStacked && scale.min < 0)
-            ? min(bounds.width.points * 0.14, dataLabelFontSize * 3.2) : 0.0
-        let leftMarginPt = min(bounds.width.points * 0.42, baseLeftMarginPt + negLabelSpacePt)
+        let categoryFont = chart.look.points(chart.look.categorySize)
+        let maxCatWidthPt = categories.samples.map { estimateTextWidth($0, fontSize: categoryFont) }.max() ?? 30.0
+        let leftMarginPt = min(maxCatWidthPt + 12.0, bounds.width.points * 0.35)
         let bottomMarginPt = min(bounds.height.points * 0.24, axisFontSize * 2.1)
-        let rightMarginPt = (chart.showsDataLabels && !isStacked && scale.max > 0)
-            ? min(bounds.width.points * 0.16, dataLabelFontSize * 3.6) : 10.0
+        // Half of the last number stands beyond the plot.
+        let lastTick = scale.ticks.last.map { formatNumber($0, format: chart.numberFormat, in: chart) } ?? ""
+        let rightMarginPt = min(bounds.width.points * 0.16, max(10, estimateTextWidth(lastTick, fontSize: axisFontSize) / 2 + 2))
         let places = axisPlaces(of: chart, scale: scale, categories: categories, midCategoryAlignment: false)
-        // Room for the labels of the categories on their side, and for those of the bars where bars end.
-        let noLabelsPt = 10.0 + negLabelSpacePt
         let sides = switch places.categoryLabels {
         case .low: (low: leftMarginPt, high: rightMarginPt)
-        case .high: (low: noLabelsPt, high: baseLeftMarginPt + rightMarginPt - 10)
-        case .inside, .hidden: (low: noLabelsPt, high: rightMarginPt)
+        case .high: (low: rightMarginPt, high: leftMarginPt)
+        case .inside, .hidden: (low: rightMarginPt, high: rightMarginPt)
         }
         let isValueLow = places.valueLabels == .low, isValueHigh = places.valueLabels == .high
         let ends = (low: isValueLow ? bottomMarginPt : 6.0, high: isValueHigh ? bottomMarginPt : 6.0)
@@ -67,13 +62,11 @@ extension VisualElements {
         elements += minorGrid(of: scale, plotRect: plotRect, isHorizontal: true, theme: theme)
         for (tIdx, tick) in scale.ticks.enumerated() {
             let tx = mapPlotValue(tick, scale: scale, plotRect: plotRect, isHorizontal: true)
-            let isBase = scale.isSame(tick, baseVal)
-            elements.append(.connector(Connector(
+            elements += line(
                 from: OfficePoint(x: tx, y: plotRect.y), to: OfficePoint(x: tx, y: plotRect.maxY),
-                geometry: "line",
-                stroke: isBase ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                stroke: scale.isSame(tick, baseVal) ? chart.look.categoryLine ?? chart.look.valueGrid : chart.look.valueGrid,
                 name: "ValGrid_\(tIdx)"
-            )))
+            )
             guard places.valueLabels != .hidden else { continue }
             let text = formatNumber(tick, format: chart.numberFormat, in: chart)
             let lblW = max(24.0, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
@@ -89,26 +82,25 @@ extension VisualElements {
             ))
         }
 
-        if places.innerValueAxis != nil {
-            let y = Length.pt(valueAxisY(places, plotRect: plotRect, chart: chart))
-            elements.append(axisLine(from: OfficePoint(x: plotRect.x, y: y), to: OfficePoint(x: plotRect.maxX, y: y), theme: theme))
-        }
+        let axisY = Length.pt(valueAxisY(places, plotRect: plotRect, chart: chart))
+        elements += line(
+            from: OfficePoint(x: plotRect.x, y: axisY), to: OfficePoint(x: plotRect.maxX, y: axisY), stroke: chart.look.valueLine,
+            name: "ValueAxis"
+        )
 
         if categories.places > 0, places.categoryLabels != .hidden {
             let baseX = mapPlotValue(baseVal, scale: scale, plotRect: plotRect, isHorizontal: true).points
             let slotH = plotRect.height.points / Double(categories.places)
-            for label in categories.labels(fitting: plotRect.height.points / (axisFontSize * 1.35), isHorizontal: true) {
-                let cy = plotRect.y.points + slotH * (Double(label.slot) + 0.5)
-                let lblH = max(axisFontSize * 1.65, min(slotH, axisFontSize * 1.9))
-                // Labels of negative bars stand between the plot and the categories.
-                let gap = places.categoryLabels == .low ? negLabelSpacePt : places.categoryLabels == .high ? rightMarginPt - 10 : 0
+            for label in categories.labels(fitting: plotRect.height.points / (categoryFont * 1.2), isHorizontal: true) {
+                let cy = plotRect.y.points + slotH * (Double(label.slot) + 0.5), width = max(8.0, leftMarginPt - 6.0)
+                let text = wrapped(label.text, to: width, fontSize: categoryFont)
                 let (frame, alignment) = columnLabelFrame(
-                    y: cy, width: max(8.0, baseLeftMarginPt - 6.0), height: lblH, gap: gap + 6, place: places.categoryLabels, axisAt: baseX,
-                    isLowLeft: !scale.isReversed, plotRect: plotRect
+                    y: cy, width: width, height: labelSize(text, fontSize: categoryFont).height, gap: 6, place: places.categoryLabels,
+                    axisAt: baseX, isLowLeft: !scale.isReversed, plotRect: plotRect
                 )
                 elements.append(makeLabel(
-                    label.text, frame: frame,
-                    fontSize: axisFontSize, bold: false, color: .scheme(.text1),
+                    text, frame: frame,
+                    fontSize: categoryFont, bold: false, color: .scheme(.text1),
                     alignment: alignment, wraps: false, name: "CatLabel_\(label.index)"
                 ))
             }
@@ -124,20 +116,15 @@ extension VisualElements {
         midCategoryAlignment: Bool,
         in bounds: OfficeFrame,
         axisFontSize: Double,
-        reserveTopForLabels: Bool,
-        reserveBottomForLabels: Bool,
         theme: Theme
     ) -> (OfficeFrame, [PageElement]) {
         let formattedTicks = scale.ticks.map { formatNumber($0, format: chart.numberFormat, in: chart) }
         let maxTickW = formattedTicks.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
-        let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
+        let leftMarginPt = min(maxTickW + 10.0, bounds.width.points * 0.24)
 
         let secFormatted = secondaryScale?.ticks.map { formatNumber($0, format: chart.axes.secondaryFormat ?? "General", in: chart) } ?? []
         let rightMarginPt: Double = if let secondaryScale, !secondaryScale.ticks.isEmpty {
-            clampDouble(
-                (secFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0) + 10.0,
-                min: 28.0, max: bounds.width.points * 0.22
-            )
+            min((secFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0) + 10.0, bounds.width.points * 0.22)
         } else {
             midCategoryAlignment ? 12.0 : 8.0
         }
@@ -149,12 +136,14 @@ extension VisualElements {
         let valueSidePt = showsValues ? leftMarginPt : 8.0
         let (left, right) = isValueLeft ? (valueSidePt, rightMarginPt) : (rightMarginPt, valueSidePt)
 
-        // Labels of the data at the low and the high end, and those of the categories beyond them.
-        let categoryPt = axisFontSize * 2.1
-        let lowPadPt = reserveBottomForLabels ? max(10.0, axisFontSize * 1.6) : 0.0
-        let highPadPt = reserveTopForLabels ? max(10.0, axisFontSize * 1.7) : 0.0
-        let lowPt = places.categoryLabels == .low ? min(bounds.height.points * 0.30, categoryPt + lowPadPt) : max(6.0, lowPadPt)
-        let highPt = places.categoryLabels == .high ? min(bounds.height.points * 0.30, categoryPt + highPadPt) : max(6.0, highPadPt)
+        let width = max(0, bounds.width.points - left - right), spaces = midCategoryAlignment ? categories.places - 1 : categories.places
+        let names = categoryLabels(
+            categories, slot: width / Double(max(1, spaces)), fontSize: chart.look.points(chart.look.categorySize),
+            room: bounds.height.points * 0.35
+        )
+        // Half of the number at an end of the axis stands beyond it.
+        let lowPt = places.categoryLabels == .low ? names.height + 6 : axisFontSize * 0.6
+        let highPt = places.categoryLabels == .high ? names.height + 6 : axisFontSize * 0.6
         let (top, bottom) = scale.isReversed ? (lowPt, highPt) : (highPt, lowPt)
 
         let plotRect = OfficeFrame.pt(
@@ -176,13 +165,11 @@ extension VisualElements {
         }
         for (tIdx, tick) in scale.ticks.enumerated() {
             let ty = mapPlotValue(tick, scale: scale, plotRect: plotRect, isHorizontal: false)
-            let isBase = scale.isSame(tick, baseVal)
-            elements.append(.connector(Connector(
+            elements += line(
                 from: OfficePoint(x: plotRect.x, y: ty), to: OfficePoint(x: plotRect.maxX, y: ty),
-                geometry: "line",
-                stroke: isBase ? axisLineStroke(theme: theme) : gridLineStroke(theme: theme),
+                stroke: scale.isSame(tick, baseVal) ? chart.look.categoryLine ?? chart.look.valueGrid : chart.look.valueGrid,
                 name: "HGrid_\(tIdx)"
-            )))
+            )
             guard places.valueLabels != .hidden else { continue }
             let (frame, alignment) = columnLabelFrame(
                 y: ty.points, width: max(8.0, leftMarginPt - 5.0), height: tickLblH, gap: 5, place: places.valueLabels,
@@ -193,10 +180,11 @@ extension VisualElements {
                 alignment: alignment, wraps: false, name: "YTick_\(tIdx)"
             ))
         }
-        if places.innerValueAxis != nil {
-            let x = Length.pt(valueAxisX(places, plotRect: plotRect, chart: chart))
-            elements.append(axisLine(from: OfficePoint(x: x, y: plotRect.y), to: OfficePoint(x: x, y: plotRect.maxY), theme: theme))
-        }
+        let axisX = Length.pt(valueAxisX(places, plotRect: plotRect, chart: chart))
+        elements += line(
+            from: OfficePoint(x: axisX, y: plotRect.y), to: OfficePoint(x: axisX, y: plotRect.maxY), stroke: chart.look.valueLine,
+            name: "ValueAxis"
+        )
 
         if let secondaryScale, ![.none, .deleted].contains(chart.axes.secondaryValueLabels) {
             for (tIdx, tick) in secondaryScale.ticks.enumerated() {
@@ -215,51 +203,16 @@ extension VisualElements {
         if places.categoryLabels != .hidden {
             let baseY = mapPlotValue(baseVal, scale: scale, plotRect: plotRect, isHorizontal: false).points
             let frame = rowLabelFrame(
-                x: 0, width: 0, height: tickLblH, gap: places.categoryLabels == .low ? lowPadPt : highPadPt, place: places.categoryLabels,
+                x: 0, width: 0, height: names.height, gap: 2, place: places.categoryLabels,
                 axisAt: baseY, isLowBelow: !scale.isReversed, plotRect: plotRect
             )
-            appendCategoryLabels(
-                categories, midCategoryAlignment: midCategoryAlignment,
-                plotRect: plotRect, top: frame.y.points, axisFontSize: axisFontSize, tickLblH: tickLblH, into: &elements
+            let slot = plotRect.width.points / Double(max(1, spaces)), start = midCategoryAlignment ? 0 : 0.5
+            elements += names.elements(
+                in: frame, isBelow: frame.y.points >= baseY || frame.y >= plotRect.maxY,
+                place: { plotRect.x.points + slot * (Double($0) + start) }
             )
         }
         return (plotRect, elements)
-    }
-
-    private static func appendCategoryLabels(
-        _ categories: CategoryAxis,
-        midCategoryAlignment: Bool,
-        plotRect: OfficeFrame,
-        top: Double,
-        axisFontSize: Double,
-        tickLblH: Double,
-        into elements: inout [PageElement]
-    ) {
-        let count = categories.places, samples = categories.samples
-        guard count > 0 else { return }
-        let width = plotRect.width.points
-        let slotW = midCategoryAlignment ? width / Double(max(1, count - 1)) : width / Double(count)
-        let average = samples.reduce(0.0) { $0 + estimateTextWidth($1, fontSize: axisFontSize) } / Double(max(1, samples.count))
-        // A label has the room up to the next one.
-        let room = (average + 6) * (midCategoryAlignment ? Double(count - 1) / Double(count) : 1)
-        let labels = categories.labels(fitting: room > 0 ? width / room : 1, isHorizontal: false)
-        let space = labels.count > 1 ? slotW * Double(abs(labels[1].slot - labels[0].slot)) : slotW
-        for label in labels {
-            let cxPt = if midCategoryAlignment {
-                count <= 1 ? plotRect.midX.points : plotRect.x.points + slotW * Double(label.slot)
-            } else {
-                plotRect.x.points + slotW * (Double(label.slot) + 0.5)
-            }
-            let lblW = max(space * 0.95, estimateTextWidth(label.text, fontSize: axisFontSize) + 8.0)
-            elements.append(makeLabel(
-                label.text,
-                frame: OfficeFrame.pt(
-                    x: cxPt - lblW / 2.0, y: top, width: lblW, height: tickLblH
-                ),
-                fontSize: axisFontSize, bold: false, color: .scheme(.text1),
-                alignment: .center, wraps: false, name: "CatLabel_\(label.index)"
-            ))
-        }
     }
 
     static func minorGrid(of scale: AxisScale, plotRect: OfficeFrame, isHorizontal: Bool, theme: Theme) -> [PageElement] {
@@ -361,8 +314,8 @@ extension VisualElements {
         return .pt(x: x - width / 2, y: isBelow ? edge + 2 : edge - 2 - height, width: width, height: height)
     }
 
-    static func axisLine(from start: OfficePoint, to end: OfficePoint, theme: Theme) -> PageElement {
-        .connector(Connector(from: start, to: end, geometry: "line", stroke: axisLineStroke(theme: theme), name: "ValueAxis"))
+    static func line(from start: OfficePoint, to end: OfficePoint, stroke: OfficeStrokeStyle?, name: String) -> [PageElement] {
+        stroke.map { [.connector(Connector(from: start, to: end, geometry: "line", stroke: $0, name: name))] } ?? []
     }
 }
 
@@ -374,8 +327,12 @@ extension VisualElements {
         categoryCount: Int,
         isStacked: Bool
     ) -> (minVal: Double, maxVal: Double) {
+        if !isStacked {
+            let values = series.flatMap(\.values).map(sanitizeValue)
+            return (values.min() ?? 0, values.max() ?? 0)
+        }
         var (minVal, maxVal) = (0.0, 0.0)
-        if isStacked {
+        do {
             for cIdx in 0..<categoryCount {
                 var (posSum, negSum) = (0.0, 0.0)
                 for ser in series where cIdx < ser.values.count {
@@ -390,14 +347,6 @@ extension VisualElements {
                 }
                 maxVal = max(maxVal, posSum)
                 minVal = min(minVal, negSum)
-            }
-        } else {
-            for ser in series {
-                for raw in ser.values {
-                    let v = sanitizeValue(raw)
-                    minVal = min(minVal, v)
-                    maxVal = max(maxVal, v)
-                }
             }
         }
         return (minVal, maxVal)
@@ -422,8 +371,8 @@ extension VisualElements {
         return copy
     }
 
-    static func seriesColor(index: Int, explicit: OfficeColor?) -> OfficeColor {
-        if let explicit { return explicit }
+    static func automaticColor(of series: ChartSeries, at index: Int) -> OfficeColor {
+        if let shade = series.looks.automaticColor { return shade }
         let base = OfficeColor.scheme(chartAccentCycle[index % chartAccentCycle.count])
         switch index / chartAccentCycle.count {
         case 0: return base
@@ -432,31 +381,28 @@ extension VisualElements {
         }
     }
 
-    /// How a bar or slice is painted. `color` is the one that text on it has to stand out from.
+    /// How a bar or slice is painted.
     struct PointPaint {
         let fill: OfficeFillStyle
         let line: OfficeStrokeStyle?
-        let color: OfficeColor
         let explosion: Double
     }
 
     /// `automatic` is the place in the row of accent colours, for points without a colour of their own.
     static func paint(
-        at index: Int, of series: ChartSeries, automatic: Int, line: OfficeStrokeStyle? = nil
+        at index: Int, of series: ChartSeries, automatic: Int, line: OfficeStrokeStyle? = nil, isNegative: Bool = false
     ) -> PointPaint {
+        if isNegative, series.looks.invertsNegatives {
+            return PointPaint(
+                fill: .solid(.scheme(.background1)), line: OfficeStrokeStyle(width: .pt(0.75), color: .scheme(.text1)), explosion: 0
+            )
+        }
         let look = series.looks.look(at: index, color: series.color)
         let color = series.looks.fillColor(series.color)
             ?? series.looks.styleColor.map { $0.styleShade(automatic, of: series.values.count) }
-            ?? seriesColor(index: automatic, explicit: nil)
+            ?? automaticColor(of: series, at: automatic)
         let fill = look.fill ?? .solid(color)
-        let ground: OfficeColor = switch fill {
-        case .solid(let own): own
-        case .none: .scheme(.background1)
-        case .linearGradient(let stops, _), .radialGradient(let stops, _, _): stops.first?.color ?? color
-        case .pattern(_, let front, _): front
-        case .picture: color
-        }
-        return PointPaint(fill: fill, line: look.line ?? line, color: ground, explosion: look.explosion ?? 0)
+        return PointPaint(fill: fill, line: look.line ?? line, explosion: look.explosion ?? 0)
     }
 
     /// Whether the bars of an only series differ in colour, so that the legend names them instead of the series.
@@ -466,14 +412,6 @@ extension VisualElements {
         case .columnClustered, .columnStacked, .columnPercentStacked, .barClustered, .barStacked, .barPercentStacked: return true
         default: return false
         }
-    }
-
-    static func gridLineStroke(theme: Theme) -> OfficeStrokeStyle {
-        OfficeStrokeStyle(width: .pt(0.6), color: subtleGridColor(theme: theme))
-    }
-
-    static func axisLineStroke(theme: Theme) -> OfficeStrokeStyle {
-        OfficeStrokeStyle(width: .pt(1.0), color: .scheme(.text1).withOpacity(40))
     }
 
     static func categoryName(at index: Int, in chart: OfficeChart) -> String {
@@ -493,6 +431,7 @@ extension VisualElements {
         color: OfficeColor,
         alignment: OfficeTextAlignment,
         wraps: Bool,
+        rotation: Double = 0,
         name: String
     ) -> PageElement {
         let style = TextStyle(fontSize: fontSize, isBold: bold ? true : nil, color: color)
@@ -500,7 +439,7 @@ extension VisualElements {
             TextParagraph(String($0), style: style, alignment: alignment, bullet: .none)
         }
         let body = TextBody(paragraphs: paragraphs, insets: .zero, verticalAnchor: .middle, wrapsText: wraps)
-        return .textBox(TextBox(body, frame: frame, fill: .none, stroke: nil, name: name))
+        return .textBox(TextBox(body, frame: frame, fill: .none, stroke: nil, rotation: rotation, name: name))
     }
 
     static func makeRotatedAxisTitle(

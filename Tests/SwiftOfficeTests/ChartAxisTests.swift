@@ -63,14 +63,14 @@ struct ChartAxisTests {
     }
 
     @Test("Everything but bars starts at the left", arguments: [
-        (ChartKind.columnClustered, "Col_0_"), (.columnStacked, "ColStack_0_"), (.line, "Marker_0_"), (.area, "Area_0_"),
-        (.scatter, "ScatterPt_0_")
+        (ChartKind.columnClustered, "Col_0_"), (.columnStacked, "ColStack_0_"), (.line, "DataLabel_0_"),
+        (.area, "DataLabel_0_"), (.scatter, "ScatterPt_0_")
     ])
     func otherCharts(kind: ChartKind, name: String) throws {
         for (isReversed, sign) in [(false, 1.0), (true, -1)] {
-            let places = try Places(Self.chart(kind) { $0.reversesCategories = isReversed })
-            let isXY = kind == .scatter, suffix = kind == .area ? "_rect" : ""
-            #expect(try (places["\(name)1\(suffix)"].x - places["\(name)0\(suffix)"].x) * sign > 10)
+            let places = try Places(Self.chart(kind) { ($0.reversesCategories, $0.showsDataLabels) = (isReversed, true) })
+            let isXY = kind == .scatter
+            #expect(try (places["\(name)1"].x - places["\(name)0"].x) * sign > 10)
             let (labels, values) = isXY ? ("ScatterXTick_", "ScatterYTick_0") : ("CatLabel_", "YTick_0")
             #expect(try (places["\(labels)1"].x - places["\(labels)0"].x) * sign > 10)
             #expect(try (places["\(labels)1"].x - places[values].x) * sign > 0, "values stand where categories start")
@@ -100,7 +100,7 @@ struct ChartAxisTests {
         #expect(try places { ($0.axes.valueAxisCrosses, $0.reversesCategories) = (.max, true) }["YTick_0"].x < 50)
         #expect(try places(.barClustered) { $0.axes.valueAxisCrosses = .max }["ValTick_0"].y < 20)
         #expect(try places { $0.primaryAxisCrosses = .max }["CatLabel_0"].y < 20)
-        let inner = try places { $0.axes.valueAxisCrossesAt = 2 }
+        let inner = try places { ($0.axes.valueAxisCrossesAt, $0.look.valueLine) = (2, ChartLook.thinLine) }
         #expect(try inner["ValueAxis"].x > inner["Col_1_0"].x && inner["ValueAxis"].x < inner["Col_0_1"].x, "before the second category")
         #expect(try places { $0.primaryAxisCrossesAt = 20 }["CatLabel_0"].y < 120, "labels stand below the axis within the plot")
         // Labels at the axis are on top of the bars, those at an end are out of their way.

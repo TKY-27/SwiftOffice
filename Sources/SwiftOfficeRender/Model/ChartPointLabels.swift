@@ -17,7 +17,12 @@ struct ChartPointLabels: Sendable, Hashable {
         var showsCategory = false
         var showsSeries = false
         var showsSize = false
-        var separator = ", "
+        /// `nil` puts a comma between the parts, and in a pie each part on a line of its own.
+        var separator: String?
+        /// Points.
+        var fontSize: Double?
+        var isBold = false
+        var color: OfficeColor?
         /// `c:dLblPos`, or `nil` for the usual place in this kind of chart.
         var position: String?
         var format: String?
@@ -77,6 +82,11 @@ private extension ChartPointLabels.Look {
         showsSize = flag("showBubbleSize") ?? showsSize
         separator = node.firstChild(localName: "separator")?.textContent ?? separator
         position = node.firstChild(localName: "dLblPos")?.attribute(localName: "val") ?? position
+        if let own = ChartLook.textProperties(node) {
+            fontSize = ChartLook.textSize(node) ?? fontSize
+            isBold = DrawingMLChartReader.parseOptionalBool(own.attribute(localName: "b")) ?? isBold
+            color = own.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read) ?? color
+        }
         if let own = node.firstChild(localName: "numFmt") {
             let isLinked = DrawingMLChartReader.parseOptionalBool(own.attribute(localName: "sourceLinked")) == true
             format = isLinked ? nil : own.attribute(localName: "formatCode")

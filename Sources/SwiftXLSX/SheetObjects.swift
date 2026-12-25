@@ -160,8 +160,10 @@ extension SheetLayout {
                     }()
                     charts[part.object] = (chart, xml)
                     xml.flatMap { SheetShapeReader.area(of: $0, frame: frame, zoom: grid.zoom) }.map(append)
+                    var scaled = chart
+                    scaled.look.zoom = grid.zoom
                     append(.chart(ChartElement(
-                        chart.colored(byStyleOf: xml), frame: frame, name: drawing.name, altText: drawing.altText
+                        scaled, frame: frame, name: drawing.name, altText: drawing.altText
                     )))
                 }
             case .shape(let shape, let links):
