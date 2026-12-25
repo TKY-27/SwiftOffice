@@ -214,9 +214,10 @@ extension SoftwarePagePainter {
         var right = rect.x + rect.width
         for paragraph in body.paragraphs {
             let em = max(1.0, (paragraph.runs.compactMap(\.style.fontSize).max() ?? 18.0) * fontScale)
-            let advance = em * max(0.5, paragraph.style.lineSpacingMultiple ?? 1.2)
+            let advance = paragraph.style.lineHeight(of: em, scale: fontScale)
+            let space = paragraph.style.space(around: em, scale: fontScale)
             var curY = rect.y
-            right -= (paragraph.style.spacingBefore ?? 0.0) * fontScale
+            right -= space.before
 
             for run in paragraph.runs {
                 let size = max(1.0, (run.style.fontSize ?? 18.0) * fontScale)
@@ -264,7 +265,7 @@ extension SoftwarePagePainter {
                     curY += flowAdvance + tracking
                 }
             }
-            right -= advance + (paragraph.style.spacingAfter ?? 0.0) * fontScale
+            right -= advance + space.after
         }
     }
 

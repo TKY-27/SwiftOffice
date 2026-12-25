@@ -64,8 +64,6 @@ struct AppleText {
 
     private static let decorationKey = NSAttributedString.Key("SwiftOffice.RunDecoration")
     private static let defaultFontSize = 18.0
-    private static let bulletHanging: CGFloat = 18
-    private static let levelStep: CGFloat = 27
 
     private struct Line {
         var ctLine: CTLine?
@@ -178,7 +176,7 @@ struct AppleText {
         var lines: [Line] = []
         var numbering: [Int: Int] = [:]
 
-        for paragraph in body.paragraphs {
+        for (place, paragraph) in body.paragraphs.enumerated() {
             let style = paragraph.style
             let level = style.indentLevel
             let firstStyle = paragraph.runs.first {
@@ -202,19 +200,17 @@ struct AppleText {
             }
             numbering = numbering.filter { $0.key <= level }
 
-            let margin = CGFloat(level) * Self.levelStep + (bulletText == nil ? 0 : Self.bulletHanging)
-            let available = max(width - margin, 1)
             let isRightToLeft = style.isRightToLeft
-            let marginLeft = isRightToLeft ? 0 : margin
-            let breakWidth = body.wrapsText ? available : 1_000_000
-            let multiple = max((style.lineSpacingMultiple ?? 1) - lineReduction, 0.1)
             let alignment = style.alignment ?? (isRightToLeft ? .trailing : .leading)
 
             let bulletLine = bulletText.map {
-                makeBulletLine(
-                    $0, bullet: style.bullet, style: firstStyle, size: baseSize, major: major, isRightToLeft: isRightToLeft
-                )
+                CTLineCreateWithAttributedString(attributedString(
+                    [TextRun($0, style: style.bulletStyle(beside: firstStyle, size: baseSize, scale: fontScale))], fontScale: 1,
+                    major: major, isRightToLeft: isRightToLeft
+                ))
             }
+            let bulletWidth = bulletLine.map { CTLineGetTypographicBounds($0, nil, nil, nil) }
+            let starts = style.starts(bulletWidth: bulletWidth)
 
             let segments = Self.splitAtLineBreaks(TextRun.directed(paragraph.runs, isRightToLeft: isRightToLeft))
             var paragraphLines: [Line] = []
@@ -222,9 +218,9 @@ struct AppleText {
                 let attributed = attributedString(segment, fontScale: fontScale, major: major, isRightToLeft: isRightToLeft)
                 let segmentSize = segment.map { ($0.style.fontSize ?? Self.defaultFontSize) * fontScale }.max() ?? baseSize
                 guard attributed.length > 0 else {
-                    let height = 1.2 * baseSize * multiple
+                    let height = style.lineHeight(of: baseSize, scale: fontScale, reduction: lineReduction)
                     paragraphLines.append(Line(
-                        ctLine: nil, x: marginLeft, spaceBefore: 0,
+                        ctLine: nil, x: 0, spaceBefore: 0,
                         height: height, baseline: height * 0.8, spaceAfter: 0
                     ))
                     continue
@@ -233,7 +229,9 @@ struct AppleText {
                 let length = attributed.length
                 var start = 0
                 while start < length {
-                    var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(breakWidth))
+                    let lineStart = paragraphLines.isEmpty ? starts.first : starts.margin
+                    let available = max(width - lineStart, 1)
+                    var count = CTTypesetterSuggestLineBreak(typesetter, start, body.wrapsText ? Double(available) : 1_000_000)
                     if count <= 0 { count = 1 }
                     var ctLine = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
                     let isLast = start + count >= length
@@ -249,12 +247,14 @@ struct AppleText {
                     let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(ctLine))
                     let lineWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading)) - trailing
                     let natural = ascent + descent
-                    let height = max(natural + leading, 1.2 * segmentSize) * multiple
+                    // Fonts that need more than single spacing get it, unless the height is fixed.
+                    let factor = style.hasFixedLines ? 1 : max((natural + leading) / (1.2 * segmentSize), 1)
+                    let height = style.lineHeight(of: segmentSize, scale: fontScale, reduction: lineReduction) * factor
                     // What a right-to-left line does not fill is on its left. So are the spaces that it ends with, before
                     // the origin of the line.
                     let isRagged = !isStretched && (alignment == .justified || alignment == .distributed)
                     let side = isRightToLeft && isRagged ? .trailing : alignment
-                    let x = marginLeft + Self.offset(of: side, slack: available - lineWidth)
+                    let x = (isRightToLeft ? 0 : lineStart) + Self.offset(of: side, slack: available - lineWidth)
                     paragraphLines.append(Line(
                         ctLine: ctLine, x: x, spaceBefore: 0, height: height,
                         baseline: ascent + (height - natural) / 2, spaceAfter: 0
@@ -264,13 +264,14 @@ struct AppleText {
             }
 
             if let bulletLine, !paragraphLines.isEmpty {
-                let bulletWidth = isRightToLeft ? CGFloat(CTLineGetTypographicBounds(bulletLine, nil, nil, nil)) : 0
-                let bulletX = isRightToLeft ? available + Self.bulletHanging - bulletWidth : marginLeft - Self.bulletHanging
-                paragraphLines[0].bullet = (bulletLine, bulletX)
+                paragraphLines[0].bullet = (bulletLine, isRightToLeft ? width - starts.bullet - (bulletWidth ?? 0) : starts.bullet)
             }
             if !paragraphLines.isEmpty {
-                paragraphLines[0].spaceBefore = (style.spacingBefore ?? 0) * fontScale
-                paragraphLines[paragraphLines.count - 1].spaceAfter += (style.spacingAfter ?? 0) * fontScale
+                let space = style.space(around: paragraph.largestSize(default: Self.defaultFontSize) * fontScale, scale: fontScale)
+                if place > 0 || body.spacesEnds == true { paragraphLines[0].spaceBefore = space.before }
+                if place < body.paragraphs.count - 1 || body.spacesEnds == true {
+                    paragraphLines[paragraphLines.count - 1].spaceAfter += space.after
+                }
             }
             lines.append(contentsOf: paragraphLines)
         }
@@ -412,27 +413,6 @@ struct AppleText {
         return String(String.UnicodeScalarView(text.unicodeScalars.map { sign in
             SymbolFont.fonts(with: sign).first { $0.font == font }.flatMap { Unicode.Scalar($0.place) } ?? sign
         }))
-    }
-
-    private func makeBulletLine(
-        _ text: String,
-        bullet: BulletStyle,
-        style: TextStyle,
-        size: Double,
-        major: Bool,
-        isRightToLeft: Bool
-    ) -> CTLine {
-        var bulletStyle = style
-        bulletStyle.isUnderlined = false
-        bulletStyle.isStrikethrough = false
-        bulletStyle.highlightColor = nil
-        bulletStyle.baselineOffsetPercent = nil
-        if case .character(_, let fontName?) = bullet {
-            bulletStyle.fonts = FontSet(latin: fontName, eastAsian: style.fonts.eastAsian)
-        }
-        bulletStyle.fontSize = size
-        let attributed = attributedString([TextRun(text, style: bulletStyle)], fontScale: 1, major: major, isRightToLeft: isRightToLeft)
-        return CTLineCreateWithAttributedString(attributed)
     }
 
     /// Without one, the first letter would decide about the direction.

@@ -95,7 +95,13 @@ extension Cell {
             ?? [CellTextRun(text: formatted.text, style: font)]
         for index in runs.indices { runs[index].text = SymbolFont.text(runs[index].text, font: runs[index].style.fonts.latin) }
         var autofit = TextAutofit.none
-        if let direction = rotatedDirection {
+        if turn != nil {
+            var body = TextBody(
+                paragraphs: CellTextRun.paragraphs(runs, alignment: alignment), insets: .zero, verticalAnchor: verticalAnchor
+            )
+            body.wrapsText = false
+            return body
+        } else if let direction = rotatedDirection {
             // Along the turned line, the bottom of the cell is where text that runs upwards starts.
             let isUpwards = direction == .rotate270
             let along: OfficeTextAlignment = switch verticalAnchor {
@@ -147,6 +153,32 @@ extension Cell {
 
     var isRotated: Bool { rotatedDirection != nil }
 
+    /// Degrees counterclockwise for text that is neither level nor upright.
+    private var turn: Double? { style.textRotation.flatMap { (-89...89).contains($0) && $0 != 0 ? Double($0) : nil } }
+
+    /// The text of `body` turned around its middle, so that it touches the sides of the cell that it is aligned to. Like
+    /// Excel, it runs beyond the others.
+    func turnedBox(_ body: TextBody, in cell: OfficeFrame, zoom: Double) -> TextBox? {
+        guard let turn, !body.plainText.isEmpty else { return nil }
+        let size = KinsokuTextLayout.size(of: body, width: 1_000_000, defaultFontSize: 11 * zoom)
+        let (width, height) = (size.width + 1, size.height), angle = turn * .pi / 180
+        let reach = (x: (width * cos(angle) + height * abs(sin(angle))) / 2, y: (width * abs(sin(angle)) + height * cos(angle)) / 2)
+        let padding = 5 * 0.75 / 2 * zoom
+        let x = switch body.paragraphs[0].style.alignment {
+        case .center: cell.midX.points
+        case .trailing: cell.maxX.points - padding - reach.x
+        default: cell.x.points + padding + reach.x
+        }
+        let y = switch body.verticalAnchor {
+        case .top: cell.y.points + reach.y
+        case .middle: cell.midY.points
+        case .bottom: cell.maxY.points - reach.y
+        }
+        return TextBox(
+            body, frame: .pt(x: x - width / 2, y: y - height / 2, width: width, height: height), fill: .none, rotation: -turn
+        )
+    }
+
     /// Where the link of the cell leads outside this workbook, if pages may contain it.
     var webAddress: String? {
         hyperlink.flatMap { Worksheet.isExternalLink($0) ? LinkSafety.pageAddress($0) : nil }
@@ -162,7 +194,7 @@ extension Cell {
     private var rotatedDirection: TextDirection? {
         switch style.textRotation ?? 0 {
         case 90: .rotate270
-        case 180: .rotate90
+        case -90: .rotate90
         case 255: .stacked
         default: nil
         }
