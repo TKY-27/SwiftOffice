@@ -512,7 +512,7 @@ extension OPCPackage {
             copy.children = [.element(encodeCustomValue(value))]
             return copy
         }
-        var next = (result.compactMap { $0.attribute(localName: "pid").flatMap(Int.init) }.max() ?? 1) + 1
+        var next = max(2, nextNumber(after: result.compactMap { $0.attribute(localName: "pid").flatMap(Int.init) }))
         for name in values.keys.sorted() where !known.contains(name) {
             guard let value = values[name] else { continue }
             result.append(XMLElement(

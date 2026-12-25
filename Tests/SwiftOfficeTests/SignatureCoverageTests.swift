@@ -527,8 +527,7 @@ struct SignatureCoverageTests {
         func bytes(_ hex: String) throws -> [UInt8] {
             hex.isEmpty ? [] : try #require(BigUInt(hex: hex)).toBigEndianBytes(paddedTo: hex.count / 2)
         }
-        let url = try #require(Bundle.module.url(forResource: "selection", withExtension: "json", subdirectory: "Fixtures/Wycheproof"))
-        for group in try JSONDecoder().decode(Wycheproof.self, from: Data(contentsOf: url)).groups {
+        for group in try JSONDecoder().decode(Wycheproof.self, from: fixtureData("Wycheproof/selection.json")).groups {
             let isRSA = group.file.hasPrefix("rsa"), isP256 = group.file.contains("secp256r1")
             let key: X509PublicKey? = if let modulus = group.modulus, let exponent = group.exponent {
                 .rsa(modulus: Array(try bytes(modulus).drop { $0 == 0 }), exponent: try bytes(exponent))

@@ -4,6 +4,13 @@ import SwiftOfficeRender
 @testable import SwiftXLSX
 import Testing
 
+#if os(WASI)
+/// A time limit there always waits until it is over, because one thread runs both.
+private let stopsSlowRules = ConditionTrait.enabled(if: true)
+#else
+private let stopsSlowRules = TimeLimitTrait.timeLimit(.minutes(15))
+#endif
+
 /// What the pages of a workbook show of the conditional formats in its file.
 @Suite("Conditional formats on pages")
 struct ConditionalFormatTests {
@@ -505,7 +512,7 @@ extension ConditionalFormatTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(15))) func manyRulesInOneElementAreWrittenQuickly() throws {
+    @Test(stopsSlowRules) func manyRulesInOneElementAreWrittenQuickly() throws {
         let rules = (1...20_000).map { "<cfRule type=\"expression\" priority=\"\($0)\"><formula>A1=\($0)</formula></cfRule>" }.joined()
         let formats = "<conditionalFormatting sqref=\"A1:A2\">\(rules)</conditionalFormatting>"
         var book = try Fixture(rows: [[1], [2]], formats: formats).workbook()
@@ -847,7 +854,7 @@ extension ConditionalFormatTests {
     // MARK: - Large sheets
 
     /// Each formula names all cells. Going through them for every cell would take minutes.
-    @Test("Rules for many cells are fast", .timeLimit(.minutes(15)), arguments: [
+    @Test("Rules for many cells are fast", stopsSlowRules, arguments: [
         "SUMIF($A$1:$A1,$A1)&gt;25000", "COUNTIFS($A$1:$A1,$A1,$A$1:$A1,$A1)*A1&gt;25000",
         "A1&gt;AVERAGE($A$1:$A$50000)", "A1&gt;SUM(Data!$A:$A)/COUNT(All)", "COUNTIF($A$1:$A$50000,A1)+(A1&gt;25000)&gt;1"
     ])

@@ -17,8 +17,7 @@ struct TextShapingTests {
     // MARK: - Unicode bidirectional algorithm
 
     private static func lines(_ name: String) throws -> [Substring] {
-        let url = try #require(Bundle.module.url(forResource: name, withExtension: "txt", subdirectory: "Fixtures/Bidi"))
-        return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("#") }
+        String(decoding: try fixtureData("Bidi/\(name).txt"), as: UTF8.self).split(separator: "\n").filter { !$0.hasPrefix("#") }
     }
 
     /// Levels and visual order as the test files write them, without the characters that rule X9 removes.
@@ -237,7 +236,7 @@ struct TextShapingTests {
         #expect(try Self.shape("ببا", font: bare).glyphs.map { Int($0.id) } == [Font.alef, Font.beh, Font.beh])
     }
 
-    @Test("Damaged layout tables neither crash nor run away", .timeLimit(.minutes(15)))
+    @Test("Damaged layout tables neither crash nor run away", stopsEndlessLoops)
     func damagedTables() throws {
         var seed: UInt64 = 42
         func random(_ limit: Int) -> Int {
@@ -270,7 +269,7 @@ struct TextShapingTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(15)))
+    @Test(stopsEndlessLoops)
     func textWithoutSpacesIsShapedInParts() throws {
         #expect(Font.isRegistered)
         let style = TextStyle(fonts: FontSet(latin: Font.family, complexScript: Font.family))

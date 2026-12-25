@@ -204,7 +204,7 @@ extension OfficeExportFormat {
         for (index, file) in files.enumerated() {
             let content = try data(index)
             try OfficeError.accessingFile("Cannot write '\(file.path)'") {
-                try content.write(to: file, options: replacing ? .atomic : .withoutOverwriting)
+                try content.write(to: file, options: replacing ? [] : .withoutOverwriting) // There are no atomic writes.
             }
         }
         #else

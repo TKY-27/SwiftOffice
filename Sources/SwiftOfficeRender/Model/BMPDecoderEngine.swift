@@ -34,7 +34,7 @@ enum BMPDecoderEngine {
         guard !o1 else { throw .limitExceeded("BMP row stride overflow") }
         let rowStride = ((bitsPerRow + 31) / 32) * 4
         let (reqBytes, o2) = rowStride.multipliedReportingOverflow(by: hdr.height)
-        guard !o2, hdr.pixelOffset + reqBytes <= bytes.count else {
+        guard !o2, reqBytes <= bytes.count - hdr.pixelOffset else {
             throw .unsupportedPicture("BMP pixel data is truncated")
         }
 
@@ -84,8 +84,8 @@ enum BMPDecoderEngine {
 
     private static func parseHeader(_ bytes: [UInt8]) throws(OfficeError) -> ParsedHeader {
         guard bytes.count >= 26 else { throw .unsupportedPicture("Truncated BMP header") }
-        let (pixelOffset, dibSize) = (Int(u32LE(bytes, 10)), Int(u32LE(bytes, 14)))
-        guard dibSize >= 12, 14 + dibSize <= bytes.count, pixelOffset <= bytes.count else {
+        let (pixelOffset, dibSize) = (Int(clamping: u32LE(bytes, 10)), Int(clamping: u32LE(bytes, 14)))
+        guard dibSize >= 12, dibSize <= bytes.count - 14, pixelOffset <= bytes.count else {
             throw .unsupportedPicture("Invalid BMP DIB header offset or size")
         }
 
@@ -118,7 +118,7 @@ enum BMPDecoderEngine {
             planes: Int(u16LE(bytes, 26)),
             bpp: Int(u16LE(bytes, 28)),
             compression: u32LE(bytes, 30),
-            clrUsed: Int(u32LE(bytes, 46)),
+            clrUsed: Int(clamping: u32LE(bytes, 46)),
             dpiX: xPpm > 0 ? Double(xPpm) * 0.0254 : 72.0,
             dpiY: yPpm > 0 ? Double(yPpm) * 0.0254 : 72.0
         )

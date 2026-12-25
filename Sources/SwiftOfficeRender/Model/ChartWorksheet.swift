@@ -37,7 +37,7 @@ struct ChartSheetXML {
                 guard column > cells.last?.column ?? 0 else { return nil }
                 cells.append((column, cell))
             }
-            guard number > rows.last?.number ?? 0 else { return nil }
+            guard number > rows.last?.number ?? 0, number <= 1_048_576 else { return nil }
             rows.append((number, row, cells))
             filled += ranges(cells.compactMap { $0.element.firstChild(localName: "f") }.filter {
                 ["array", "dataTable"].contains($0.attribute(localName: "t"))
@@ -190,7 +190,7 @@ struct ChartTable {
 
     private var range: ChartRange? { element.attribute(localName: "ref").flatMap { try? ChartRange("x!" + $0) } }
     private var hasHeader: Bool { element.attribute(localName: "headerRowCount") != "0" }
-    private var totals: Int { element.attribute(localName: "totalsRowCount").flatMap(Int.init) ?? 0 }
+    private var totals: Int { element.attribute(localName: "totalsRowCount").flatMap(Int.init).map { min(max($0, 0), 1_048_576) } ?? 0 }
 
     func contains(_ cell: ChartCell) -> Bool {
         range?.contains(cell) ?? false
@@ -243,7 +243,7 @@ struct ChartTable {
         }
         let nodes = columns.elementChildren
         try Self.check(name, in: nodes)
-        let id = (nodes.compactMap { $0.attribute(localName: "id").flatMap(Int.init) }.max() ?? 0) + 1
+        let id = nextNumber(after: nodes.compactMap { $0.attribute(localName: "id").flatMap(Int.init) })
         let tag = nodes.first?.name ?? "tableColumn"
         columns.append(XMLElement(tag, [("id", String(id)), ("name", Self.escaped(name))]))
         columns[attribute: "count"] = String(nodes.count + 1)

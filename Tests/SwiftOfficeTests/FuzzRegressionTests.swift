@@ -88,7 +88,7 @@ struct FuzzRegressionTests {
         #expect(try Presentation(data: deck.data()).slides.count == 2)
     }
 
-    @Test("A merged range as large as the sheet is converted without visiting its cells", .timeLimit(.minutes(15)))
+    @Test("A merged range as large as the sheet is converted without visiting its cells", stopsEndlessLoops)
     func hugeMergedRange() throws {
         var sheet = Worksheet(name: "S", rows: [["a", "b", "c", "d"], ["e", "f", "g", "h"]])
         sheet.mergedRanges = [try CellRange("B1:C2"), try CellRange("A4:XFD1048576")]
