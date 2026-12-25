@@ -60,7 +60,27 @@ struct SVGDrawing {
             ],
             elements: draw(elements, prefix: prefix, mapping: SVGFrameMapping())
         )
-        return try XMLWriter.serializeElement(root)
+        do {
+            return try XMLWriter.serializeElement(root)
+        } catch {
+            // A cell can hold control characters in an escaped form. XML has no place for them, and pages do not show them.
+            return try XMLWriter.serializeElement(Self.withoutControlCharacters(root))
+        }
+    }
+
+    private static func withoutControlCharacters(_ element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+        func clean(_ text: String) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        }
+        var copy = element
+        for index in copy.attributes.indices { copy.attributes[index].value = clean(copy.attributes[index].value) }
+        copy.children = element.children.map { child in
+            switch child {
+            case .element(let inner): .element(withoutControlCharacters(inner))
+            case .text(let text): .text(clean(text))
+            }
+        }
+        return copy
     }
 
     private func draw(

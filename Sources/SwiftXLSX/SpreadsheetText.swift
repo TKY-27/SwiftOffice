@@ -247,9 +247,15 @@ extension Workbook {
         return result + "</body></html>"
     }
 
+    /// For text and for attributes in double quotes. Control characters, which a cell can hold, have no place in a page.
     static func htmlEscape(_ text: String) -> String {
-        text.replacingOccurrences(of: "&", with: "&amp;")
+        var text = text
+        if XMLWriter.containsInvalidXMLCharacters(text) != nil {
+            text = String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        }
+        return text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 }

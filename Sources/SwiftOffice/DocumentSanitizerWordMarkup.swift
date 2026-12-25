@@ -482,7 +482,9 @@ enum WordXMLVanishStripper {
             let style = element.firstChild(localName: "tblPr")?.firstChild(localName: "tblStyle")?.attribute(localName: "val")
             tableHidden = style.flatMap { styles.styleStates[$0] } ?? false
         case "p":
-            paragraphHidden = resolveParagraph(&element, styles: styles)
+            // The properties of a paragraph mark say nothing about the text.
+            let style = element.firstChild(localName: "pPr")?.firstChild(localName: "pStyle")?.attribute(localName: "val")
+            paragraphHidden = style.flatMap { styles.styleStates[$0] } ?? styles.defaultParagraphStyle
         default:
             break
         }
@@ -514,19 +516,6 @@ enum WordXMLVanishStripper {
         element.children = keptChildren
         if removed > 0 { SanitizerRevisions.restoreParagraph(in: &element) }
         return removed
-    }
-
-    private static func resolveParagraph(_ element: inout CoreXMLElement, styles: ResolvedVanishStyles) -> Bool {
-        guard var pPr = element.firstChild(localName: "pPr") else { return styles.defaultParagraphStyle }
-        let style = pPr.firstChild(localName: "pStyle")?.attribute(localName: "val")
-        var hidden = style.flatMap { styles.styleStates[$0] } ?? styles.defaultParagraphStyle
-        if var pRPr = pPr.firstChild(localName: "rPr"), let explicit = explicitVanishState(pRPr) {
-            hidden = hidden || explicit
-            removeVanishTags(from: &pRPr)
-            replaceFirstChild(in: &pPr, localName: "rPr", with: pRPr)
-            replaceFirstChild(in: &element, localName: "pPr", with: pPr)
-        }
-        return hidden
     }
 
     private static func isHiddenRow(_ element: CoreXMLElement) -> Bool {

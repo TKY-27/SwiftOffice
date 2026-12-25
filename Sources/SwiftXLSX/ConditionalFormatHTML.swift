@@ -81,15 +81,31 @@ extension Workbook {
         var row = 0
         // Very large sheets are lists of addresses and values.
         let isGrid = sheet.hasTextGrid
+        var nextMerges = isGrid ? sheet.mergedRanges.map(\.normalized).sorted { $0.start < $1.start }[...] : []
+        var merges: [CellRange] = []
         sheet.forEachTextRow(epoch1904: uses1904DateSystem) { texts in
             row += 1
             result += "<tr>"
+            merges.removeAll { $0.end.row < row }
+            while let merge = nextMerges.first, merge.start.row <= row {
+                merges.append(nextMerges.removeFirst())
+                if merges.count > 1 { merges.sort { $0.start.column < $1.start.column } }
+            }
+            var passed = 0
             for (column, text) in texts.enumerated() {
                 let address = isGrid ? CellAddress(uncheckedRow: row, column: column + 1)
                     : column == 1 ? try? CellAddress(texts[0]) : nil
+                while passed < merges.count, merges[passed].end.column <= column { passed += 1 }
+                var span = ""
+                if passed < merges.count, let address, merges[passed].contains(address) {
+                    let merge = merges[passed]
+                    guard merge.start == address else { continue }
+                    let columns = min(merge.end.column, texts.count) - column, rows = min(65_534, merge.rowCount)
+                    span = (columns > 1 ? " colspan=\"\(columns)\"" : "") + (rows > 1 ? " rowspan=\"\(rows)\"" : "")
+                }
                 let look = address.flatMap { looks[$0] }
                 let css = look?.css ?? ""
-                result += css.isEmpty ? "<td>" : "<td style=\"\(css)\">"
+                result += css.isEmpty ? "<td\(span)>" : "<td\(span) style=\"\(css)\">"
                 if let icon = look?.icon, icon.isKnown {
                     icons.insert(icon)
                     result += "<svg width=\"1em\" height=\"1em\"><use href=\"#\(icon.htmlID)\"/></svg> "

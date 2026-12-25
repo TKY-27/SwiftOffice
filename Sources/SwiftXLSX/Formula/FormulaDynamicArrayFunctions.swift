@@ -128,7 +128,8 @@ extension FormulaEvaluationEngine {
         try requireArgs(arguments, 1...4)
         let mat = valueToMatrix(evaluateAST(arguments[0], context: context))
         let byCol = try argBool(arguments, 3, default: false, context: context)
-        let maxIdx = byCol ? mat[0].count : mat.count
+        // Rows are sorted by one of the columns, and columns by one of the rows.
+        let maxIdx = byCol ? mat.count : mat[0].count
         let idxVec = (arguments.count >= 2 && arguments[1] != .omitted)
             ? valueToMatrix(evaluateAST(arguments[1], context: context)).flatMap { $0 } : [.number(1)]
         let ordVec = (arguments.count >= 3 && arguments[2] != .omitted)
