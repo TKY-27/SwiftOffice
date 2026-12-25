@@ -722,7 +722,15 @@ struct ODSContentWriter {
         }
 
         let link = cell.hyperlink.map { OpenFormulaConverter.toOpenLink($0, sheet: sheetName) }
-        let displayStr = applyCellValueAttributes(cell.value, into: &attrs)
+        let displayStr: String?
+        if let format = cell.style.numberFormat, registry.showsOnlyTime(format),
+           let time = ODFNumberFormats.days(of: cell.value).flatMap(ODFNumberFormats.duration) {
+            attrs["office:value-type"] = "time"
+            attrs["office:time-value"] = time
+            displayStr = time
+        } else {
+            displayStr = applyCellValueAttributes(cell.value, into: &attrs)
+        }
         var children: [XMLElement] = []
         if let text = displayStr {
             children = buildCellParagraphs(text: text, hyperlink: link)

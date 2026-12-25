@@ -7,7 +7,7 @@ private typealias XMLElement = SwiftOfficeCore.XMLElement
 /// Number formats of Excel, such as `#,##0.00 [$€-407]`, and the data styles of OpenDocument that say the same.
 enum ODFNumberFormats {
     /// The number that Excel has for a language and country, and the currency that is meant when a style names none.
-    private static let locales: [(id: Int, language: String, country: String, currency: String)] = [
+    static let locales: [(id: Int, language: String, country: String, currency: String)] = [
         (0x409, "en", "US", "$"), (0x809, "en", "GB", "£"), (0xC09, "en", "AU", "$"), (0x1009, "en", "CA", "$"),
         (0x1409, "en", "NZ", "$"), (0x1809, "en", "IE", "€"), (0x1C09, "en", "ZA", "R"), (0x4009, "en", "IN", "₹"),
         (0x4809, "en", "SG", "$"), (0x3409, "en", "PH", "₱"), (0x407, "de", "DE", "€"), (0xC07, "de", "AT", "€"),
@@ -55,6 +55,10 @@ enum ODFNumberFormats {
         } else if parts.count >= 2, let positive = formats[">0"], let negative = formats["<0"] {
             let isText = ODFXML.hasLocalName(style, "text-style")
             result = ([positive, negative] + (isText ? [formats["=0"] ?? positive, base] : [base])).joined(separator: ";")
+        } else if parts.count == 1, ODFXML.hasLocalName(style, "text-style"), let all = parts[0].condition.split(separator: "<=").first,
+                  Double(all).map({ $0 > 1e300 }) == true {
+            // LibreOffice writes `0.0;@` as a style for text and one for all numbers.
+            result = parts[0].color + parts[0].code + ";" + base
         } else if (1...2).contains(parts.count), parts.allSatisfy({ isCondition($0.condition) }) {
             result = (parts.map { "\($0.color)[\($0.condition)]\($0.code)" } + [base]).joined(separator: ";")
         } else {
@@ -76,17 +80,14 @@ enum ODFNumberFormats {
     }
 
     private static func section(_ style: XMLElement) -> (color: String, code: String)? {
-        // shortcut: all dates look the same, until the elements of date styles are read.
-        if ODFXML.hasLocalName(style, "date-style") { return ("", "yyyy-mm-dd") }
-        if ODFXML.hasLocalName(style, "time-style") { return ("", "hh:mm:ss") }
+        if ODFXML.hasLocalName(style, "date-style") { return dateSection(style) ?? ("", "yyyy-mm-dd") }
+        if ODFXML.hasLocalName(style, "time-style") { return dateSection(style) ?? ("", "hh:mm:ss") }
         let isPercentage = ODFXML.hasLocalName(style, "percentage-style")
         var color = "", result = ""
         for child in style.elementChildren {
             switch ODFXML.localName(of: child.name) {
             case "map": break
-            case "text-properties":
-                let value = ODFXML.attr(child, "fo:color", local: "color")?.lowercased()
-                color = colors.first { $0.value == value }.map { "[\($0.key)]" } ?? ""
+            case "text-properties": color = excelColor(child)
             case "text":
                 let pieces = child.textContent.split(separator: "%", omittingEmptySubsequences: false).map { literal($0) }
                 result += pieces.joined(separator: isPercentage ? "%" : "\\%")
@@ -96,6 +97,7 @@ enum ODFNumberFormats {
             case "scientific-number":
                 let exponent = max(1, min(10, integer(child, "min-exponent-digits") ?? 2))
                 result += digits(child, isPercentage: true) + "E+" + String(repeating: "0", count: exponent)
+            case "fraction": result += excelFraction(child)
             case "currency-symbol": result += currency(child, in: style)
             default: return nil
             }
@@ -103,14 +105,19 @@ enum ODFNumberFormats {
         return (color, result)
     }
 
-    /// Excel writes these characters without quotes.
-    private static func literal(_ text: Substring) -> String {
-        if text.allSatisfy({ " $-+()".contains($0) }) { return String(text) }
+    static func excelColor(_ properties: SwiftOfficeCore.XMLElement) -> String {
+        let value = ODFXML.attr(properties, "fo:color", local: "color")?.lowercased()
+        return colors.first { $0.value == value }.map { "[\($0.key)]" } ?? ""
+    }
+
+    /// Excel writes the characters in `plain` without quotes.
+    static func literal(_ text: Substring, plain: String = " $-+()") -> String {
+        if text.allSatisfy(plain.contains) { return String(text) }
         if text.count == 1 || text.contains("\"") { return text.map { "\\\($0)" }.joined() }
         return "\"\(text)\""
     }
 
-    private static func integer(_ element: XMLElement, _ name: String) -> Int? {
+    static func integer(_ element: SwiftOfficeCore.XMLElement, _ name: String) -> Int? {
         ODFXML.attr(element, "number:" + name, local: name).flatMap(Int.init)
     }
 
@@ -157,10 +164,12 @@ enum ODFNumberFormats {
 
     // MARK: To OpenDocument
 
-    private struct Section {
-        var elements: [XMLElement] = []
+    struct Section {
+        var elements: [SwiftOfficeCore.XMLElement] = []
         var condition: String?
         var kind = "number"
+        /// Of the style, such as its language.
+        var attributes: [String: String] = [:]
 
         mutating func add(_ text: String) {
             if let last = elements.last, last.name == "number:text" {
@@ -171,14 +180,15 @@ enum ODFNumberFormats {
         }
     }
 
-    /// The data styles for a format, with the one called `name` last. `nil` for dates, fractions and digits in several groups.
+    /// The data styles for a format, with the one called `name` last. `nil` for digits in several groups.
     static func dataStyles(for format: String, name: String) -> [SwiftOfficeCore.XMLElement]? {
         // The fourth section is for text, which has no style of its own here.
         var sections: [Section] = []
         for text in SpreadsheetFormat.sections(of: format).prefix(3) {
-            guard let section = parse(text) else { return nil }
+            guard let section = systemDate(format) ?? dateSection(text) ?? parse(text) else { return nil }
             sections.append(section)
         }
+        if sections.count > 1, sections.last?.kind == "text" { sections.removeLast() }
         guard let base = sections.last else { return nil }
         let others = sections.dropLast()
         let usual = others.count == 1 ? [">=0"] : [">0", "<0"]
@@ -187,13 +197,16 @@ enum ODFNumberFormats {
         for (index, section) in others.enumerated() {
             let part = "\(name)P\(index)"
             styles.append(XMLElement(
-                odfName: "number:\(section.kind)-style", ["style:name": part, "style:volatile": "true"], elements: section.elements
+                odfName: "number:\(section.kind)-style",
+                section.attributes.merging(["style:name": part, "style:volatile": "true"]) { $1 }, elements: section.elements
             ))
             maps.append(XMLElement(odfName: "style:map", [
                 "style:condition": "value()" + (section.condition ?? usual[index]), "style:apply-style-name": part
             ]))
         }
-        styles.append(XMLElement(odfName: "number:\(base.kind)-style", ["style:name": name], elements: base.elements + maps))
+        styles.append(XMLElement(
+            odfName: "number:\(base.kind)-style", base.attributes.merging(["style:name": name]) { $1 }, elements: base.elements + maps
+        ))
         return styles
     }
 
@@ -229,6 +242,11 @@ enum ODFNumberFormats {
             case "0", "#", "?", ".":
                 guard !hasDigits else { return nil }
                 hasDigits = true
+                if let (fraction, length) = openFraction(String(character) + rest) {
+                    section.elements.append(fraction)
+                    rest = rest.dropFirst(length - 1)
+                    continue
+                }
                 let run = String(character) + rest.prefix { "0#?,.".contains($0) }
                 rest = rest.dropFirst(run.count - 1)
                 guard let number = number(run, exponent: &rest) else { return nil }
@@ -248,11 +266,12 @@ enum ODFNumberFormats {
         return section
     }
 
-    private static func read(bracket: Substring, into section: inout Section) -> Bool {
+    @discardableResult
+    static func read(bracket: Substring, into section: inout Section) -> Bool {
         if bracket.first == "$" {
             let parts = bracket.dropFirst().split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
             guard let sign = parts.first, !sign.isEmpty else { return true }
-            let id = parts.count > 1 ? Int(parts[1], radix: 16).map { $0 & 0xFFFF } : nil
+            let id = parts.count > 1 ? Int64(parts[1], radix: 16).map { Int($0 & 0xFFFF) } : nil
             let locale = locales.first { $0.id == id }
             section.kind = "currency"
             section.elements.append(.odfText(

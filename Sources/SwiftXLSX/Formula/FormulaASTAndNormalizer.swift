@@ -503,6 +503,7 @@ extension ExcelNameNormalizer {
                 continue
             }
             if ch == "[" {
+                if chars[(i + 1)...].first(where: { $0 != " " }) == "@" { return true }
                 var depth = 0
                 while i < chars.count {
                     if chars[i] == "'" && i + 1 < chars.count { i += 2; continue }
@@ -564,18 +565,12 @@ extension ExcelNameNormalizer {
         }
     }
 
+    /// `Table[@Column]` is only how Excel shows `Table[[#This Row],[Column]]`; it refuses files with the short form.
     private static func formatStructuredRef(_ sref: StructuredReference) -> String {
         let prefix = sref.tableName ?? ""
         var sref = sref
         sref.startColumn = sref.startColumn.map(StructuredReference.escapeColumn)
         sref.endColumn = sref.endColumn.map(StructuredReference.escapeColumn)
-        if sref.items == [.thisRow], let c1 = sref.startColumn {
-            if let c2 = sref.endColumn, c2 != c1 {
-                return "\(prefix)[@[\(c1)]:[\(c2)]]"
-            }
-            let needsInner = c1.contains(where: { !$0.isLetter && !$0.isNumber && $0 != "_" })
-            return needsInner ? "\(prefix)[@[\(c1)]]" : "\(prefix)[@\(c1)]"
-        }
         if sref.items.isEmpty, let c1 = sref.startColumn {
             if let c2 = sref.endColumn, c2 != c1 {
                 return "\(prefix)[[\(c1)]:[\(c2)]]"

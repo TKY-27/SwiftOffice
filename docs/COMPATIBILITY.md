@@ -75,7 +75,7 @@ LibreOffice can refuse a DOCX containing comment references in notes, headers or
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
-Errors keep their type. LibreOffice writes them in the language of the user, such as `#WERT!`, and they are read in 16 languages. An error that is not known becomes `#VALUE!`. Number formats keep digits, currencies, words, colors and conditions in both directions. Dates and times are written and read in one format each, and fractions as plain numbers.
+Errors keep their type. LibreOffice writes them in the language of the user, such as `#WERT!`, and they are read in 16 languages. An error that is not known becomes `#VALUE!`. Number formats keep digits, currencies, words, colors and conditions in both directions. So do dates, times and fractions, with their language and the Japanese and Taiwanese eras. The short dates of Excel (formats 14 and 22) stay in the order of the region. Quarters, weeks and other calendars have no counterpart in Excel, and such a date becomes `yyyy-mm-dd`. A space between references in Excel is the `!` of OpenDocument, and a comma that joins them is `~`.
 
 ## Conversion warnings
 

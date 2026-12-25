@@ -145,6 +145,7 @@ struct SanitizerMarkup {
 
     private mutating func scrubChildren(of element: inout CoreXMLElement, scope outer: [String: String]) {
         let scope = SanitizerNamespace.scope(of: element, in: outer)
+        if options.removesMetadata { scrubMetadataAttributes(of: &element, scope: scope) }
         if options.removesExternalLinks { scrubAttributes(of: &element, scope: scope) }
         noteSharedString(element, scope: scope)
         guard !element.children.isEmpty else { return }
@@ -184,7 +185,7 @@ struct SanitizerMarkup {
     /// Containers that are invalid once their last entry is gone.
     private static let containers: Set<String> = [
         "hyperlinks", "oleObjects", "externalReferences", "definedNames", "dataValidations", "conditionalFormatting",
-        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "childTnLst", "ext", "extLst"
+        "conditionalFormattings", "sparklines", "webPublishItems", "custShowLst", "custDataLst", "childTnLst", "ext", "extLst"
     ]
 
     private static func isEmptied(_ element: CoreXMLElement) -> Bool {
@@ -197,7 +198,13 @@ struct SanitizerMarkup {
         if options.removesMetadata, child.localName == "absPath" { return .drop }
         let namespace = SanitizerNamespace.name(of: child, in: scope)
         if SanitizerNamespace.spreadsheet.contains(namespace), let verdict = workbookVerdict(for: &child) { return verdict }
+        if options.removesMetadata, SanitizerNamespace.word.contains(namespace),
+           ["rsids", "rsid", "printerSettings"].contains(child.localName) { return .drop }
         if stripsHidden {
+            if child.localName == "docVars" || child.localName == "tags" && lostRelationship(child, scope: scope) {
+                removedHiddenItems += 1
+                return .drop
+            }
             if child.localName == "custShow", child.firstChild(localName: "sldLst")?.elementChildren.isEmpty != false { return .drop }
             dropStaleChartCache(in: &child, namespace: namespace)
         }
@@ -395,6 +402,17 @@ struct SanitizerMarkup {
         "textlink", "macro", "fmlaLink", "fmlaRange", "fmlaMacro", "fmlaGroup", "fmlaTxbx", "linkedCell", "listFillRange"
     ]
     private static let queryAttributes: Set<String> = ["connectionId", "queryTableFieldId"]
+
+    /// The numbers of Word's editing sessions, which tie documents and authors together, and references to removed printer settings.
+    private mutating func scrubMetadataAttributes(of element: inout CoreXMLElement, scope: [String: String]) {
+        let before = element.attributes.count
+        let isPageSetup = element.localName == "pageSetup"
+        element.attributes.removeAll { attribute in
+            if isPageSetup, isLost(attribute, scope: scope) { return true }
+            return attribute.localName.hasPrefix("rsid") && SanitizerNamespace.word.contains(attribute.prefix.flatMap { scope[$0] } ?? "")
+        }
+        if element.attributes.count != before { changed = true }
+    }
 
     private mutating func scrubAttributes(of element: inout CoreXMLElement, scope: [String: String]) {
         let before = element.attributes.count

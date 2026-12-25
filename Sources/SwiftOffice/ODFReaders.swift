@@ -953,7 +953,7 @@ struct ODSContentReader {
             return str.isEmpty ? .blank : .text(str)
         case "time":
             let str = ODFXML.attr(elem, "office:time-value", local: "time-value") ?? displayText
-            if let days = timeSerial(str) { return .number(days) }
+            if let days = ODFNumberFormats.days(in: str) { return .number(days) }
             return str.isEmpty ? .blank : .text(str)
         case "string":
             let str = ODFXML.attr(elem, "office:string-value", local: "string-value") ?? displayText
@@ -962,30 +962,5 @@ struct ODSContentReader {
             if displayText.isEmpty { return .blank }
             return .text(displayText)
         }
-    }
-
-    // ODF time values are durations. Hours can exceed 24, including the date part of a serial.
-    private func timeSerial(_ text: String) -> Double? {
-        let negative = text.hasPrefix("-")
-        var rest = text.dropFirst(negative ? 1 : 0)
-        guard rest.first == "P" else { return nil }
-        rest = rest.dropFirst()
-        var seconds = 0.0
-        if let day = rest.firstIndex(of: "D") {
-            guard let days = UInt(rest[..<day]) else { return nil }
-            seconds = Double(days) * 86_400
-            rest = rest[rest.index(after: day)...]
-            if rest.isEmpty { return negative ? -Double(days) : Double(days) }
-        }
-        guard rest.first == "T", rest.count > 1 else { return nil }
-        rest = rest.dropFirst()
-        for (unit, factor) in [("H" as Character, 3600.0), ("M", 60.0), ("S", 1.0)] {
-            guard let index = rest.firstIndex(of: unit) else { continue }
-            guard let value = Double(rest[..<index]), value >= 0 else { return nil }
-            seconds += value * factor
-            rest = rest[rest.index(after: index)...]
-        }
-        guard rest.isEmpty && seconds.isFinite else { return nil }
-        return (negative ? -seconds : seconds) / 86_400
     }
 }
