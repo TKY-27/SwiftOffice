@@ -183,7 +183,7 @@ enum RawToken: Sendable, Equatable {
     case unquoted(String)
 }
 
-enum DateToken: Sendable, Equatable {
+package enum DateToken: Sendable, Equatable {
     case literal(String)
     case padding(Character)
     case repeatFill(Character)
@@ -278,6 +278,12 @@ struct FormatSection: Sendable, Equatable {
 extension SpreadsheetFormat {
     /// The parts of a format for positive and negative numbers, zero and text, as they are written.
     package static func sections(of code: String) -> [String] { ParsedFormat.splitSections(code) }
+
+    /// The fields of one section and its language, such as `411` or `ja-JP`. `nil` if it is not for dates or times.
+    package static func dateTokens(in section: String) -> (tokens: [DateToken], language: String?)? {
+        guard let parsed = ParsedFormat.parse(section).sections.first, case .dateTime(let tokens, _, _) = parsed.kind else { return nil }
+        return (tokens, parsed.localeCodeHex)
+    }
 }
 
 struct ParsedFormat: Sendable, Equatable {

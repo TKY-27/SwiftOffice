@@ -226,10 +226,14 @@ extension FormulaEvaluationEngine {
         let uses1904 = workbook.uses1904DateSystem
 
         let slices: [[ScalarValue]] = byCol ? (0..<mat[0].count).map { c in mat.map { $0[c] } } : mat
-        var counts: [[LookupKey?]: Int] = [:]
-        var orderedKeys: [(key: [LookupKey?], slice: [ScalarValue])] = []
+        enum Key: Hashable { case value(LookupKey), error(ExcelError), blank }
+        var counts: [[Key]: Int] = [:]
+        var orderedKeys: [(key: [Key], slice: [ScalarValue])] = []
         for s in slices {
-            let k = s.map { LookupKey(scalar: $0, uses1904: uses1904) }
+            let k = s.map { scalar -> Key in
+                if case .error(let error) = scalar { return .error(error) }
+                return LookupKey(scalar: scalar, uses1904: uses1904).map(Key.value) ?? .blank
+            }
             if counts[k] == nil { orderedKeys.append((k, s)) }
             counts[k, default: 0] += 1
         }
