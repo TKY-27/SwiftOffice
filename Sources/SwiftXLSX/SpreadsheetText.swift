@@ -143,13 +143,13 @@ extension Worksheet {
                 emitRow(bounds.columns) { colIndex in
                     // bounds.rows/columns are maxima over valid CellAddress keys, so row and colIndex + 1 are in range.
                     let addr = CellAddress(uncheckedRow: row, column: colIndex + 1)
-                    return cells[addr].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                    return cells[addr].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 }
             }
         } else {
             emitRow(2) { $0 == 0 ? "Cell" : "Value" }
             for address in cells.keys.sorted() {
-                let text = cells[address].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                let text = cells[address].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 emitRow(2) { $0 == 0 ? address.description : text }
             }
         }

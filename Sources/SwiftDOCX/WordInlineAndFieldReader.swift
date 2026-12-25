@@ -302,10 +302,10 @@ extension WordPartReader {
 
     private func opaqueRun(_ child: SwiftOfficeCore.XMLElement, properties: SwiftOfficeCore.XMLElement?) -> WordInline {
         let symbol = child.attribute(localName: "char").flatMap { UInt32($0, radix: 16) }.flatMap(UnicodeScalar.init)
-        let letter = symbol.flatMap { SymbolFont.unicode($0, font: child.attribute(localName: "font")) }.map(String.init)
+        let letter = symbol.flatMap { SymbolFont.unicode($0, font: child.attribute(localName: "font")) }
         let run = SwiftOfficeCore.XMLElement("w:r", elements: (properties.map { [$0] } ?? []) + [child])
         var node = WordPreservedElement(
-            plainText: letter ?? symbol.flatMap(WordNumberingFormatter.symbolGlyph) ?? "",
+            plainText: letter.map(String.init) ?? "",
             xml: run, relationships: captureRelationships(in: run)
         )
         node.origin.value = origins.next()

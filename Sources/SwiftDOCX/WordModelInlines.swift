@@ -167,7 +167,7 @@ public indirect enum WordInline: Sendable, Hashable, Codable {
             case .text(let run) where run.format.isHidden == true:
                 break
             case .text(let run):
-                result += run.text
+                result += run.shownText
             case .tab:
                 result += "\t"
             case .lineBreak, .pageBreak, .columnBreak:
@@ -291,6 +291,9 @@ public struct WordRun: Sendable, Hashable, Codable {
     /// IDs of active comments spanning this run (`<w:commentRangeStart>` ... `<w:commentRangeEnd>`).
     public var commentIDs: [Int]
     var readComments = WordOpaque<WordReadComments>()
+
+    /// `text` with the signs that a font such as Wingdings shows instead of its letters.
+    var shownText: String { SymbolFont.text(text, font: format.fontName) }
 
     private enum CodingKeys: String, CodingKey {
         case text, format, hyperlink, contentControl, commentIDs

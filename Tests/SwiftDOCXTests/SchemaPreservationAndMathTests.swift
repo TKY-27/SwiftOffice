@@ -196,9 +196,10 @@ struct SchemaPreservationAndMathTests {
     }
 
     @Test func wingdingsPrivateUseBulletsAndBasedOnStyleChainInheritance() throws {
-        #expect(WordNumberingFormatter.normalizeBulletGlyph("\u{F0B7}") == "•")
-        #expect(WordNumberingFormatter.normalizeBulletGlyph("\u{F0A7}") == "▪")
-        #expect(WordNumberingFormatter.normalizeBulletGlyph("\u{F0FC}") == "✓")
+        #expect(WordNumberingFormatter.bullet("\u{F0B7}", font: nil) == "•")
+        #expect(WordNumberingFormatter.bullet("\u{F0A7}", font: nil) == "▪")
+        #expect(WordNumberingFormatter.bullet("\u{F0FC}", font: "Wingdings") == "✓")
+        #expect(WordNumberingFormatter.bullet("\u{F0FC}", font: "Another font") == "•")
 
         // Build a package with a 3-hop basedOn style chain: LeafStyle -> MidStyle -> BaseStyle
         let baseDoc = WordDocument(blocks: [.paragraph(WordParagraph("Inherited text", style: .custom("LeafStyle")))])
