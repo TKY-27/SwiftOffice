@@ -89,6 +89,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
     public var sparklineGroups: [SparklineGroup] = []
     // Large ranges keep a single concrete hyperlink at the anchor, including for sanitization.
     var hyperlinkRanges: [CellAddress: CellRange] = [:]
+    var pivotRanges: [CellAddress: CellRange] = [:]
     /// The formula elements of what-if data tables by their first cell. They have attributes, but no text.
     var dataTables: [CellAddress: SwiftOfficeCore.XMLElement] = [:]
     /// What array formulas, spilling formulas and data tables gave last for the cells that they fill.
@@ -261,6 +262,7 @@ public struct Worksheet: Sendable, Hashable, Codable, CustomStringConvertible {
             && hasSameConditionalFormats(as: original)
             && drawings.allSatisfy { !$0.isAuthored }
             && drawings.map(\.chartXML) == original.drawings.map(\.chartXML)
+            && drawings.map(\.nonVisualProperties) == original.drawings.map(\.nonVisualProperties)
             && cells.allSatisfy { address, cell in cell.isUnchanged(from: original.cells[address]) }
     }
 
@@ -596,8 +598,9 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 
     /// Calculates all pivot tables and writes the results over the cells of the target sheet, which is created if
-    /// missing. Cells of a larger earlier result are not cleared. Throws `OfficeError` when a source sheet or column
-    /// does not exist, or when a pivot table has no value field. A source that is a table or a defined name is looked up again.
+    /// missing. Cells outside a shrinking result are cleared. Throws `OfficeError` when a source sheet or column
+    /// does not exist, or when a pivot table that needs rebuilding has no value field.
+    /// A source that is a table or a defined name is looked up again.
     ///
     /// A pivot table of an opened file keeps everything the file says about it as long as its data and results are the
     /// same. Otherwise it is written anew, with what ``PivotTable`` describes.
@@ -609,17 +612,30 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
                     "The source '\(source)' of the pivot table '\(name)' is not a table or a plain range", code: "XLSX_PIVOT_SOURCE_UNKNOWN"
                 )
             }
-            // A table with a new range has nothing in common with the parts in the file.
             pivotTables[position] = pivot
-            let hasNewResult = try PivotTableEngine.refresh(pivot, in: &self)
-            guard let index = source?.originalPivots.firstIndex(where: { !$0.isStale && $0.model == pivot }) else { continue }
-            if hasNewResult || hasNewData(for: pivot) { source?.originalPivots[index].isStale = true }
+            let index = source?.originalPivots.firstIndex {
+                $0.model.targetSheetName == pivot.targetSheetName && $0.model.targetOrigin == pivot.targetOrigin
+            }
+            let saved = index.flatMap { source?.originalPivots[$0] }
+            if let saved, !saved.isStale, saved.model == pivot, hasSavedResults(saved) { continue }
+
+            try PivotTableEngine.refresh(pivot, in: &self, replacing: saved?.resultRange)
+            if let index { source?.originalPivots[index].isStale = true }
         }
     }
 
-    private func hasNewData(for pivot: PivotTable) -> Bool {
-        guard let sheet = self[sheet: pivot.sourceSheetName], let original = source?.original(of: sheet) else { return true }
-        return sheet.values(in: pivot.sourceRange) != original.values(in: pivot.sourceRange)
+    private func hasSavedResults(_ saved: ImportedPivot) -> Bool {
+        let pivot = saved.model, range = saved.resultRange
+        guard let data = self[sheet: pivot.sourceSheetName], let oldData = source?.original(of: data),
+              let report = self[sheet: pivot.targetSheetName], let oldReport = source?.original(of: report) else { return false }
+        let results = report.values(in: range)
+        // An empty report can be intentional when no value field was added.
+        guard !results.isEmpty || pivot.valueFields.isEmpty, results == oldReport.values(in: range) else { return false }
+        let values = data.values(in: pivot.sourceRange)
+        // A named range can have grown before the file was saved, without a refresh.
+        if !pivot.valueFields.isEmpty, pivot.namedSource != nil, let recordCount = saved.recordCount,
+           Set(values.keys.map(\.row)).subtracting([pivot.sourceRange.start.row]).count > recordCount { return false }
+        return values == oldData.values(in: pivot.sourceRange)
     }
 
     /// Opens a `.xlsx`, `.xlsm`, `.xltx` or `.xltm` file. Use `OfficeDocument` for `.xls`, `.xlsb`, `.ods` and `.csv`.

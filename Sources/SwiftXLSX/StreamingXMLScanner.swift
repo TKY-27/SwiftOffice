@@ -6,7 +6,7 @@ import SwiftOfficeCore
 struct StreamingSheetContext: Sendable {
     let uses1904DateSystem: Bool
     let sharedStrings: [String]
-    let dateStyleFlags: [Bool]
+    let dateFormats: [ParsedFormat?]
     var richErrors: [Int: RichError] = [:]
 }
 
@@ -821,8 +821,8 @@ enum WorksheetByteScannerPrimitives {
                 return trimmed.isEmpty ? nil : .text(raw)
             }
             if let styleIdx = header.styleIndex,
-               context.dateStyleFlags.indices.contains(styleIdx),
-               context.dateStyleFlags[styleIdx],
+               context.dateFormats.indices.contains(styleIdx),
+               context.dateFormats[styleIdx]?.isCalendarDate(numeric) == true,
                let date = SpreadsheetFormat.date(numeric, epoch1904: context.uses1904DateSystem) {
                 return .date(date)
             }

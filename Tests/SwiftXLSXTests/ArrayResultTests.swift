@@ -102,6 +102,15 @@ struct ArrayResultTests {
         #expect(try Self.cell("B2", in: copy)?.firstChild(localName: "f")?[attribute: "t"] == "dataTable")
     }
 
+    @Test func copiedDataTableNeedsNoNamespaceFromTheOriginalSheet() throws {
+        let rows = Self.table.replacingOccurrences(of: "<row r=\"2\"", with: "<row xmlns:x=\"\(SpreadsheetXML.namespace)\" r=\"2\"")
+            .replacingOccurrences(of: "<f t=", with: "<x:f t=")
+        let source = try Workbook(data: Self.workbook(rows: rows))
+        let copy = try Workbook(sheets: source.sheets).data()
+        let formula = try #require(try Self.cell("B2", in: copy)?.firstChild(localName: "f"))
+        #expect(formula.name == "f" && formula[attribute: "r1"] == "A1")
+    }
+
     @Test("Cells with a shared formula keep it, and their link to a rich value, when their look changes")
     func styledSharedFormula() throws {
         let rows = """
