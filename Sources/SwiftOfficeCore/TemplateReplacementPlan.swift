@@ -77,7 +77,6 @@ package struct TemplateReplacementPlan: Sendable {
                 )
             }
 
-            #if !os(WASI)
             if rawUTF8.contains(where: { $0 >= 0x80 }) {
                 let nfcUTF8 = Array(key.precomposedStringWithCanonicalMapping.utf8)
                 if !nfcUTF8.isEmpty && nfcUTF8 != rawUTF8 {
@@ -88,7 +87,6 @@ package struct TemplateReplacementPlan: Sendable {
                     deferredNormalizedVariants.append((nfdUTF8, valueIdx))
                 }
             }
-            #endif
         }
 
         for (variantUTF8, valueIdx) in deferredNormalizedVariants

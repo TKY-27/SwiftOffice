@@ -161,6 +161,7 @@ struct ContainerRegressionTests {
         let stdMeta = try OOXMLCrypto.inspect(try stdCFB.serialize())
         #expect(stdMeta.scheme == .standard && stdMeta.keyBits == 128)
 
+        #if !os(WASI) // The library saves no files there.
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("so-w1-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -172,6 +173,7 @@ struct ContainerRegressionTests {
             try SharedAtomicFileWriter.write(Data("OVERWRITE".utf8), to: linkURL)
         }
         #expect(try Data(contentsOf: realTarget) == Data("KEEP".utf8))
+        #endif
 
         var doc = WordDocument(blocks: [.paragraph("Props")])
         doc.properties.customProperties["MaxU64"] = .unsignedInteger(UInt64.max)

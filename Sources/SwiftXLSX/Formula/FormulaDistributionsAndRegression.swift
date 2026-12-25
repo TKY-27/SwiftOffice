@@ -138,10 +138,8 @@ extension FormulaEvaluationEngine {
                 // Excel checks singularities before rescaling x to the supplied interval.
                 if (val == 0 && alpha <= 1) || (val == 1 && beta <= 1) { throw .num }
                 if unitX == 0 || unitX == 1 { return .number(0) }
-                let logBeta = (try SpecialMath.logGamma(alpha)) + (try SpecialMath.logGamma(beta))
-                    - (try SpecialMath.logGamma(alpha + beta))
-                let logPdf = (alpha - 1.0) * Foundation.log(unitX)
-                    + (beta - 1.0) * Foundation.log1p(-unitX) - logBeta - Foundation.log(width)
+                let kernel = try SpecialMath.logBetaKernel(x: unitX, y: 1 - unitX, a: alpha, b: beta)
+                let logPdf = kernel - Foundation.log(unitX) - Foundation.log1p(-unitX) - Foundation.log(width)
                 return .number(logPdf < -745.0 ? 0.0 : Foundation.exp(logPdf))
             }
         }
@@ -150,7 +148,7 @@ extension FormulaEvaluationEngine {
             let prob = try a.num(0), alpha = try a.num(1), beta = try a.num(2)
             let lowA = try a.num(3), highB = try a.num(4)
             guard prob > 0.0, prob <= 1.0, alpha > 0.0, beta > 0.0, lowA < highB else { throw .num }
-            let unitInv = try SpecialMath.inverseIncompleteBeta(p: prob, a: alpha, b: beta)
+            let unitInv = try SpecialMath.inverseIncompleteBeta(p: prob, a: alpha, b: beta).x
             return .number(lowA + (highB - lowA) * unitInv)
         }
     }
@@ -164,32 +162,32 @@ extension FormulaEvaluationEngine {
                 let val = try a.num(0), deg = Foundation.trunc(try a.num(1)), cum = try a.bool(2)
                 guard deg >= 1.0 else { throw .num }
                 if !cum {
-                    let lgDiff = (try SpecialMath.logGamma(0.5 * (deg + 1.0))) - (try SpecialMath.logGamma(0.5 * deg))
-                    let logPdf = lgDiff - 0.5 * Foundation.log(deg * .pi)
+                    let logScale = try SpecialMath.logBeta(0.5, 0.5 * deg) + 0.5 * Foundation.log(deg)
+                    let logPdf = -logScale
                         - 0.5 * (deg + 1.0) * Foundation.log1p((val * val) / deg)
                     return .number(Foundation.exp(logPdf))
                 }
-                let ib = try SpecialMath.incompleteBeta(x: deg / (deg + val * val), a: 0.5 * deg, b: 0.5)
+                let ib = try SpecialMath.studentTProbability(val, degrees: deg)
                 return .number(val >= 0.0 ? (1.0 - 0.5 * ib) : (0.5 * ib))
             }
         case "T.DIST.2T":
             return try liftBinaryNumber(arguments, context: context) { val, degRaw throws(ExcelError) in
                 let deg = Foundation.trunc(degRaw)
                 guard val >= 0.0, deg >= 1.0 else { throw .num }
-                return try SpecialMath.incompleteBeta(x: deg / (deg + val * val), a: 0.5 * deg, b: 0.5)
+                return try SpecialMath.studentTProbability(val, degrees: deg)
             }
         case "T.DIST.RT":
             return try liftBinaryNumber(arguments, context: context) { val, degRaw throws(ExcelError) in
                 let deg = Foundation.trunc(degRaw)
                 guard deg >= 1.0 else { throw .num }
-                let ib = try SpecialMath.incompleteBeta(x: deg / (deg + val * val), a: 0.5 * deg, b: 0.5)
+                let ib = try SpecialMath.studentTProbability(val, degrees: deg)
                 return val >= 0.0 ? (0.5 * ib) : (1.0 - 0.5 * ib)
             }
         case "TDIST":
             return try liftArgs(arguments, arity: 3...3, context: context) { a throws(ExcelError) in
                 let val = try a.num(0), deg = Foundation.trunc(try a.num(1)), tails = Foundation.trunc(try a.num(2))
                 guard val >= 0.0, deg >= 1.0, tails == 1.0 || tails == 2.0 else { throw .num }
-                let ib = try SpecialMath.incompleteBeta(x: deg / (deg + val * val), a: 0.5 * deg, b: 0.5)
+                let ib = try SpecialMath.studentTProbability(val, degrees: deg)
                 return .number(tails == 1.0 ? 0.5 * ib : ib)
             }
         case "T.INV":
@@ -219,13 +217,15 @@ extension FormulaEvaluationEngine {
 
     private static func studentTQuantileTwoTail(prob2T: Double, deg: Double) throws(ExcelError) -> Double {
         if prob2T == 1.0 { return 0.0 }
+        // The Cauchy quantile stays representable long after the squared tail probability underflows.
+        if deg == 1 && prob2T <= 0.5 { return 1 / Foundation.tan((Double.pi / 2) * prob2T) }
         if prob2T <= 0.5 {
-            let uVal = try SpecialMath.inverseIncompleteBeta(p: prob2T, a: 0.5 * deg, b: 0.5)
+            let (uVal, vVal) = try SpecialMath.inverseIncompleteBeta(p: prob2T, a: 0.5 * deg, b: 0.5)
             guard uVal > 0.0 else { throw .num }
-            return Foundation.sqrt(deg * (1.0 - uVal) / uVal)
+            return Foundation.sqrt(deg * vVal / uVal)
         }
-        let vVal = try SpecialMath.inverseIncompleteBeta(p: 1.0 - prob2T, a: 0.5, b: 0.5 * deg)
-        return Foundation.sqrt(deg * vVal / (1.0 - vVal))
+        let (vVal, uVal) = try SpecialMath.inverseIncompleteBeta(p: 1.0 - prob2T, a: 0.5, b: 0.5 * deg)
+        return Foundation.sqrt(deg * vVal / uVal)
     }
 
     private mutating func evalFisherFFamily(
@@ -237,27 +237,27 @@ extension FormulaEvaluationEngine {
                 let val = try a.num(0), deg1 = Foundation.trunc(try a.num(1))
                 let deg2 = Foundation.trunc(try a.num(2)), cum = try a.bool(3)
                 guard val >= 0.0, deg1 >= 1.0, deg1 < 1.0e10, deg2 >= 1.0, deg2 < 1.0e10 else { throw .num }
-                if cum {
-                    let x = (deg1 * val) / (deg1 * val + deg2)
-                    return .number(try SpecialMath.incompleteBeta(x: x, a: 0.5 * deg1, b: 0.5 * deg2))
-                }
+                let total = deg1 * val + deg2
+                if total.isInfinite { return .number(cum ? 1 : 0) }
+                let x = deg1 * val / total, y = deg2 / total
+                let h1 = 0.5 * deg1, h2 = 0.5 * deg2
+                if cum { return .number(try SpecialMath.incompleteBeta(x: x, y: y, a: h1, b: h2)) }
                 if val == 0.0 {
                     if deg1 < 2.0 { throw .num }
                     return .number(deg1 == 2.0 ? 1.0 : 0.0)
                 }
-                let h1 = 0.5 * deg1, h2 = 0.5 * deg2
-                let logBeta = (try SpecialMath.logGamma(h1)) + (try SpecialMath.logGamma(h2))
-                    - (try SpecialMath.logGamma(h1 + h2))
-                let logPdf = h1 * Foundation.log(deg1 / deg2) + (h1 - 1.0) * Foundation.log(val)
-                    - (h1 + h2) * Foundation.log1p((deg1 / deg2) * val) - logBeta
+                let kernel = try SpecialMath.logBetaKernel(x: x, y: y, a: h1, b: h2)
+                let logPdf = kernel - Foundation.log(val)
                 return .number(logPdf < -745.0 ? 0.0 : Foundation.exp(logPdf))
             }
         case "F.DIST.RT", "FDIST":
             return try liftArgs(arguments, arity: 3...3, context: context) { a throws(ExcelError) in
                 let val = try a.num(0), deg1 = Foundation.trunc(try a.num(1)), deg2 = Foundation.trunc(try a.num(2))
                 guard val >= 0.0, deg1 >= 1.0, deg1 < 1.0e10, deg2 >= 1.0, deg2 < 1.0e10 else { throw .num }
-                let x = deg2 / (deg1 * val + deg2)
-                return .number(try SpecialMath.incompleteBeta(x: x, a: 0.5 * deg2, b: 0.5 * deg1))
+                let total = deg1 * val + deg2
+                if total.isInfinite { return .number(0) }
+                let x = deg2 / total, y = deg1 * val / total
+                return .number(try SpecialMath.incompleteBeta(x: x, y: y, a: 0.5 * deg2, b: 0.5 * deg1))
             }
         case "F.INV":
             return try liftArgs(arguments, arity: 3...3, context: context) { a throws(ExcelError) in
@@ -267,11 +267,11 @@ extension FormulaEvaluationEngine {
                 }
                 if prob == 0.0 { return .number(0.0) }
                 if prob <= 0.5 {
-                    let u = try SpecialMath.inverseIncompleteBeta(p: prob, a: 0.5 * deg1, b: 0.5 * deg2)
-                    return .number((deg2 * u) / (deg1 * (1.0 - u)))
+                    let (u, v) = try SpecialMath.inverseIncompleteBeta(p: prob, a: 0.5 * deg1, b: 0.5 * deg2)
+                    return .number((deg2 * u) / (deg1 * v))
                 }
-                let v = try SpecialMath.inverseIncompleteBeta(p: 1.0 - prob, a: 0.5 * deg2, b: 0.5 * deg1)
-                return .number((deg2 * (1.0 - v)) / (deg1 * v))
+                let (v, u) = try SpecialMath.inverseIncompleteBeta(p: 1.0 - prob, a: 0.5 * deg2, b: 0.5 * deg1)
+                return .number((deg2 * u) / (deg1 * v))
             }
         default:
             return try liftArgs(arguments, arity: 3...3, context: context) { a throws(ExcelError) in
@@ -280,11 +280,11 @@ extension FormulaEvaluationEngine {
                       deg1 >= 1.0, deg1 < 1.0e10, deg2 >= 1.0, deg2 < 1.0e10 else { throw .num }
                 if tailProb == 1.0 { return .number(0.0) }
                 if tailProb <= 0.5 {
-                    let v = try SpecialMath.inverseIncompleteBeta(p: tailProb, a: 0.5 * deg2, b: 0.5 * deg1)
-                    return .number((deg2 * (1.0 - v)) / (deg1 * v))
+                    let (v, u) = try SpecialMath.inverseIncompleteBeta(p: tailProb, a: 0.5 * deg2, b: 0.5 * deg1)
+                    return .number((deg2 * u) / (deg1 * v))
                 }
-                let u = try SpecialMath.inverseIncompleteBeta(p: 1.0 - tailProb, a: 0.5 * deg1, b: 0.5 * deg2)
-                return .number((deg2 * u) / (deg1 * (1.0 - u)))
+                let (u, v) = try SpecialMath.inverseIncompleteBeta(p: 1.0 - tailProb, a: 0.5 * deg1, b: 0.5 * deg2)
+                return .number((deg2 * u) / (deg1 * v))
             }
         }
     }
@@ -357,9 +357,9 @@ extension FormulaEvaluationEngine {
                 if probS == 0.0 { return .number(0.0) }
                 if probS == 1.0 { return .number((cum || numFail == 0.0) ? 1.0 : 0.0) }
                 if cum { return .number(try SpecialMath.incompleteBeta(x: probS, a: numSucc, b: numFail + 1.0)) }
-                let logPmf = (try SpecialMath.logChoose(total: numFail + numSucc - 1.0, choose: numFail))
-                    + numSucc * Foundation.log(probS) + numFail * Foundation.log1p(-probS)
-                return .number(Foundation.exp(logPmf))
+                if numFail == 0 { return .number(Foundation.pow(probS, numSucc)) }
+                let kernel = try SpecialMath.logBetaKernel(x: probS, y: 1 - probS, a: numSucc, b: numFail)
+                return .number(Foundation.exp(kernel) / numFail)
             }
         case "BINOM.DIST.RANGE":
             return try liftArgs(arguments, arity: 3...4, context: context) { a throws(ExcelError) in
@@ -410,46 +410,59 @@ extension FormulaEvaluationEngine {
     ) throws(ExcelError) -> Double {
         if probS == 0.0 { return lowS == 0.0 ? 1.0 : 0.0 }
         if probS == 1.0 { return highS == trials ? 1.0 : 0.0 }
-        if highS - lowS <= 128.0 {
-            var sum = 0.0, cur = lowS
-            while cur <= highS {
-                let logPmf = (try SpecialMath.logChoose(total: trials, choose: cur))
-                    + cur * Foundation.log(probS) + (trials - cur) * Foundation.log1p(-probS)
-                sum += Foundation.exp(logPmf)
-                cur += 1.0
+        if highS - lowS <= 128 {
+            var sum = 0.0
+            for offset in 0...Int(highS - lowS) {
+                sum += try SpecialMath.binomialMass(lowS + Double(offset), trials: trials, p: probS)
             }
-            return min(1.0, max(0.0, sum))
+            return min(1, sum)
         }
-        let cdfHigh = highS >= trials
-            ? 1.0 : (try SpecialMath.incompleteBeta(x: 1.0 - probS, a: trials - highS, b: highS + 1.0))
-        let cdfBeforeLow = lowS <= 0.0
-            ? 0.0 : (try SpecialMath.incompleteBeta(x: 1.0 - probS, a: trials - lowS + 1.0, b: lowS))
-        return min(1.0, max(0.0, cdfHigh - cdfBeforeLow))
+        // Subtract upper tails above the mean to retain small interval probabilities.
+        if lowS > trials * probS {
+            let start = try SpecialMath.incompleteBeta(x: probS, a: lowS, b: trials - lowS + 1)
+            let end = highS == trials ? 0 : try SpecialMath.incompleteBeta(x: probS, a: highS + 1, b: trials - highS)
+            return max(0, start - end)
+        }
+        let end = try SpecialMath.binomialCDF(highS, trials: trials, p: probS)
+        let start = try SpecialMath.binomialCDF(lowS - 1, trials: trials, p: probS)
+        return max(0, end - start)
     }
 
     private static func inverseBinomialCDF(
         trials: Double, probS: Double, alpha: Double
     ) throws(ExcelError) -> Double {
-        if alpha == 0.0 || trials == 0.0 || probS == 0.0 { return 0.0 }
-        if probS == 1.0 || alpha == 1.0 { return trials }
-        let tol = 4.0 * Double.ulpOfOne
-        if trials <= 1000.0 {
-            var cdf = 0.0
-            for kIdx in 0...Int(trials) {
-                let kVal = Double(kIdx)
-                let logPmf = (try SpecialMath.logChoose(total: trials, choose: kVal))
-                    + kVal * Foundation.log(probS) + (trials - kVal) * Foundation.log1p(-probS)
-                cdf += Foundation.exp(logPmf)
-                if cdf + tol >= alpha { return kVal }
+        if trials == 0 || probS == 0 { return 0 }
+        if probS == 1 { return trials }
+        guard trials < 0x1p53 else { throw .num }
+        // At a discrete jump, even a few ulps in the beta integral can select the next integer.
+        if trials <= 1000 {
+            let reverse = alpha > 0.5
+            let p = reverse ? 1 - probS : probS, q = reverse ? probS : 1 - probS
+            var mass = Foundation.pow(q, trials)
+            if mass >= Double.leastNormalMagnitude {
+                var sum = mass
+                for index in 0..<Int(trials) {
+                    let k = Double(index)
+                    if reverse ? sum > 1 - alpha : sum >= alpha { return reverse ? trials - k : k }
+                    mass *= trials - k
+                    mass /= k + 1
+                    mass *= p / q
+                    sum += mass
+                }
+                return reverse ? 0 : trials
             }
-            return trials
         }
         var low = 0.0, high = trials
         while low < high {
-            let mid = Foundation.floor(0.5 * (low + high))
-            let cdf = mid >= trials
-                ? 1.0 : (try SpecialMath.incompleteBeta(x: 1.0 - probS, a: trials - mid, b: mid + 1.0))
-            if cdf + tol >= alpha { high = mid } else { low = mid + 1.0 }
+            let mid = low + Foundation.floor((high - low) / 2)
+            let reached: Bool
+            if alpha > 0.5 {
+                let upper = try SpecialMath.incompleteBeta(x: probS, a: mid + 1, b: trials - mid)
+                reached = upper <= 1 - alpha
+            } else {
+                reached = try SpecialMath.binomialCDF(mid, trials: trials, p: probS) >= alpha
+            }
+            if reached { high = mid } else { low = mid + 1 }
         }
         return low
     }
@@ -608,13 +621,12 @@ extension FormulaEvaluationEngine {
             }
             if (xOpt == nil) != (pOpt == nil) { throw .na }
             if let xv = xOpt, let pv = pOpt {
-                guard pv >= 0.0 && pv <= 1.0 else { throw .num }
                 numericCount += 1; totalProb += pv
                 if xv >= lower && xv <= upper { matchProb += pv }
             }
         }
-        guard numericCount > 0, abs(totalProb - 1.0) <= 1.0e-7 else { throw .num }
-        return .scalar(.number(upper < lower ? 0.0 : min(1.0, max(0.0, matchProb))))
+        guard numericCount > 0, SpreadsheetFormat.canonical15DigitBits(totalProb) == Double(1).bitPattern else { throw .num }
+        return .scalar(.number(upper < lower ? 0.0 : matchProb))
     }
 
     private mutating func evalFrequency(

@@ -278,7 +278,7 @@ package enum OpenFormulaConverter {
         return ParsedODFEndpoint(sheet: unquotedSheet.isEmpty ? nil : unquotedSheet, cell: cell)
     }
 
-    private static func unquoteSheetToken(_ token: String) -> String {
+    static func unquoteSheetToken(_ token: String) -> String {
         if token.count >= 2, token.hasPrefix("'"), token.hasSuffix("'") {
             let body = String(token.dropFirst().dropLast())
             return body.replacingOccurrences(of: "''", with: "'")
@@ -295,7 +295,7 @@ package enum OpenFormulaConverter {
         return false
     }
 
-    private static func formatExcelSheetName(_ name: String) -> String {
+    static func formatExcelSheetName(_ name: String) -> String {
         guard sheetNeedsQuotes(name) else { return name }
         let escaped = name.replacingOccurrences(of: "'", with: "''")
         return "'\(escaped)'"
@@ -310,7 +310,7 @@ package enum OpenFormulaConverter {
         return "\(start):\(end)"
     }
 
-    private static func formatODFSheetName(_ name: String, forceQuote: Bool = false) -> String {
+    static func formatODFSheetName(_ name: String, forceQuote: Bool = false) -> String {
         if forceQuote || sheetNeedsQuotes(name) {
             let escaped = name.replacingOccurrences(of: "'", with: "''")
             return "'\(escaped)'"
@@ -318,7 +318,7 @@ package enum OpenFormulaConverter {
         return name
     }
 
-    private static func findUnquotedDot(in text: String) -> String.Index? {
+    static func findUnquotedDot(in text: String) -> String.Index? {
         var inQuote = false
         var idx = text.startIndex
         while idx < text.endIndex {
@@ -337,12 +337,12 @@ package enum OpenFormulaConverter {
         return nil
     }
 
-    package static func toOpenFormula(_ excelFormula: String, definedNames: Set<String> = []) -> String {
+    /// `upperNames` holds the defined names in capitals. One set serves all formulas of a sheet.
+    package static func toOpenFormula(_ excelFormula: String, upperNames: Set<String> = []) -> String {
         var trimmed = excelFormula.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasPrefix("=") { trimmed.removeFirst() }
         guard !trimmed.isEmpty else { return "" }
 
-        let upperDefined = Set(definedNames.map { $0.uppercased() })
         let chars = Array(trimmed)
         var out = "of:="
         var idx = 0
@@ -405,7 +405,7 @@ package enum OpenFormulaConverter {
                     continue
                 }
                 calls.name(word)
-                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined), !calls.isName(word) {
+                if let reference = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperNames), !calls.isName(word) {
                     out += reference.openFormula
                     idx = reference.nextIndex
                 } else {
@@ -415,7 +415,7 @@ package enum OpenFormulaConverter {
             } else if let sheetMatch = matchUnquotedSheetRef(chars, at: idx) {
                 out += sheetMatch.openFormula
                 idx = sheetMatch.nextIndex
-            } else if let refMatch = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperDefined) {
+            } else if let refMatch = matchSimpleA1Range(chars, at: idx, upperDefinedNames: upperNames) {
                 out += refMatch.openFormula
                 idx = refMatch.nextIndex
             } else {
@@ -831,6 +831,16 @@ struct ODFStyleCatalog: Sendable {
     private var listStarts: [String: [Int: Int]] = [:]
 
     mutating func absorb(documentRoot: SwiftOfficeCore.XMLElement) {
+        // A format can name others, which stand before or behind it.
+        var dataStyles: [String: SwiftOfficeCore.XMLElement] = [:]
+        for container in documentRoot.elementChildren where ["styles", "automatic-styles"].contains(ODFXML.localName(of: container.name)) {
+            for node in container.elementChildren where ODFNumberFormats.styles.contains(ODFXML.localName(of: node.name)) {
+                if let name = ODFXML.attr(node, "style:name", local: "name") { dataStyles[name] = node }
+            }
+        }
+        for (name, node) in dataStyles {
+            dataFormats[name] = ODFNumberFormats.excelFormat(of: node, styles: dataStyles)
+        }
         for child in documentRoot.elementChildren {
             let local = ODFXML.localName(of: child.name)
             if local == "font-face-decls" {
@@ -853,34 +863,10 @@ struct ODFStyleCatalog: Sendable {
                 parseSingleStyle(node, isDefault: local == "default-style", common: container.localName == "styles")
             case "list-style":
                 parseListStyle(node)
-            case "number-style":
-                if let name = ODFXML.attr(node, "style:name", local: "name") {
-                    dataFormats[name] = inferNumericFormat(from: node, suffix: "")
-                }
-            case "percentage-style":
-                if let name = ODFXML.attr(node, "style:name", local: "name") {
-                    dataFormats[name] = inferNumericFormat(from: node, suffix: "%")
-                }
-            case "currency-style":
-                if let name = ODFXML.attr(node, "style:name", local: "name") { dataFormats[name] = "$#,##0.00" }
-            case "date-style":
-                if let name = ODFXML.attr(node, "style:name", local: "name") { dataFormats[name] = "yyyy-mm-dd" }
-            case "time-style":
-                if let name = ODFXML.attr(node, "style:name", local: "name") { dataFormats[name] = "hh:mm:ss" }
             default:
                 break
             }
         }
-    }
-
-    private func inferNumericFormat(from node: SwiftOfficeCore.XMLElement, suffix: String) -> String {
-        for child in node.elementChildren where ODFXML.hasLocalName(child, "number") {
-            let decimals = max(0, min(10, Int(ODFXML.attr(child, "number:decimal-places", local: "decimal-places") ?? "0") ?? 0))
-            let grouped = ODFXML.attr(child, "number:grouping", local: "grouping") == "true"
-            let frac = decimals > 0 ? "." + String(repeating: "0", count: decimals) : ""
-            return (grouped ? "#,##0" : "0") + frac + suffix
-        }
-        return "0" + suffix
     }
 
     private mutating func parseSingleStyle(_ element: SwiftOfficeCore.XMLElement, isDefault: Bool, common: Bool) {
@@ -1050,7 +1036,7 @@ struct ODFStyleCatalog: Sendable {
         if let colW = item.columnWidthPoints { resolved.columnWidthPoints = colW }
         if let rowH = item.rowHeightPoints { resolved.rowHeightPoints = rowH }
         if let disp = item.tableDisplay { resolved.tableDisplay = disp }
-        if let dataName = item.dataStyleName, let fmt = dataFormats[dataName] { resolved.numberFormat = fmt }
+        if let dataName = item.dataStyleName, let fmt = dataFormats[dataName] { resolved.numberFormat = fmt == "General" ? nil : fmt }
     }
 
     private func applyBuiltInStyleName(_ name: String, into resolved: inout ODFResolvedStyle) {

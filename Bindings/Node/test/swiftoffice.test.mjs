@@ -175,6 +175,8 @@ test("file and byte input, notes, rendering and conversion", () => {
     assert.match(slides.extractText({ markdown, includeNotes: true }), /Opening keynote speaker notes/);
   }
   failure(StatusCode.FILE_TYPE, () => slides.recalculate());
+  assert.ok(slides.pageCount > 1);
+  assert.ok(slides.export("PDF").equals(slides.export("pdf")));
   slides.close();
   const data = new TextEncoder().encode("widget\t7");
   const doc = new Document(data.buffer, { filename: "missing/path/items.tsv" });

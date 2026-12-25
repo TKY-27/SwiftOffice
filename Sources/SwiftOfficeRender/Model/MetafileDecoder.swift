@@ -661,7 +661,7 @@ struct WMFEngine {
             guard sizeWords >= 3, sizeWords <= UInt64(bytes.count) else {
                 throw .unsupportedPicture("Malformed WMF record word length")
             }
-            let (recEnd, ov) = offset.addingReportingOverflow(Int(sizeWords * 2))
+            let (recEnd, ov) = offset.addingReportingOverflow(Int(clamping: sizeWords * 2))
             guard !ov, recEnd <= bytes.count else { throw .unsupportedPicture("Truncated WMF record") }
             if !processStateAndObjectRecord(funcCode: funcCode, pStart: offset + 6, end: recEnd) {
                 try processDrawingRecord(funcCode: funcCode, pStart: offset + 6, end: recEnd)
@@ -943,8 +943,8 @@ extension WMFEngine {
         let (dstH, dstW) = (i16W(bytes, base + 8), i16W(bytes, base + 10))
         let (yDst, xDst) = (i16W(bytes, base + 12), i16W(bytes, base + 14))
         let (dibStart, dibTotal) = (base + 16, end - (base + 16))
-        let headerSize = Int(u32(bytes, dibStart))
-        guard headerSize >= 12, dibStart + headerSize <= end else { return }
+        let headerSize = Int(clamping: u32(bytes, dibStart))
+        guard headerSize >= 12, headerSize <= end - dibStart else { return }
 
         let bpp: Int
         var (compression, clrUsed) = (UInt32(0), 0)
@@ -954,7 +954,7 @@ extension WMFEngine {
             guard dibTotal >= 40 else { return }
             bpp = Int(u16(bytes, dibStart + 14))
             compression = u32(bytes, dibStart + 16)
-            clrUsed = Int(u32(bytes, dibStart + 32))
+            clrUsed = Int(clamping: u32(bytes, dibStart + 32))
         }
 
         var bmiBytes = headerSize

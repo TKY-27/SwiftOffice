@@ -146,6 +146,10 @@ class SwiftOfficeTests(unittest.TestCase):
         for fmt, prefix in (("pdf", b"%PDF"), ("html", b"<!doctype"), ("png", b"\x89PNG"),
                             ("jpeg", b"\xff\xd8"), ("svg", b"<svg")):
             self.assertTrue(export_bytes(raw, fmt, scale=0.25, quality=0.7).startswith(prefix))
+        deck = Path(__file__).parents[3] / "Tests/SwiftOfficeTests/Fixtures/iwork_keynote.pptx"
+        with Document.from_file(deck) as doc:
+            self.assertGreater(doc.page_count, 1)
+            self.assertEqual(doc.export("PDF"), doc.export("pdf"))
         self.assertEqual(detect_format(convert_bytes(raw, "ods")), "ods")
         for profile in ("standard", "strict", "maximum"):
             saved, report = sanitize_bytes(raw, profile=profile)

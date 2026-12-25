@@ -12,6 +12,9 @@ extension WordPartReader {
         var cachedText = ""
         var resultInlines: [WordInline] = []
         var firstFormat: WordRunFormat?
+        let beginFormat: WordRunFormat
+        /// The runs before the result.
+        var code: [SwiftOfficeCore.XMLElement] = []
     }
 
     struct InlineCollectorState {
@@ -22,8 +25,24 @@ extension WordPartReader {
         static let maxRevisionDepth = 16
         var revisionDepth = 0
 
-        init(activeComments: [Int] = []) {
+        let token: WordImportToken
+
+        init(activeComments: [Int] = [], token: WordImportToken) {
             self.activeComments = activeComments
+            self.token = token
+        }
+
+        /// Keeps `child` for the fields whose instruction it belongs to.
+        mutating func recordCode(_ child: SwiftOfficeCore.XMLElement, properties: SwiftOfficeCore.XMLElement?, from level: Int = 0) {
+            // The end belongs to the fields around the one that it ends. The writer adds the end of that one.
+            let isEnd = child.localName == "fldChar" && child.attribute(localName: "fldCharType") == "end"
+            let fields = level..<max(level, fieldStack.count - (isEnd ? 1 : 0))
+            guard !fields.isEmpty else { return }
+            var child = child
+            if child.localName == "delInstrText" { child.name = "w:instrText" }
+            WordFieldMarkup.removeNumber(from: &child)
+            let run = SwiftOfficeCore.XMLElement("w:r", elements: (properties.map { [$0] } ?? []) + [child])
+            for index in fields where !fieldStack[index].inResult { fieldStack[index].code.append(run) }
         }
 
         mutating func openComment(_ id: Int) {
@@ -68,7 +87,7 @@ extension WordPartReader {
             }
         }
 
-        mutating func finalizeField(_ finished: ActiveComplexField, fallbackFormat: WordRunFormat) {
+        mutating func finalizeField(_ finished: ActiveComplexField) {
             if let hlinkTarget = WordPartReader.parseHyperlinkFieldTarget(finished.instruction) {
                 for item in finished.resultInlines {
                     if case .text(var run) = item {
@@ -83,9 +102,11 @@ extension WordPartReader {
             if var built = WordPartReader.makeField(
                 instruction: finished.instruction,
                 cached: finished.cachedText,
-                format: finished.firstFormat ?? fallbackFormat
+                format: finished.firstFormat ?? finished.beginFormat
             ) {
-                built.sourceField.value = (built.kind, finished.instruction, finished.isLocked)
+                built.sourceField.value = WordFieldSource(
+                    built, instruction: finished.instruction, isLocked: finished.isLocked, code: finished.code, token: token
+                )
                 emit(.field(built))
             } else {
                 for item in finished.resultInlines {
@@ -96,7 +117,7 @@ extension WordPartReader {
 
         mutating func finalizeUnclosedFields() {
             while let field = fieldStack.popLast() {
-                finalizeField(field, fallbackFormat: field.firstFormat ?? WordRunFormat())
+                finalizeField(field)
             }
         }
     }
@@ -194,7 +215,7 @@ extension WordPartReader {
         state: inout InlineCollectorState
     ) throws(OfficeError) {
         let instr = element.attribute(localName: "instr") ?? ""
-        var subState = InlineCollectorState(activeComments: state.activeComments)
+        var subState = InlineCollectorState(activeComments: state.activeComments, token: token)
         subState.revisionDepth = state.revisionDepth
         try collectInlines(
             element.elementChildren, link: link, activeSDT: activeSDT, inDeletion: inDeletion, state: &subState
@@ -223,7 +244,11 @@ extension WordPartReader {
                 return fallbackHidden ?? WordRunFormat()
             }()
             if var field = Self.makeField(instruction: instr, cached: cached, format: firstFmt) {
-                field.sourceField.value = (field.kind, instr, Self.isLocked(element))
+                var code = element
+                code.children = element.children(localName: "fldData").map { .element($0) }
+                field.sourceField.value = WordFieldSource(
+                    field, instruction: instr, isLocked: Self.isLocked(element), code: [code], token: token
+                )
                 state.emit(.field(field))
             } else {
                 for item in subState.output { state.emit(item) }
@@ -240,7 +265,7 @@ extension WordPartReader {
     ) throws(OfficeError) {
         let revID = element.attribute(localName: "id").flatMap(Int.init) ?? 0
         let author = element.attribute(localName: "author") ?? ""
-        var subState = InlineCollectorState(activeComments: state.activeComments)
+        var subState = InlineCollectorState(activeComments: state.activeComments, token: token)
         subState.revisionDepth = state.revisionDepth + 1
         guard subState.revisionDepth <= InlineCollectorState.maxRevisionDepth else {
             throw .limitExceeded("Tracked changes are nested more than \(InlineCollectorState.maxRevisionDepth) levels deep")
@@ -274,6 +299,9 @@ extension WordPartReader {
             MarkupCompatibility.unwrap(child, inScopeNamespaces: scope).map { (content: $0, source: child) }
         }
         for (child, wrapped) in children {
+            let level = state.fieldStack.count
+            state.recordCode(child, properties: properties)
+            defer { if state.fieldStack.count > level { state.recordCode(child, properties: properties, from: level) } }
             if child.localName == "drawing" {
                 var run = element
                 run.children = ((properties.map { [$0] } ?? []) + [wrapped]).map { .element($0) }
@@ -302,10 +330,10 @@ extension WordPartReader {
 
     private func opaqueRun(_ child: SwiftOfficeCore.XMLElement, properties: SwiftOfficeCore.XMLElement?) -> WordInline {
         let symbol = child.attribute(localName: "char").flatMap { UInt32($0, radix: 16) }.flatMap(UnicodeScalar.init)
-        let letter = symbol.flatMap { SymbolFont.unicode($0, font: child.attribute(localName: "font")) }.map(String.init)
+        let letter = symbol.flatMap { SymbolFont.unicode($0, font: child.attribute(localName: "font")) }
         let run = SwiftOfficeCore.XMLElement("w:r", elements: (properties.map { [$0] } ?? []) + [child])
         var node = WordPreservedElement(
-            plainText: letter ?? symbol.flatMap(WordNumberingFormatter.symbolGlyph) ?? "",
+            plainText: letter.map(String.init) ?? "",
             xml: run, relationships: captureRelationships(in: run)
         )
         node.origin.value = origins.next()
@@ -378,14 +406,14 @@ extension WordPartReader {
         case "fldChar":
             switch child.attribute(localName: "fldCharType") {
             case "begin":
-                state.fieldStack.append(ActiveComplexField(isLocked: isLocked(child), firstFormat: fallbackFormat))
+                state.fieldStack.append(ActiveComplexField(isLocked: isLocked(child), beginFormat: fallbackFormat))
             case "separate":
                 if !state.fieldStack.isEmpty {
                     state.fieldStack[state.fieldStack.count - 1].inResult = true
                 }
             case "end":
                 if let finished = state.fieldStack.popLast() {
-                    state.finalizeField(finished, fallbackFormat: fallbackFormat)
+                    state.finalizeField(finished)
                 }
             default:
                 break

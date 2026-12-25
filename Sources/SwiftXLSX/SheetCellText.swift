@@ -93,6 +93,7 @@ extension Cell {
         let wraps = (style.wrapsText || alignment == .justified || alignment == .distributed) && !isNumeric
         var runs = richRuns(font: font, zoom: zoom, shown: formatted.text, palette: appearance.palette)
             ?? [CellTextRun(text: formatted.text, style: font)]
+        for index in runs.indices { runs[index].text = SymbolFont.text(runs[index].text, font: runs[index].style.fonts.latin) }
         var autofit = TextAutofit.none
         if let direction = rotatedDirection {
             // Along the turned line, the bottom of the cell is where text that runs upwards starts.
@@ -236,6 +237,15 @@ extension Cell {
             result[index].text = String(isCutAtStart ? runs[index].text.suffix(count) : runs[index].text.prefix(count))
         }
         return (result, .none)
+    }
+
+    /// The displayed text with the signs that fonts such as Wingdings show instead of its letters.
+    func shownText(epoch1904: Bool) -> String {
+        let text = SpreadsheetFormat.display(self, epoch1904: epoch1904)
+        guard let runs = richRuns(font: TextStyle(fonts: FontSet(latin: style.fontName)), zoom: 1, shown: text, palette: []) else {
+            return SymbolFont.text(text, font: style.fontName)
+        }
+        return runs.map { SymbolFont.text($0.text, font: $0.style.fonts.latin) }.joined()
     }
 
     /// The runs of rich text, if the cell still shows the text they were read with.

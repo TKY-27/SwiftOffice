@@ -15,9 +15,10 @@ struct FontTableBytes: Sendable {
     }
 
     func i16(_ offset: Int) -> Int { Int(Int16(truncatingIfNeeded: u16(offset))) }
-    func u32(_ offset: Int) -> Int { u16(offset) << 16 | u16(offset + 2) }
+    /// The offset stored at `position`. One that leaves the table leads to its end, where everything reads as 0.
+    func offset32(_ position: Int) -> Int { Int(min(tag(position), UInt32(clamping: bytes.count))) }
 
-    func tag(_ offset: Int) -> UInt32 { UInt32(truncatingIfNeeded: u32(offset)) }
+    func tag(_ offset: Int) -> UInt32 { UInt32(u16(offset)) << 16 | UInt32(u16(offset + 2)) }
 
     /// Position in a coverage table, or `nil` for glyphs that the lookup leaves alone.
     func coverage(_ table: Int, of glyph: UInt16) -> Int? {
@@ -99,7 +100,7 @@ struct GlyphDefinitions: Sendable {
 
     func isInMarkSet(_ set: Int, _ glyph: UInt16) -> Bool {
         guard markSets != 0, set < bytes.u16(markSets + 2) else { return false }
-        return bytes.coverage(markSets + bytes.u32(markSets + 4 + set * 4), of: glyph) != nil
+        return bytes.coverage(markSets + bytes.offset32(markSets + 4 + set * 4), of: glyph) != nil
     }
 }
 
@@ -136,7 +137,7 @@ struct OpenTypeLayoutTable: Sendable {
             var subtables = (0..<count).map { table + bytes.u16(table + 6 + $0 * 2) }
             if type == extensionType, let first = subtables.first {
                 type = bytes.u16(first + 2)
-                subtables = subtables.map { $0 + bytes.u32($0 + 4) }
+                subtables = subtables.map { $0 + bytes.offset32($0 + 4) }
             }
             let flag = bytes.u16(table + 2)
             return Lookup(type: type, flag: flag, markSet: flag & 0x10 == 0 ? -1 : bytes.u16(table + 6 + count * 2), subtables: subtables)

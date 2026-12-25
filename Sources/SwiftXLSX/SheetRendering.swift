@@ -619,9 +619,8 @@ struct SheetLayout {
         var budget = 100_000
         var result = looks.keys.filter { sheet.cells[$0] == nil }
         for range in tables.map(\.range) {
-            let count = range.rowCount * range.columnCount
-            guard count <= budget else { continue }
-            budget -= count
+            guard range.cellCount <= budget else { continue }
+            budget -= Int(range.cellCount)
             for row in range.start.row...range.end.row {
                 for column in range.start.column...range.end.column {
                     let address = CellAddress(uncheckedRow: row, column: column)
@@ -659,7 +658,7 @@ struct SheetLayout {
         } else {
             return []
         }
-        guard range.rowCount * range.columnCount <= 4_096 else { return [] }
+        guard range.cellCount <= 4_096 else { return [] }
         var out: [Double?] = []
         for r in range.start.row...range.end.row {
             if !includeHidden && targetSheet.hiddenRows.contains(r) { continue }

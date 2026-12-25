@@ -143,13 +143,13 @@ extension Worksheet {
                 emitRow(bounds.columns) { colIndex in
                     // bounds.rows/columns are maxima over valid CellAddress keys, so row and colIndex + 1 are in range.
                     let addr = CellAddress(uncheckedRow: row, column: colIndex + 1)
-                    return cells[addr].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                    return cells[addr].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 }
             }
         } else {
             emitRow(2) { $0 == 0 ? "Cell" : "Value" }
             for address in cells.keys.sorted() {
-                let text = cells[address].map { SpreadsheetFormat.display($0, epoch1904: epoch1904) } ?? ""
+                let text = cells[address].map { $0.shownText(epoch1904: epoch1904) } ?? ""
                 emitRow(2) { $0 == 0 ? address.description : text }
             }
         }
@@ -247,9 +247,15 @@ extension Workbook {
         return result + "</body></html>"
     }
 
+    /// For text and for attributes in double quotes. Control characters, which a cell can hold, have no place in a page.
     static func htmlEscape(_ text: String) -> String {
-        text.replacingOccurrences(of: "&", with: "&amp;")
+        var text = text
+        if XMLWriter.containsInvalidXMLCharacters(text) != nil {
+            text = String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        }
+        return text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 }

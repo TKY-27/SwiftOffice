@@ -69,6 +69,32 @@ struct SheetRenames {
     var tables: [String: TableRename] = [:]
     var isEmpty: Bool { names.isEmpty && tables.isEmpty }
 
+    /// Reserve existing names first, even if the copy was inserted before its original.
+    static func nameCopiedTables(in sheets: inout [Worksheet], existing: Set<String>, names: [String: String]) {
+        let incoming = sheets.indices.filter { !sheets[$0].tables.isEmpty && !existing.contains(sheets[$0].name) }
+        guard !incoming.isEmpty else { return }
+        var reserved = Set(names.keys.map { $0.lowercased() })
+        var owners = [String: Int]()
+        for index in sheets.indices {
+            for table in sheets[index].tables {
+                let key = table.name.lowercased()
+                reserved.insert(key)
+                if existing.contains(sheets[index].name) { owners[key] = index }
+            }
+        }
+        for index in incoming.filter({ sheets[$0].previousName == nil }) + incoming.filter({ sheets[$0].previousName != nil }) {
+            for i in sheets[index].tables.indices {
+                let name = sheets[index].tables[i].name
+                let key = name.lowercased()
+                guard let owner = owners[key], owner != index else { owners[key] = index; continue }
+                let base = Workbook.sanitizeTableIdentifier(name, fallbackIndex: i + 1)
+                var suffix = 2
+                while !reserved.insert("\(base)_\(suffix)".lowercased()).inserted { suffix += 1 }
+                sheets[index].tables[i].name = "\(base)_\(suffix)"
+            }
+        }
+    }
+
     /// The renames of a workbook, and those that only hold inside one sheet: what a sheet says about itself goes along with
     /// it, also when it is a copy and the original, or another sheet of that name, is there as well.
     static func take(from sheets: inout [Worksheet], epoch1904: Bool) -> (all: Self, own: [Int: Self]) {
@@ -95,7 +121,10 @@ struct SheetRenames {
             retained.formUnion(sheets[index].tables.map { $0.name.lowercased() }.filter { !renamed.contains($0) })
             guard !edits.isEmpty else { continue }
             own[index, default: Self()].tables = edits
-            result.tables.merge(edits) { first, _ in first }
+            // A column edit on the original outranks a local rename on a copy, in either tab order.
+            result.tables.merge(edits) { first, next in
+                next.name.caseInsensitiveCompare(next.oldName) == .orderedSame ? next : first
+            }
         }
         for key in retained { result.tables.removeValue(forKey: key) }
         return (result, own)
@@ -171,6 +200,10 @@ extension Worksheet {
             if var xml = tables[i].sourceTableElement, changes.patch(&xml) { tables[i].sourceTableElement = xml }
         }
         for i in drawings.indices {
+            if var properties = drawings[i].nonVisualProperties {
+                for j in properties.relationships.indices { properties.relationships[j].renameLink(changes) }
+                drawings[i].nonVisualProperties = properties
+            }
             if let name = drawings[i].chartSource?.sheet { drawings[i].chartSource?.sheet = changes.name(name) }
             if var xml = drawings[i].chartXML, changes.patch(&xml) { drawings[i].chartXML = xml }
         }

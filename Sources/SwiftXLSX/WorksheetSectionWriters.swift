@@ -227,7 +227,7 @@ extension Worksheet {
 
     /// Tells an address or a file from a place in the workbook: `Sheet1!A1`, `'My sheet'!A1`, `A1:B2`, a defined
     /// name, or anything after `#`.
-    static func isExternalLink(_ target: String) -> Bool {
+    package static func isExternalLink(_ target: String) -> Bool {
         if target.hasPrefix("#") || target.hasPrefix("'") { return false }
         let path = target.prefix { $0 != "#" }
         if path.contains("/") || path.contains("\\") { return true }
@@ -347,7 +347,8 @@ extension Worksheet {
         nextDrawingID += 1
         package.relationshipsByPart[drawingPart] = nil
         try relatePreserved(
-            preservedDrawingAnchors.flatMap(\.relationships), to: drawingPart, isCopy: original == nil, package: &package, limits: limits
+            (preservedDrawingAnchors + drawings.compactMap(\.nonVisualProperties)).flatMap(\.relationships),
+            to: drawingPart, isCopy: original == nil, package: &package, limits: limits
         )
         let drawingDoc = try writeDrawingPart(
             drawingPart: drawingPart,
@@ -389,6 +390,20 @@ extension Worksheet {
                 !$0.isExternal && ($0.type.hasSuffix("/comments") || $0.type.hasSuffix("/vmlDrawing"))
             }
             .map { OPCPackage.resolveTarget($0.target, relativeTo: part) }
+        if let original, !original.comments.isEmpty, comments.count > original.comments.count,
+           original.comments.allSatisfy({ comments[$0.key] == $0.value }), oldCommentParts.count == 2,
+           let vml = oldCommentParts.first(where: { $0.lowercased().hasSuffix(".vml") }),
+           let notes = oldCommentParts.first(where: { $0 != vml }),
+           let doc = try package.xmlPart(notes, limits: limits), doc.root.localName == "comments",
+           doc.root.firstChild(localName: "authors") != nil, doc.root.firstChild(localName: "commentList") != nil,
+           let bytes = try package.partData(vml, limits: limits), let boxes = String(data: bytes, encoding: .utf8),
+           boxes.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</xml>"), boxes.contains("_x0000_t202") {
+            var added = self
+            added.comments = comments.filter { original.comments[$0.key] == nil }
+            try package.setXMLPart(notes, contentType: nil, document: added.buildCommentsXML(appendingTo: doc))
+            package.setBinaryPart(vml, data: Data(added.buildCommentsVML(appendingTo: boxes).utf8))
+            return
+        }
         package.relationshipsByPart[normPart]?.removeAll {
             $0.type.hasSuffix("/comments") || $0.type.hasSuffix("/vmlDrawing")
         }
@@ -443,6 +458,11 @@ extension Worksheet {
         )
     }
 
+    /// The part of a table repeats the texts of its totals row.
+    func rewritesTables(of original: Worksheet?) -> Bool {
+        original?.tables != tables || tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
+    }
+
     func writeTablesSection(
         part: String,
         normPart: String,
@@ -453,8 +473,7 @@ extension Worksheet {
         usedTableNumericIDs: inout Set<Int>,
         usedTableNamesLower: inout Set<String>
     ) throws {
-        let hasNewTotals = tables.contains { $0.totals(in: cells) != $0.totals(in: original?.cells ?? [:]) }
-        guard original?.tables != tables || hasNewTotals else { return }
+        guard rewritesTables(of: original) else { return }
         let wsOrder = SpreadsheetSchemaOrder.worksheet
         let retained = Set(tables.compactMap(\.sourcePath))
         var links = [String: String]()

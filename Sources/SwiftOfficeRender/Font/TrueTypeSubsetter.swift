@@ -125,7 +125,7 @@ enum TrueTypeSubsetter {
         for index in 0...numGlyphs {
             let offset: Int = format == 0
                 ? Int(readU16(loca, index * 2)) * 2
-                : Int(readU32(loca, index * 4))
+                : Int(clamping: readU32(loca, index * 4))
             if let previous = offsets.last, offset < previous { return nil }
             guard offset <= glyfLength else { return nil }
             offsets.append(offset)

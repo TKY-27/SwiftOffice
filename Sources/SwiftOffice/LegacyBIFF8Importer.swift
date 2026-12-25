@@ -10,13 +10,67 @@ struct BIFFFontRecord: Sendable {
     var colorIndex: UInt16
     var isBold: Bool
     var isItalic: Bool
+    var isUnderlined = false
+    var isStrikethrough = false
 }
 
 struct BIFFXFRecord: Sendable {
     var fontIndex: UInt16
     var formatIndex: UInt16
+    var protection: UInt16
+    var alignment: UInt8
+    var rotation: UInt8
+    /// The depth of the text and whether it shrinks. Older files than BIFF8 have neither.
+    var indent: UInt8 = 0
+    /// Line style and color of the left, right, top and bottom edge and of the diagonals.
+    var edges: [(style: Int, color: UInt16)]
+    var diagonals: UInt32 = 0
     var fillPattern: UInt8
     var fillForeColor: UInt16
+
+    init(_ reader: inout BinaryCursor, isBIFF8: Bool) throws(OfficeError) {
+        fontIndex = try reader.readUInt16LE()
+        formatIndex = try reader.readUInt16LE()
+        protection = try reader.readUInt16LE()
+        alignment = try reader.readUInt8()
+        rotation = try reader.readUInt8()
+        if isBIFF8 {
+            indent = try reader.readUInt8()
+            try reader.skip(1)
+        } else {
+            rotation = [0, 255, 90, 180][Int(rotation & 3)]
+        }
+        let first = try reader.readUInt32LE(), second = try reader.readUInt32LE()
+        func bits(_ value: UInt32, _ shift: UInt32, _ mask: UInt32) -> Int { Int((value >> shift) & mask) }
+        func color(_ value: UInt32, _ shift: UInt32) -> UInt16 { UInt16((value >> shift) & 0x7F) }
+        if isBIFF8 {
+            edges = [
+                (bits(first, 0, 15), color(first, 16)), (bits(first, 4, 15), color(first, 23)),
+                (bits(first, 8, 15), color(second, 0)), (bits(first, 12, 15), color(second, 7)),
+                (bits(second, 21, 15), color(second, 14))
+            ]
+            diagonals = first >> 30
+            fillPattern = UInt8(second >> 26)
+            fillForeColor = try reader.readUInt16LE() & 0x7F
+        } else {
+            edges = [
+                (bits(second, 3, 7), color(second, 16)), (bits(second, 6, 7), color(second, 23)),
+                (bits(second, 0, 7), color(second, 9)), (bits(first, 22, 7), color(first, 25))
+            ]
+            fillPattern = UInt8(bits(first, 16, 0x3F))
+            fillForeColor = color(first, 0)
+        }
+    }
+
+    func borders(palette: [UInt16: String]) -> CellBorders {
+        // The color after those of the palette is the automatic one.
+        let lines = edges.map { LegacyCellLook.edge($0.style, color: $0.color == 64 ? nil : palette[$0.color]) }
+        let hasDiagonal = lines.count > 4 && diagonals != 0
+        return CellBorders(
+            top: lines[2], bottom: lines[3], left: lines[0], right: lines[1], diagonal: hasDiagonal ? lines[4] : nil,
+            hasDiagonalUp: hasDiagonal && diagonals & 2 != 0, hasDiagonalDown: hasDiagonal && diagonals & 1 != 0
+        )
+    }
 }
 
 struct BIFFBoundSheet: Sendable {
@@ -343,18 +397,8 @@ struct BIFF8WorkbookImporter {
             }
             // A malformed optional FORMAT must not discard the workbook or replace a built-in format.
             if let format, !format.isEmpty { globals.formats[fmtIdx] = format }
-        case 0x00E0 where reader.remaining >= 20:
-            let fontIdx = try reader.readUInt16LE()
-            let fmtIdx = try reader.readUInt16LE()
-            try reader.skip(10)
-            let border2 = try reader.readUInt32LE()
-            let fillColors = try reader.readUInt16LE()
-            globals.xfRecords.append(BIFFXFRecord(
-                fontIndex: fontIdx,
-                formatIndex: fmtIdx,
-                fillPattern: UInt8((border2 >> 26) & 0x3F),
-                fillForeColor: fillColors & 0x007F
-            ))
+        case 0x00E0 where reader.remaining >= (globals.preBIFF8 ? 16 : 20):
+            globals.xfRecords.append(try BIFFXFRecord(&reader, isBIFF8: !globals.preBIFF8))
         case 0x00D3:
             if !allowMacros {
                 throw .macrosNotAllowed(
@@ -390,7 +434,9 @@ struct BIFF8WorkbookImporter {
         let grbit = try reader.readUInt16LE()
         let colorIdx = try reader.readUInt16LE()
         let weight = try reader.readUInt16LE()
-        try reader.skip(6)
+        try reader.skip(2)
+        let underline = try reader.readUInt8()
+        try reader.skip(3)
         let name = try readShortUnicodeString(from: &reader, codePage: globals.codePage)
         if globals.fonts.count == 4 {
             globals.fonts.append(BIFFFontRecord(colorIndex: 0x7FFF, isBold: false, isItalic: false))
@@ -400,7 +446,9 @@ struct BIFF8WorkbookImporter {
             sizePoints: heightTwips > 0 ? Double(heightTwips) / 20.0 : nil,
             colorIndex: colorIdx,
             isBold: weight >= 700,
-            isItalic: (grbit & 0x0002) != 0
+            isItalic: (grbit & 0x0002) != 0,
+            isUnderlined: underline != 0,
+            isStrikethrough: (grbit & 0x0008) != 0
         ))
     }
 
@@ -410,7 +458,7 @@ struct BIFF8WorkbookImporter {
         guard let uniqueCount = Int(exactly: try segReader.readRawUInt32LE()), uniqueCount >= 0 else {
             throw .damaged("Invalid SST entry count in BIFF8 workbook")
         }
-        guard uniqueCount <= max(65_536, limits.maxXMLNodeCount * 4) else {
+        guard uniqueCount <= 65_536 || uniqueCount / 4 <= limits.maxXMLNodeCount else {
             throw .limitExceeded("BIFF8 SST entry count exceeds configured security limit")
         }
         let totalBytes = segments.reduce(0) { $0 + $1.count }
@@ -462,21 +510,26 @@ struct BIFF8WorkbookImporter {
             let fontColor = font.flatMap { globals.palette[$0.colorIndex] }
             let bgColor = xfRec.fillPattern == 1 ? globals.palette[xfRec.fillForeColor] : nil
             let numFmt = xfRec.formatIndex == 0 ? nil : globals.formats[xfRec.formatIndex]
-            let isBold = font?.isBold ?? false
-            let isItalic = font?.isItalic ?? false
-            if font?.name == nil, font?.sizePoints == nil, fontColor == nil,
-               bgColor == nil, !isBold, !isItalic, numFmt == nil {
-                return nil
-            }
-            return CellStyle(
+            let style = CellStyle(
                 fontName: font?.name,
                 fontSize: font?.sizePoints,
                 fontColor: fontColor.map(OfficeColor.hex),
                 backgroundColor: bgColor.map(OfficeColor.hex),
-                isBold: isBold,
-                isItalic: isItalic,
+                isBold: font?.isBold ?? false,
+                isItalic: font?.isItalic ?? false,
+                isUnderlined: font?.isUnderlined ?? false,
+                isStrikethrough: font?.isStrikethrough ?? false,
+                wrapsText: xfRec.alignment & 0x08 != 0,
+                shrinksToFit: xfRec.indent & 0x10 != 0,
+                alignment: LegacyCellLook.alignment(Int(xfRec.alignment)),
+                verticalAlignment: LegacyCellLook.verticalAlignment(Int(xfRec.alignment >> 4)),
+                indent: xfRec.indent & 0x0F == 0 ? nil : Int(xfRec.indent & 0x0F),
+                textRotation: LegacyCellLook.rotation(xfRec.rotation),
+                borders: xfRec.borders(palette: globals.palette),
+                protection: LegacyCellLook.protection(isLocked: xfRec.protection & 1 != 0, isHidden: xfRec.protection & 2 != 0),
                 numberFormat: numFmt
             )
+            return style == CellStyle() ? nil : style
         }
     }
 }

@@ -35,6 +35,14 @@ For each font name in a document, the first match is used:
 
 The same font measures the text and draws it, in every format. PDF files contain only the characters that they use, if the font permits that. Fonts whose license flags forbid embedding are replaced.
 
+Wingdings, Wingdings 2, Wingdings 3 and Webdings have pictures in the places of letters: an `l` in Wingdings is a black circle. Extracted text contains the Unicode characters that were added for these signs in Unicode 7, such as `⮚` or `🗹`. A saved file keeps its letters and its font. PDF files and images draw a sign with
+
+1. the font that the document names, if it is installed or registered
+2. any other font that has the sign
+3. an older sign of the same shape that more fonts have, such as `➢` for `⮚` and `☑` for `🗹`
+
+If none of them exists, a PDF shows a question mark and an image a box with the number of the character, as for any character that no font has. SVG and HTML files always contain the older signs, because the viewer draws them with its own fonts.
+
 Fonts are treated as untrusted, like documents. TrueType, OpenType with CFF outlines, and font collections are supported.
 
 ## Right-to-left text & complex scripts

@@ -404,7 +404,7 @@ private extension WordExportAndLayoutRegressionTests {
         }
         let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        try data.write(to: dirURL.appendingPathComponent(name), options: .atomic)
+        try data.write(to: dirURL.appendingPathComponent(name))
 
         let fixDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

@@ -12,63 +12,69 @@ struct WordTextCascade {
     let paragraph: [WordResolvedStyle]
     /// Word's size where `w:docDefaults` sets none.
     private static let defaultFontSize = 10.0
-    private let levels: [WordResolvedStyle]
 
     init(sheet: WordResolvedStyleSheet, table: [WordResolvedStyle], paragraph: WordParagraph) {
         self.sheet = sheet
         self.table = table
         self.paragraph = sheet.paragraphChain(for: paragraph)
-        levels = (sheet.defaults.map { [$0] } ?? []) + table + self.paragraph
+    }
+
+    @inline(__always)
+    private func strongest(where matches: (WordResolvedStyle) -> Bool) -> WordResolvedStyle? {
+        if let style = paragraph.last(where: matches) { return style }
+        if let style = table.last(where: matches) { return style }
+        if let defaults = sheet.defaults, matches(defaults) { return defaults }
+        return nil
     }
 
     /// The strongest level's value of a property that simply overrides.
-    func inherited<Value>(_ property: KeyPath<WordResolvedStyle, Value?>) -> Value? {
-        Self.last(property, in: levels)
+    func inherited<Value>(_ read: (WordResolvedStyle) -> Value?) -> Value? {
+        strongest { read($0) != nil }.flatMap(read)
     }
 
-    private static func last<Value>(
-        _ property: KeyPath<WordResolvedStyle, Value?>,
-        in styles: [WordResolvedStyle]
-    ) -> Value? {
-        for style in styles.reversed() {
-            if let value = style[keyPath: property] { return value }
-        }
-        return nil
+    /// KeyPath overload kept for internal callers outside this file.
+    func inherited<Value>(_ property: KeyPath<WordResolvedStyle, Value?>) -> Value? {
+        inherited { $0[keyPath: property] }
     }
 
     /// ISO/IEC 29500-1 §17.7.3: direct formatting sets a toggle, a document default of "on" holds, and
     /// otherwise the table, paragraph and character styles that turn it on cancel out in pairs.
+    @inline(__always)
     private func toggle(
-        _ property: KeyPath<WordResolvedStyle, Bool?>,
+        _ read: (WordResolvedStyle) -> Bool?,
         direct: Bool?,
         character: [WordResolvedStyle]
     ) -> Bool {
         if let direct { return direct }
-        if sheet.defaults?[keyPath: property] == true { return true }
-        let paragraphValue = Self.last(property, in: paragraph) ?? false
-        let settings = [Self.last(property, in: table) ?? false, paragraphValue, Self.last(property, in: character) ?? false]
-        return settings.filter { $0 }.count % 2 == 1
+        if let defaults = sheet.defaults, read(defaults) == true { return true }
+        let tableValue = table.last { read($0) != nil }.flatMap(read) ?? false
+        let paragraphValue = paragraph.last { read($0) != nil }.flatMap(read) ?? false
+        let characterValue = character.last { read($0) != nil }.flatMap(read) ?? false
+        return (tableValue != paragraphValue) != characterValue
     }
 
     /// How a run with `format` looks here; no format gives the paragraph's own text style.
     func appearance(of format: WordRunFormat = WordRunFormat(), link: String? = nil) -> WordRunAppearance {
         let character = format.styleID.map { sheet.styleChain(startingAt: $0, readBy: format.source.value?.token) } ?? []
-        func value<Value>(_ direct: Value?, _ property: KeyPath<WordResolvedStyle, Value?>) -> Value? {
-            direct ?? Self.last(property, in: character) ?? inherited(property)
+        @inline(__always)
+        func value<Value>(_ direct: Value?, _ read: (WordResolvedStyle) -> Value?) -> Value? {
+            if let direct { return direct }
+            if let fromChar = character.last(where: { read($0) != nil }).flatMap(read) { return fromChar }
+            return inherited(read)
         }
-        let allCaps = toggle(\.isAllCaps, direct: format.isAllCaps, character: character)
-        let smallCaps = toggle(\.isSmallCaps, direct: format.isSmallCaps, character: character)
+        let allCaps = toggle({ $0.isAllCaps }, direct: format.isAllCaps, character: character)
+        let smallCaps = toggle({ $0.isSmallCaps }, direct: format.isSmallCaps, character: character)
 
-        var size = min(1_638, max(1, value(format.fontSize, \.fontSize) ?? Self.defaultFontSize))
+        var size = min(1_638, max(1, value(format.fontSize, { $0.fontSize }) ?? Self.defaultFontSize))
         if smallCaps && !allCaps { size = max(1, size * 0.85) }
         let position = format.verticalPosition == .baseline ? nil : format.verticalPosition
-        let offset: Double? = switch value(position, \.verticalPosition) {
+        let offset: Double? = switch value(position, { $0.verticalPosition }) {
         case .superscript: 35
         case .subscript: -20
         case .baseline, nil: nil
         }
         // Word's application default where neither the document nor its styles name a font.
-        let latin = value(format.fontName, \.fontName) ?? "Times New Roman"
+        let latin = value(format.fontName, { $0.fontName }) ?? "Times New Roman"
         // A font set in code is for all scripts, as saving writes it. The model keeps the fonts that a file names for
         // other scripts only where they differ from the Latin one.
         let source = format.source.value
@@ -76,58 +82,61 @@ struct WordTextCascade {
         let slots = format.rawFontSlots
         let eastAsian = isSetInCode || slots?.eastAsia != nil || slots?.eastAsiaTheme != nil ? format.fontName : nil
         let complex = isSetInCode || slots?.complexScript != nil || slots?.complexScriptTheme != nil ? format.fontName : nil
-        let color = value(format.color, \.color)
+        let color = value(format.color, { $0.color })
         var style = TextStyle(
             fontSize: size,
-            isBold: toggle(\.isBold, direct: format.isBold, character: character),
-            isItalic: toggle(\.isItalic, direct: format.isItalic, character: character),
-            isUnderlined: value(format.isUnderlined, \.isUnderlined) ?? false || link != nil,
-            isStrikethrough: toggle(\.isStrikethrough, direct: format.isStrikethrough, character: character),
+            isBold: toggle({ $0.isBold }, direct: format.isBold, character: character),
+            isItalic: toggle({ $0.isItalic }, direct: format.isItalic, character: character),
+            isUnderlined: value(format.isUnderlined, { $0.isUnderlined }) ?? false || link != nil,
+            isStrikethrough: toggle({ $0.isStrikethrough }, direct: format.isStrikethrough, character: character),
             color: link != nil && format.color == nil ? .scheme(.hyperlink) : color,
-            highlightColor: value(format.highlightColor, \.highlightColor),
+            highlightColor: value(format.highlightColor, { $0.highlightColor }),
             fonts: FontSet(
                 latin: latin,
-                eastAsian: value(format.eastAsianFontName ?? eastAsian, \.eastAsianFontName) ?? latin,
-                complexScript: value(format.complexScriptFontName ?? complex, \.complexScriptFontName) ?? latin
+                eastAsian: value(format.eastAsianFontName ?? eastAsian, { $0.eastAsianFontName }) ?? latin,
+                complexScript: value(format.complexScriptFontName ?? complex, { $0.complexScriptFontName }) ?? latin
             ),
-            characterSpacing: value(format.characterSpacing, \.characterSpacing),
+            characterSpacing: value(format.characterSpacing, { $0.characterSpacing }),
             baselineOffsetPercent: offset
         )
-        let scale = WordStyleSheet.characterScale(format.source.value?.properties.first { $0.localName == "w" })
-        style.characterScale = value(scale, \.characterScale)
+        let scale = source.flatMap { WordStyleSheet.characterScale($0.properties.first { $0.localName == "w" }) }
+        style.characterScale = value(scale, { $0.characterScale })
         let own = WordComplexFormat(format)
         var complexStyle = style
         // The size of superscripts and small capitals is relative to that of the run.
-        complexStyle.fontSize = min(1_638, max(1, value(own.fontSize, \.complexFontSize) ?? Self.defaultFontSize))
+        complexStyle.fontSize = min(1_638, max(1, value(own.fontSize, { $0.complexFontSize }) ?? Self.defaultFontSize))
             * (smallCaps && !allCaps ? 0.85 : 1)
-        complexStyle.isBold = toggle(\.complexBold, direct: own.bold, character: character)
-        complexStyle.isItalic = toggle(\.complexItalic, direct: own.italic, character: character)
-        complexStyle.isRightToLeft = value(format.isRightToLeft, \.isRightToLeft)
+        complexStyle.isBold = toggle({ $0.complexBold }, direct: own.bold, character: character)
+        complexStyle.isItalic = toggle({ $0.complexItalic }, direct: own.italic, character: character)
+        complexStyle.isRightToLeft = value(format.isRightToLeft, { $0.isRightToLeft })
         complexStyle.fonts.latin = complexStyle.fonts.complexScript
         return WordRunAppearance(
             style: style,
             complexStyle: complexStyle,
             isUppercased: allCaps || smallCaps,
-            isHidden: toggle(\.isHidden, direct: format.isHidden, character: character)
+            isHidden: toggle({ $0.isHidden }, direct: format.isHidden, character: character)
         )
     }
 
     func shading(for paragraph: WordParagraph) -> OfficeColor? {
         if let color = paragraph.shadingColor { return color }
         if paragraph.clearsShading { return nil }
-        return levels.last { $0.clearsShading || $0.shadingColor != nil }?.shadingColor
+        return strongest { $0.clearsShading || $0.shadingColor != nil }?.shadingColor
     }
 
     /// Tab stops of all levels plus the paragraph's own, sorted by position.
     func tabStops(for paragraph: WordParagraph) -> [WordTabStop] {
         var stops: [Double: WordTabStop] = [:]
-        for level in levels {
-            level.clearedTabStops.forEach { stops[$0] = nil }
-            level.tabStops.forEach { stops[$0.position] = $0 }
+        func apply(_ style: WordResolvedStyle) {
+            for pos in style.clearedTabStops { stops[pos] = nil }
+            for stop in style.tabStops { stops[stop.position] = stop }
         }
-        paragraph.clearedTabStops.forEach { stops[$0] = nil }
-        paragraph.tabStops.forEach { stops[$0.position] = $0 }
-        return stops.values.sorted { $0.position < $1.position }
+        if let defaults = sheet.defaults { apply(defaults) }
+        for style in table { apply(style) }
+        for style in self.paragraph { apply(style) }
+        for pos in paragraph.clearedTabStops { stops[pos] = nil }
+        for stop in paragraph.tabStops { stops[stop.position] = stop }
+        return stops.isEmpty ? [] : stops.values.sorted { $0.position < $1.position }
     }
 }
 
@@ -139,13 +148,18 @@ private struct WordComplexFormat {
 
     init(_ format: WordRunFormat) {
         // The writer gives both kinds of text the same size and weight, so what was changed since reading counts for both.
-        let source = format.source.value
-        func property(_ name: String) -> SwiftOfficeCore.XMLElement? { source?.properties.first { $0.localName == name } }
+        guard let source = format.source.value else {
+            fontSize = format.fontSize
+            bold = format.isBold
+            italic = format.isItalic
+            return
+        }
+        func property(_ name: String) -> SwiftOfficeCore.XMLElement? { source.properties.first { $0.localName == name } }
         let size = property("szCs")?.attribute(localName: "val").flatMap(Double.init).map { $0 / 2 }
-        fontSize = source == nil || format.fontSize != source?.original.fontSize ? format.fontSize : size
-        bold = source == nil || format.isBold != source?.original.isBold
+        fontSize = format.fontSize != source.original.fontSize ? format.fontSize : size
+        bold = format.isBold != source.original.isBold
             ? format.isBold : property("bCs").map { WordXML.isOn($0) }
-        italic = source == nil || format.isItalic != source?.original.isItalic
+        italic = format.isItalic != source.original.isItalic
             ? format.isItalic : property("iCs").map { WordXML.isOn($0) }
     }
 }
@@ -159,7 +173,8 @@ struct WordRunAppearance {
     let isHidden: Bool
 
     func rendered(_ text: String) -> String {
-        isUppercased ? text.uppercased() : text
+        let text = SymbolFont.text(text, font: style.fonts.latin)
+        return isUppercased ? text.uppercased() : text
     }
 
     /// The text cut into runs of one style.
@@ -222,12 +237,13 @@ struct WordParagraphMetrics {
         let source = paragraph.source.value
         let spacing = source?.firstChild("pPr")?.firstChild(localName: "spacing")
         func distance(
-            _ value: KeyPath<WordParagraph, Double?>, _ name: String, _ style: KeyPath<WordResolvedStyle, Double?>,
-            _ lines: KeyPath<WordResolvedStyle, Double?>, _ isAutomatic: KeyPath<WordResolvedStyle, Bool?>
+            _ own: Double?, _ originalOwn: Double?, _ name: String,
+            _ style: (WordResolvedStyle) -> Double?,
+            _ lines: (WordResolvedStyle) -> Double?,
+            _ isAutomatic: (WordResolvedStyle) -> Bool?
         ) -> (points: Double, isAutomatic: Bool) {
             // What was set after loading replaces everything else that the file says about the distance.
-            let own = paragraph[keyPath: value]
-            if own != source?.original[keyPath: value] { return (max(0, own ?? cascade.inherited(style) ?? 0), false) }
+            if own != originalOwn { return (max(0, own ?? cascade.inherited(style) ?? 0), false) }
             if spacing?.attribute(localName: name + "Autospacing").map(WordXML.isOn) ?? cascade.inherited(isAutomatic) ?? false {
                 return (automatic, true)
             }
@@ -236,37 +252,41 @@ struct WordParagraphMetrics {
             return (max(0, own ?? cascade.inherited(style) ?? 0), false)
         }
         (spacingBefore, isBeforeAutomatic) = distance(
-            \.spacingBefore, "before", \.spacingBefore, \.linesBefore, \.hasAutomaticSpaceBefore
+            paragraph.spacingBefore, source?.original.spacingBefore, "before",
+            { $0.spacingBefore }, { $0.linesBefore }, { $0.hasAutomaticSpaceBefore }
         )
-        (spacingAfter, isAfterAutomatic) = distance(\.spacingAfter, "after", \.spacingAfter, \.linesAfter, \.hasAutomaticSpaceAfter)
-        contextualSpacing = paragraph.hasContextualSpacing ?? cascade.inherited(\.contextualSpacing) ?? false
-        widowControl = paragraph.hasWidowControl ?? cascade.inherited(\.widowControl) ?? true
-        snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited(\.snapToGrid) ?? true
-        hangsPunctuation = paragraph.directSwitch("overflowPunct") ?? cascade.inherited(\.hangsPunctuation) ?? true
+        (spacingAfter, isAfterAutomatic) = distance(
+            paragraph.spacingAfter, source?.original.spacingAfter, "after",
+            { $0.spacingAfter }, { $0.linesAfter }, { $0.hasAutomaticSpaceAfter }
+        )
+        contextualSpacing = paragraph.hasContextualSpacing ?? cascade.inherited({ $0.contextualSpacing }) ?? false
+        widowControl = paragraph.hasWidowControl ?? cascade.inherited({ $0.widowControl }) ?? true
+        snapsToGrid = paragraph.directSwitch("snapToGrid") ?? cascade.inherited({ $0.snapToGrid }) ?? true
+        hangsPunctuation = paragraph.directSwitch("overflowPunct") ?? cascade.inherited({ $0.hangsPunctuation }) ?? true
 
         func indent(
             _ direct: Double?,
-            _ style: KeyPath<WordResolvedStyle, Double?>,
-            _ list: KeyPath<WordNumberingLevel, Double?>
+            _ style: (WordResolvedStyle) -> Double?,
+            _ listValue: Double?
         ) -> Double {
             if let direct { return direct }
-            let levelValue = listLevel?[keyPath: list]
-            // A list indents its items unless the style that brings the list says otherwise.
-            let strongest = cascade.stylesOutranking(list: paragraph.list)
-            return strongest.compactMap { $0[keyPath: style] }.last ?? levelValue ?? cascade.inherited(style) ?? 0
+            if let fromStrongest = cascade.stylesOutranking(list: paragraph.list).last(where: { style($0) != nil }).flatMap(style) {
+                return fromStrongest
+            }
+            return listValue ?? cascade.inherited(style) ?? 0
         }
-        indentLeft = indent(paragraph.indentLeft, \.indentLeft, \.indentLeft)
-        indentRight = paragraph.indentRight ?? cascade.inherited(\.indentRight) ?? 0
-        firstLineIndent = indent(paragraph.firstLineIndent, \.firstLineIndent, \.firstLineIndent)
+        indentLeft = indent(paragraph.indentLeft, { $0.indentLeft }, listLevel?.indentLeft)
+        indentRight = paragraph.indentRight ?? cascade.inherited({ $0.indentRight }) ?? 0
+        firstLineIndent = indent(paragraph.firstLineIndent, { $0.firstLineIndent }, listLevel?.firstLineIndent)
     }
 }
 
 extension WordTextCascade {
     var inheritedLineSpacing: (Double, WordLineSpacingRule?)? {
-        for style in ((sheet.defaults.map { [$0] } ?? []) + table + paragraph).reversed() {
-            if let spacing = style.lineSpacing { return (spacing, style.lineSpacingRule) }
+        guard let style = strongest(where: { $0.lineSpacing != nil }), let spacing = style.lineSpacing else {
+            return nil
         }
-        return nil
+        return (spacing, style.lineSpacingRule)
     }
 
     /// Paragraph styles at or above the one whose `w:numPr` put the paragraph in `list`; none when the

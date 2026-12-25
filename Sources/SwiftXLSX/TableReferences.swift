@@ -194,16 +194,40 @@ extension Worksheet {
         for (addr, value) in before where value != (cells[addr]?.value ?? .blank) { editedHeaders.insert(addr) }
     }
 
+    // Match the whole collection in passes. A moved table must not claim another table's old position.
+    private func tableMatches(in previous: [SpreadsheetTable]) -> [Int: Int] {
+        var remaining = Set(previous.indices)
+        var matches: [Int: Int] = [:]
+        func match<Key: Hashable>(_ key: (SpreadsheetTable) -> Key?) {
+            var byKey: [Key: Int] = [:]
+            for index in previous.indices where remaining.contains(index) {
+                if let value = key(previous[index]), byKey[value] == nil { byKey[value] = index }
+            }
+            for index in tables.indices where matches[index] == nil {
+                guard let value = key(tables[index]), let old = byKey.removeValue(forKey: value) else { continue }
+                matches[index] = old
+                remaining.remove(old)
+            }
+        }
+        match { $0.sourcePath }
+        match { $0.name.lowercased() }
+        match { $0.range.normalized.start }
+        if remaining.count == 1, matches.count + 1 == tables.count,
+           let index = tables.indices.first(where: { matches[$0] == nil }) { matches[index] = remaining.first }
+        return matches
+    }
+
     /// Finishes edits of tables. Returns the new names by the old name of the table in lowercase.
     mutating func resolveTableEdits(epoch1904: Bool) -> [String: TableRename] {
         guard previousTables != nil || !editedHeaders.isEmpty else { return [:] }
         var renames: [String: TableRename] = [:]
         let previous = previousTables ?? tables
+        let matches = tableMatches(in: previous)
         defer { previousTables = nil; editedHeaders.removeAll() }
         for i in tables.indices {
             var table = tables[i]
             let range = table.range.normalized
-            let prior = previous.first { $0.range.start == range.start } ?? previous.first { $0.name == table.name }
+            let prior = matches[i].map { previous[$0] }
             let old = prior ?? table
             if !old.name.isExactly(table.name) {
                 let clean = Workbook.sanitizeTableIdentifier(table.name, fallbackIndex: i + 1)
@@ -217,8 +241,15 @@ extension Worksheet {
             if table.hasHeaderRow { table.syncHeaders(in: &cells) }
             var columns = [String: String]()
             // A shorter model can mean a removed middle column. Do not retarget its references to its successor.
-            if sameWidth, prior != nil || !editedHeaders.isEmpty {
-                for (before, after) in zip(old.columnNames, names) where !before.isExactly(after) { columns[before.lowercased()] = after }
+            let wider = range.columnCount > old.range.columnCount && names.count > old.columnNames.count
+            if sameWidth || wider, prior != nil || !editedHeaders.isEmpty {
+                let oldKeys = wider ? Set(old.columnNames.map { $0.lowercased() }) : []
+                let newKeys = wider ? Set(names.map { $0.lowercased() }) : []
+                for (before, after) in zip(old.columnNames, names) where !before.isExactly(after) {
+                    // Inserting a column shifts surviving names without renaming them.
+                    if newKeys.contains(before.lowercased()) || oldKeys.contains(after.lowercased()) { continue }
+                    columns[before.lowercased()] = after
+                }
             }
             if !old.name.isExactly(table.name) || !columns.isEmpty {
                 renames[old.name.lowercased()] = TableRename(

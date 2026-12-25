@@ -214,7 +214,15 @@ extension OfficeFontRegistry {
                 }
             }
         }
-        return nil
+        guard let sign = Unicode.Scalar(scalar) else { return nil }
+        for (family, _) in SymbolFont.fonts(with: sign) {
+            if let face = installedFont(family: family, bold: false, italic: false), isUsable(face), let gid = face.glyphID(for: scalar) {
+                return ResolvedGlyph(font: face, glyphID: gid, fontKey: Self.faceIdentityKey(face))
+            }
+        }
+        return SymbolFont.lookalike(sign).flatMap {
+            resolveGlyph(primary: primary, scalar: $0.value, bold: bold, italic: italic, forEmbedding: forEmbedding)
+        }
     }
 
     /// Fonts that may have the letters of `script`, the most fitting first: the one asked for, then those with layout

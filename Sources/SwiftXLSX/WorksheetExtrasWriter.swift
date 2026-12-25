@@ -45,25 +45,26 @@ extension Worksheet {
         )
     }
 
-    func buildCommentsXML() -> SwiftOfficeCore.XMLDocument {
-        var authorList: [String] = []
+    func buildCommentsXML(appendingTo existing: SwiftOfficeCore.XMLDocument? = nil) -> SwiftOfficeCore.XMLDocument {
+        var document = existing ?? SwiftOfficeCore.XMLDocument(root: SwiftOfficeCore.XMLElement(
+            "comments", [("xmlns", SpreadsheetXML.namespace)],
+            elements: [SwiftOfficeCore.XMLElement("authors"), SwiftOfficeCore.XMLElement("commentList")]
+        ))
+        if document.root.prefix != nil { document.root = document.root.withDefaultNamespace() }
+        var authors = document.root.firstChild(localName: "authors") ?? SwiftOfficeCore.XMLElement("authors")
+        var list = document.root.firstChild(localName: "commentList") ?? SwiftOfficeCore.XMLElement("commentList")
         var authorMap: [String: Int] = [:]
-        let sortedAddrs = comments.keys.sorted()
-        for addr in sortedAddrs {
-            let author = comments[addr]?.author ?? ""
-            if authorMap[author] == nil {
-                authorMap[author] = authorList.count
-                authorList.append(author)
+        let names = authors.children(localName: "author")
+        for (index, name) in names.enumerated() { authorMap[name.textContent] = index }
+        var nextID = names.count
+        for addr in comments.keys.sorted() {
+            guard let item = comments[addr] else { continue }
+            let aid = authorMap[item.author] ?? nextID
+            if aid == nextID {
+                authorMap[item.author] = aid
+                nextID += 1
+                authors.append(SwiftOfficeCore.XMLElement("author", text: item.author))
             }
-        }
-        if authorList.isEmpty { authorList = [""] }
-        let authorsNode = SwiftOfficeCore.XMLElement(
-            "authors",
-            elements: authorList.map { SwiftOfficeCore.XMLElement("author", text: $0) }
-        )
-        let commentNodes: [SwiftOfficeCore.XMLElement] = sortedAddrs.compactMap { addr in
-            guard let item = comments[addr] else { return nil }
-            let aid = authorMap[item.author] ?? 0
             let escaped = SpreadsheetXML.escape(item.text)
             let tAttrs: [(String, String)] = SpreadsheetXML.needsPreserveSpace(item.text)
                 ? [("xml:space", "preserve")]
@@ -71,43 +72,47 @@ extension Worksheet {
             let textNode = SwiftOfficeCore.XMLElement("text", elements: [
                 SwiftOfficeCore.XMLElement("t", tAttrs, text: escaped)
             ])
-            return SwiftOfficeCore.XMLElement(
+            list.append(SwiftOfficeCore.XMLElement(
                 "comment",
                 [("ref", addr.description), ("authorId", String(aid)), ("shapeId", "0")],
                 elements: [textNode]
-            )
+            ))
         }
-        let children = [authorsNode, SwiftOfficeCore.XMLElement("commentList", elements: commentNodes)]
-        let root = SwiftOfficeCore.XMLElement("comments", [("xmlns", SpreadsheetXML.namespace)], elements: children)
-        return SwiftOfficeCore.XMLDocument(root: root)
+        document.root.mapElements {
+            if $0.localName == "authors" { $0 = authors }
+            if $0.localName == "commentList" { $0 = list }
+        }
+        return document
     }
 
-    func buildCommentsVML() -> String {
-        var maxUsedID = 1024
-        for frag in preservedNonNoteVMLFragments {
+    func buildCommentsVML(appendingTo existing: String? = nil) -> String {
+        var usedIDs = [1024]
+        for frag in existing.map({ [$0] }) ?? preservedNonNoteVMLFragments {
             var cursor = frag.startIndex
             while let r = frag.range(of: "_x0000_s", range: cursor..<frag.endIndex) {
                 var end = r.upperBound
                 while end < frag.endIndex, frag[end].isASCII && frag[end].isNumber {
                     end = frag.index(after: end)
                 }
-                if let parsed = Int(frag[r.upperBound..<end]), parsed > maxUsedID {
-                    maxUsedID = parsed
-                }
+                if let parsed = Int(frag[r.upperBound..<end]) { usedIDs.append(parsed) }
                 cursor = end
             }
         }
-        let preservedBlock = preservedNonNoteVMLFragments.joined()
-        var shapes = preservedBlock
+        let firstID = nextNumber(after: usedIDs)
+        var shapes = existing == nil ? preservedNonNoteVMLFragments.joined() : ""
         let zBase = preservedNonNoteVMLFragments.count
+        let namespaces = existing == nil ? "" : """
+         xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" \
+        xmlns:x="urn:schemas-microsoft-com:office:excel"
+        """
         for (idx, addr) in comments.keys.sorted().enumerated() {
-            let shapeID = maxUsedID + 1 + idx
+            let shapeID = firstID + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
             // Excel refuses a box that reaches beyond the last row.
             let boxRow = min(row0, CellAddress.maxRow - 5), boxColumn = min(col0 + 1, CellAddress.maxColumn - 3)
             shapes += """
-            <v:shape id="_x0000_s\(shapeID)" type="#_x0000_t202" \
+            <v:shape\(namespaces) id="_x0000_s\(shapeID)" type="#_x0000_t202" \
             style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;\
             width:108pt;height:59.25pt;z-index:\(zBase + idx + 1);visibility:hidden" \
             fillcolor="#ffffe1" o:insetmode="auto">\
@@ -117,6 +122,9 @@ extension Worksheet {
             <x:Anchor>\(boxColumn), 15, \(boxRow), 2, \(boxColumn + 2), 15, \(boxRow + 4), 4</x:Anchor>\
             <x:AutoFill>False</x:AutoFill><x:Row>\(row0)</x:Row><x:Column>\(col0)</x:Column></x:ClientData></v:shape>
             """
+        }
+        if let existing, let close = existing.range(of: "</xml>", options: .backwards) {
+            return String(existing[..<close.lowerBound]) + shapes + String(existing[close.lowerBound...])
         }
         let noteTypeDecl = comments.isEmpty ? "" : """
         <v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">\
@@ -304,6 +312,7 @@ extension Worksheet {
         var blipChildren: [SwiftOfficeCore.XMLElement] = [
             SwiftOfficeCore.XMLElement("a:blip", [("r:embed", imgRid)])
         ]
+        if !item.isAuthored { blipChildren[0][attribute: "cstate"] = item.compressionState }
         if !item.crop.isZero {
             blipChildren.append(SwiftOfficeCore.XMLElement("a:srcRect", [
                 ("l", String(Int((item.crop.leadingPercent * 1000).rounded()))),
@@ -315,14 +324,9 @@ extension Worksheet {
         blipChildren.append(
             SwiftOfficeCore.XMLElement("a:stretch", elements: [SwiftOfficeCore.XMLElement("a:fillRect")])
         )
-        var cNvAttrs: [(String, String)] = [
-            ("id", objectID),
-            ("name", item.name ?? "Picture \(index + 1)")
-        ]
-        if let alt = item.altText, !alt.isEmpty { cNvAttrs.append(("descr", alt)) }
         return SwiftOfficeCore.XMLElement("xdr:pic", elements: [
             SwiftOfficeCore.XMLElement("xdr:nvPicPr", elements: [
-                SwiftOfficeCore.XMLElement("xdr:cNvPr", cNvAttrs),
+                item.drawingProperties(id: objectID, fallback: "Picture \(index + 1)"),
                 SwiftOfficeCore.XMLElement("xdr:cNvPicPr", elements: [
                     SwiftOfficeCore.XMLElement("a:picLocks", [("noChangeAspect", "1")])
                 ])
@@ -362,14 +366,9 @@ extension Worksheet {
             type: OPCRelationshipTypes.chart,
             target: OPCPackage.relativeTarget(to: chartPath, from: drawingPart)
         )
-        var cNvAttrs: [(String, String)] = [
-            ("id", objectID),
-            ("name", item.name ?? "Chart \(index + 1)")
-        ]
-        if let alt = item.altText, !alt.isEmpty { cNvAttrs.append(("descr", alt)) }
         return SwiftOfficeCore.XMLElement("xdr:graphicFrame", [("macro", "")], elements: [
             SwiftOfficeCore.XMLElement("xdr:nvGraphicFramePr", elements: [
-                SwiftOfficeCore.XMLElement("xdr:cNvPr", cNvAttrs),
+                item.drawingProperties(id: objectID, fallback: "Chart \(index + 1)"),
                 SwiftOfficeCore.XMLElement("xdr:cNvGraphicFramePr")
             ]),
             SwiftOfficeCore.XMLElement("xdr:xfrm", elements: [
@@ -386,6 +385,16 @@ extension Worksheet {
                 ])
             ])
         ])
+    }
+}
+
+private extension WorksheetDrawing {
+    func drawingProperties(id: String, fallback: String) -> SwiftOfficeCore.XMLElement {
+        var element = nonVisualProperties?.element ?? SwiftOfficeCore.XMLElement("xdr:cNvPr")
+        element[attribute: "id"] = id
+        element[attribute: "name"] = name ?? fallback
+        element[attribute: "descr"] = altText
+        return element
     }
 }
 

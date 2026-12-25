@@ -10,6 +10,12 @@ package func clampedInt(_ value: Double, min lower: Int, max upper: Int, fallbac
     return Int(r)
 }
 
+/// The first number above `numbers`. Files hold any number: those near the end of what fits into an identifier are
+/// passed over, which leaves room for the numbers to come.
+package func nextNumber(after numbers: some Sequence<Int>) -> Int {
+    numbers.reduce(0) { $1 < Int(Int32.max) / 2 ? max($0, $1) : $0 } + 1
+}
+
 extension Data {
     @inline(__always)
     package func withTypedUnsafeBytes<R, E: Error>(
