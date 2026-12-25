@@ -123,7 +123,8 @@ struct ShapeLookTests {
             let opacity = ShapeReader.parseOpacity(of: try #require(root.firstChild(localName: "blip")))
             #expect((0...100).contains(opacity))
             for percent in [opacity, Double(number) ?? 0] {
-                let fill = OfficeFillStyle.picture(try Self.picture([9, 9, 9]), crop: ShapeReader.parseCrop(of: root), opacityPercent: percent)
+                let crop = ShapeReader.parseCrop(of: root), picture = try Self.picture([9, 9, 9])
+                let fill = OfficeFillStyle.picture(picture, crop: crop, opacityPercent: percent)
                 let page = OfficePage(size: OfficeSize(width: .pt(99), height: .pt(99)), elements: [
                     .shape(AutoShape(.rectangle, frame: frame, fill: fill))
                 ])
