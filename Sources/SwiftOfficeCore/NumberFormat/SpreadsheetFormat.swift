@@ -21,7 +21,7 @@ package enum SpreadsheetValue: Sendable, Equatable, Hashable {
     case number(Double)
     case text(String)
     case boolean(Bool)
-    case error(ExcelError)
+    case error(String)
 }
 
 extension SpreadsheetValue: ExpressibleByFloatLiteral,
@@ -135,7 +135,7 @@ package struct SpreadsheetFormat: Sendable, Equatable {
             return FormattedDisplay(text: "", colorHex: nil)
 
         case .error(let code):
-            return FormattedDisplay(text: code.rawValue, colorHex: nil)
+            return FormattedDisplay(text: code, colorHex: nil)
 
         case .boolean(let flag):
             let literal = flag ? "TRUE" : "FALSE"
@@ -361,43 +361,28 @@ extension SpreadsheetFormat {
     }
 }
 
-// MARK: - SwiftXLSX Cell and Compatibility Helpers
-
-extension Cell: SpreadsheetCellRepresentable {
-    package var formatValue: SpreadsheetValue {
-        switch value {
-        case .blank: return .empty
-        case .text(let s): return .text(s)
-        case .number(let n): return .number(n)
-        case .boolean(let b): return .boolean(b)
-        case .date(let d): return .number(SpreadsheetFormat.serial(d, epoch1904: false))
-        case .error(let e): return .error(e)
-        }
-    }
-
-    package var numFmtId: Int? { nil }
-
-    package var formatCode: String? {
-        if let nf = style.numberFormat, !nf.isEmpty { return nf }
-        if case .date = value { return SpreadsheetFormat.dateFormat }
-        return nil
-    }
-}
-
 extension SpreadsheetFormat {
-    static let builtIn: [Int: String] = builtInFormats
-    static let dateFormat = "yyyy-mm-dd hh:mm:ss"
+    package static let dateFormat = "yyyy-mm-dd hh:mm:ss"
 
-    static func code(for id: Int) -> String? {
+    package static func code(for id: Int) -> String? {
         builtInFormats[id]
     }
 
-    static func isDate(_ code: String?) -> Bool {
+    package static func isDate(_ code: String?) -> Bool {
         guard let code, !code.isEmpty else { return false }
         let parsed = ParsedFormat.parse(code)
         guard let first = parsed.sections.first else { return false }
         if case .dateTime = first.kind { return true }
         return false
+    }
+
+    /// Whether a format has colours or languages only, and nothing that shows a value.
+    package static func isDirectiveOnly(_ code: String) -> Bool { ParsedFormat.parse(code).sections.allSatisfy(\.isDirectiveOnly) }
+
+    /// The decimal places that a format such as `0.0%` leaves of a number, or `nil` for formats of another kind.
+    package static func decimalPlaces(_ code: String) -> Int? {
+        guard case .decimal(let spec) = ParsedFormat.parse(code).sections.first?.kind else { return nil }
+        return spec.fractionalPlaceholders.count + spec.percentCount * 2 - spec.thousandScaleCount * 3
     }
 
     package static func isPureTextFormat(_ code: String) -> Bool {
@@ -422,36 +407,7 @@ extension SpreadsheetFormat {
         return days + (epoch1904 ? 24_107 : (days < -25_508 ? 25_568 : 25_569))
     }
 
-    package static func display(_ cell: Cell, epoch1904: Bool = false) -> String {
-        format(cell, epoch1904: epoch1904).text
-    }
-
-    package static func format(_ cell: Cell, epoch1904: Bool, fillWidth: Int? = nil) -> FormattedDisplay {
-        if case .blank = cell.value {
-            if let f = cell.formula { return FormattedDisplay(text: "=" + f, colorHex: nil) }
-            return FormattedDisplay(text: "", colorHex: nil)
-        }
-        let code: String
-        if let nf = cell.style.numberFormat, !nf.isEmpty {
-            code = nf
-        } else if case .date = cell.value {
-            code = dateFormat
-        } else {
-            code = "General"
-        }
-        let val: SpreadsheetValue
-        switch cell.value {
-        case .blank: val = .empty
-        case .text(let s): val = .text(s)
-        case .number(let n): val = .number(n)
-        case .boolean(let b): val = .boolean(b)
-        case .date(let d): val = .number(serial(d, epoch1904: epoch1904))
-        case .error(let e): val = .error(e)
-        }
-        return formatValue(val, formatCode: code, epoch1904: epoch1904, fillWidth: fillWidth)
-    }
-
-    static func general(_ value: Double) -> String {
+    package static func general(_ value: Double) -> String {
         canonicalNumberString(value)
     }
 

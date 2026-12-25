@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import SwiftOfficeCore
 @testable import SwiftXLSX
 
 @Suite struct DelimitedTextBoundaryTests {
