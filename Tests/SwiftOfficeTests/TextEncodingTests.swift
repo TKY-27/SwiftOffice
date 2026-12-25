@@ -208,8 +208,8 @@ struct TextEncodingTests {
             (WordRun("a") as Any, 6), (WordRuby(base: "a", phonetic: "b"), 4), (WordField(kind: .page), 4),
             (WordComment(id: 1, author: "a", text: "b"), 7), (WordInlineRevision(type: .insertion, content: []), 5),
             (WordContentControlInfo(), 5), (box, 10), (AutoShape(.rectangle, frame: frame), 17), (line, 9),
-            (ShapeGroup(frame: frame, elements: []), 10), (ChartSeries(name: "a", values: []), 9),
-            (OfficeChart(.pie, categories: [], series: []), 17), (DocumentProperties(), 18), (CellComment(text: "a"), 2)
+            (ShapeGroup(frame: frame, elements: []), 10), (ChartSeries(name: "a", values: []), 10),
+            (OfficeChart(.pie, categories: [], series: []), 21), (DocumentProperties(), 18), (CellComment(text: "a"), 2)
         ] {
             #expect(Mirror(reflecting: value).children.count == count, "\(type(of: value))")
         }

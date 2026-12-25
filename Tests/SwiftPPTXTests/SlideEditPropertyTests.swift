@@ -408,6 +408,10 @@ struct SlideEditPropertyTests {
         case (.table(let a), .table(let b)):
             let old = a.table.rows.flatMap(\.cells), new = b.table.rows.flatMap(\.cells)
             return a.frame == b.frame && old.count == new.count && zip(old, new).allSatisfy { isSame($0.text, $1.text) }
+        case (.chart(let a), .chart(var b)) where [.pie, .doughnut].contains(b.chart.kind):
+            // Without axes, nothing keeps their limits.
+            (b.chart.valueAxisScale, b.chart.secondaryValueAxisScale, b.chart.xAxisScale) = (.init(), .init(), .init())
+            return a == b
         case (.preserved(let a), .preserved(let b)):
             return a.name == b.name && a.frame == b.frame && a.fallbackElements.count == b.fallbackElements.count
                 && zip(a.fallbackElements, b.fallbackElements).allSatisfy { saved, before in

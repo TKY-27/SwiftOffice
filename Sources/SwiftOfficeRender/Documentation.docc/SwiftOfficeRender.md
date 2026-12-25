@@ -99,6 +99,7 @@ print(pdf.count, picture.count)
 - ``ChartKind``
 - ``ChartLegendPosition``
 - ``ChartAxisCrosses``
+- ``ChartAxisScale``
 
 ### Pictures and Media
 

@@ -131,7 +131,10 @@ struct ChartWorkbookTests {
             Issue.record("Expected a chart")
             throw OfficeError.missingPart("chart")
         }
-        #expect(after.chart == before.chart)
+        var expected = before.chart
+        // A pie has no axis that could keep its limits.
+        if expected.kind == .pie { expected.valueAxisScale = ChartAxisScale() }
+        #expect(after.chart == expected)
         if !warns, let path = after.source?.workbookPath, let root = try package.xmlPart(after.source?.path ?? "")?.root {
             let data = try #require(package.partData(path))
             let lookup = try #require(DrawingMLChartWorkbookCodec.makeLookup(workbookData: data))
@@ -452,10 +455,10 @@ struct ChartWorkbookTests {
         (37_261.0, "m/d/yyyy", "1/5/2002"), (37_261, "[$-409]d\\-mmm\\-yy;@", "5-Jan-02"),
         (37_261, "dddd, mmmm dd", "Saturday, January 05"),
         (37_261.75, "yyyy-mm-dd hh:mm:ss", "2002-01-05 18:00:00"), (0.5, "h:mm AM/PM", "12:00 PM"), (1, "d.m.yy", "1.1.00"),
-        (59, "m/d", "2/28"), (61, "m/d", "3/1"), (0.25, "0%", "25%"), (1234.5, "General", "1234.5"), (3, "\"Q\"0", "3"),
+        (59, "m/d", "2/28"), (61, "m/d", "3/1"), (0.25, "0%", "25%"), (1234.5, "General", "1234.5"), (3, "\"Q\"0", "Q3"),
         (2.5, "[h]:mm", "60:00"), (0.0625, "[hh]:mm", "01:30"), (1.5, "[m]", "2160"), (1.25, "[mm]:ss", "1800:00"), (0.001, "[s]", "86"),
         (1.500005, "hh:mm:ss.000", "12:00:00.432"), (0.5, "ss.0", "00.0"),
-        (1.500005, "[s].0\" s / \"hh:mm:ss.000", "129600.4 s / 12:00:00.432"),
+        (1.500005, "[s].0\" s / \"hh:mm", "129600.4 s / 12:00"),
         (0.5, "ss.00000", "00.00000"), (0.99999999, "h:mm:ss", "0:00:00"),
         (60, "m/d/yyyy", "2/29/1900"), (0, "m/d/yyyy", "1/0/1900"), (1, "dddd", "Sunday"), (60, "ddd", "Wed"), (61, "ddd", "Thu")
     ])

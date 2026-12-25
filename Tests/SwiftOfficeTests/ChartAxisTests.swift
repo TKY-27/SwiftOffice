@@ -168,7 +168,9 @@ struct ChartAxisTests {
 
     @Test func filesSayHowAxesRun() throws {
         let plain = try #require(DrawingMLChartReader.read(Self.root(Self.axes())))
-        #expect(!plain.reversesCategories && plain.axes == ChartAxisLayout())
+        var usual = ChartAxisLayout()
+        usual.blanks = .zero
+        #expect(!plain.reversesCategories && plain.axes == usual)
         let chart = try #require(DrawingMLChartReader.read(Self.root(Self.axes(
             category: Self.reversed + "<c:delete/>",
             value: Self.reversed + "<c:tickLblPos val=\"high\"/><c:crossAx val=\"1\"/><c:crossesAt val=\"2\"/>"
