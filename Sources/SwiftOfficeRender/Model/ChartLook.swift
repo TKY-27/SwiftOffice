@@ -36,6 +36,9 @@ package struct ChartLook: Sendable, Hashable {
     var valueLine: OfficeStrokeStyle?
     var categoryLine: OfficeStrokeStyle? = thinLine
 
+    /// The color whose shades the style of the chart gives to everything without one. `nil` for the row of accent colors.
+    var styleColor: OfficeColor?
+
     /// Sizes of the file times this are sizes on the page. Sheets print charts smaller or larger.
     package var zoom = 1.0
 
@@ -60,6 +63,7 @@ package struct ChartLook: Sendable, Hashable {
     }
 
     init(of space: XMLElement, plotArea: XMLElement, category: XMLElement?, value: XMLElement?) {
+        styleColor = Self.styleColor(space)
         fontSize = Self.textSize(space) ?? fontSize
         let title = space.firstChild(localName: "chart")?.firstChild(localName: "title")
         // The usual title is larger than the other texts.
@@ -84,6 +88,20 @@ package struct ChartLook: Sendable, Hashable {
         }
         bars = groups.first ?? bars
         secondaryBars = groups.dropFirst().first ?? bars
+    }
+
+    /// The style of a chart is a number (`c:style`, ECMA-376-1 §21.2.2.227). Of every eight styles the first is grey, the
+    /// second uses all accents and the others shades of a single one.
+    private static func styleColor(_ space: XMLElement) -> OfficeColor? {
+        // Newer versions of Office put it beside a number of their own.
+        let node = space.firstChild(localName: "style")
+            ?? space.children(localName: "AlternateContent").lazy
+                .compactMap { $0.firstChild(localName: "Fallback")?.firstChild(localName: "style") }.first
+        guard let number = node?.attribute(localName: "val").flatMap(Int.init), (1...48).contains(number), number % 8 != 2 else {
+            return nil
+        }
+        let accents: [SchemeColor] = [.accent1, .accent2, .accent3, .accent4, .accent5, .accent6]
+        return .scheme(number % 8 == 1 ? .text1 : accents[(number + 5) % 8])
     }
 
     /// The size of the texts in an element of a chart.

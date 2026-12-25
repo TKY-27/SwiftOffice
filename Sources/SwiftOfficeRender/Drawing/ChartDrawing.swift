@@ -31,6 +31,7 @@ extension VisualElements {
         guard remaining.width > .zero, remaining.height > .zero else { return [] }
 
         var elements: [PageElement] = []
+        chart.shadeByStyle()
         // Office keeps its sizes in a chart that is too small for them, and shows next to nothing. Here they shrink.
         chart.look.zoom = min(chart.look.zoom, minDimPt * 0.12 / chart.look.fontSize)
         let titleFontSize = chart.look.points(chart.look.titleSize), axisFontSize = chart.look.points(chart.look.valueSize)
@@ -253,7 +254,7 @@ extension VisualElements {
                 || effKind == .linePercentStacked || effKind == .scatterLines
             // No point has the index -1, so this is the look of the series itself.
             let look = isLineKind ? nil : ser.looks.look(at: -1, color: ser.color)
-            let color = seriesColor(index: idx, explicit: isLineKind ? ser.color : ser.looks.fillColor(ser.color))
+            let color = (isLineKind ? ser.color : ser.looks.fillColor(ser.color)) ?? automaticColor(of: ser, at: idx)
             guard isLineKind || effKind == .scatter || effKind == .radar else {
                 return LegendEntry(label: label, fill: look?.fill ?? .solid(color), line: look?.line ?? nil, isLine: false)
             }

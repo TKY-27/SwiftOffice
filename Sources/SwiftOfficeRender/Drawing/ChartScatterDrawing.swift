@@ -241,7 +241,7 @@ extension VisualElements {
         dataLabelFontSize: Double,
         into elements: inout [PageElement]
     ) {
-        let color = seriesColor(index: sIdx, explicit: ser.color)
+        let color = ser.color ?? automaticColor(of: ser, at: sIdx)
         func place(_ point: ScatterPoint) -> OfficePoint {
             OfficePoint(
                 x: openPlotValue(point.x, scale: axes.x, plotRect: plotRect, isHorizontal: true),

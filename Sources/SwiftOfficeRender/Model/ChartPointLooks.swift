@@ -21,6 +21,8 @@ struct ChartPointLooks: Sendable, Hashable {
     private var isOutlineColor = false
     /// The color whose shades the style of the chart (`c:style`) gives to points without one.
     var styleColor: OfficeColor?
+    /// The shade that the style of the chart gives to a series without a color.
+    var automaticColor: OfficeColor?
     /// `c:varyColors`: the points of an only series have different colors.
     private(set) var isVaried = false
     /// `nil` for a new series.

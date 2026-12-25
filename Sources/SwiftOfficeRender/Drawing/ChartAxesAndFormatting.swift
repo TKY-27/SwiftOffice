@@ -371,8 +371,8 @@ extension VisualElements {
         return copy
     }
 
-    static func seriesColor(index: Int, explicit: OfficeColor?) -> OfficeColor {
-        if let explicit { return explicit }
+    static func automaticColor(of series: ChartSeries, at index: Int) -> OfficeColor {
+        if let shade = series.looks.automaticColor { return shade }
         let base = OfficeColor.scheme(chartAccentCycle[index % chartAccentCycle.count])
         switch index / chartAccentCycle.count {
         case 0: return base
@@ -400,7 +400,7 @@ extension VisualElements {
         let look = series.looks.look(at: index, color: series.color)
         let color = series.looks.fillColor(series.color)
             ?? series.looks.styleColor.map { $0.styleShade(automatic, of: series.values.count) }
-            ?? seriesColor(index: automatic, explicit: nil)
+            ?? automaticColor(of: series, at: automatic)
         let fill = look.fill ?? .solid(color)
         return PointPaint(fill: fill, line: look.line ?? line, explosion: look.explosion ?? 0)
     }

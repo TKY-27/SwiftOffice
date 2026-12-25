@@ -120,7 +120,7 @@ Shapes take their fills and lines from the theme if they have none of their own.
 
 ## Charts
 
-Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Single points of other charts look like their series. Tick marks, up and down bars, trend lines and error bars are not drawn.
+Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Series and slices without a color take the accents of the theme, or the shades that the style of the chart (`c:style`) asks for. Single points of other charts look like their series. Tick marks, up and down bars, trend lines and error bars are not drawn.
 
 Axes run as the file says. As in Office, bar charts start at the bottom, unless their categories are in reverse order. The labels of an axis stand beside it, also when it crosses the middle of the chart. A legend at the side lists clustered bars and stacks in the order in which they stand. Axis titles stay at the left and at the bottom.
 

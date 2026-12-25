@@ -27,7 +27,7 @@ extension VisualElements {
     static func lineStroke(of series: ChartSeries, at index: Int, kind: ChartKind) -> OfficeStrokeStyle? {
         if kind == .scatter, series.looks.marker == nil { return nil }
         return series.looks.line(
-            color: series.color, automatic: seriesColor(index: index, explicit: nil), width: kind.isXY ? 2 : 2.25
+            color: series.color, automatic: automaticColor(of: series, at: index), width: kind.isXY ? 2 : 2.25
         )
     }
 
@@ -74,7 +74,7 @@ extension VisualElements {
         let marker = marker(of: series, at: index, kind: kind)
         return markerElements(
             marker.symbol(forSeries: index), size: marker.size,
-            color: marker.color ?? seriesColor(index: index, explicit: series.color), at: point, name: name
+            color: marker.color ?? series.color ?? automaticColor(of: series, at: index), at: point, name: name
         )
     }
 

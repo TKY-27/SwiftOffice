@@ -91,8 +91,33 @@ struct ChartPointTests {
     }
 
     @Test func theStyleOfAChartShadesItsSlices() throws {
-        let root = try Self.root("pieChart", rest: "<c:style val=\"3\"/>")
-        let fills = try Self.shapes(Self.chart(root).colored(byStyleOf: root)).points.map(\.fill)
+        let fills = try Self.shapes(Self.chart(Self.root("pieChart", rest: "<c:style val=\"3\"/>"))).points.map(\.fill)
         #expect(Set(fills).count == 3 && fills[1] == .scheme(.accent1))
+    }
+
+    @Test(arguments: [
+        "<c:style val=\"12\"/>",
+        """
+        <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="c14">\
+        <c14:style xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart" val="112"/></mc:Choice>\
+        <mc:Fallback><c:style val="12"/></mc:Fallback></mc:AlternateContent>
+        """
+    ])
+    func theStyleOfAChartShadesItsSeries(style: String) throws {
+        let chart = try Self.chart(Self.root("barChart", varies: false, rest: style, count: 3))
+        let fills = try Self.shapes(chart).points.map(\.fill)
+        #expect(Set(fills).count == 3 && fills.contains(.scheme(.accent2)))
+        #expect(chart.series.allSatisfy { $0.color == nil }, "the public value stays as in the file")
+    }
+
+    @Test func theStyleOfAChartKeepsTheFillOfASeries() throws {
+        let gradient = """
+        <a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs>\
+        </a:gsLst><a:lin ang="0"/></a:gradFill>
+        """
+        func fills(_ style: String) throws -> [OfficeFillStyle?] {
+            try Self.shapes(Self.chart(Self.root("barChart", series: gradient, varies: false, rest: style))).points.map(\.fill)
+        }
+        #expect(try fills("<c:style val=\"12\"/>") == fills(""))
     }
 }
