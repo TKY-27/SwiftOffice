@@ -85,20 +85,20 @@ private struct Vectors: Decodable {
         var container = CFBContainer()
         container.setStream(Data(repeating: 7, count: item.bytes), atPath: "payload")
         let data = try container.serialize()
-        func word(_ offset: Int) -> Int {
-            data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
+        func word(_ offset: Int) -> Int64 {
+            data.withUnsafeBytes { Int64(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
         }
         try #require(word(44) == item.slots.count)
         try #require(word(72) == item.count)
         let fat = 1 + item.bytes / 512
         let first = fat + item.slots.count
-        try #require(word(68) == (item.count == 0 ? 0xFFFF_FFFE : first))
+        try #require(word(68) == (item.count == 0 ? 0xFFFF_FFFE : Int64(first)))
         for (index, slot) in item.slots.enumerated() {
             let base = slot[0] < 0 ? 76 : (first + slot[0] + 1) * 512
             try #require(word(base + slot[1] * 4) == fat + index)
         }
         for sector in 0..<item.count {
-            let next = sector + 1 == item.count ? 0xFFFF_FFFE : first + sector + 1
+            let next = sector + 1 == item.count ? 0xFFFF_FFFE : Int64(first + sector + 1)
             try #require(word((first + sector + 1) * 512 + 508) == next)
         }
     }

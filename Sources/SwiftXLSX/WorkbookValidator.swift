@@ -530,7 +530,7 @@ extension Workbook {
             return nil
         }
         let cleanRef = refPart.replacingOccurrences(of: "$", with: "")
-        if let range = try? CellRange(cleanRef), range.rowCount * range.columnCount <= 4_096 {
+        if let range = try? CellRange(cleanRef), range.cellCount <= 4_096 {
             var items: [String] = []
             for r in range.normalized.start.row...range.normalized.end.row {
                 for c in range.normalized.start.column...range.normalized.end.column {

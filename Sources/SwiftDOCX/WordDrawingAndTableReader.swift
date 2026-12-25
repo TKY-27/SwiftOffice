@@ -681,12 +681,6 @@ enum WordXML {
         OfficeColor.rgbDigits(value)?.uppercased()
     }
 
-    /// The first number above `numbers`. Files hold any number: those near the end of what fits into an identifier are
-    /// passed over, which leaves room for the numbers to come.
-    static func nextNumber(after numbers: some Sequence<Int>) -> Int {
-        numbers.reduce(0) { $1 < Int(Int32.max) / 2 ? max($0, $1) : $0 } + 1
-    }
-
     static let highlightHex: [String: String] = [
         "yellow": "FFFF00", "green": "00FF00", "cyan": "00FFFF", "magenta": "FF00FF",
         "blue": "0000FF", "red": "FF0000", "darkBlue": "000080", "darkCyan": "008080", "darkGreen": "008000",

@@ -125,7 +125,7 @@ extension ParsedFormat {
     private struct FractionDenomParts {
         let postSlashAffix: [AffixPiece]
         let denomPlaceholders: [PlaceholderKind]
-        let fixedDenominator: Int?
+        let fixedDenominator: Int64?
         let suffix: [AffixPiece]
     }
 
@@ -220,12 +220,12 @@ extension ParsedFormat {
             }
         }
 
-        let fixedDenominator: Int?
+        let fixedDenominator: Int64?
         if !fixedDigits.isEmpty {
             if fixedDigits.allSatisfy({ $0 == "0" }) {
                 for _ in fixedDigits { denomPlaceholders.append(.zero) }
                 fixedDenominator = nil
-            } else if let val = Int(fixedDigits), val > 0 {
+            } else if let val = Int64(fixedDigits), val > 0 {
                 fixedDenominator = val
             } else {
                 return nil
