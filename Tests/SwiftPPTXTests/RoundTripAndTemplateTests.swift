@@ -6,11 +6,8 @@ import Testing
 @Suite("Lossless Round-Trip Editing, Split-Run Templates, and Markdown Extraction")
 struct RoundTripAndTemplateTests {
 
-    private func fixtureURL(_ name: String) throws -> URL {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "pptx", subdirectory: "Fixtures") else {
-            throw OfficeError.fileAccess("Missing test fixture \(name).pptx")
-        }
-        return url
+    private func fixtureURL(_ name: String) -> URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/\(name).pptx")
     }
 
     @Test("Cross-run placeholder replacement merges split PowerPoint runs while preserving surrounding styles")

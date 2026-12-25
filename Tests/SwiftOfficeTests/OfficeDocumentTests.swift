@@ -51,6 +51,7 @@ struct OfficeDocumentTests {
         #expect(decoded.plainText() == "Public text")
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func localFileDetectionIgnoresExtension() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pptx")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -65,6 +66,7 @@ struct OfficeDocumentTests {
             try OfficeDocument(contentsOf: remote)
         }
     }
+    #endif
 
     @Test func rejectAmbiguousOrExternalMainPart() throws {
         var package = try OPCPackage(data: examples[0].data())

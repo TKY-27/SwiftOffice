@@ -28,9 +28,8 @@ extension VisualElements {
 
     static func expandTable(_ tableElement: SlideTableElement, theme: Theme, remaining: inout Int) throws -> [PageElement] {
         let table = tableElement.table
-        let grid = ResolvedTableGrid(table: table, maxColumns: maxTableColumns + 1)
-        let rowCount = grid.rowCount
-        let colCount = grid.colCount
+        let rowCount = table.rows.count
+        let colCount = ResolvedTableGrid.columnCount(of: table, maxColumns: maxTableColumns + 1)
         guard rowCount > 0 else { return [] }
         guard tableElement.frame.width >= .zero, tableElement.frame.height >= .zero else { return [] }
         guard colCount <= maxTableColumns, colCount <= remaining / rowCount else {
@@ -38,6 +37,7 @@ extension VisualElements {
         }
         remaining -= colCount * rowCount
         guard colCount > 0 else { return [] }
+        let grid = ResolvedTableGrid(table: table, maxColumns: maxTableColumns + 1)
 
         let builtInStyle = table.customStylePalette ?? BuiltInTableStyles.lookup(table.styleGUID)
         guard let (colEdges, rowEdges) = resolveTableGridGeometry(

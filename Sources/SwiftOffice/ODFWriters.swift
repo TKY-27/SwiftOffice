@@ -424,7 +424,7 @@ struct ODSContentWriter {
         let (workbook, isComplete) = workbook.withPlainReferences()
         if !isComplete { registry.dropped("Formulas with links to other workbooks or to missing parts of tables") }
         let names = workbook.allNames
-        let workbookDefinedNames = Set(names.keys)
+        let workbookNames = Set(names.keys.map { $0.uppercased() })
 
         if let settings = calculationSettings(workbook) { children.append(settings) }
         // The XLSX writer resolves linked ranges, including charts created without a cached series.
@@ -448,8 +448,8 @@ struct ODSContentWriter {
             if sheet.tabColor != nil { registry.dropped("Sheet tab colors") }
             if sheet.pageSetup != nil { registry.dropped("Worksheet print settings") }
             if sheet.hasPrintedHeaderOrFooter { registry.dropped("Worksheet headers and footers") }
-            let knownNames = workbookDefinedNames.union(sheet.allNames.keys)
-            var table = try serializeSheet(sheet, definedNames: knownNames, registry: &registry)
+            let knownNames = workbookNames.union(sheet.allNames.keys.map { $0.uppercased() })
+            var table = try serializeSheet(sheet, upperNames: knownNames, registry: &registry)
             let drawings = resolved?[sheet: sheet.name]?.drawings ?? sheet.drawings
             let shapes = registry.sheetDrawings(drawings, on: sheet)
             table.children.insert(contentsOf: shapes.map(XMLChild.element), at: 0)
@@ -460,7 +460,7 @@ struct ODSContentWriter {
                 guard let expr = names[key], !expr.isEmpty else { return nil }
                 return XMLElement(odfName: "table:named-expression", [
                     "table:name": key,
-                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, definedNames: workbookDefinedNames)
+                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, upperNames: workbookNames)
                 ], elements: [])
             }
             if !named.isEmpty { children.append(XMLElement(odfName: "table:named-expressions", [:], elements: named)) }
@@ -476,7 +476,7 @@ struct ODSContentWriter {
 
     private func serializeSheet(
         _ sheet: Worksheet,
-        definedNames: Set<String>,
+        upperNames: Set<String>,
         registry: inout ODFWriterRegistry
     ) throws(OfficeError) -> XMLElement {
         var cellsByRow: [Int: [Int: Cell]] = [:]
@@ -551,7 +551,7 @@ struct ODSContentWriter {
                 rowCells: cellsByRow[row] ?? [:],
                 rowOrigins: originsByRow[row] ?? [:],
                 covered: Self.coveredColumns(inRow: row, by: openMerges),
-                definedNames: definedNames,
+                upperNames: upperNames,
                 registry: &registry
             )
             if nextRow - row > 1 {
@@ -566,7 +566,7 @@ struct ODSContentWriter {
                 guard let expr = names[key], !expr.isEmpty else { return nil }
                 return XMLElement(odfName: "table:named-expression", [
                     "table:name": key,
-                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, definedNames: definedNames)
+                    "table:expression": OpenFormulaConverter.toOpenFormula(expr, upperNames: upperNames)
                 ], elements: [])
             }
             if !localNamed.isEmpty {
@@ -646,7 +646,7 @@ struct ODSContentWriter {
         rowCells: [Int: Cell],
         rowOrigins: [Int: MergeSpan],
         covered: [ClosedRange<Int>],
-        definedNames: Set<String>,
+        upperNames: Set<String>,
         registry: inout ODFWriterRegistry
     ) -> XMLElement {
         var rowAttrs: [String: String] = [:]
@@ -682,7 +682,7 @@ struct ODSContentWriter {
             let comment = (try? CellAddress(row: row, column: activeCol)).flatMap { sheet.comments[$0] }
             var node = serializeCell(
                 rowCells[activeCol] ?? Cell(.blank), span: rowOrigins[activeCol], comment: comment,
-                definedNames: definedNames, registry: &registry
+                sheetName: sheet.name, upperNames: upperNames, registry: &registry
             )
             if runs.first?.contains(activeCol) == true { node.name = "table:covered-table-cell" }
             cells.append(node)
@@ -697,7 +697,8 @@ struct ODSContentWriter {
         _ cell: Cell,
         span: MergeSpan?,
         comment: CellComment?,
-        definedNames: Set<String>,
+        sheetName: String,
+        upperNames: Set<String>,
         registry: inout ODFWriterRegistry
     ) -> XMLElement {
         var attrs: [String: String] = [:]
@@ -711,20 +712,22 @@ struct ODSContentWriter {
             if cell.legacyArrayRange != nil || cell.spillTargetRange != nil { registry.dropped("Array formula ranges") }
         }
         if let formula = cell.formula, !formula.isEmpty {
-            attrs["table:formula"] = OpenFormulaConverter.toOpenFormula(formula, definedNames: definedNames)
+            attrs["table:formula"] = OpenFormulaConverter.toOpenFormula(formula, upperNames: upperNames)
         } else if case .error(let error) = cell.value {
+            // LibreOffice writes an error that someone typed in the same way.
             attrs["table:formula"] = "of:=" + error.rawValue
         }
         if let styleName = registry.internCellStyle(cell.style) {
             attrs["table:style-name"] = styleName
         }
 
+        let link = cell.hyperlink.map { OpenFormulaConverter.toOpenLink($0, sheet: sheetName) }
         let displayStr = applyCellValueAttributes(cell.value, into: &attrs)
         var children: [XMLElement] = []
         if let text = displayStr {
-            children = buildCellParagraphs(text: text, hyperlink: cell.hyperlink)
+            children = buildCellParagraphs(text: text, hyperlink: link)
         } else if let href = cell.hyperlink, !href.isEmpty {
-            children = buildCellParagraphs(text: href, hyperlink: href)
+            children = buildCellParagraphs(text: href, hyperlink: link)
         }
         if let comment {
             // ODF 1.2 §9.1.4: <office:annotation> precedes the cell's <text:p> content.
@@ -763,6 +766,7 @@ struct ODSContentWriter {
             return flag ? "TRUE" : "FALSE"
         case .error(let err):
             attrs["office:value-type"] = "string"
+            attrs["calcext:value-type"] = "error"
             return err.rawValue
         case .text(let str):
             attrs["office:value-type"] = "string"
@@ -782,10 +786,10 @@ struct ODSContentWriter {
         return text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             let segs = ODFXML.encodeTextSegments(String(line), spanStyleName: nil)
             if let href = hyperlink, !href.isEmpty {
-                let inner = segs.isEmpty ? [XMLElement.odfText("text:span", [:], href)] : segs
-                return XMLElement(odfName: "text:p", [:], elements: [
-                    XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: inner)
-                ])
+                var anchor = XMLElement(odfName: "text:a", ["xlink:type": "simple", "xlink:href": href], elements: [])
+                // LibreOffice leaves out a `text:span` in here and shows the address.
+                anchor.children = segs.isEmpty ? [.text(href)] : segs.flatMap { $0.name == "text:span" ? $0.children : [.element($0)] }
+                return XMLElement(odfName: "text:p", [:], elements: [anchor])
             }
             return XMLElement(odfName: "text:p", [:], elements: segs)
         }

@@ -60,7 +60,27 @@ struct SVGDrawing {
             ],
             elements: draw(elements, prefix: prefix, mapping: SVGFrameMapping())
         )
-        return try XMLWriter.serializeElement(root)
+        do {
+            return try XMLWriter.serializeElement(root)
+        } catch {
+            // A cell can hold control characters in an escaped form. XML has no place for them, and pages do not show them.
+            return try XMLWriter.serializeElement(Self.withoutControlCharacters(root))
+        }
+    }
+
+    private static func withoutControlCharacters(_ element: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
+        func clean(_ text: String) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.filter { XMLWriter.isValidXMLScalar($0.value) }))
+        }
+        var copy = element
+        for index in copy.attributes.indices { copy.attributes[index].value = clean(copy.attributes[index].value) }
+        copy.children = element.children.map { child in
+            switch child {
+            case .element(let inner): .element(withoutControlCharacters(inner))
+            case .text(let text): .text(clean(text))
+            }
+        }
+        return copy
     }
 
     private func draw(
@@ -802,7 +822,8 @@ extension SVGDrawing {
                     ("y", number(baselineY)),
                     ("xml:space", "preserve")
                 ] + spanAttributes(bullet.style, size: bullet.fontSize, hasHyperlink: false, usesMajor: usesMajorFont)
-                lineNodes.append(SwiftOfficeCore.XMLElement("text", bulletAttrs, text: line.bullet.map(\.text).joined()))
+                let text = line.bullet.map { Self.shown($0.text, style: $0.style) }.joined()
+                lineNodes.append(SwiftOfficeCore.XMLElement("text", bulletAttrs, text: text))
             }
 
             if !line.spans.isEmpty {
@@ -852,7 +873,7 @@ extension SVGDrawing {
                 [("direction", level.isMultiple(of: 2) == line.isRightToLeft ? "rtl" : "ltr"), ("unicode-bidi", "bidi-override")]
             }
             if depth > 0 { sAttrs += override(depth) }
-            var tspan = SwiftOfficeCore.XMLElement("tspan", sAttrs, text: sp.text)
+            var tspan = SwiftOfficeCore.XMLElement("tspan", sAttrs, text: Self.shown(sp.text, style: sp.style))
             for level in stride(from: depth - 1, to: 0, by: -1) {
                 tspan = SwiftOfficeCore.XMLElement("tspan", override(level), elements: [tspan])
             }
@@ -908,7 +929,7 @@ extension SVGDrawing {
                 usesMajor: usesMajorFont
             )
             if spanChildren.count == 1 && firstSpan.hyperlink == nil && !isReordered {
-                let inlineText = preserveWrapSpace && canInlineWrapSpace ? firstSpan.text + " " : firstSpan.text
+                let inlineText = Self.shown(firstSpan.text, style: firstSpan.style) + (preserveWrapSpace && canInlineWrapSpace ? " " : "")
                 textEl.children = [.text(inlineText)]
                 textEl.attributes += lifted.map(SwiftOfficeCore.XMLAttribute.init)
             } else {
@@ -936,7 +957,7 @@ extension SVGDrawing {
             for run in paragraph.runs {
                 let size = max(1, run.style.fontSize ?? 18) * scale
                 let attributes = spanAttributes(run.style, size: size, hasHyperlink: run.hyperlink != nil, usesMajor: usesMajorFont)
-                for ch in run.plainText {
+                for ch in Self.shown(run.shownText, style: run.style) {
                     if ch.isNewline || (body.wrapsText && y > frame.y.points && y + size > frame.maxY.points) {
                         right -= advance; y = frame.y.points
                     }
@@ -959,6 +980,9 @@ extension SVGDrawing {
         }
         return SwiftOfficeCore.XMLElement("g", elements: glyphs)
     }
+
+    /// Viewers draw the text with their own fonts.
+    private static func shown(_ text: String, style: TextStyle) -> String { SymbolFont.widespread(text, font: style.fonts.latin) }
 
     private func address(of link: OfficeHyperlink) -> String? {
         if case .url(let raw, _) = link { return LinkSafety.pageAddress(raw) }

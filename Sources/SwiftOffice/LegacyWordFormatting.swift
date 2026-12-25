@@ -17,7 +17,8 @@ struct LegacyWordFormatting {
 
         func resolved(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
             if let symbol, scalar == "(" { return symbol }
-            guard (0xF000...0xF0FF).contains(scalar.value) else { return scalar }
+            // A picture font stays with its letters, as in newer files.
+            guard (0xF000...0xF0FF).contains(scalar.value), !SymbolFont.isPictureFont(format.fontName) else { return scalar }
             return SymbolFont.unicode(scalar, font: format.fontName) ?? scalar
         }
     }
@@ -98,7 +99,8 @@ struct LegacyWordFormatting {
             }
             var shown = symbol?.scalar
             if let symbol, names.indices.contains(symbol.font), !names[symbol.font].isEmpty {
-                if let letter = SymbolFont.unicode(symbol.scalar, font: names[symbol.font]) {
+                if !SymbolFont.isPictureFont(names[symbol.font]),
+                   let letter = SymbolFont.unicode(symbol.scalar, font: names[symbol.font]) {
                     shown = letter
                 } else {
                     format.fontName = names[symbol.font]

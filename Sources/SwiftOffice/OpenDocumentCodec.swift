@@ -246,6 +246,7 @@ enum ODFNamespaces {
     static let number = "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
     static let presentation = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
     static let svg = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+    static let calcext = "urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0"
     static let openFormula = "urn:oasis:names:tc:opendocument:xmlns:of:1.2"
     static let manifest = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
 
@@ -255,7 +256,7 @@ enum ODFNamespaces {
             "xmlns:table": table, "xmlns:draw": draw, "xmlns:fo": xslFO,
             "xmlns:xlink": xlink, "xmlns:dc": dublinCore, "xmlns:meta": meta,
             "xmlns:number": number, "xmlns:presentation": presentation,
-            "xmlns:svg": svg, "xmlns:of": openFormula, "office:version": "1.3"
+            "xmlns:svg": svg, "xmlns:of": openFormula, "xmlns:calcext": calcext, "office:version": "1.3"
         ]
     }
 
@@ -504,6 +505,14 @@ enum ODFArchiveHelper {
         where ODFXML.hasLocalName(entry, "file-entry") && ODFXML.firstChild(entry, local: "encryption-data") != nil {
             throw .unsupportedEncryption("Encrypted OpenDocument package")
         }
+    }
+
+    /// OpenOffice.org 1 had a format of its own, which OpenDocument replaced in 2005.
+    static func refuseOpenOffice1(archive: ZIPArchive, limits: SecurityLimits) throws(OfficeError) {
+        guard let type = try extractEntry("mimetype", from: archive, limits: limits),
+              String(decoding: type.prefix(64), as: UTF8.self).hasPrefix("application/vnd.sun.xml.") else { return }
+        try verifyNotEncrypted(archive: archive, limits: limits)
+        throw .wrongFileType("OpenOffice.org 1 files (.sxw, .sxc, .sxi) are not supported. Save the file as OpenDocument first.")
     }
 
     static func detectImageMediaInfo(_ data: Data) -> (ext: String, mime: String) {

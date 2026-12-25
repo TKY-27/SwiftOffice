@@ -28,6 +28,7 @@ struct FontEngineAndSoftwareRendererTests {
         #expect(resolved("\(family) Black", bold: false) == "Black")
     }
 
+    #if !os(WASI) // Fonts are only registered there, not looked for in folders.
     /// Pages of a document look the same whatever was opened before, or is at the same time.
     @Test func aFontDoesNotDependOnEarlierSearches() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fonts-\(UUID().uuidString)", isDirectory: true)
@@ -63,6 +64,7 @@ struct FontEngineAndSoftwareRendererTests {
             for await result in group { #expect(result == alone) }
         }
     }
+    #endif
 
     @Test("OfficeFontRegistry registers custom TrueType & OpenType CFF fonts and decodes quadratic & Type 2 outlines")
     func customFontRegistrationAndTrueTypeAndCFFOutlineDecoding() throws {

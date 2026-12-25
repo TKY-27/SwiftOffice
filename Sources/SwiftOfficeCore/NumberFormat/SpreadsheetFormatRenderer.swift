@@ -876,7 +876,7 @@ extension SpreadsheetFormat {
         for _ in 0..<max(1, min(spec.denominatorPlaceholders.count, 7)) { maxDen *= 10 }
         maxDen -= 1
         // Larger numbers have no fraction, and the parts below would not fit into an integer.
-        let largestPart = Double(spec.fixedDenominator ?? maxDen) * (hasIntegerPart ? 1 : max(1, scaled))
+        let largestPart = Double(spec.fixedDenominator ?? Int64(maxDen)) * (hasIntegerPart ? 1 : max(1, scaled))
         guard scaled < 1e15, largestPart < 9e18 else {
             return (prependMinus ? "-" : "") + SpreadsheetFormat.canonicalNumberString(scaled)
         }
@@ -885,8 +885,7 @@ extension SpreadsheetFormat {
         var numerator: Int64 = 0
         var denominator: Int64 = 1
 
-        if let fixedDen = spec.fixedDenominator {
-            let d = Int64(fixedDen)
+        if let d = spec.fixedDenominator {
             denominator = d
             if hasIntegerPart {
                 let w = scaled.rounded(.down)

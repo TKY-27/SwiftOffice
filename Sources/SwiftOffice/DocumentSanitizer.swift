@@ -323,8 +323,9 @@ enum DocumentSanitizer {
         )
         dst.cells = src.cells
         dst.mergedRanges = src.mergedRanges
-        dst.columnWidths = src.columnWidths
-        dst.rowHeights = src.rowHeights
+        // Files can hold slightly more than what Excel allows, and only unchanged values may stay so.
+        dst.columnWidths = src.columnWidths.mapValues { min(255, $0) }
+        dst.rowHeights = src.rowHeights.mapValues { min(409.5, $0) }
         dst.hiddenRows = src.hiddenRows
         dst.hiddenColumns = src.hiddenColumns
         dst.visibility = src.visibility

@@ -325,6 +325,35 @@ public struct CellStyle: Hashable, Sendable, Codable {
     /// True when both values share one storage box (same `xf` on read, or untouched copies).
     func sharesStorage(with other: CellStyle) -> Bool { storage === other.storage }
 
+    var storageIdentity: ObjectIdentifier { ObjectIdentifier(storage) }
+
+    var isDefaultStorage: Bool { storage === Self.defaultStorage }
+
+    var hasThemeColor: Bool {
+        if storage === Self.defaultStorage { return false }
+        let fields = storage.fields
+        if fields.fontColor?.needsTheme == true || fields.backgroundColor?.needsTheme == true { return true }
+        guard let b = fields.borders else { return false }
+        return b.left?.color?.needsTheme == true
+            || b.right?.color?.needsTheme == true
+            || b.top?.color?.needsTheme == true
+            || b.bottom?.color?.needsTheme == true
+            || b.diagonal?.color?.needsTheme == true
+    }
+
+    var firstInvalidColorValue: String? {
+        if storage === Self.defaultStorage { return nil }
+        let fields = storage.fields
+        if let bad = fields.fontColor?.invalidValue { return bad }
+        if let bad = fields.backgroundColor?.invalidValue { return bad }
+        guard let b = fields.borders else { return nil }
+        return b.left?.color?.invalidValue
+            ?? b.right?.color?.invalidValue
+            ?? b.top?.color?.invalidValue
+            ?? b.bottom?.color?.invalidValue
+            ?? b.diagonal?.color?.invalidValue
+    }
+
     public static func == (lhs: CellStyle, rhs: CellStyle) -> Bool {
         lhs.storage === rhs.storage || lhs.snapshot == rhs.snapshot
     }

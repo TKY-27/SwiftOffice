@@ -45,6 +45,7 @@ struct CLIIntegrationTests {
         #expect(try Self.captureCLI([]).code == 2)
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func validateReportsEveryFile() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -59,6 +60,7 @@ struct CLIIntegrationTests {
         #expect(lines.contains { $0.contains("UNREADABLE_FILE") && $0.contains("may be incomplete") })
         #expect(throws: OfficeError.self) { try Self.captureCLI(["validate", paths[1].path]) }
     }
+    #endif
 
     @Test func aFailedConversionSaysWhy() throws {
         var sheet = Worksheet(name: "S")
@@ -99,6 +101,7 @@ struct CLIIntegrationTests {
         }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func cliEndToEndInfoValidateReplaceRecalcTextExportAndBench() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftoffice-cli-\(UUID().uuidString)")
@@ -230,6 +233,7 @@ struct CLIIntegrationTests {
         var input = try OPCPackage(data: original)
         let path = "/customXml/item1.xml"
         input.setBinaryPart(path, contentType: "application/xml", data: Data("<item>".utf8))
+        input.addRelationship(from: "/word/document.xml", type: OPCNamespaces.relationships + "/customXml", target: path)
         let bytes = try input.serialize()
         do {
             _ = try Self.captureCLI(["sanitize", "--profile", "strict", "--json", "-", "-o", output.path], stdin: bytes)
@@ -342,6 +346,7 @@ struct CLIIntegrationTests {
         let reopened = try OfficeDocument(contentsOf: eqOutURL)
         #expect(reopened.plainText().contains("Formula X=Y and DONE."))
     }
+    #endif
 
     @Test("Help and completions name every command and option")
     func helpAndCompletionsAreComplete() throws {
@@ -362,6 +367,7 @@ struct CLIIntegrationTests {
         #expect(throws: CLIUsageError.self) { try Self.captureCLI(["completions", "tcsh"]) }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test("Pictures of a document with several pages become numbered files")
     func everyPageIsExported() throws {
         try Self.withFolder { folder in
@@ -461,6 +467,7 @@ struct CLIIntegrationTests {
             }
         }
     }
+    #endif
 
     @Test("Search, placeholders and limits")
     func searchPlaceholdersAndLimits() throws {
@@ -476,12 +483,14 @@ struct CLIIntegrationTests {
         String(decoding: try captureCLI(args, stdin: stdin).stdout, as: UTF8.self)
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     private static func withFolder(_ body: (URL) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("swiftoffice-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         try body(folder)
     }
+    #endif
 
     private static func makeMacroEnabledWorkbookData() throws -> Data {
         let base = try Workbook(sheets: [Worksheet(name: "MacroSheet", rows: [["Total", 42]])]).data()

@@ -399,7 +399,7 @@ struct WordSaveFidelityTests {
         <w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:sym w:font="Wingdings" w:char="F0FE"/></w:r>
         """
         var document = try Self.open("<w:p><w:r><w:t>Agree</w:t></w:r>\(symbol)</w:p>")
-        #expect(document.plainText() == "Agree☑")
+        #expect(document.plainText() == "Agree🗹")
         try Self.edit(&document)
         let runs = try #require(try Self.savedBody(document).first).children(localName: "r")
         #expect(try [#require(runs.last)] == Self.parse(symbol))
@@ -455,7 +455,7 @@ struct WordSaveFidelityTests {
     @Test func acceptingRevisionsLeavesNoTrackedMarkupAndKeepsFormatting() throws {
         var document = try Self.open(Self.trackedDocument)
         document.acceptAllRevisions()
-        #expect(document.plainText() == "boldnew☑\nkept\nadded")
+        #expect(document.plainText() == "boldnew🗹\nkept\nadded")
         let saved = try Self.savedBody(document)
         #expect(Self.names(saved).isDisjoint(with: ["ins", "del", "delText", "rPrChange"]))
         #expect(Self.names(saved).isSuperset(of: ["sym", "b"]))
@@ -465,7 +465,7 @@ struct WordSaveFidelityTests {
     @Test func rejectingRevisionsRestoresDeletedTextAndRows() throws {
         var document = try Self.open(Self.trackedDocument)
         document.rejectAllRevisions()
-        #expect(document.plainText() == "boldold☑\nkept\ndropped")
+        #expect(document.plainText() == "boldold🗹\nkept\ndropped")
         let saved = try Self.savedBody(document)
         #expect(Self.names(saved).isDisjoint(with: ["ins", "del", "delText"]))
         #expect(saved[0].textContent == "boldold")

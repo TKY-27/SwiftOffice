@@ -28,13 +28,13 @@ let package = Package(
         ]),
         .target(name: "SwiftOfficeCLIKit", dependencies: ["SwiftOffice", "SwiftOfficeCore"]),
         .executableTarget(name: "SwiftOfficeCLI", dependencies: ["SwiftOfficeCLIKit"]),
-        .testTarget(name: "SwiftPPTXTests", dependencies: ["SwiftPPTX"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "SwiftPPTXTests", dependencies: ["SwiftPPTX"], exclude: ["Fixtures"]),
         .testTarget(name: "SwiftDOCXTests", dependencies: ["SwiftDOCX"]),
         .testTarget(name: "SwiftXLSXTests", dependencies: ["SwiftXLSX"]),
         .testTarget(
             name: "SwiftOfficeTests",
             dependencies: ["SwiftOffice", "SwiftOfficeCLIKit"],
-            resources: [.copy("Fixtures")]
+            exclude: ["Fixtures"]
         )
     ]
 )

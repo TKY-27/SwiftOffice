@@ -66,9 +66,8 @@ final class WorksheetReferences {
         guard let input = try? WorksheetChartSource(text), input.ranges.count == 1,
               let target = sheets[(input.sheet ?? sheet.name).lowercased()] else { return nil }
         let area = input.ranges[0]
-        let count = area.rowCount * area.columnCount
-        guard count <= remaining else { throw OfficeError.limitExceeded("Chart reference budget exceeded") }
-        remaining -= count
+        guard area.cellCount <= remaining else { throw OfficeError.limitExceeded("Chart reference budget exceeded") }
+        remaining -= Int(area.cellCount)
         let original = originals?[target.name.lowercased()]
         // Without an original, the reference meant another sheet in the file, or none.
         var changed = original == nil && (mode == .update || originals != nil), found = false

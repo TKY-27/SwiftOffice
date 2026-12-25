@@ -6,15 +6,31 @@ This page lists what works, what is limited, and how it was checked. If somethin
 
 | | Apple platforms | Linux | Windows | WebAssembly (WASI) |
 |---|---|---|---|---|
-| Read, edit and save | Yes | Yes | Yes | Yes |
+| Read, edit and save | Yes | Yes | Yes | Yes, as `Data` |
 | Calculate workbooks | Yes | Yes | Yes | Yes |
 | Export to PDF, SVG and images | Yes | Yes | Yes | Yes, with registered fonts |
 | Command-line tool | macOS | Yes | Yes | No |
 | C, Python and Node.js libraries | macOS | Yes | Yes | No |
 
-Windows and Intel Linux last passed all tests on 23 December 2026 (commit `11030be`). The code has changed a lot since then. macOS and Linux on ARM are tested with every change. WASI is compiled, but the tests do not run there.
+How each platform is checked. The checks for iOS, tvOS, watchOS and visionOS run after every merge, the others with every change:
+
+| Platform | Check |
+|---|---|
+| macOS, Linux on Intel, Windows | All tests |
+| Linux on ARM | The library and the command-line tool are built for each release. No tests run. |
+| iOS | All tests in a simulator. The libraries are compiled for devices. |
+| tvOS, watchOS, visionOS | The libraries are compiled for devices, for watchOS also with 32-bit pointers (`arm64_32`). No tests run. |
+| WebAssembly | The tests run in Wasmtime, built with Swift 6.4.4 and its Swift SDK for WebAssembly. Tests that need threads or files are left out. |
 
 Minimum versions are macOS 14, iOS 17, tvOS 17, watchOS 10 and visionOS 1.
+
+`Int` has 32 bits on WebAssembly and on Apple Watch Series 4 to 8 and the first two SE models. Sizes in a file that do not fit give an error, as damaged files do. Two results differ from other platforms there: an argument of a function that must be a whole number gives `#NUM!` above 1,073,741,823, and a number above 2,146,483,646 with a date format shows `#####`.
+
+A program for WebAssembly needs a stack of 1 MB. The default is much smaller, and an overflow overwrites other memory instead of stopping the program. With 1 MB, 64 nested functions are calculated, which is the limit of Excel. Much deeper formulas can give `#NUM!`. Link with:
+
+```bash
+swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm -Xlinker -z -Xlinker stack-size=1048576
+```
 
 WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.registerFontData`. Without them, PDF text falls back to the 14 standard PDF fonts, which have no Japanese, Chinese or Korean characters.
 
@@ -57,11 +73,13 @@ LibreOffice can refuse a DOCX containing comment references in notes, headers or
 
 OpenDocument spreadsheet timestamps retain the time and fractional seconds in UTC. Times and durations without a date import as fractions of a day. The 1904 date system survives conversion.
 
+Errors keep their type. LibreOffice writes them in the language of the user, such as `#WERT!`, and they are read in 16 languages. An error that is not known becomes `#VALUE!`. Number formats keep digits, currencies, words, colors and conditions in both directions. Dates and times are written and read in one format each, and fractions as plain numbers.
+
 ## Conversion warnings
 
 Call `document.conversionIssues(to: .odt)` before converting. This runs the writer and discards the bytes. A warning identifies a kind of loss and its section, sheet, slide or package part when known. The command `swiftoffice convert` prints the same warnings to standard error. Warnings alone leave the exit status at zero. If writing fails, the query returns the error `CONVERSION_FAILED` with the reason, and `convertData` throws it.
 
-When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
+When reading older Office and OpenDocument files, `IMPORT_CONTENT_DROPPED` identifies detected omissions such as unsupported pictures, charts and controls. Check `validate()` or `conversionIssues(to:)` on the document you opened. `IMPORT_SHEET_RENAMED` names a sheet whose name Excel does not allow, for example because it is longer than 31 characters. It gets a shorter one, and formulas, names and links follow. These warnings belong to that import and are excluded from saved packages, JSON and equality comparisons. They do not cover every difference in layout or formatting.
 
 The table above describes **reading**. When writing OpenDocument, the following limits apply.
 
