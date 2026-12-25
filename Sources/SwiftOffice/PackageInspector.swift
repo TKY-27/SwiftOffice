@@ -128,9 +128,9 @@ public struct SignatureInspectionDetail: Sendable, Hashable, Codable {
     public enum TimeSource: String, Sendable, Codable {
         /// The signature and reference digests authenticate the timestamp.
         case signatureProperty
-        /// A timestamp was supplied but could not be authenticated.
+        /// A timestamp was supplied but could not be authenticated, so the current time was used.
         case unverifiedSignatureProperty
-        /// The signature has no time, so the current time was used.
+        /// The signature has no readable time, so the current time was used.
         case currentClock
     }
 
@@ -147,16 +147,16 @@ public struct SignatureInspectionDetail: Sendable, Hashable, Codable {
     /// certificate is the one named by the signed XAdES `SigningCertificate` property when there is one.
     public var isSignatureVerified: Bool
     /// The verified references include every content part, with its content type, and every relationship.
-    /// Document properties and the thumbnail do not count, because Office never signs them.
+    /// Document properties and the thumbnail do not count, because Office does not sign them.
     public var coversAllContentParts: Bool
     /// Content parts and relationships (`/word/_rels/document.xml.rels#rId3`) that the signature does not protect.
     public var uncoveredParts: [String]
     /// The signature, one of its digests, or an issued certificate relies on SHA-1.
     public var usesWeakAlgorithms: Bool
-    /// The certificates in the file belong together and were valid at the time of signing. It does not mean that the
-    /// last one is trusted.
+    /// The certificates in the file belong together and were valid at the time that `timeSource` names. It does not
+    /// mean that the last one is trusted.
     public var isChainVerifiedWithinPackage: Bool
-    /// Authenticated signing time (W3C-DTF), or `nil` when `timeSource == .currentClock`.
+    /// Authenticated signing time (W3C-DTF), or `nil` when `timeSource` is not `.signatureProperty`.
     public var signingTime: Date?
     public var timeSource: TimeSource
 

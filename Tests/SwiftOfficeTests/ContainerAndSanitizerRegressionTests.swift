@@ -139,7 +139,7 @@ struct ContainerRegressionTests {
         #expect(resolvedMC.first?.firstChild(localName: "good")?.attribute(localName: "val") == "ok")
     }
 
-    @Test("OOXMLCrypto spinCount=0 rejection, SharedAtomicFileWriter symlink refusal, vt:ui8 UInt64.max & +09: date")
+    @Test("OOXMLCrypto refuses a changed spinCount, SharedAtomicFileWriter symlink refusal, vt:ui8 UInt64.max & +09: date")
     func cryptoSpinCountAtomicSymlinkPropertiesAndAhoCorasick() throws {
         let validEnc = try OfficeDocument(WordDocument(blocks: [.paragraph("Sec")])).data(password: "Pass!123")
         var encCFB = try CFBContainer(data: validEnc)
