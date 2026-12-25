@@ -11,8 +11,8 @@ extension Worksheet {
         let dxfStyles: [CellStyle]
         let themePalette: [String]
         let strings: [String]
-        let phonetics: [String?]
-        let richSIs: [SwiftOfficeCore.XMLElement?]
+        let phonetics: [Int: String]
+        let richSIs: [Int: SwiftOfficeCore.XMLElement]
         let dynamicArrayCMIndices: Set<Int>
         let richErrors: [Int: RichError]
         let epoch1904: Bool
@@ -77,8 +77,8 @@ extension Worksheet {
         dxfStyles: [CellStyle],
         home: SpreadsheetImport,
         strings: [String],
-        phonetics: [String?],
-        richSIs: [SwiftOfficeCore.XMLElement?] = [],
+        phonetics: [Int: String],
+        richSIs: [Int: SwiftOfficeCore.XMLElement] = [:],
         dynamicArrayCMIndices: Set<Int> = [],
         richErrors: [Int: RichError] = [:],
         epoch1904: Bool,
@@ -101,24 +101,17 @@ extension Worksheet {
             limits: limits
         )
         var result = Worksheet(name: name)
-        // Size from the actual decoded part, never from the untrusted <dimension> or ZIP size.
-        var hint = 0
-        if let data = try package.partData(sheetPath, limits: limits), data.count >= 65_536 {
-            hint = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
-                var count = 0
-                for i in 0..<(bytes.count - 2) where bytes[i] == 60 {
-                    if bytes[i + 1] == 33 { return 0 } // comments or CDATA may contain arbitrary markup
-                    if bytes[i + 1] == 99, bytes[i + 2] == 32 { count += 1 }
-                }
-                return min(count, bytes.count / 24, remaining / 192, CellAddress.maxRow)
-            }
-            if hint > 0 { result.cells.reserveCapacity(hint) }
+        guard let sheetData = try package.partData(sheetPath, limits: limits) else {
+            throw OfficeError.missingPart(sheetPath)
         }
+        // Size from the actual decoded part, never from the untrusted <dimension> or ZIP size.
+        let hint = Self.estimateCellCountHint(sheetData, remaining: remaining)
+        if hint > 0 { result.cells.reserveCapacity(hint) }
         var rowState = SheetRowReadState()
-        guard let root = try SpreadsheetXML.streamPart(
-            package, sheetPath, limits, element: "row", in: ["worksheet", "sheetData"],
-            { try readRow($0, context: ctx, state: &rowState, remaining: &remaining, into: &result) }
-        ) else { throw OfficeError.missingPart(sheetPath) }
+        let root = try SpreadsheetXML.streamData(
+            sheetData, package: package, path: sheetPath, limits: limits,
+            element: "row", in: ["worksheet", "sheetData"]
+        ) { try readRow($0, context: ctx, state: &rowState, remaining: &remaining, into: &result) }
         guard root.localName == "worksheet", root.firstChild(localName: "sheetData") != nil else {
             throw OfficeError.invalidWorkbook("Expected worksheet and sheetData")
         }
@@ -184,6 +177,19 @@ extension Worksheet {
         }
         result.previousTables = nil
         return (result, root)
+    }
+
+    static func estimateCellCountHint(_ sheetData: Data, remaining: Int) -> Int {
+        guard sheetData.count >= 65_536 else { return 0 }
+        // Guard above ensures bytes.count >= 65_536, so i + 2 < bytes.count for every i in 0..<(bytes.count - 2).
+        return sheetData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
+            var count = 0
+            for i in 0..<(bytes.count - 2) where bytes[i] == 60 {
+                if bytes[i + 1] == 33 { return 0 } // comments or CDATA may contain arbitrary markup
+                if bytes[i + 1] == 99, bytes[i + 2] == 32 { count += 1 }
+            }
+            return min(count, bytes.count / 24, remaining / 192, CellAddress.maxRow)
+        }
     }
 
     private mutating func recordFilteredRows(_ filter: SwiftOfficeCore.XMLElement, uses1904: Bool) {
@@ -260,6 +266,27 @@ extension Worksheet {
         }
     }
 
+    private struct CellAttrs {
+        var r: String?
+        var s: String?
+        var t: String?
+        var cm: String?
+        var vm: String?
+
+        init(_ attributes: [XMLAttribute]) {
+            for attr in attributes {
+                switch attr.name {
+                case "r": r = attr.value
+                case "s": s = attr.value
+                case "t": t = attr.value
+                case "cm": cm = attr.value
+                case "vm": vm = attr.value
+                default: break
+                }
+            }
+        }
+    }
+
     private static func readRow(
         _ row: SwiftOfficeCore.XMLElement,
         context ctx: WorksheetReadContext,
@@ -267,7 +294,20 @@ extension Worksheet {
         remaining: inout Int,
         into result: inout Worksheet
     ) throws {
-        let index = row[attribute: "r"].flatMap(Int.init) ?? state.previousRow + 1
+        var rAttr: String?
+        var htAttr: String?
+        var hiddenAttr: String?
+        var rowStyleAttr: String?
+        for attr in row.attributes {
+            switch attr.name {
+            case "r": rAttr = attr.value
+            case "ht": htAttr = attr.value
+            case "hidden": hiddenAttr = attr.value
+            case "s": rowStyleAttr = attr.value
+            default: break
+            }
+        }
+        let index = rAttr.flatMap(parseASCIIInt) ?? state.previousRow + 1
         guard (1...CellAddress.maxRow).contains(index) else {
             throw OfficeError.invalidAddress(String(index))
         }
@@ -278,73 +318,161 @@ extension Worksheet {
         // The fallback writer keeps the last XML row at each index, including its masters.
         if !result.sourceRowsAscending { result.sourceSharedMasters[index] = nil }
         state.previousRow = index
-        if let height = row[attribute: "ht"].flatMap(Double.init), height.isFinite, height >= 0 {
+        if let height = htAttr.flatMap(Double.init), height.isFinite, height >= 0 {
             result.rowHeights[index] = height
         }
-        if SpreadsheetXML.flag(row[attribute: "hidden"]) { result.hiddenRows.insert(index) }
+        if SpreadsheetXML.flag(hiddenAttr) { result.hiddenRows.insert(index) }
 
-        let rowStyleAttr = row[attribute: "s"]
+        let rowStyleID: Int? = rowStyleAttr.flatMap(parseASCIIInt)
+        let hasRowStyleAttr = rowStyleAttr != nil
+        let defaultStyle = ctx.styles[0]
+        let defaultDateFormat = ctx.dateFormats[0]
         var column = 0
         for case .element(let cell) in row.children where cell.hasLocalName("c") {
-            let address = try cell[attribute: "r"].map { try CellAddress($0) }
+            let attrs = CellAttrs(cell.attributes)
+            let address = try attrs.r.map { try CellAddress($0) }
                 ?? CellAddress(row: index, column: column + 1)
-            guard address.row == index, result.cells[address] == nil else {
+            guard address.row == index else {
                 throw OfficeError.invalidCell(address.description)
             }
             if address.column <= column { state.unorderedCells = true }
             column = address.column
-            let styleIndex = cell[attribute: "s"] ?? rowStyleAttr ?? "0"
-            guard let id = Int(styleIndex), ctx.styles.indices.contains(id) else {
+
+            let styleID = try resolveCellStyleID(
+                cellS: attrs.s, rowStyleID: rowStyleID, hasRowStyleAttr: hasRowStyleAttr,
+                styleCount: ctx.styles.count, address: address
+            )
+
+            var vNode: SwiftOfficeCore.XMLElement?
+            var fNode: SwiftOfficeCore.XMLElement?
+            var isNode: SwiftOfficeCore.XMLElement?
+            for case .element(let child) in cell.children {
+                if child.name == "v" || child.hasLocalName("v") {
+                    if vNode == nil { vNode = child }
+                } else if child.name == "f" || child.hasLocalName("f") {
+                    if fNode == nil { fNode = child }
+                } else if child.name == "is" || child.hasLocalName("is") {
+                    if isNode == nil { isNode = child }
+                }
+            }
+
+            if fNode == nil && state.spills.isEmpty && (attrs.t == nil || attrs.t == "s" || attrs.t == "n") {
+                let dateFormat = styleID == 0 ? defaultDateFormat : ctx.dateFormats[styleID]
+                let parsedVal = try fastCellValue(
+                    vNode: vNode, typeAttr: attrs.t, cellRef: attrs.r,
+                    strings: ctx.strings, phonetics: ctx.phonetics, richSIs: ctx.richSIs,
+                    dateFormat: dateFormat, epoch1904: ctx.epoch1904
+                )
+                var textBytes = 0
+                if case .text(let string) = parsedVal.value { textBytes = string.utf8.count }
+                try SpreadsheetXML.chargeMemory(textBytes, to: &remaining)
+                let cellStyle = styleID == 0 ? defaultStyle : ctx.styles[styleID]
+                var builtCell = Cell(parsedVal.value, style: cellStyle)
+                if let ph = parsedVal.phonetic { builtCell.phoneticText = ph }
+                if let rich = parsedVal.richSI { builtCell.richTextSI = rich }
+                guard result.cells.updateValue(builtCell, forKey: address) == nil else {
+                    throw OfficeError.invalidCell(address.description)
+                }
+                continue
+            }
+
+            try readComplexCell(
+                row: row, cell: cell, attrs: attrs, address: address, rowIndex: index,
+                styleID: styleID, vNode: vNode, fNode: fNode, isNode: isNode,
+                context: ctx, state: &state, remaining: &remaining, into: &result
+            )
+        }
+    }
+
+    @inline(__always)
+    private static func resolveCellStyleID(
+        cellS: String?,
+        rowStyleID: Int?,
+        hasRowStyleAttr: Bool,
+        styleCount: Int,
+        address: CellAddress
+    ) throws -> Int {
+        if let cellS {
+            guard let parsed = parseASCIIInt(cellS), parsed >= 0 && parsed < styleCount else {
                 throw OfficeError.invalidCell("Invalid style for \(address)")
             }
-            let cellCM = cell[attribute: "cm"].flatMap(Int.init)
-            let formula = cell.firstChild(localName: "f")
-            if let formula, formula[attribute: "t"] == "shared", formula[attribute: "ref"] != nil,
-               let group = formula[attribute: "si"], cell[attribute: "r"] != nil {
-                result.sourceSharedMasters[index, default: []].append((address, group))
+            return parsed
+        }
+        if hasRowStyleAttr {
+            guard let rowStyleID, rowStyleID >= 0 && rowStyleID < styleCount else {
+                throw OfficeError.invalidCell("Invalid style for \(address)")
             }
-            let fInfo = readCellFormula(
-                formula,
-                address: address,
-                cellCM: cellCM,
-                dynamicArrayCMIndices: ctx.dynamicArrayCMIndices,
-                state: &state
-            )
-            let parsedVal = try cellValue(
-                cell,
-                strings: ctx.strings,
-                phonetics: ctx.phonetics,
-                richSIs: ctx.richSIs,
-                dateFormat: ctx.dateFormats[id],
-                epoch1904: ctx.epoch1904
-            )
-            // Shared formulas are expanded per cell, so their size is not bounded by the size of the file.
-            var textBytes = fInfo.formula?.utf8.count ?? 0
-            if case .text(let string) = parsedVal.value { textBytes += string.utf8.count }
-            try SpreadsheetXML.chargeMemory(textBytes, to: &remaining)
-            var builtCell = Cell(
-                parsedVal.value,
-                style: ctx.styles[id],
-                formula: fInfo.formula,
-                phoneticText: parsedVal.phonetic
-            )
-            if case .error = parsedVal.value, let vm = cell[attribute: "vm"].flatMap(Int.init), let record = ctx.richErrors[vm] {
-                builtCell.value = .error(record.error)
-                builtCell.richError = record
-            }
-            builtCell.usesImplicitIntersection = fInfo.formula != nil && fInfo.legacyRange == nil
-                && !(cellCM.map(ctx.dynamicArrayCMIndices.contains) ?? false)
-            builtCell.spillTargetRange = fInfo.spillRange
-            builtCell.legacyArrayRange = fInfo.legacyRange
-            builtCell.richTextSI = parsedVal.richSI
-            if cell[attribute: "t"] == "inlineStr", let rich = parsedVal.richSI,
-               rich.mixesNamespaces || !row.scope(in: [:]).isEmpty || !cell.scope(in: [:]).isEmpty {
-                state.prefixedRichText.append((address, [row, cell].map { .init($0.name, attributes: $0.attributes) }))
-            }
-            if fInfo.formula == nil && state.spills.anchor(at: address) != nil {
-                builtCell.isSpilledValue = true
-            }
-            result.cells[address] = builtCell
+            return rowStyleID
+        }
+        return 0
+    }
+
+    private static func readComplexCell(
+        row: SwiftOfficeCore.XMLElement,
+        cell: SwiftOfficeCore.XMLElement,
+        attrs: CellAttrs,
+        address: CellAddress,
+        rowIndex: Int,
+        styleID: Int,
+        vNode: SwiftOfficeCore.XMLElement?,
+        fNode: SwiftOfficeCore.XMLElement?,
+        isNode: SwiftOfficeCore.XMLElement?,
+        context ctx: WorksheetReadContext,
+        state: inout SheetRowReadState,
+        remaining: inout Int,
+        into result: inout Worksheet
+    ) throws {
+        let parsedCM = attrs.cm.flatMap(parseASCIIInt)
+        if let fNode, fNode[attribute: "t"] == "shared", fNode[attribute: "ref"] != nil,
+           let group = fNode[attribute: "si"], attrs.r != nil {
+            result.sourceSharedMasters[rowIndex, default: []].append((address, group))
+        }
+        let fInfo = readCellFormula(
+            fNode,
+            address: address,
+            cellCM: parsedCM,
+            dynamicArrayCMIndices: ctx.dynamicArrayCMIndices,
+            state: &state
+        )
+        let parsedVal = try cellValue(
+            vNode: vNode,
+            isNode: isNode,
+            typeAttr: attrs.t,
+            cellRef: attrs.r,
+            strings: ctx.strings,
+            phonetics: ctx.phonetics,
+            richSIs: ctx.richSIs,
+            dateFormat: ctx.dateFormats[styleID],
+            epoch1904: ctx.epoch1904
+        )
+        // Shared formulas are expanded per cell, so their size is not bounded by the size of the file.
+        var textBytes = fInfo.formula?.utf8.count ?? 0
+        if case .text(let string) = parsedVal.value { textBytes += string.utf8.count }
+        try SpreadsheetXML.chargeMemory(textBytes, to: &remaining)
+        var builtCell = Cell(
+            parsedVal.value,
+            style: ctx.styles[styleID],
+            formula: fInfo.formula,
+            phoneticText: parsedVal.phonetic
+        )
+        if case .error = parsedVal.value, let vm = attrs.vm.flatMap(Int.init), let record = ctx.richErrors[vm] {
+            builtCell.value = .error(record.error)
+            builtCell.richError = record
+        }
+        builtCell.usesImplicitIntersection = fInfo.formula != nil && fInfo.legacyRange == nil
+            && !(parsedCM.map(ctx.dynamicArrayCMIndices.contains) ?? false)
+        if let spillRange = fInfo.spillRange { builtCell.spillTargetRange = spillRange }
+        if let legacyRange = fInfo.legacyRange { builtCell.legacyArrayRange = legacyRange }
+        if let richSI = parsedVal.richSI { builtCell.richTextSI = richSI }
+        if attrs.t == "inlineStr", let rich = parsedVal.richSI,
+           rich.mixesNamespaces || !row.scope(in: [:]).isEmpty || !cell.scope(in: [:]).isEmpty {
+            state.prefixedRichText.append((address, [row, cell].map { .init($0.name, attributes: $0.attributes) }))
+        }
+        if fInfo.formula == nil && state.spills.anchor(at: address) != nil {
+            builtCell.isSpilledValue = true
+        }
+        guard result.cells.updateValue(builtCell, forKey: address) == nil else {
+            throw OfficeError.invalidCell(address.description)
         }
     }
 
@@ -741,30 +869,111 @@ extension Worksheet {
         return rule
     }
 
-    private static func cellValue(
-        _ node: SwiftOfficeCore.XMLElement,
+    static func parseASCIIInt(_ text: String) -> Int? {
+        var copy = text
+        let fast: Int? = copy.withUTF8 { buf in
+            // Empty buffers return nil; loop enforces 0 <= i < buf.count before every buf[i] access.
+            guard !buf.isEmpty else { return nil }
+            var val = 0
+            var i = 0
+            while i < buf.count {
+                let b = buf[i]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                let (next, ov1) = val.multipliedReportingOverflow(by: 10)
+                let (sum, ov2) = next.addingReportingOverflow(Int(b - 0x30))
+                if ov1 || ov2 { return nil }
+                val = sum
+                i += 1
+            }
+            return val
+        }
+        if let fast { return fast }
+        return Int(text)
+    }
+
+    @inline(__always)
+    private static func singleTextChild(_ node: SwiftOfficeCore.XMLElement?) -> String {
+        guard let node else { return "" }
+        if node.children.count == 1, case .text(let s) = node.children[0] { return s }
+        if node.children.isEmpty { return "" }
+        return node.textContent
+    }
+
+    private static func trimASCIIOrUnicodeWhitespace(_ raw: String) -> String {
+        var copy = raw
+        let needsTrim = copy.withUTF8 { buf -> Bool in
+            // buf.first and buf.last are bounds-checked optionals returning nil on empty buffers.
+            guard let first = buf.first, let last = buf.last else { return false }
+            return first <= 0x20 || first >= 0x80 || last <= 0x20 || last >= 0x80
+        }
+        guard needsTrim else { return raw }
+        if raw.first?.isWhitespace == true || raw.last?.isWhitespace == true {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw
+    }
+
+    private static func fastCellValue(
+        vNode: SwiftOfficeCore.XMLElement?,
+        typeAttr: String?,
+        cellRef: String?,
         strings: [String],
-        phonetics: [String?],
-        richSIs: [SwiftOfficeCore.XMLElement?],
+        phonetics: [Int: String],
+        richSIs: [Int: SwiftOfficeCore.XMLElement],
         dateFormat: ParsedFormat?,
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
-        let raw = node.firstChild(localName: "v")?.textContent ?? ""
-        let value = raw.first?.isWhitespace == true || raw.last?.isWhitespace == true
-            ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
-        let invalid = OfficeError.invalidCell(node[attribute: "r"] ?? "unknown")
-        switch node[attribute: "t"] ?? "n" {
-        case "s":
+        let raw = singleTextChild(vNode)
+        let value = trimASCIIOrUnicodeWhitespace(raw)
+        if typeAttr == "s" {
             guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let id = Int(value), strings.indices.contains(id) else { throw invalid }
-            let ph = phonetics.indices.contains(id) ? phonetics[id] : nil
-            let rich = richSIs.indices.contains(id) ? richSIs[id] : nil
+            guard let id = parseASCIIInt(value), strings.indices.contains(id) else {
+                throw OfficeError.invalidCell(cellRef ?? "unknown")
+            }
+            let ph = phonetics.isEmpty ? nil : phonetics[id]
+            let rich = richSIs.isEmpty ? nil : richSIs[id]
             return (.text(strings[id]), ph, rich)
+        }
+        guard !value.isEmpty else { return (.blank, nil, nil) }
+        guard let number = Double(value), number.isFinite else {
+            throw OfficeError.invalidCell(cellRef ?? "unknown")
+        }
+        if let dateFormat, dateFormat.isCalendarDate(number),
+           let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+            return (.date(date), nil, nil)
+        }
+        return (.number(number), nil, nil)
+    }
+
+    private static func cellValue(
+        vNode: SwiftOfficeCore.XMLElement?,
+        isNode: SwiftOfficeCore.XMLElement?,
+        typeAttr: String?,
+        cellRef: String?,
+        strings: [String],
+        phonetics: [Int: String],
+        richSIs: [Int: SwiftOfficeCore.XMLElement],
+        dateFormat: ParsedFormat?,
+        epoch1904: Bool
+    ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
+        switch typeAttr ?? "n" {
+        case "s", "n":
+            return try fastCellValue(
+                vNode: vNode,
+                typeAttr: typeAttr,
+                cellRef: cellRef,
+                strings: strings,
+                phonetics: phonetics,
+                richSIs: richSIs,
+                dateFormat: dateFormat,
+                epoch1904: epoch1904
+            )
         case "inlineStr":
+            let raw = singleTextChild(vNode)
             // LibreOffice writes the result of a formula like this, in <v>.
-            guard let isNode = node.firstChild(localName: "is") else { return (.text(SpreadsheetXML.unescape(raw)), nil, nil) }
+            guard let isNode else { return (.text(SpreadsheetXML.unescape(raw)), nil, nil) }
             if isNode.children.count == 1, case .element(let t) = isNode.children[0], t.localName == "t" {
-                return (.text(SpreadsheetXML.unescape(t.textContent)), nil, nil)
+                return (.text(SpreadsheetXML.unescape(singleTextChild(t))), nil, nil)
             }
             let parsed = SpreadsheetXML.richStringWithPhonetic(isNode)
             var rich: SwiftOfficeCore.XMLElement?
@@ -775,25 +984,23 @@ extension Worksheet {
             }
             return (.text(parsed.text), parsed.phonetic, rich)
         case "str":
-            return (.text(SpreadsheetXML.unescape(raw)), nil, nil)
+            return (.text(SpreadsheetXML.unescape(singleTextChild(vNode))), nil, nil)
         case "b":
-            let lower = value.lowercased()
-            guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else { throw invalid }
+            let lower = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)).lowercased()
+            guard lower == "0" || lower == "1" || lower == "true" || lower == "false" else {
+                throw OfficeError.invalidCell(cellRef ?? "unknown")
+            }
             return (.boolean(lower == "1" || lower == "true"), nil, nil)
         case "e":
-            return (.error(ExcelError(cellText: value)), nil, nil)
+            return (.error(ExcelError(cellText: trimASCIIOrUnicodeWhitespace(singleTextChild(vNode)))), nil, nil)
         case "d":
-            guard let date = ExcelDateEngine.parseISO8601Date(value) else { throw invalid }
-            return (.date(date), nil, nil)
-        case "n":
-            guard !value.isEmpty else { return (.blank, nil, nil) }
-            guard let number = Double(value), number.isFinite else { throw invalid }
-            if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-                return (.date(date), nil, nil)
+            let value = trimASCIIOrUnicodeWhitespace(singleTextChild(vNode))
+            guard let date = ExcelDateEngine.parseISO8601Date(value) else {
+                throw OfficeError.invalidCell(cellRef ?? "unknown")
             }
-            return (.number(number), nil, nil)
+            return (.date(date), nil, nil)
         default:
-            throw invalid
+            throw OfficeError.invalidCell(cellRef ?? "unknown")
         }
     }
 }
