@@ -163,24 +163,8 @@ extension ZIPArchive {
     }
 
     /// Readers, this one included, refuse content that unpacks to far more than its packed size: Apache POI from 100:1.
-    /// Repetitive XML can get there, so its first bytes go into stored blocks, which are not compressed.
     static func deflateWithinRatio(_ data: Data) throws(OfficeError) -> Data {
-        let packed = try Compression.deflate(data)
-        let storedCount = data.count / 100
-        guard packed.count < storedCount else { return packed }
-
-        var output = Data()
-        var rest = data.prefix(storedCount)
-        while !rest.isEmpty {
-            let block = rest.prefix(65_535)
-            let length = UInt16(block.count)
-            output.append(0) // a stored block that is not the last one
-            for field in [length, ~length] { withUnsafeBytes(of: field.littleEndian) { output.append(contentsOf: $0) } }
-            output.append(block)
-            rest = rest.dropFirst(block.count)
-        }
-        output.append(try Compression.deflate(Data(data.dropFirst(storedCount))))
-        return output
+        try Compression.deflateWithinRatio(data)
     }
 
     /// Upper bound: local header + ZIP64 extra, payload, central record + ZIP64 extra, and both EOCD records.

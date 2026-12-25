@@ -242,9 +242,7 @@ struct AppleText {
                         ctLine = justified
                         isStretched = true
                     }
-                    var ascent: CGFloat = 0
-                    var descent: CGFloat = 0
-                    var leading: CGFloat = 0
+                    var (ascent, descent, leading): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
                     let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(ctLine))
                     let lineWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading)) - trailing
                     let natural = ascent + descent

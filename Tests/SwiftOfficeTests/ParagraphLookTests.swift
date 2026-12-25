@@ -84,7 +84,8 @@ struct ParagraphLookTests {
     /// In PowerPoint, the first line of 16 points ends 21.6 points below the top with 150 %, and 17.6 with 24 points.
     @Test func higherLinesHaveTheirTextFurtherDown() throws {
         for (spacing, baseline) in [("Pct val=\"150000\"", 27.6), ("Pts val=\"3000\"", 23.1), ("Pct val=\"100000\"", 18.6)] {
-            #expect(try abs(Self.lines(Self.deck(Self.paragraph("<a:lnSpc><a:spc\(spacing)/></a:lnSpc>")))[0].baselinePoints - baseline) < 0.01)
+            let line = try Self.lines(Self.deck(Self.paragraph("<a:lnSpc><a:spc\(spacing)/></a:lnSpc>")))[0]
+            #expect(abs(line.baselinePoints - baseline) < 0.01)
         }
     }
 

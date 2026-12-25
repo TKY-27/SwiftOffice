@@ -214,7 +214,7 @@ struct SanitizerSignatureAndDiffTests {
             "SUM(Sheet1:Sheet3!A1:A10) + ZZZ2026",
             upperNames: ["TAX_2026", "ZZZ2026"]
         )
-        #expect(odf3D.contains("Sheet1.A1:Sheet3.A10") && odf3D.contains("ZZZ2026") && !odf3D.contains("[.ZZZ2026]"))
+        #expect(odf3D.contains("[$Sheet1.A1:$Sheet3.A10]") && odf3D.contains("ZZZ2026") && !odf3D.contains("[.ZZZ2026]"))
         #expect(OpenFormulaConverter.toExcelFormula(odf3D) == "SUM(Sheet1:Sheet3!A1:A10) + ZZZ2026")
 
         var s1 = Worksheet(name: "Sheet1")
