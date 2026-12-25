@@ -54,6 +54,7 @@ struct ODFWriterRegistry {
     var tooDeep = false
     var autoStyles: [SwiftOfficeCore.XMLElement] = []
     var styleKeys: [String: String] = [:]
+    private var timeFormats: [String: Bool] = [:]
     var fontNames: Set<String> = ["Liberation Sans", "Liberation Serif"]
     var mediaEntries: [ODFMediaEntry] = []
 
@@ -146,6 +147,13 @@ struct ODFWriterRegistry {
 
         autoStyles.append(XMLElement(odfName: "style:style", attrs, elements: children))
         return name
+    }
+
+    mutating func showsOnlyTime(_ format: String) -> Bool {
+        if let known = timeFormats[format] { return known }
+        let result = ODFNumberFormats.showsOnlyTime(format)
+        timeFormats[format] = result
+        return result
     }
 
     private mutating func internDataFormat(_ formatCode: String) -> String {

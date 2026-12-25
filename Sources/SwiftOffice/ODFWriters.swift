@@ -723,7 +723,8 @@ struct ODSContentWriter {
 
         let link = cell.hyperlink.map { OpenFormulaConverter.toOpenLink($0, sheet: sheetName) }
         let displayStr: String?
-        if let time = ODFNumberFormats.duration(of: cell) {
+        if let format = cell.style.numberFormat, registry.showsOnlyTime(format),
+           let time = ODFNumberFormats.days(of: cell.value).flatMap(ODFNumberFormats.duration) {
             attrs["office:value-type"] = "time"
             attrs["office:time-value"] = time
             displayStr = time

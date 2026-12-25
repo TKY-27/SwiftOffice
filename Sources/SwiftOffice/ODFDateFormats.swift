@@ -126,7 +126,7 @@ extension ODFNumberFormats {
         brackets(in: text).forEach { bracket in
             if !bracket.hasPrefix("$") { read(bracket: bracket, into: &section) }
         }
-        let id = language.flatMap { Int($0, radix: 16) }.map { $0 & 0xFFFF }
+        let id = language.flatMap { Int64($0, radix: 16) }.map { Int($0 & 0xFFFF) }
         var locale = locales.first { $0.id == id || language?.hasPrefix("\($0.language)-\($0.country)") == true }
         section.kind = "time"
         for token in tokens {
@@ -174,16 +174,66 @@ extension ODFNumberFormats {
         return section
     }
 
-    /// A time such as `PT33H45M22S` for a cell that shows one and no day. Excel has a February 29 in 1900, so the days before
-    /// it have other numbers in OpenDocument, and as a date the time would be 24 hours longer.
-    static func duration(of cell: Cell) -> String? {
-        guard case .date(let date) = cell.value, let format = cell.style.numberFormat,
-              dateSection(SpreadsheetFormat.sections(of: format)[0])?.kind == "time" else { return nil }
-        let serial = ExcelDateEngine.dateToSerial(date, uses1904: false)
-        guard (0..<60).contains(serial) else { return nil }
-        let milliseconds = Int((serial * 86_400_000).rounded()), rest = milliseconds % 60_000
-        let seconds = rest % 1_000 == 0 ? String(rest / 1_000) : String(Double(rest) / 1_000)
-        return "PT\(milliseconds / 3_600_000)H\(milliseconds / 60_000 % 60)M\(seconds)S"
+    /// The days of a cell that shows a time and no day. Excel has a February 29 in 1900, so the days before it have other
+    /// numbers in OpenDocument, and as a date the time would be 24 hours longer.
+    static func days(of value: CellValue) -> Double? {
+        switch value {
+        case .number(let days): return days
+        case .date(let date):
+            let days = ExcelDateEngine.dateToSerial(date, uses1904: false)
+            return (0..<60).contains(days) ? days : nil
+        default: return nil
+        }
+    }
+
+    static func showsOnlyTime(_ format: String) -> Bool {
+        dateSection(SpreadsheetFormat.sections(of: format)[0])?.kind == "time"
+    }
+
+    /// A duration such as `PT33H45M22S`, which `days(in:)` reads as the same number.
+    static func duration(days: Double) -> String? {
+        let length = abs(days), total = length * 86_400
+        guard total < 1e12 else { return nil }
+        // `Int` has 32 bits on some platforms, and 25 days have more milliseconds than that.
+        var minutes = Int64(total / 60)
+        // With what the product has lost, so that every number has a text of its own.
+        var exact = total - Double(minutes * 60) + (-total).addingProduct(length, 86_400)
+        if exact < 0, minutes > 0 { (minutes, exact) = (minutes - 1, exact + 60) }
+        func text(_ minutes: Int64, _ seconds: Double) -> String {
+            let shown = seconds == seconds.rounded() ? String(Int64(seconds)) : String(seconds)
+            let digits = shown.contains("e") ? String(format: "%.18f", seconds) : shown
+            return "\(days < 0 ? "-" : "")PT\(minutes / 60)H\(minutes % 60)M\(digits)S"
+        }
+        let short = (exact * 1_000).rounded() / 1_000
+        let result = short < 60 ? text(minutes, short) : text(minutes + 1, 0)
+        return Self.days(in: result) == days ? result : text(minutes, max(0, exact))
+    }
+
+    /// The days of a time value, which is a duration. Hours can exceed 24.
+    static func days(in text: String) -> Double? {
+        let negative = text.hasPrefix("-")
+        var rest = text.dropFirst(negative ? 1 : 0)
+        guard rest.first == "P" else { return nil }
+        rest = rest.dropFirst()
+        var seconds = 0.0, lastSeconds = 0.0
+        if let day = rest.firstIndex(of: "D") {
+            guard let days = UInt(rest[..<day]) else { return nil }
+            seconds = Double(days) * 86_400
+            rest = rest[rest.index(after: day)...]
+            if rest.isEmpty { return negative ? -Double(days) : Double(days) }
+        }
+        guard rest.first == "T", rest.count > 1 else { return nil }
+        rest = rest.dropFirst()
+        for (unit, factor) in [("H" as Character, 3600.0), ("M", 60.0), ("S", 1.0)] {
+            guard let index = rest.firstIndex(of: unit) else { continue }
+            guard let value = Double(rest[..<index]), value >= 0 else { return nil }
+            if unit == "S" { lastSeconds = value } else { seconds += value * factor }
+            rest = rest[rest.index(after: index)...]
+        }
+        guard rest.isEmpty, seconds.isFinite, lastSeconds.isFinite else { return nil }
+        // Rounded once, not after each step.
+        let days = seconds / 86_400, exact = days + (seconds.addingProduct(-days, 86_400) + lastSeconds) / 86_400
+        return negative ? -exact : exact
     }
 
     private static let calendars = ["jaJP": "gengou", "zhTW": "ROC"]

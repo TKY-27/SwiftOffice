@@ -156,15 +156,33 @@ struct OpenDocumentSheetTests {
         #expect(back == format.replacingOccurrences(of: ";@", with: ""))
     }
 
-    /// Days before March 1900 have other numbers in OpenDocument, which would add 24 hours.
-    @Test(arguments: [(1.4065, "[h]:mm:ss", "PT33H45M21.6S"), (0.75, "h:mm", "PT18H0M0S")])
-    func durationsKeepTheirLength(serial: Double, format: String, expected: String) throws {
-        let sheet = Worksheet(name: "S", rows: [[Cell(.number(serial), style: CellStyle(numberFormat: format))]])
-        // Opened files hold them as dates.
+    /// Days before March 1900 have other numbers in OpenDocument, so a time that is written as a date gets 24 hours more. More
+    /// than 24 days have too many milliseconds for 32 bits.
+    @Test(arguments: [
+        (1.4065, "[h]:mm:ss", "PT33H45M21.6S"), (0.75, "h:mm", "PT18H0M0S"), (33.5, "[h]:mm", "PT804H0M0S"),
+        (45_360.5678, "h:mm AM/PM", "PT1088653H37M37.92S"), (-1.25, "[h]:mm", "-PT30H0M0S"), (0, "h:mm", "PT0H0M0S"),
+        (59.999, "[mm]:ss", "PT1439H58M33.6S"), (0.25, "[Red]h:mm;@", "PT6H0M0S")
+    ])
+    func timesKeepTheirValueAndFormat(days: Double, format: String, expected: String) throws {
+        let sheet = Worksheet(name: "S", rows: [[Cell(.number(days), style: CellStyle(numberFormat: format))]])
         let book = try Workbook(data: Workbook(sheets: [sheet]).data())
         #expect(try content(book).contains("office:time-value=\"\(expected)\""))
-        let back = try workbook(OfficeDocument(book).convertData(to: .ods)).sheets[0]
-        #expect(try back.displayText(at: "A1", uses1904DateSystem: false) == sheet.displayText(at: "A1", uses1904DateSystem: false))
+        let back = try workbook(OfficeDocument(book).convertData(to: .ods)).sheets[0]["A1"]
+        #expect(back?.value == book.sheets[0]["A1"]?.value)
+        #expect(back?.style.numberFormat == format.replacingOccurrences(of: ";@", with: ""))
+    }
+
+    @Test func everyNumberSurvivesAsADuration() throws {
+        var values = [0, 1, 1e-9, 1e-300, 0.1, 1.0 / 3, 2.0 / 86_400, 1e6 + 1.0 / 7, 24.855, 59.999_999_999, 0.1.nextUp, 0.1.nextDown]
+        for step in 1...2_000 { values.append(Double(step) * 0.123_456_789_012_345) }
+        for value in values + values.map({ -$0 }) {
+            let text = try #require(ODFNumberFormats.duration(days: value))
+            #expect(text.allSatisfy { "-PTHMS.0123456789".contains($0) })
+            let read = try #require(ODFNumberFormats.days(in: text))
+            // Less than a femtosecond has no digits here.
+            #expect(read == value || abs(value) < 1e-8 && abs(read - value) < 1e-19, "\(value) as \(text)")
+        }
+        #expect(ODFNumberFormats.duration(days: 1e300) == nil && ODFNumberFormats.duration(days: .infinity) == nil)
     }
 
     /// What Excel cannot show is a plain date or time, as before. So is a minute that Excel would take for a month.

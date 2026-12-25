@@ -271,7 +271,7 @@ enum ODFNumberFormats {
         if bracket.first == "$" {
             let parts = bracket.dropFirst().split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
             guard let sign = parts.first, !sign.isEmpty else { return true }
-            let id = parts.count > 1 ? Int(parts[1], radix: 16).map { $0 & 0xFFFF } : nil
+            let id = parts.count > 1 ? Int64(parts[1], radix: 16).map { Int($0 & 0xFFFF) } : nil
             let locale = locales.first { $0.id == id }
             section.kind = "currency"
             section.elements.append(.odfText(
