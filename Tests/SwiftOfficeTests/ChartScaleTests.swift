@@ -170,7 +170,8 @@ struct ChartScaleTests {
         if let axis {
             text = text.replacingOccurrences(of: "c:catAx>", with: "c:dateAx>").replacingOccurrences(of: "<c:auto val=\"1\"/>", with: axis)
         }
-        return try #require(DrawingMLChartReader.read(XMLTreeParser.parse(Data(text.utf8), partName: "c.xml", limits: .standard).root))
+        let root = try XMLTreeParser.parse(Data(text.utf8), partName: "c.xml", limits: .standard).root
+        return withPoints(try #require(DrawingMLChartReader.read(root)))
     }
 
     @Test func pointsStandAtTheirDates() throws {
