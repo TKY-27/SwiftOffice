@@ -430,7 +430,7 @@ extension Workbook {
 
             let originalSheet = source?.originals[part]
             var hasSheetDynamicArray = false
-            let xml = try sheet.writeWorksheetParts(
+            let payload = try sheet.writeWorksheetParts(
                 part: part,
                 original: originalSheet,
                 package: &package,
@@ -453,7 +453,7 @@ extension Workbook {
                 hasDynamicArray: &hasSheetDynamicArray
             )
             if hasSheetDynamicArray { wroteDynamicArrayMetadata = true }
-            package.setBinaryPart(part, contentType: SpreadsheetXML.content + "worksheet+xml", data: xml)
+            package.setEntryPayload(payload, for: part, contentType: SpreadsheetXML.content + "worksheet+xml")
         }
         return WrittenWorksheetsResult(
             sheetNodes: nodes,
