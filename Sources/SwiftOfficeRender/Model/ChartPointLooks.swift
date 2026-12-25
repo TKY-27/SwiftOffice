@@ -48,8 +48,8 @@ struct ChartPointLooks: Sendable, Hashable {
             invertsNegatives = flag("invertIfNegative")
         default: break
         }
-        lineWidth = node.firstChild(localName: "spPr")?.firstChild(localName: "ln")?.attribute(localName: "w").flatMap(Double.init)
-            .map { $0 / 12_700 }
+        lineWidth = node.firstChild(localName: "spPr")?.firstChild(localName: "ln")?.attribute(localName: "w")
+            .flatMap(DrawingMLChartReader.number).map { min(max($0 / 12_700, 0), 1_584) }
         let properties = node.firstChild(localName: "spPr")
         isOutlineColor = properties?.firstChild(localName: "solidFill") == nil && properties?.firstChild(localName: "ln") != nil
         for point in node.children(localName: "dPt") {
@@ -100,7 +100,7 @@ private extension ChartPointLooks.Look {
            own.firstChild(localName: "noFill") != nil || own.firstChild(localName: "solidFill") != nil {
             line = .some(ChartShapeReader.parseStroke(own, styleEl: nil))
         }
-        explosion = node.firstChild(localName: "explosion")?.attribute(localName: "val").flatMap(Double.init)
+        explosion = node.firstChild(localName: "explosion")?.attribute(localName: "val").flatMap(DrawingMLChartReader.number)
             .flatMap { $0.isFinite ? min(400, max(0, $0)) / 100 : nil }
     }
 }

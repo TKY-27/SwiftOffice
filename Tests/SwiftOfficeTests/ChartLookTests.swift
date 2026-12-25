@@ -157,6 +157,25 @@ struct ChartLookTests {
         #expect(try pieces([]) == 2 && pieces([("<c:smooth val=\"0\"/>", "")]) == 16)
     }
 
+    @Test(arguments: ["nan", "inf", "-1e308", "1e308", ""])
+    func strangeNumbersDoNotStopAChart(number: String) throws {
+        let size = "<c:txPr><a:p><a:pPr><a:defRPr sz=\"\(number)\"/></a:pPr></a:p></c:txPr>"
+        for kind in [ChartKind.columnClustered, .columnStacked, .line, .scatter] {
+            var changes = [("</c:legend>", "</c:legend>\(size)"), ("w=\"9525\"", "w=\"\(number)\"")]
+            switch kind {
+            case .line: changes += [("w=\"28575\"", "w=\"\(number)\""), ("<c:symbol val=\"none\"/>", "<c:size val=\"\(number)\"/>")]
+            case .scatter: changes.append(("<c:size val=\"6\"/>", "<c:size val=\"\(number)\"/>"))
+            default: changes.append(("<c:gapWidth val=\"150\"/>", "<c:gapWidth val=\"\(number)\"/><c:overlap val=\"\(number)\"/>"))
+            }
+            let chart = try Self.read(Self.line([3, 8, -5], kind), changes)
+            let page = OfficePage(size: OfficeSize(width: .pt(300), height: .pt(200)), elements: [
+                .chart(ChartElement(chart, frame: .pt(x: 0, y: 0, width: 300, height: 200)))
+            ])
+            for format in [OfficeExportFormat.pdf, .svg, .png(scale: 0.5)] { #expect(try !page.export(format).isEmpty) }
+            #expect(try !page.softwarePNGData(scale: 0.5).isEmpty)
+        }
+    }
+
     @Test func labelsHaveTheirColorAndLines() throws {
         var chart = OfficeChart(.pie, categories: ["South", "North"], series: [ChartSeries(name: "S", values: [30, 70])])
         chart.showsPercentDataLabels = true

@@ -74,7 +74,8 @@ package struct ChartLook: Sendable, Hashable {
         hasPlotLayout = plotArea.firstChild(localName: "layout")?.firstChild(localName: "manualLayout") != nil
         let groups = plotArea.children(localName: "barChart").map { group in
             func number(_ name: String) -> Double? {
-                group.firstChild(localName: name)?.attribute(localName: "val").map { $0.replacing("%", with: "") }.flatMap(Double.init)
+                let text = group.firstChild(localName: name)?.attribute(localName: "val")
+                return text.flatMap { DrawingMLChartReader.number($0.replacing("%", with: "")) }
             }
             // Without `c:overlap`, Office puts the parts of a stack beside each other as well.
             return Bars(
@@ -95,7 +96,8 @@ package struct ChartLook: Sendable, Hashable {
     }
 
     private static func size(_ properties: XMLElement?) -> Double? {
-        properties?.attribute(localName: "sz").flatMap(Double.init).flatMap { (100...400_000).contains($0) ? $0 / 100 : nil }
+        properties?.attribute(localName: "sz").flatMap(DrawingMLChartReader.number)
+            .flatMap { (100...400_000).contains($0) ? $0 / 100 : nil }
     }
 
     private static func titleSize(_ title: XMLElement?) -> Double? { size(title.flatMap(titleProperties)) ?? textSize(title) }
@@ -153,7 +155,7 @@ struct ChartMarker: Sendable, Hashable {
         let marker = node.firstChild(localName: "marker")
         let name = marker?.firstChild(localName: "symbol")?.attribute(localName: "val")
         symbol = name == "auto" ? nil : name
-        let own = marker?.firstChild(localName: "size")?.attribute(localName: "val").flatMap(Double.init)
+        let own = marker?.firstChild(localName: "size")?.attribute(localName: "val").flatMap(DrawingMLChartReader.number)
         size = min(max(own ?? (symbol == nil ? 7 : 5), 2), 72)
         color = marker?.firstChild(localName: "spPr")?.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
     }
