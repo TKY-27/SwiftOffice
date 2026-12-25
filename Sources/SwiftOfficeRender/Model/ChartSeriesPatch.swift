@@ -19,7 +19,7 @@ extension ChartPatch {
         init(_ series: ChartSeries, in chart: OfficeChart) {
             let isMixed = ChartPatch.axisFamily(chart.kind) == .categories
             kind = isMixed ? series.seriesKind ?? chart.kind : chart.kind
-            isSecondary = isMixed && series.usesSecondaryAxis
+            isSecondary = ChartPatch.axisFamily(chart.kind) != .none && series.usesSecondaryAxis
         }
     }
 
@@ -114,7 +114,7 @@ extension ChartPatch {
         }
         func pairByData() {
             func hasSameData(_ a: ChartSeries, _ b: ChartSeries) -> Bool {
-                !a.values.isEmpty && a.values == b.values && a.xValues == b.xValues && a.bubbleSizes == b.bubbleSizes
+                !a.values.isEmpty && a.points == b.points && a.xValues == b.xValues && a.bubbleSizes == b.bubbleSizes
             }
             pair { $0 == $1 && hasSameData(old[$0], new[$1]) }
             pair { hasSameData(old[$0], new[$1]) }
@@ -403,9 +403,9 @@ extension ChartPatch {
             }
         }
         let isXY = Self.axisFamily(kind) == .values
-        let data: [(String, [Double]?, [Double]?)] = [
-            (isXY ? "yVal" : "val", old.values, new.values), ("xVal", old.xValues, new.xValues),
-            ("bubbleSize", old.bubbleSizes, new.bubbleSizes)
+        let data: [(String, [Value]?, [Value]?)] = [
+            (isXY ? "yVal" : "val", old.points, new.points), ("xVal", old.xValues?.map(Value.number), new.xValues?.map(Value.number)),
+            ("bubbleSize", old.bubbleSizes?.map(Value.number), new.bubbleSizes?.map(Value.number))
         ]
         for (name, before, after) in data where before != after {
             guard let after else {
@@ -413,7 +413,7 @@ extension ChartPatch {
                 continue
             }
             if let before, let index = node.childIndex(name), case .element(var values) = node.children[index] {
-                try update(&values, from: before.map(Value.number), to: after.map(Value.number))
+                try update(&values, from: before, to: after)
                 node.children[index] = .element(values)
             } else if var values = made.firstChild(localName: name) {
                 values = Self.literal(values)
@@ -494,7 +494,7 @@ extension ChartPatch {
             node.mapElements { if $0.localName == "cat" { $0 = categories } }
         }
         let place = try workbook?.append(
-            name: series.name, values: series.values.map(Value.number), behind: span, header: header,
+            name: series.name, values: series.points, behind: span, header: header,
             others: spans + neighbors.compactMap { $0.firstChild(localName: "bubbleSize")?.reference }
         )
         guard let place else { return node }
@@ -592,6 +592,10 @@ extension ChartPatch {
     }
 }
 
+private extension ChartSeries {
+    var points: [ChartWorkbookEditor.Value] { values.enumerated().map { blankPoints.contains($0.offset) ? .blank : .number($0.element) } }
+}
+
 extension XMLElement {
     var axisIDs: [String] { children(localName: "axId").compactMap { $0.attribute(localName: "val") } }
 
@@ -662,6 +666,11 @@ extension XMLElement {
             let text = switch new[index] {
             case .number(let value): DrawingMLChartWriter.formatNumericValue(value)
             case .text(let text): text
+            case .blank: ""
+            }
+            guard new[index] != .blank else {
+                points[index] = nil
+                continue
             }
             var point = points[index] ?? XMLElement(prefix + "pt", [("idx", String(index))])
             point.removeChildren("v")

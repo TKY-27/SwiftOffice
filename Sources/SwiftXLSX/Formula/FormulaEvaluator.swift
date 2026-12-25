@@ -688,8 +688,7 @@ extension FormulaEvaluationEngine {
             var cellVal = scalar.toCellValue(treatBlankAsZero: true)
             if workbook.precisionAsShown, case .number(let value) = cellVal,
                let code = workbook.sheets[origin.sheetIndex].cells[origin.address]?.formatCode,
-               case .decimal(let spec) = ParsedFormat.parse(code).sections.first?.kind {
-                let digits = spec.fractionalPlaceholders.count + spec.percentCount * 2 - spec.thousandScaleCount * 3
+               let digits = SpreadsheetFormat.decimalPlaces(code) {
                 cellVal = .number(SpreadsheetFormat.roundDecimal(value, digits: digits, mode: .halfAwayFromZero))
             }
             let singleRange = CellRange(uncheckedStart: origin.address, end: origin.address)

@@ -123,7 +123,7 @@ public struct FormulaEvaluationOptions: Sendable {
             case .text(let s): sv = .text(s)
             case .boolean(let b): sv = .boolean(b)
             case .date(let d): sv = .number(SpreadsheetFormat.serial(d, epoch1904: use1904))
-            case .error(let e): sv = .error(e)
+            case .error(let e): sv = .error(e.rawValue)
             }
             return SpreadsheetFormat.formatValue(sv, formatCode: formatCode, epoch1904: use1904).text
         }

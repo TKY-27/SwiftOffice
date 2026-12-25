@@ -342,6 +342,7 @@ struct SheetShapeReader: DrawingMLShapeReader {
             body.paragraphs[index].endParagraphStyle = scaled(body.paragraphs[index].endParagraphStyle ?? TextStyle())
             body.paragraphs[index].style.spacingBefore = body.paragraphs[index].style.spacingBefore.map { $0 * zoom }
             body.paragraphs[index].style.spacingAfter = body.paragraphs[index].style.spacingAfter.map { $0 * zoom }
+            body.paragraphs[index].style.look = body.paragraphs[index].style.look?.scaled(by: zoom)
         }
         let insets = body.insets
         body.insets = OfficeInsets(

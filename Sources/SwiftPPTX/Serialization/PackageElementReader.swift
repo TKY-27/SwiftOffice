@@ -264,7 +264,7 @@ extension PackageReader {
         for para in body.paragraphs {
             var normPara = para.style
             if normPara.bullet == .none { normPara.bullet = .inherited }
-            if normPara != defaultParaStyle { return false }
+            if normPara != defaultParaStyle || normPara.look?.isPlain == false { return false }
             for run in para.runs {
                 var normRun = run.style
                 normRun.language = nil

@@ -178,7 +178,7 @@ package enum DrawingMLChartWorkbookCodec {
                 let xVal = (series.xValues != nil && rOffset < series.xValues!.count)
                     ? series.xValues![rOffset] : Double(rOffset + 1)
                 grid.setCell(row: rowNum, col: cols.xColumn, .number(xVal))
-                grid.setCell(row: rowNum, col: cols.yColumn, .number(yVal))
+                if !series.blankPoints.contains(rOffset) { grid.setCell(row: rowNum, col: cols.yColumn, .number(yVal)) }
                 if let bCol = cols.bubbleColumn {
                     let bVal = (series.bubbleSizes != nil && rOffset < series.bubbleSizes!.count)
                         ? series.bubbleSizes![rOffset] : 1.0
@@ -211,7 +211,7 @@ package enum DrawingMLChartWorkbookCodec {
         for (sIdx, series) in chart.series.enumerated() {
             let cols = layout[sIdx]
             grid.setCell(row: 1, col: cols.yColumn, grid.intern(series.name))
-            for (rOffset, yVal) in series.values.enumerated() {
+            for (rOffset, yVal) in series.values.enumerated() where !series.blankPoints.contains(rOffset) {
                 grid.setCell(row: rOffset + 2, col: cols.yColumn, .number(yVal))
             }
             if let bCol = cols.bubbleColumn {
@@ -236,7 +236,7 @@ package enum DrawingMLChartWorkbookCodec {
         for (sIdx, series) in chart.series.enumerated() {
             let cols = layout[sIdx]
             grid.setCell(row: 1, col: cols.yColumn, grid.intern(series.name))
-            for (rOffset, val) in series.values.enumerated() {
+            for (rOffset, val) in series.values.enumerated() where !series.blankPoints.contains(rOffset) {
                 grid.setCell(row: rOffset + 2, col: cols.yColumn, .number(val))
             }
         }

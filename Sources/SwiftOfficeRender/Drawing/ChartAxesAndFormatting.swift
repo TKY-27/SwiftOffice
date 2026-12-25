@@ -1,20 +1,7 @@
-import SwiftOfficeCore
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
-#elseif canImport(CRT)
-import CRT
-#elseif canImport(ucrt)
-import ucrt
-#elseif canImport(WASILibc)
-import WASILibc
-#endif
+import SwiftOfficeCore
 
-// MARK: - Chart Axes Layout, Scale Math, Formatting and Color Utilities
+// MARK: - Chart Axes Layout and Color Utilities
 
 extension VisualElements {
     static func resolveAxisBaseline(
@@ -35,16 +22,14 @@ extension VisualElements {
     static func layoutHorizontalBarAxes(
         chart: OfficeChart,
         scale: AxisScale,
-        categoryCount: Int,
+        categories: CategoryAxis,
         in bounds: OfficeFrame,
         axisFontSize: Double,
         dataLabelFontSize: Double,
         isStacked: Bool,
         theme: Theme
     ) -> (OfficeFrame, [PageElement]) {
-        let maxCatWidthPt = (0..<categoryCount).map {
-            estimateTextWidth(categoryName(at: $0, in: chart), fontSize: axisFontSize)
-        }.max() ?? 30.0
+        let maxCatWidthPt = categories.samples.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 30.0
         let baseLeftMarginPt = clampDouble(maxCatWidthPt + 12.0, min: 32.0, max: bounds.width.points * 0.28)
         let negLabelSpacePt = (chart.showsDataLabels && !isStacked && scale.min < 0)
             ? min(bounds.width.points * 0.14, dataLabelFontSize * 3.2) : 0.0
@@ -52,7 +37,7 @@ extension VisualElements {
         let bottomMarginPt = min(bounds.height.points * 0.24, axisFontSize * 2.1)
         let rightMarginPt = (chart.showsDataLabels && !isStacked && scale.max > 0)
             ? min(bounds.width.points * 0.16, dataLabelFontSize * 3.6) : 10.0
-        let places = axisPlaces(of: chart, scale: scale, categoryCount: categoryCount, midCategoryAlignment: false)
+        let places = axisPlaces(of: chart, scale: scale, categories: categories, midCategoryAlignment: false)
         // Room for the labels of the categories on their side, and for those of the bars where bars end.
         let noLabelsPt = 10.0 + negLabelSpacePt
         let sides = switch places.categoryLabels {
@@ -79,9 +64,10 @@ extension VisualElements {
             scale: scale, crosses: chart.primaryAxisCrosses, crossesAt: chart.primaryAxisCrossesAt
         )
 
+        elements += minorGrid(of: scale, plotRect: plotRect, isHorizontal: true, theme: theme)
         for (tIdx, tick) in scale.ticks.enumerated() {
             let tx = mapPlotValue(tick, scale: scale, plotRect: plotRect, isHorizontal: true)
-            let isBase = abs(tick - baseVal) < scale.step * 1e-6
+            let isBase = scale.isSame(tick, baseVal)
             elements.append(.connector(Connector(
                 from: OfficePoint(x: tx, y: plotRect.y), to: OfficePoint(x: tx, y: plotRect.maxY),
                 geometry: "line",
@@ -89,7 +75,7 @@ extension VisualElements {
                 name: "ValGrid_\(tIdx)"
             )))
             guard places.valueLabels != .hidden else { continue }
-            let text = formatNumber(tick, format: chart.numberFormat)
+            let text = formatNumber(tick, format: chart.numberFormat, in: chart)
             let lblW = max(24.0, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
             elements.append(makeLabel(
                 text,
@@ -108,12 +94,11 @@ extension VisualElements {
             elements.append(axisLine(from: OfficePoint(x: plotRect.x, y: y), to: OfficePoint(x: plotRect.maxX, y: y), theme: theme))
         }
 
-        if categoryCount > 0, places.categoryLabels != .hidden {
+        if categories.places > 0, places.categoryLabels != .hidden {
             let baseX = mapPlotValue(baseVal, scale: scale, plotRect: plotRect, isHorizontal: true).points
-            let slotH = plotRect.height.points / Double(categoryCount)
-            let strideCount = clampedInt(ceil((axisFontSize * 1.35) / max(1.0, slotH)), min: 1, max: max(1, categoryCount))
-            for cIdx in 0..<categoryCount where cIdx % strideCount == 0 {
-                let cy = plotRect.y.points + slotH * (Double(slot(of: cIdx, count: categoryCount, in: chart, isHorizontal: true)) + 0.5)
+            let slotH = plotRect.height.points / Double(categories.places)
+            for label in categories.labels(fitting: plotRect.height.points / (axisFontSize * 1.35), isHorizontal: true) {
+                let cy = plotRect.y.points + slotH * (Double(label.slot) + 0.5)
                 let lblH = max(axisFontSize * 1.65, min(slotH, axisFontSize * 1.9))
                 // Labels of negative bars stand between the plot and the categories.
                 let gap = places.categoryLabels == .low ? negLabelSpacePt : places.categoryLabels == .high ? rightMarginPt - 10 : 0
@@ -122,9 +107,9 @@ extension VisualElements {
                     isLowLeft: !scale.isReversed, plotRect: plotRect
                 )
                 elements.append(makeLabel(
-                    categoryName(at: cIdx, in: chart), frame: frame,
+                    label.text, frame: frame,
                     fontSize: axisFontSize, bold: false, color: .scheme(.text1),
-                    alignment: alignment, wraps: false, name: "CatLabel_\(cIdx)"
+                    alignment: alignment, wraps: false, name: "CatLabel_\(label.index)"
                 ))
             }
         }
@@ -135,7 +120,7 @@ extension VisualElements {
         chart: OfficeChart,
         scale: AxisScale,
         secondaryScale: AxisScale?,
-        categoryCount: Int,
+        categories: CategoryAxis,
         midCategoryAlignment: Bool,
         in bounds: OfficeFrame,
         axisFontSize: Double,
@@ -143,11 +128,11 @@ extension VisualElements {
         reserveBottomForLabels: Bool,
         theme: Theme
     ) -> (OfficeFrame, [PageElement]) {
-        let formattedTicks = scale.ticks.map { formatNumber($0, format: chart.numberFormat) }
+        let formattedTicks = scale.ticks.map { formatNumber($0, format: chart.numberFormat, in: chart) }
         let maxTickW = formattedTicks.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0
         let leftMarginPt = clampDouble(maxTickW + 10.0, min: 28.0, max: bounds.width.points * 0.24)
 
-        let secFormatted = secondaryScale?.ticks.map { formatGeneralNumber($0) } ?? []
+        let secFormatted = secondaryScale?.ticks.map { formatNumber($0, format: chart.axes.secondaryFormat ?? "General", in: chart) } ?? []
         let rightMarginPt: Double = if let secondaryScale, !secondaryScale.ticks.isEmpty {
             clampDouble(
                 (secFormatted.map { estimateTextWidth($0, fontSize: axisFontSize) }.max() ?? 24.0) + 10.0,
@@ -157,7 +142,7 @@ extension VisualElements {
             midCategoryAlignment ? 12.0 : 8.0
         }
 
-        let places = axisPlaces(of: chart, scale: scale, categoryCount: categoryCount, midCategoryAlignment: midCategoryAlignment)
+        let places = axisPlaces(of: chart, scale: scale, categories: categories, midCategoryAlignment: midCategoryAlignment)
         // The labels of the second axis stand opposite those of the first.
         let isValueLeft = (places.valueLabels == .high) == chart.reversesCategories
         let showsValues = places.valueLabels == .low || places.valueLabels == .high
@@ -186,9 +171,12 @@ extension VisualElements {
             scale: scale, crosses: chart.primaryAxisCrosses, crossesAt: chart.primaryAxisCrossesAt
         )
 
+        for grid in [scale, secondaryScale].compactMap({ $0 }) {
+            elements += minorGrid(of: grid, plotRect: plotRect, isHorizontal: false, theme: theme)
+        }
         for (tIdx, tick) in scale.ticks.enumerated() {
             let ty = mapPlotValue(tick, scale: scale, plotRect: plotRect, isHorizontal: false)
-            let isBase = abs(tick - baseVal) < scale.step * 1e-6
+            let isBase = scale.isSame(tick, baseVal)
             elements.append(.connector(Connector(
                 from: OfficePoint(x: plotRect.x, y: ty), to: OfficePoint(x: plotRect.maxX, y: ty),
                 geometry: "line",
@@ -231,7 +219,7 @@ extension VisualElements {
                 axisAt: baseY, isLowBelow: !scale.isReversed, plotRect: plotRect
             )
             appendCategoryLabels(
-                chart: chart, categoryCount: categoryCount, midCategoryAlignment: midCategoryAlignment,
+                categories, midCategoryAlignment: midCategoryAlignment,
                 plotRect: plotRect, top: frame.y.points, axisFontSize: axisFontSize, tickLblH: tickLblH, into: &elements
             )
         }
@@ -239,8 +227,7 @@ extension VisualElements {
     }
 
     private static func appendCategoryLabels(
-        chart: OfficeChart,
-        categoryCount: Int,
+        _ categories: CategoryAxis,
         midCategoryAlignment: Bool,
         plotRect: OfficeFrame,
         top: Double,
@@ -248,33 +235,41 @@ extension VisualElements {
         tickLblH: Double,
         into elements: inout [PageElement]
     ) {
-        guard categoryCount > 0 else { return }
-        let slotW = midCategoryAlignment
-            ? (categoryCount > 1 ? plotRect.width.points / Double(categoryCount - 1) : plotRect.width.points)
-            : (plotRect.width.points / Double(categoryCount))
-        let avgCatW = (0..<categoryCount).reduce(0.0) { acc, idx in
-            acc + estimateTextWidth(categoryName(at: idx, in: chart), fontSize: axisFontSize)
-        } / Double(categoryCount)
-        let catStride = clampedInt(ceil((avgCatW + 6.0) / max(1.0, slotW)), min: 1, max: max(1, categoryCount))
-
-        for cIdx in 0..<categoryCount where cIdx % catStride == 0 {
-            let place = Double(slot(of: cIdx, count: categoryCount, in: chart, isHorizontal: false))
+        let count = categories.places, samples = categories.samples
+        guard count > 0 else { return }
+        let width = plotRect.width.points
+        let slotW = midCategoryAlignment ? width / Double(max(1, count - 1)) : width / Double(count)
+        let average = samples.reduce(0.0) { $0 + estimateTextWidth($1, fontSize: axisFontSize) } / Double(max(1, samples.count))
+        // A label has the room up to the next one.
+        let room = (average + 6) * (midCategoryAlignment ? Double(count - 1) / Double(count) : 1)
+        let labels = categories.labels(fitting: room > 0 ? width / room : 1, isHorizontal: false)
+        let space = labels.count > 1 ? slotW * Double(abs(labels[1].slot - labels[0].slot)) : slotW
+        for label in labels {
             let cxPt = if midCategoryAlignment {
-                categoryCount <= 1
-                    ? plotRect.midX.points
-                    : plotRect.x.points + plotRect.width.points * (place / Double(categoryCount - 1))
+                count <= 1 ? plotRect.midX.points : plotRect.x.points + slotW * Double(label.slot)
             } else {
-                plotRect.x.points + slotW * (place + 0.5)
+                plotRect.x.points + slotW * (Double(label.slot) + 0.5)
             }
-            let text = categoryName(at: cIdx, in: chart)
-            let lblW = max(slotW * Double(catStride) * 0.95, estimateTextWidth(text, fontSize: axisFontSize) + 8.0)
+            let lblW = max(space * 0.95, estimateTextWidth(label.text, fontSize: axisFontSize) + 8.0)
             elements.append(makeLabel(
-                text,
+                label.text,
                 frame: OfficeFrame.pt(
                     x: cxPt - lblW / 2.0, y: top, width: lblW, height: tickLblH
                 ),
                 fontSize: axisFontSize, bold: false, color: .scheme(.text1),
-                alignment: .center, wraps: false, name: "CatLabel_\(cIdx)"
+                alignment: .center, wraps: false, name: "CatLabel_\(label.index)"
+            ))
+        }
+    }
+
+    static func minorGrid(of scale: AxisScale, plotRect: OfficeFrame, isHorizontal: Bool, theme: Theme) -> [PageElement] {
+        let stroke = OfficeStrokeStyle(width: .pt(0.3), color: subtleGridColor(theme: theme))
+        return scale.minorTicks.enumerated().map { index, value in
+            let at = mapPlotValue(value, scale: scale, plotRect: plotRect, isHorizontal: isHorizontal)
+            return .connector(Connector(
+                from: isHorizontal ? OfficePoint(x: at, y: plotRect.y) : OfficePoint(x: plotRect.x, y: at),
+                to: isHorizontal ? OfficePoint(x: at, y: plotRect.maxY) : OfficePoint(x: plotRect.maxX, y: at),
+                geometry: "line", stroke: stroke, name: "MinorGrid_\(index)"
             ))
         }
     }
@@ -310,9 +305,12 @@ extension VisualElements {
         var innerValueAxis: Double? { valueAxis > 0 && valueAxis < 1 ? valueAxis : nil }
     }
 
-    static func axisPlaces(of chart: OfficeChart, scale: AxisScale, categoryCount: Int, midCategoryAlignment: Bool) -> AxisPlaces {
+    static func axisPlaces(of chart: OfficeChart, scale: AxisScale, categories: CategoryAxis, midCategoryAlignment: Bool) -> AxisPlaces {
         let valueAxis: Double = if let category = chart.axes.valueAxisCrossesAt {
-            clampDouble((category - 1) / Double(max(1, midCategoryAlignment ? categoryCount - 1 : categoryCount)), min: 0, max: 1)
+            clampDouble(
+                categories.edge(at: category) / Double(max(1, midCategoryAlignment ? categories.places - 1 : categories.places)),
+                min: 0, max: 1
+            )
         } else {
             chart.axes.valueAxisCrosses == .max ? 1 : 0
         }
@@ -322,12 +320,12 @@ extension VisualElements {
     static func axisPlaces(of chart: OfficeChart, scale: AxisScale, valueAxis: Double) -> AxisPlaces {
         let base = resolveAxisBaseline(scale: scale, crosses: chart.primaryAxisCrosses, crossesAt: chart.primaryAxisCrossesAt)
         return AxisPlaces(
-            categoryLabels: AxisLabelPlace(chart.axes.categoryLabels, axisAt: (base - scale.min) / scale.span),
+            categoryLabels: AxisLabelPlace(chart.axes.categoryLabels, axisAt: scale.fraction(base)),
             valueLabels: AxisLabelPlace(chart.axes.valueLabels, axisAt: valueAxis), valueAxis: valueAxis
         )
     }
 
-    /// The place of a category from the left, or from the top of a bar chart, which starts at the bottom.
+    /// The place of a bar among those of its category, from the left or from the top.
     static func slot(of index: Int, count: Int, in chart: OfficeChart, isHorizontal: Bool) -> Int {
         chart.reversesCategories == isHorizontal ? index : count - 1 - index
     }
@@ -368,7 +366,7 @@ extension VisualElements {
     }
 }
 
-// MARK: - Scale Math, Number Formatting and Color Helpers
+// MARK: - Extents and Color Helpers
 
 extension VisualElements {
     static func computeVerticalExtents(
@@ -403,140 +401,6 @@ extension VisualElements {
             }
         }
         return (minVal, maxVal)
-    }
-
-    static func computeAxisScale(minData: Double, maxData: Double, targetTicks: Int = 5) -> AxisScale {
-        var lo = minData.isFinite ? min(0.0, minData) : 0.0
-        var hi = maxData.isFinite ? max(0.0, maxData) : 0.0
-        if abs(hi - lo) < 1e-12 { lo = 0.0; hi = 1.0 }
-
-        let rawRange = hi - lo
-        guard rawRange.isFinite, rawRange > 0 else {
-            return AxisScale(min: 0, max: 1, step: 0.25, ticks: [0, 0.25, 0.5, 0.75, 1.0])
-        }
-        let step = niceStep(rawRange / Double(max(2, targetTicks)))
-        guard step.isFinite, step > 0 else {
-            return AxisScale(min: 0, max: 1, step: 0.25, ticks: [0, 0.25, 0.5, 0.75, 1.0])
-        }
-
-        let niceMin = floor(lo / step) * step
-        let niceMax = ceil(hi / step) * step
-        guard niceMin.isFinite, niceMax.isFinite, (niceMax - niceMin).isFinite else {
-            return AxisScale(min: 0, max: 1, step: 0.25, ticks: [0, 0.25, 0.5, 0.75, 1.0])
-        }
-        let count = clampedInt(((niceMax - niceMin) / step).rounded(), min: 1, max: 12)
-
-        var ticks: [Double] = []
-        ticks.reserveCapacity(count + 1)
-        for idx in 0...count {
-            let val = niceMin + Double(idx) * step
-            ticks.append(abs(val) < step * 1e-9 ? 0.0 : val)
-        }
-        let finalMin = ticks.first ?? niceMin
-        let finalMax = ticks.last ?? niceMax
-        return AxisScale(
-            min: finalMin,
-            max: finalMax > finalMin ? finalMax : finalMin + 1.0,
-            step: step,
-            ticks: ticks
-        )
-    }
-
-    private static func niceStep(_ raw: Double) -> Double {
-        guard raw.isFinite, raw > 0 else { return 1.0 }
-        let exp = floor(log10(raw))
-        let pow10 = pow(10.0, exp)
-        guard pow10.isFinite, pow10 > 0 else { return 1.0 }
-        let frac = raw / pow10
-        let niceFrac: Double
-        if frac <= 1.0 {
-            niceFrac = 1.0
-        } else if frac <= 2.0 {
-            niceFrac = 2.0
-        } else if frac <= 2.5 {
-            niceFrac = 2.5
-        } else if frac <= 5.0 {
-            niceFrac = 5.0
-        } else {
-            niceFrac = 10.0
-        }
-        return niceFrac * pow10
-    }
-
-    static func formatNumber(_ raw: Double, format: String) -> String {
-        let value = sanitizeValue(raw)
-        let normalized = abs(value) < 1e-12 ? 0.0 : value
-        let trimmed = format.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("General") == .orderedSame {
-            return formatGeneralNumber(normalized)
-        }
-
-        let primarySection = trimmed.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
-            .first.map(String.init) ?? trimmed
-        let isPercent = primarySection.contains("%")
-        let scaled = isPercent ? (normalized * 100.0) : normalized
-        guard scaled.isFinite else { return "0" }
-
-        let currencySymbols: [Character] = ["$", "¥", "€", "£", "₩"]
-        let prefix = primarySection.first(where: { currencySymbols.contains($0) }).map(String.init) ?? ""
-        let usesGrouping = primarySection.contains(",")
-        let decimalPlaces: Int = if let dotIdx = primarySection.firstIndex(of: ".") {
-            min(primarySection[primarySection.index(after: dotIdx)...].prefix(while: { $0 == "0" || $0 == "#" }).count, 8)
-        } else {
-            0
-        }
-
-        let sign = scaled < -1e-12 ? "-" : ""
-        let core = formatDecimalPureSwift(
-            abs(scaled), minFractionDigits: decimalPlaces, maxFractionDigits: decimalPlaces, grouping: usesGrouping
-        )
-        return "\(sign)\(prefix)\(core)\(isPercent ? "%" : "")"
-    }
-
-    static func formatGeneralNumber(_ value: Double) -> String {
-        let clean = abs(value) < 1e-12 ? 0.0 : value
-        if clean == clean.rounded(.towardZero), abs(clean) < 1e15 {
-            return String(Int64(clean))
-        }
-        let sign = clean < 0 ? "-" : ""
-        let absVal = abs(clean)
-        let core = formatDecimalPureSwift(absVal, minFractionDigits: 0, maxFractionDigits: absVal >= 100 ? 1 : 2, grouping: false)
-        return core == "0" ? "0" : "\(sign)\(core)"
-    }
-
-    private static func formatDecimalPureSwift(
-        _ absValue: Double,
-        minFractionDigits: Int,
-        maxFractionDigits: Int,
-        grouping: Bool
-    ) -> String {
-        guard absValue.isFinite else { return "0" }
-        var factor = 1.0
-        for _ in 0..<maxFractionDigits { factor *= 10.0 }
-        let scaled = (absValue * factor).rounded()
-        guard scaled < 1e18 else { return String(absValue) }
-
-        let scaleUInt = UInt64(factor)
-        let totalScaled = UInt64(max(0, scaled))
-        var intString = String(totalScaled / scaleUInt)
-        if grouping && intString.count > 3 {
-            let chars = Array(intString)
-            var grouped = ""
-            grouped.reserveCapacity(chars.count + chars.count / 3)
-            for (idx, ch) in chars.enumerated() {
-                if idx > 0 && (chars.count - idx) % 3 == 0 { grouped.append(",") }
-                grouped.append(ch)
-            }
-            intString = grouped
-        }
-        guard maxFractionDigits > 0 else { return intString }
-
-        var fracChars = Array(String(totalScaled % scaleUInt))
-        if fracChars.count < maxFractionDigits {
-            fracChars = Array(repeating: Character("0"), count: maxFractionDigits - fracChars.count) + fracChars
-        }
-        while fracChars.count > minFractionDigits && fracChars.last == "0" { fracChars.removeLast() }
-        return fracChars.isEmpty ? intString : "\(intString).\(String(fracChars))"
     }
 
     static func normalizedPercentChart(_ chart: OfficeChart) -> OfficeChart {
@@ -613,10 +477,12 @@ extension VisualElements {
     }
 
     static func categoryName(at index: Int, in chart: OfficeChart) -> String {
-        if index < chart.categories.count, !chart.categories[index].isEmpty {
-            return chart.categories[index]
-        }
-        return "\(index + 1)"
+        // Office numbers the points only where a chart has no categories ([MS-OI29500] 2.1.1443).
+        if chart.categories.isEmpty { return "\(index + 1)" }
+        guard index < chart.categories.count else { return "" }
+        let name = chart.categories[index]
+        guard !chart.kind.isXY, let format = chart.axes.categoryFormat, let number = DrawingMLChartReader.number(name) else { return name }
+        return formatNumber(number, format: format, in: chart)
     }
 
     static func makeLabel(
@@ -630,8 +496,10 @@ extension VisualElements {
         name: String
     ) -> PageElement {
         let style = TextStyle(fontSize: fontSize, isBold: bold ? true : nil, color: color)
-        let paragraph = TextParagraph(text, style: style, alignment: alignment, bullet: .none)
-        let body = TextBody(paragraphs: [paragraph], insets: .zero, verticalAnchor: .middle, wrapsText: wraps)
+        let paragraphs = text.split(separator: "\n", omittingEmptySubsequences: false).map {
+            TextParagraph(String($0), style: style, alignment: alignment, bullet: .none)
+        }
+        let body = TextBody(paragraphs: paragraphs, insets: .zero, verticalAnchor: .middle, wrapsText: wraps)
         return .textBox(TextBox(body, frame: frame, fill: .none, stroke: nil, name: name))
     }
 

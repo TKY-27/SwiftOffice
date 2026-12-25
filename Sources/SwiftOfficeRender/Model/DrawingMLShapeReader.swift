@@ -52,6 +52,7 @@ extension DrawingMLShapeReader {
             wrapsText: wraps, autofit: autofit, direction: direction,
             columnCount: colCount, columnSpacing: colSpacing
         )
+        body.spacesEnds = parseOptionalBool(bodyPr?.attribute(localName: "spcFirstLastPara"))
         body.inheritsAutofit = autofit == .none && bodyPr?.firstChild(localName: "noAutofit") == nil
         body.listStyle = txBodyEl.firstChild(localName: "lstStyle").flatMap { $0.elementChildren.isEmpty ? nil : $0 }
         return body
@@ -65,15 +66,9 @@ extension DrawingMLShapeReader {
         let alignment = pPr?.attribute(localName: "algn").flatMap(OfficeTextAlignment.init(rawValue:))
         let indentLevel = pPr?.attribute(localName: "lvl").flatMap(Int.init) ?? 0
 
-        let lineSpacing: Double? = pPr?
-            .firstChild(localName: "lnSpc")?
-            .firstChild(localName: "spcPct")?
-            .attribute(localName: "val")
-            .flatMap { DrawingMLColorReader.number($0) }
-            .map { $0 / 100_000.0 }
-
-        let spaceBefore = parseSpacingPoints(pPr?.firstChild(localName: "spcBef"))
-        let spaceAfter = parseSpacingPoints(pPr?.firstChild(localName: "spcAft"))
+        let look = pPr.map(ParagraphLook.init) ?? ParagraphLook()
+        func points(_ spacing: ParagraphLook.Spacing?) -> Double? { if case .points(let points)? = spacing { points } else { nil } }
+        let lineSpacing: Double? = if case .percent(let share)? = look.lineSpacing { share } else { nil }
 
         let bullet: BulletStyle
         if pPr?.firstChild(localName: "buNone") != nil {
@@ -123,19 +118,12 @@ extension DrawingMLShapeReader {
 
         var paraStyle = ParagraphStyle(
             alignment: alignment, indentLevel: indentLevel, bullet: bullet,
-            lineSpacingMultiple: lineSpacing, spacingBefore: spaceBefore,
-            spacingAfter: spaceAfter
+            lineSpacingMultiple: lineSpacing, spacingBefore: points(look.spaceBefore),
+            spacingAfter: points(look.spaceAfter)
         )
+        paraStyle.look = look
         paraStyle.statedDirection = parseOptionalBool(pPr?.attribute(localName: "rtl"))
         return TextParagraph(runs: runs, style: paraStyle, endParagraphStyle: endParaStyle)
-    }
-
-    private static func parseSpacingPoints(_ container: SwiftOfficeCore.XMLElement?) -> Double? {
-        guard let valStr = container?.firstChild(localName: "spcPts")?.attribute(localName: "val"),
-              let val = DrawingMLColorReader.number(valStr) else {
-            return nil
-        }
-        return val / 100.0
     }
 
     package static func parseRunProperties(

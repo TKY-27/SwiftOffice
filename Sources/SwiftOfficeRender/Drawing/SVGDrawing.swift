@@ -804,11 +804,11 @@ extension SVGDrawing {
             }
             y += line.spacingBefore
             let colOriginX = Double(col) * (colWidth + colGap)
-            let baselineY = y + line.lineHeightPoints * 0.5 + line.maxFontSize * 0.34
+            let baselineY = y + line.baselinePoints
 
             if let bullet = line.bullet.first {
                 let bulletAttrs = [
-                    ("x", number(colOriginX + line.bulletOffsetPoints)),
+                    ("x", number(colOriginX + line.bulletStartPoints)),
                     ("y", number(baselineY)),
                     ("xml:space", "preserve")
                 ] + spanAttributes(bullet.style, size: bullet.fontSize, hasHyperlink: false, usesMajor: usesMajorFont)
@@ -941,9 +941,10 @@ extension SVGDrawing {
         var right = frame.maxX.points
         for paragraph in body.paragraphs {
             let em = max(1, paragraph.runs.map { $0.style.fontSize ?? 18 }.max() ?? 18) * scale
-            let advance = em * max(0.5, paragraph.style.lineSpacingMultiple ?? 1.2)
+            let advance = paragraph.style.lineHeight(of: em, scale: scale)
+            let space = paragraph.style.space(around: em, scale: scale)
             var y = frame.y.points
-            right -= (paragraph.style.spacingBefore ?? 0) * scale
+            right -= space.before
             for run in paragraph.runs {
                 let size = max(1, run.style.fontSize ?? 18) * scale
                 let attributes = spanAttributes(run.style, size: size, hasHyperlink: run.hyperlink != nil, usesMajor: usesMajorFont)
@@ -966,7 +967,7 @@ extension SVGDrawing {
                     y += size + (run.style.characterSpacing ?? 0) * scale
                 }
             }
-            right -= advance + (paragraph.style.spacingAfter ?? 0) * scale
+            right -= advance + space.after
         }
         return SwiftOfficeCore.XMLElement("g", elements: glyphs)
     }
