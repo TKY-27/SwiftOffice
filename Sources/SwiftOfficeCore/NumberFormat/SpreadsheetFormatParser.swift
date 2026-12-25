@@ -308,7 +308,7 @@ package struct ParsedFormat: Sendable, Equatable {
     }
 
     /// True if any section can format a numeric value as a calendar date.
-    var canBeCalendarDate: Bool {
+    package var canBeCalendarDate: Bool {
         sections.contains { section in
             guard case .dateTime(let tokens, _, _) = section.kind else { return false }
             return tokens.contains(where: Self.isCalendarDateToken)
