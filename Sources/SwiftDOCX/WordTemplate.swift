@@ -9,6 +9,8 @@ import SwiftOfficeCore
 struct WordSubstitution: Sendable {
     let replacements: [String: String]
     let plan: TemplateReplacementPlan
+    /// How many matches the model had in the body.
+    var bodyMatches = 0
     private let sortedUTF8Entries: [(key: [UInt8], value: [UInt8])]
 
     static let skippedContainerNames: Set<String> = [
@@ -104,6 +106,8 @@ struct WordSubstitution: Sendable {
         var spanMatches = 0
         var text: [String] = []
         var result: [String] = []
+        /// The instructions of the fields around the place, and which of them have begun their result.
+        var fields: [(instruction: String, inResult: Bool)] = []
 
         func flush() {
             guard !text.isEmpty else { return }
@@ -111,9 +115,28 @@ struct WordSubstitution: Sendable {
             text.removeAll(keepingCapacity: true)
         }
 
+        /// The model holds the result of a link as text like the text around it, so a match can reach into it.
+        func passFieldCharacter(_ el: SwiftOfficeCore.XMLElement) {
+            var isLink = false
+            switch el.attribute(localName: "fldCharType") {
+            case "begin":
+                fields.append(("", false))
+                return
+            case "separate":
+                if let field = fields.last { isLink = WordPartReader.parseHyperlinkFieldTarget(field.instruction) != nil }
+                if !fields.isEmpty { fields[fields.count - 1].inResult = true }
+            default:
+                if let field = fields.popLast() { isLink = WordPartReader.parseHyperlinkFieldTarget(field.instruction) != nil }
+            }
+            if !isLink { flush() }
+        }
+
         func collect(_ el: SwiftOfficeCore.XMLElement) {
             let local = el.localName
             if local == "t" && el.prefix != "a" {
+                let isInstruction = fields.last?.inResult == false
+                if isInstruction { flush() }
+                defer { if isInstruction { flush() } }
                 if el.children.count == 1, case .text(let s) = el.children[0] {
                     text.append(s)
                 } else {
@@ -122,10 +145,16 @@ struct WordSubstitution: Sendable {
             } else if local == "drawing" || local == "pict" || local == "object" {
                 hasNestedDrawing = true
                 flush()
+            } else if local == "fldChar" {
+                passFieldCharacter(el)
+            } else if local == "instrText", let field = fields.last, !field.inResult {
+                fields[fields.count - 1].instruction += el.textContent
             } else if Self.skippedContainerNames.contains(local) {
                 return
             } else if Self.stretchBreakNames.contains(local) {
                 flush()
+            } else if local == "fldSimple", WordPartReader.parseHyperlinkFieldTarget(el.attribute(localName: "instr") ?? "") != nil {
+                for case .element(let child) in el.children { collect(child) }
             } else if local == "AlternateContent" || local == "Choice" || local == "Fallback"
                         || Self.subScopeNames.contains(local) {
                 flush()
@@ -371,8 +400,11 @@ extension WordDocument {
         for partPath in xmlPaths {
             guard var xml = try package.xmlPart(partPath, limits: limits) else { continue }
             var partModified = false
-            for edit in substitutions where edit.apply(to: &xml.root) > 0 {
-                partModified = true
+            for edit in substitutions {
+                let matches = edit.apply(to: &xml.root)
+                // The model may join text that the part holds in pieces. Then only the model has the replacement.
+                if partPath == mainPath, matches < edit.bodyMatches { return nil }
+                if matches > 0 { partModified = true }
             }
             let repaired = WordConformance.repairRoot(&xml.root, isSettings: false)
             repairedCanons.insert(OPCPackage.canonicalKey(OPCPackage.normalizePartPath(partPath)))
