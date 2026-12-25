@@ -280,7 +280,7 @@ extension SpreadsheetFormat {
     package static func sections(of code: String) -> [String] { ParsedFormat.splitSections(code) }
 }
 
-struct ParsedFormat: Sendable, Equatable {
+package struct ParsedFormat: Sendable, Equatable {
     let sections: [FormatSection]
 
     func numericSection(for value: Double) -> (index: Int, conditional: Bool)? {
@@ -295,7 +295,7 @@ struct ParsedFormat: Sendable, Equatable {
     }
 
     // A clock or elapsed time is measured in days from zero, independent of the workbook epoch.
-    func isCalendarDate(_ value: Double) -> Bool {
+    package func isCalendarDate(_ value: Double) -> Bool {
         guard let chosen = numericSection(for: value),
               case .dateTime(let tokens, _, _) = sections[chosen.index].kind else { return false }
         return tokens.contains {
@@ -306,7 +306,7 @@ struct ParsedFormat: Sendable, Equatable {
         }
     }
 
-    static func parse(_ formatCode: String) -> ParsedFormat {
+    package static func parse(_ formatCode: String) -> ParsedFormat {
         ParsedFormatCache.shared.get(formatCode)
     }
 
