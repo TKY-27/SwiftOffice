@@ -252,6 +252,32 @@ struct WorksheetDrawingTests {
         #expect(Set(links.map(\.target)) == ["#Dashboard!A1", "../worksheets/sheet1.xml#A2"])
     }
 
+    @Test func sheetCopyKeepsPictureAndChartLinks() throws {
+        var package = try fixture()
+        let xml = String(decoding: try #require(package.partData(drawingPath)), as: UTF8.self)
+            .replacingOccurrences(of: "descr=\"Green\"/>", with: "descr=\"Green\"><a:hlinkClick r:id=\"rId1\"/></xdr:cNvPr>")
+            .replacingOccurrences(of: "<a:blip ", with: "<a:blip cstate=\"print\" ")
+            .replacingOccurrences(of: "<xdr:graphicFrame>", with: """
+            <xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Plot"><a:hlinkClick r:id="rId2"/>
+            </xdr:cNvPr><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+            """)
+        package.setBinaryPart(drawingPath, data: Data(xml.utf8))
+        for id in ["rId1", "rId2"] {
+            package.addRelationship(from: drawingPath, type: OPCRelationshipTypes.hyperlink,
+                                    target: "https://example.org/" + id, isExternal: true, preferredId: id)
+        }
+        let book = try Workbook(data: package.serialize())
+        let saved = try OPCPackage(data: Workbook(sheets: book.sheets).data())
+        let drawing = String(decoding: try #require(saved.partData(drawingPath)), as: UTF8.self)
+        #expect(drawing.contains("cstate=\"print\""))
+        for id in ["rId1", "rId2"] {
+            #expect(drawing.contains("hlinkClick r:id=\"\(id)\""))
+            let link = try #require(saved.relationships(for: drawingPath).first { $0.id == id })
+            #expect(link.isExternal && link.target == "https://example.org/" + id)
+        }
+        #expect(try Workbook(data: saved.serialize()).sheets[0].drawings.count == 2)
+    }
+
     @Test func appendingAChartKeepsPictureLinksAndChartRelationships() throws {
         var package = try fixture()
         let xml = String(decoding: try #require(package.partData(drawingPath)), as: UTF8.self)

@@ -14,64 +14,18 @@ extension SpreadsheetFormat {
             return FormattedDisplay(text: formatGeneralNumber(value), colorHex: nil)
         }
 
-        let numericSectionCount = sections.count == 4 ? 3 : sections.count
-        let hasExplicitConditions = sections[0..<numericSectionCount].contains { $0.condition != nil }
-
-        let selectedSection: FormatSection
-        let effectiveMagnitude: Double
+        guard let chosen = parsed.numericSection(for: value) else {
+            return FormattedDisplay(text: sections.count == 1 ? formatGeneralNumber(value) : "#####", colorHex: nil)
+        }
+        let selectedSection = sections[chosen.index]
+        let effectiveMagnitude = abs(value)
         let prependMinus: Bool
-
-        if hasExplicitConditions {
-            var matchedIndex: Int?
-            var allPriorExcludedNegatives = true
-
-            for idx in 0..<numericSectionCount {
-                if let cond = sections[idx].condition {
-                    if cond.matches(value) { matchedIndex = idx; break }
-                    if !cond.excludesAllNegatives { allPriorExcludedNegatives = false }
-                } else {
-                    matchedIndex = idx; break
-                }
-            }
-
-            guard let chosenIdx = matchedIndex else {
-                if numericSectionCount == 1 {
-                    return FormattedDisplay(text: formatGeneralNumber(value), colorHex: nil)
-                }
-                return FormattedDisplay(text: "#####", colorHex: nil)
-            }
-
-            selectedSection = sections[chosenIdx]
-            if value < 0 {
-                let sectionHasExplicitMinus = sectionContainsExplicitMinus(selectedSection)
-                let isDedicatedNegativeBranch = selectedSection.condition?.isExclusivelyNegative
-                    ?? (chosenIdx >= 1 && allPriorExcludedNegatives)
-                effectiveMagnitude = abs(value)
-                prependMinus = !(isDedicatedNegativeBranch || sectionHasExplicitMinus)
-            } else {
-                effectiveMagnitude = value
-                prependMinus = false
-            }
+        if value < 0, chosen.conditional {
+            let dedicated = selectedSection.condition?.isExclusivelyNegative
+                ?? (chosen.index > 0 && sections.prefix(chosen.index).allSatisfy { $0.condition?.excludesAllNegatives == true })
+            prependMinus = !dedicated && !sectionContainsExplicitMinus(selectedSection)
         } else {
-            switch sections.count {
-            case 1:
-                selectedSection = sections[0]
-                effectiveMagnitude = abs(value)
-                prependMinus = (value < 0)
-            case 2:
-                selectedSection = value >= 0 ? sections[0] : sections[1]
-                effectiveMagnitude = abs(value)
-                prependMinus = false
-            default:
-                if value > 0 {
-                    selectedSection = sections[0]; effectiveMagnitude = value
-                } else if value < 0 {
-                    selectedSection = sections[1]; effectiveMagnitude = abs(value)
-                } else {
-                    selectedSection = sections[2]; effectiveMagnitude = 0.0
-                }
-                prependMinus = false
-            }
+            prependMinus = value < 0 && sections.count == 1
         }
 
         if case .dateTime(let tokens, let is12Hour, let fracDigits) = selectedSection.kind {

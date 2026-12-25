@@ -656,17 +656,35 @@ extension Workbook {
             root.replaceOrderedChild("pivotCaches", with: nil, order: SpreadsheetSchemaOrder.workbook)
             return pivotTables
         }
-        guard let source, !source.originalPivots.isEmpty else { return pivotTables }
+        guard let source else { return pivotTables }
+        // A deleted worksheet can also own pivots with an external or otherwise unmodelled source.
+        var deleted = Set<String>()
+        for sheet in source.originals.keys where !usedPaths.contains(sheet) {
+            for link in source.package.relationships(for: sheet) where !link.isExternal && link.type.hasSuffix("/pivotTable") {
+                let path = OPCPackage.resolveTarget(link.target, relativeTo: sheet)
+                if path.lowercased().hasPrefix("/xl/pivottables/") { deleted.insert(path) }
+            }
+        }
+        guard !source.originalPivots.isEmpty || !deleted.isEmpty else { return pivotTables }
         var available = Dictionary(grouping: source.originalPivots.filter { !$0.isStale }, by: \.model)
         var retainedCaches = Set<String>()
+        let deletedModels = Set(source.originalPivots.filter { deleted.contains($0.path) }.map(\.model))
         let pending = pivotTables.filter { pivot in
+            if deletedModels.contains(pivot) { return false }
             guard let original = available[pivot]?.popLast() else { return true }
             retainedCaches.insert(original.cachePath)
             return false
         }
         let removed = available.values.flatMap { $0 } + source.originalPivots.filter(\.isStale)
-        guard !removed.isEmpty else { return pending }
-        let paths = Set(removed.map(\.path))
+        let paths = deleted.union(removed.map(\.path))
+        guard !paths.isEmpty else { return pending }
+        var cachesToCheck = Set(removed.map(\.cachePath))
+        for path in deleted {
+            for link in package.relationships(for: path) where !link.isExternal && link.type.hasSuffix("/pivotCacheDefinition") {
+                let cache = OPCPackage.resolveTarget(link.target, relativeTo: path)
+                if cache.lowercased().hasPrefix("/xl/pivotcache/") { cachesToCheck.insert(cache) }
+            }
+        }
         for path in paths { package.removePart(path) }
         for sheet in usedPaths {
             package.relationshipsByPart[sheet]?.removeAll {
@@ -680,7 +698,7 @@ extension Workbook {
                 retainedCaches.insert(OPCPackage.resolveTarget(link.target, relativeTo: path))
             }
         }
-        let obsolete = Set(removed.map(\.cachePath)).subtracting(retainedCaches)
+        let obsolete = cachesToCheck.subtracting(retainedCaches)
         var ids = Set<String>()
         for link in package.relationships(for: workbookPath)
         where !link.isExternal && link.type.hasSuffix("/pivotCacheDefinition")

@@ -7,7 +7,7 @@ extension Worksheet {
         let sheetPath: String
         let package: OPCPackage
         let styles: [CellStyle]
-        let isDateStyles: [Bool]
+        let dateFormats: [ParsedFormat?]
         let dxfStyles: [CellStyle]
         let themePalette: [String]
         let strings: [String]
@@ -73,7 +73,7 @@ extension Worksheet {
         sheetPath: String,
         package: OPCPackage,
         styles: [CellStyle],
-        isDateStyles: [Bool],
+        dateFormats: [ParsedFormat?],
         dxfStyles: [CellStyle],
         home: SpreadsheetImport,
         strings: [String],
@@ -90,7 +90,7 @@ extension Worksheet {
             sheetPath: sheetPath,
             package: package,
             styles: styles,
-            isDateStyles: isDateStyles,
+            dateFormats: dateFormats,
             dxfStyles: dxfStyles,
             themePalette: home.theme,
             strings: strings,
@@ -315,7 +315,7 @@ extension Worksheet {
                 strings: ctx.strings,
                 phonetics: ctx.phonetics,
                 richSIs: ctx.richSIs,
-                isDateStyle: ctx.isDateStyles[id],
+                dateFormat: ctx.dateFormats[id],
                 epoch1904: ctx.epoch1904
             )
             // Shared formulas are expanded per cell, so their size is not bounded by the size of the file.
@@ -376,7 +376,10 @@ extension Worksheet {
             return (nil, nil, nil)
         }
         if fNode[attribute: "t"] == "dataTable" {
-            state.dataTables[address] = fNode
+            // A copied sheet declares SpreadsheetML as its default namespace, without the source prefix.
+            var formula = fNode
+            formula.name = "f"
+            state.dataTables[address] = formula
             return (nil, nil, nil)
         }
         if fNode[attribute: "t"] == "array" {
@@ -743,7 +746,7 @@ extension Worksheet {
         strings: [String],
         phonetics: [String?],
         richSIs: [SwiftOfficeCore.XMLElement?],
-        isDateStyle: Bool,
+        dateFormat: ParsedFormat?,
         epoch1904: Bool
     ) throws -> (value: CellValue, phonetic: String?, richSI: SwiftOfficeCore.XMLElement?) {
         let raw = node.firstChild(localName: "v")?.textContent ?? ""
@@ -785,7 +788,7 @@ extension Worksheet {
         case "n":
             guard !value.isEmpty else { return (.blank, nil, nil) }
             guard let number = Double(value), number.isFinite else { throw invalid }
-            if isDateStyle, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+            if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
                 return (.date(date), nil, nil)
             }
             return (.number(number), nil, nil)
