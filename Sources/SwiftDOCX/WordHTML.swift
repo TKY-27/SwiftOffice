@@ -9,35 +9,15 @@ extension WordDocument {
     /// Links are limited to http(s), mailto, tel and in-document anchors.
     public func html() throws -> String {
         let document = resolvingReferences().document
-        let (footnotes, endnotes) = (document.footnotes, document.endnotes)
-        var html = WordHTML()
-        html.noteNumbers = WordNoteNumbers(sections: document.sections, settings: resolvedStyles.layout)
-        let layout = sections[0]
-        if let header = layout.header { html.output += "<header>\n"; html.blocks(header); html.output += "</header>\n" }
-        html.output += "<main>\n"
-        html.blocks(Self.preparingClickableTOCBlocks(document.blocks))
-        if !footnotes.isEmpty {
-            html.output += "<section class=\"footnotes\">\n<ol>\n"
-            for note in footnotes {
-                var inner = WordHTML()
-                inner.blocks(note.blocks)
-                let number = WordHTML.listNumber(html.noteNumbers.footnotes[note.id], id: note.id)
-                html.output += "<li id=\"fn-\(note.id)\" \(number)>\(inner.output)</li>\n"
-            }
-            html.output += "</ol>\n</section>\n"
+        let context = WordExportContext(document)
+        var html = WordHTML(
+            context: context, noteNumbers: WordNoteNumbers(sections: document.sections, settings: resolvedStyles.layout)
+        )
+        let layout = document.sections[0]
+        html.sections(document.sections, hasDifferentEvenPages: document.hasDifferentEvenPages) {
+            $0.notes(document.footnotes, className: "footnotes", id: "fn", numbers: $0.noteNumbers.footnotes)
+            $0.notes(document.endnotes, className: "endnotes", id: "en", numbers: $0.noteNumbers.endnotes)
         }
-        if !endnotes.isEmpty {
-            html.output += "<section class=\"endnotes\">\n<ol>\n"
-            for note in endnotes {
-                var inner = WordHTML()
-                inner.blocks(note.blocks)
-                let number = WordHTML.listNumber(html.noteNumbers.endnotes[note.id], id: note.id)
-                html.output += "<li id=\"en-\(note.id)\" \(number)>\(inner.output)</li>\n"
-            }
-            html.output += "</ol>\n</section>\n"
-        }
-        html.output += "</main>\n"
-        if let footer = layout.footer { html.output += "<footer>\n"; html.blocks(footer); html.output += "</footer>\n" }
         let page = layout.pageSetup
         return """
         <!DOCTYPE html>
@@ -49,7 +29,7 @@ extension WordDocument {
         body { font-family: Calibri, Arial, sans-serif; font-size: 11pt;
           max-width: \(WordHTML.number(page.textWidth))pt; margin: \(WordHTML.number(page.margins.top))pt auto; }
         table { border-collapse: collapse; margin: 6pt 0; }
-        td, th { padding: 2pt 5.4pt; vertical-align: top; text-align: left; }
+        td, th { padding: 2pt 5.4pt; vertical-align: top; text-align: left; font-weight: normal; }
         table.bordered td, table.bordered th { border: 1px solid #000; }
         .page-break { break-after: page; }
         </style>
@@ -61,120 +41,279 @@ extension WordDocument {
         """
     }
 
-    private static func preparingClickableTOCBlocks(_ blocks: [WordBlock]) -> [WordBlock] {
-        let hasTOC = blocks.contains { block in
+}
+
+/// A header or footer of a section. Without pages, each one that pages would show is there once.
+private struct WordExportedMargin: Equatable {
+    /// `nil` for the one of ordinary pages.
+    let kind: String?
+    let blocks: [WordBlock]
+
+    static func all(
+        for section: WordSection, hasDifferentEvenPages: Bool,
+        select: (_ hasDifferentEvenPages: Bool, _ isFirstInSection: Bool, _ page: Int) -> [WordBlock]?
+    ) -> [WordExportedMargin] {
+        let ordinary = select(false, false, 1)
+        let first = section.hasDifferentFirstPage ? select(false, true, 1) : nil
+        let even = hasDifferentEvenPages ? select(true, false, 2) : nil
+        let all = [("first-page", first), (nil, ordinary), ("even-pages", even == ordinary ? nil : even)]
+        return all.compactMap { kind, blocks in
+            guard let blocks, !blocks.allSatisfy(\.isBlankLine) else { return nil }
+            return WordExportedMargin(kind: kind, blocks: blocks)
+        }
+    }
+}
+
+private extension WordBlock {
+    var isBlankLine: Bool {
+        switch self {
+        case .paragraph(let paragraph): paragraph.content.isEmpty && paragraph.list == nil
+        case .table(let table): !table.hasBorders && table.rows.allSatisfy { $0.cells.allSatisfy { $0.blocks.allSatisfy(\.isBlankLine) } }
+        case .pageBreak, .preserved: false
+        }
+    }
+}
+
+extension WordHTML {
+    /// Writes headers where their section starts, and footers where the last section ends that has them.
+    fileprivate mutating func sections(
+        _ sections: [WordSection], hasDifferentEvenPages: Bool, notes: (inout WordHTML) -> Void
+    ) {
+        let bodies = Self.preparingClickableTOCBlocks(sections.map(\.blocks))
+        var inherited = WordInheritedHeaderFooterState()
+        var (headers, footers): ([WordExportedMargin], [WordExportedMargin]) = ([], [])
+        // Sections without new headers and footers go on in the same text, so that their lists do too.
+        var body: [WordBlock] = []
+        for (index, section) in sections.enumerated() {
+            inherited.update(from: section)
+            let newHeaders = WordExportedMargin.all(for: section, hasDifferentEvenPages: hasDifferentEvenPages) {
+                inherited.selectHeader(for: section, hasDifferentEvenPages: $0, isFirstInSection: $1, pageNum: $2)
+            }
+            let newFooters = WordExportedMargin.all(for: section, hasDifferentEvenPages: hasDifferentEvenPages) {
+                inherited.selectFooter(for: section, hasDifferentEvenPages: $0, isFirstInSection: $1, pageNum: $2)
+            }
+            let added = newHeaders.filter { !headers.contains($0) }, ended = footers.filter { !newFooters.contains($0) }
+            if !added.isEmpty || !ended.isEmpty {
+                blocks(body)
+                body = []
+                margins(ended, tag: "footer")
+                margins(added, tag: "header")
+            }
+            if index == 0 { output += "<main>\n" }
+            body += bodies[index]
+            (headers, footers) = (newHeaders, newFooters)
+        }
+        blocks(body)
+        notes(&self)
+        output += "</main>\n"
+        margins(footers, tag: "footer")
+    }
+
+    private mutating func margins(_ margins: [WordExportedMargin], tag: String) {
+        for margin in margins {
+            var text = WordHTML(context: context.forOtherText, noteNumbers: noteNumbers)
+            text.blocks(margin.blocks)
+            output += "<\(tag)\(margin.kind.map { " class=\"\($0)\"" } ?? "")>\n\(text.output)</\(tag)>\n"
+        }
+    }
+
+    fileprivate mutating func notes(_ notes: [WordNote], className: String, id: String, numbers: [Int: WordNoteNumbers.Number]) {
+        guard !notes.isEmpty else { return }
+        output += "<section class=\"\(className)\">\n<ol>\n"
+        for note in notes {
+            var inner = WordHTML(context: context.forOtherText)
+            inner.blocks(note.blocks)
+            output += "<li id=\"\(id)-\(note.id)\" \(Self.listNumber(numbers[note.id], id: note.id))>\(inner.output)</li>\n"
+        }
+        output += "</ol>\n</section>\n"
+    }
+
+    /// Links the entries of generated tables of contents. Takes and gives the blocks of each section.
+    private static func preparingClickableTOCBlocks(_ sections: [[WordBlock]]) -> [[WordBlock]] {
+        let hasTOC = sections.joined().contains { block in
             guard case .paragraph(let para) = block else { return false }
             return para.content.contains { inline in
                 if case .field(let f) = inline, case .toc = f.kind { return true }
                 return false
             }
         }
-        guard hasTOC else { return blocks }
+        guard hasTOC else { return sections }
 
         var headings: [(level: Int, title: String, anchor: String)] = []
-        var anchored = blocks
+        var anchored = sections
         var tocCounter = 1
-        for idx in anchored.indices {
-            guard case .paragraph(var para) = anchored[idx],
-                  case .heading(let lvl) = para.style else { continue }
-            let title = para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { continue }
-            let anchor: String
-            if let existing = para.bookmarks.first {
-                anchor = existing
-            } else {
-                anchor = "_Toc\(tocCounter)"
-                tocCounter += 1
-                para.bookmarks.append(anchor)
-                anchored[idx] = .paragraph(para)
-            }
-            headings.append((min(max(lvl, 1), 9), title, anchor))
-        }
-        guard !headings.isEmpty else { return blocks }
-
-        var expanded: [WordBlock] = []
-        for block in anchored {
-            guard case .paragraph(let para) = block else {
-                expanded.append(block)
-                continue
-            }
-            var maxLevel: Int?
-            for inline in para.content {
-                if case .field(let f) = inline, case .toc(let lvl) = f.kind {
-                    maxLevel = lvl
-                    break
+        for section in anchored.indices {
+            for idx in anchored[section].indices {
+                guard case .paragraph(var para) = anchored[section][idx],
+                      case .heading(let lvl) = para.style else { continue }
+                let title = para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { continue }
+                let anchor: String
+                if let existing = para.bookmarks.first {
+                    anchor = existing
+                } else {
+                    anchor = "_Toc\(tocCounter)"
+                    tocCounter += 1
+                    para.bookmarks.append(anchor)
+                    anchored[section][idx] = .paragraph(para)
                 }
-            }
-            guard let maxLvl = maxLevel else {
-                expanded.append(block)
-                continue
-            }
-            let matching = headings.filter { $0.level <= maxLvl }
-            if matching.isEmpty {
-                expanded.append(block)
-                continue
-            }
-            for item in matching {
-                let entry = WordParagraph(
-                    content: [.text(WordRun(item.title, hyperlink: "#\(item.anchor)"))],
-                    indentLeft: Double(max(0, item.level - 1)) * 14.0
-                )
-                expanded.append(.paragraph(entry))
+                headings.append((min(max(lvl, 1), 9), title, anchor))
             }
         }
-        return expanded
+        guard !headings.isEmpty else { return sections }
+        return anchored.map { $0.flatMap { linkedEntries(for: $0, headings: headings) } }
+    }
+
+    /// The entries of a table of contents, or the block itself.
+    private static func linkedEntries(
+        for block: WordBlock, headings: [(level: Int, title: String, anchor: String)]
+    ) -> [WordBlock] {
+        guard case .paragraph(let para) = block else { return [block] }
+        var maxLevel: Int?
+        for inline in para.content {
+            if case .field(let f) = inline, case .toc(let lvl) = f.kind {
+                maxLevel = lvl
+                break
+            }
+        }
+        guard let maxLevel else { return [block] }
+        let matching = headings.filter { $0.level <= maxLevel }
+        return matching.isEmpty ? [block] : matching.map { item in
+            .paragraph(WordParagraph(
+                content: [.text(WordRun(item.title, hyperlink: "#\(item.anchor)"))],
+                indentLeft: Double(max(0, item.level - 1)) * 14.0
+            ))
+        }
     }
 }
 
 struct WordHTML {
     var output = ""
+    var context: WordExportContext
     var noteNumbers = WordNoteNumbers()
 
     /// A reference with a mark of its own links with an asterisk, because the mark is text of its own.
     private static func mark(_ number: WordNoteNumbers.Number?, id: Int) -> String {
-        number.map { $0.value.map(String.init) ?? "*" } ?? String(id)
+        number.map { $0.value == nil ? "*" : escapeText($0.label) } ?? String(id)
     }
 
     fileprivate static func listNumber(_ number: WordNoteNumbers.Number?, id: Int) -> String {
-        if let number, number.value == nil { return "style=\"list-style-type:none\"" }
-        return "value=\"\(number?.value ?? id)\""
+        guard let number else { return "value=\"\(id)\"" }
+        guard let value = number.value else { return "style=\"list-style-type:none\"" }
+        let style = listStyle(number.label + ".", number: value).map { " style=\"list-style-type: \($0)\"" }
+        return "value=\"\(value)\"\(style ?? "")"
     }
 
+    /// The `list-style-type` for a marker, ready for an attribute, or `nil` for the one of browsers.
+    private static func listStyle(_ marker: String, number: Int) -> String? {
+        if marker == "\(number)." { return nil }
+        let keywords = [
+            ("lowerRoman", "lower-roman"), ("upperRoman", "upper-roman"), ("lowerLetter", "lower-alpha"), ("upperLetter", "upper-alpha")
+        ]
+        for (format, keyword) in keywords where marker == WordNumberingFormatter.formatNumber(number, format: format) + "." {
+            return keyword
+        }
+        return listStyle(marker)
+    }
+
+    private static func listStyle(_ marker: String) -> String {
+        if marker.isEmpty { return "none" }
+        // Everything that could end the string or the attribute is written as a number.
+        let text = marker.unicodeScalars.map { scalar in
+            let isLetterOrDigit = scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+            return isLetterOrDigit || ".()-•◦▪– ".unicodeScalars.contains(scalar)
+                ? String(scalar) : "\\\(String(scalar.value, radix: 16)) "
+        }.joined()
+        return "'\(text) '"
+    }
+
+    /// What browsers show for a list in so many others.
+    private static func defaultBullet(depth: Int) -> String { ["•", "◦", "▪"][min(depth, 3) - 1] }
+
     mutating func blocks(_ blocks: [WordBlock]) {
-        var openLists: [WordListKind] = []
+        // `next` is the number that a browser gives to the next item.
+        var openLists: [(kind: WordListKind, next: Int)] = []
         func closeLists(to depth: Int) {
             while openLists.count > depth {
-                output += openLists.removeLast() == .bullet ? "</li></ul>\n" : "</li></ol>\n"
+                output += openLists.removeLast().kind == .bullet ? "</li></ul>\n" : "</li></ol>\n"
             }
         }
-        for block in blocks {
-            guard case .paragraph(let paragraph) = block, let list = paragraph.list else {
+        var above: WordParagraphBox?
+        for (index, block) in blocks.enumerated() {
+            guard case .paragraph(let paragraph) = block else {
                 closeLists(to: 0)
+                context.counters.endAnonymousLists()
+                above = nil
                 self.block(block)
+                continue
+            }
+            let cascade = context.cascade(for: paragraph)
+            let box = WordParagraphBox(paragraph, cascade: cascade)
+            let below = box == nil ? nil : self.box(of: blocks.dropFirst(index + 1).first)
+            let borders = box.map { Self.borders($0.borders, isJoinedAbove: above == $0, isJoinedBelow: below == $0) } ?? []
+            above = box
+            let marker = context.marker(for: paragraph)
+            guard let list = paragraph.list, let marker, !paragraph.isExportedHeading(with: marker) else {
+                closeLists(to: 0)
+                self.paragraph(paragraph, cascade: cascade, marker: marker?.text ?? "", borders: borders)
                 continue
             }
             let depth = min(max(list.level, 0), 8) + 1
             closeLists(to: depth)
-            if openLists.count == depth, openLists.last != list.kind || list.restartsNumbering {
+            if openLists.count == depth, openLists.last?.kind != list.kind || list.restartsNumbering {
                 closeLists(to: depth - 1)
             }
             if openLists.count == depth {
                 output += "</li>\n"
             }
             while openLists.count < depth {
-                openLists.append(list.kind)
-                if list.kind == .bullet {
-                    output += "<ul>\n"
-                } else if let start = list.startAt, start != 1, openLists.count == depth {
-                    output += "<ol start=\"\(start)\">\n"
-                } else {
-                    output += "<ol>\n"
-                }
-                if openLists.count < depth { output += "<li>" }
+                // A level that only holds a deeper one shows no marker.
+                let isInner = openLists.count + 1 == depth
+                let start = isInner ? marker.number ?? 1 : 1
+                openLists.append((list.kind, isInner ? start : 2))
+                output += list.kind == .bullet ? "<ul>\n" : start == 1 ? "<ol>\n" : "<ol start=\"\(start)\">\n"
+                if !isInner { output += "<li style=\"list-style-type: none\">" }
             }
-            output += "<li\(paragraphStyle(paragraph))>" + inlines(paragraph.content)
+            var value = ""
+            var style: String?
+            if let number = marker.number {
+                if openLists[depth - 1].next != number { value = " value=\"\(number)\"" }
+                openLists[depth - 1].next = number == .max ? number : number + 1
+                style = Self.listStyle(marker.text, number: number)
+            } else if marker.text != Self.defaultBullet(depth: depth) {
+                style = Self.listStyle(marker.text)
+            }
+            let css = style.map { ["list-style-type: \($0)"] } ?? []
+            output += "<li\(value)\(paragraphStyle(paragraph, css + borders))>" + inlines(paragraph.content, WordExportText(cascade))
         }
         closeLists(to: 0)
+    }
+
+    private func box(of block: WordBlock?) -> WordParagraphBox? {
+        guard case .paragraph(let paragraph) = block else { return nil }
+        return WordParagraphBox(paragraph, cascade: context.cascade(for: paragraph))
+    }
+
+    /// Neighbours with the same lines stand in one box, as on pages.
+    private static func borders(_ borders: WordBorders, isJoinedAbove: Bool, isJoinedBelow: Bool) -> [String] {
+        var css: [String] = []
+        func add(_ side: String, _ border: WordBorder?) {
+            let thickness = WordBorder.thickness(border)
+            guard let border, thickness > 0 else { return }
+            let style = switch border.style {
+            case .dotted: "dotted"
+            case .dashed: "dashed"
+            case .double, .triple: "double"
+            case .none, .single, .thick, .wave: "solid"
+            }
+            css.append("border-\(side): \(number(max(0.5, thickness)))pt \(style) #\(border.color?.hexString ?? "000000")")
+            if border.space > 0 { css.append("padding-\(side): \(number(border.space))pt") }
+        }
+        if isJoinedAbove { css.append("margin-top: 0") } else { add("top", borders.top) }
+        if isJoinedBelow { css.append("margin-bottom: 0") } else { add("bottom", borders.bottom) }
+        add("left", borders.left)
+        add("right", borders.right)
+        return css
     }
 
     private mutating func block(_ block: WordBlock) {
@@ -187,24 +326,29 @@ struct WordHTML {
             }
         case .table(let table):
             self.table(table)
-        case .paragraph(let paragraph):
-            let tag = switch paragraph.style {
-            case .title: "h1"
-            case .heading(let level): "h\(min(max(level, 1), 6))"
-            case .normal, .custom: "p"
-            }
-            let idAttr = paragraph.bookmarks.first.map { " id=\"\(Self.escapeAttribute($0))\"" } ?? ""
-            let dirAttr = paragraph.isRightToLeft == true ? " dir=\"rtl\"" : ""
-            let extraAnchors = paragraph.bookmarks.dropFirst()
-                .map { "<a id=\"\(Self.escapeAttribute($0))\"></a>" }
-                .joined()
-            let content = inlines(paragraph.content)
-            let body = extraAnchors + (content.isEmpty ? "<br>" : content)
-            output += "<\(tag)\(idAttr)\(dirAttr)\(paragraphStyle(paragraph))>\(body)</\(tag)>\n"
+        case .paragraph:
+            break
         }
     }
 
-    private func paragraphStyle(_ paragraph: WordParagraph) -> String {
+    /// A paragraph outside of lists, or a heading, which keeps its number in the text.
+    private mutating func paragraph(_ paragraph: WordParagraph, cascade: WordTextCascade, marker: String, borders: [String]) {
+        let level = paragraph.exportedHeadingLevel
+        let tag = level.map { "h\($0)" } ?? "p"
+        let look = WordExportText(cascade, isHeading: level != nil)
+        let idAttr = paragraph.bookmarks.first.map { " id=\"\(Self.escapeAttribute($0))\"" } ?? ""
+        let dirAttr = paragraph.isRightToLeft == true ? " dir=\"rtl\"" : ""
+        let extraAnchors = paragraph.bookmarks.dropFirst()
+            .map { "<a id=\"\(Self.escapeAttribute($0))\"></a>" }
+            .joined()
+        let content = (marker.isEmpty ? "" : Self.escapeText(marker) + " ") + inlines(paragraph.content, look)
+        let body = extraAnchors + (content.isEmpty ? "<br>" : content)
+        let weight = level != nil && !look.isInBoldHeading ? ["font-weight: normal"] : []
+        output += "<\(tag)\(idAttr)\(dirAttr)\(paragraphStyle(paragraph, weight + borders))>\(body)</\(tag)>\n"
+    }
+
+    /// `extra` comes last, so it wins.
+    private func paragraphStyle(_ paragraph: WordParagraph, _ extra: [String] = []) -> String {
         var css: [String] = []
         if let alignment = paragraph.alignment { css.append("text-align: \(alignment.rawValue)") }
         if let before = paragraph.spacingBefore { css.append("margin-top: \(Self.number(before))pt") }
@@ -221,17 +365,17 @@ struct WordHTML {
             css.append("text-indent: \(Self.number(first))pt")
         }
         if let shd = paragraph.shadingColor.flatMap(\.hexString) { css.append("background-color: #\(shd)") }
+        css += extra
         return css.isEmpty ? "" : " style=\"\(css.joined(separator: "; "))\""
     }
 
-    func inlines(_ content: [WordInline]) -> String {
+    private func inlines(_ content: [WordInline], _ look: WordExportText) -> String {
         var output = ""
         for inline in content {
             switch inline {
-            case .text(let run) where run.format.isHidden == true:
-                break // omitted, not merely `display:none`, so hidden text never reaches exported HTML
             case .text(let run):
-                output += self.run(run)
+                // Hidden text is left out, not merely `display:none`, so that it never reaches the file.
+                output += look.shown(run).map(self.run) ?? ""
             case .tab:
                 output += "&emsp;"
             case .lineBreak:
@@ -242,11 +386,9 @@ struct WordHTML {
                 output += "<br class=\"column-break\">"
             case .image(let image):
                 output += self.image(image)
-            case .field(let field) where field.format.isHidden == true:
-                break
             case .field(let field):
-                let fakeRun = WordRun(field.cachedResult ?? field.evaluatedText(), format: field.format)
-                output += self.run(fakeRun)
+                let run = WordRun(field.cachedResult ?? field.evaluatedText(), format: field.format)
+                output += look.shown(run).map(self.run) ?? ""
             case .ruby(let ruby):
                 output += "<ruby>\(Self.escapeText(ruby.base))<rt>\(Self.escapeText(ruby.phonetic))</rt></ruby>"
             case .footnoteReference(let note):
@@ -257,7 +399,7 @@ struct WordHTML {
                 break
             case .revision(let rev):
                 if rev.type == .insertion {
-                    output += inlines(rev.content)
+                    output += inlines(rev.content, look)
                 }
             case .shape(let shape):
                 let fill = shape.fillImage.flatMap(Self.dataURI).map { uri in
@@ -288,25 +430,33 @@ struct WordHTML {
     }
 
     private func inlineBlocks(_ blocks: [WordBlock]) -> String {
-        blocks.compactMap { block -> String? in
+        var text = WordHTML(context: context.forOtherText, noteNumbers: noteNumbers)
+        return text.lines(blocks)
+    }
+
+    /// Text without elements that stand on their own.
+    private mutating func lines(_ blocks: [WordBlock]) -> String {
+        var lines: [String] = []
+        for block in blocks {
             switch block {
             case .pageBreak:
-                return "<br class=\"page-break\">"
+                lines.append("<br class=\"page-break\">")
             case .preserved(let node):
-                return node.plainText.isEmpty ? nil : Self.escapeText(node.plainText)
+                if !node.plainText.isEmpty { lines.append(Self.escapeText(node.plainText)) }
             case .paragraph(let paragraph):
-                let content = inlines(paragraph.content)
+                let marker = context.marker(for: paragraph).map { $0.text.isEmpty ? "" : Self.escapeText($0.text) + " " } ?? ""
+                let content = marker + inlines(paragraph.content, WordExportText(context.cascade(for: paragraph)))
                 let style = paragraphStyle(paragraph)
-                return style.isEmpty ? content : "<span\(style)>\(content)</span>"
+                lines.append(style.isEmpty ? content : "<span\(style)>\(content)</span>")
             case .table(let table):
-                let rows = table.rows.map { row in
-                    row.cells.filter { $0.verticalMerge != .continue }
-                        .map { inlineBlocks($0.blocks) }
-                        .joined(separator: "&emsp;")
+                for row in table.rows {
+                    var cells: [String] = []
+                    for cell in row.cells where cell.verticalMerge != .continue { cells.append(self.lines(cell.blocks)) }
+                    lines.append(cells.joined(separator: "&emsp;"))
                 }
-                return rows.joined(separator: "<br>")
             }
-        }.joined(separator: "<br>")
+        }
+        return lines.joined(separator: "<br>")
     }
 
     private func run(_ run: WordRun) -> String {
@@ -327,6 +477,7 @@ struct WordHTML {
         if let spacing = format.characterSpacing, spacing != 0 {
             css.append("letter-spacing: \(Self.number(spacing))pt")
         }
+        if format.isBold == false { css.append("font-weight: normal") }
         if !css.isEmpty { text = "<span style=\"\(css.joined(separator: "; "))\">\(text)</span>" }
         if format.verticalPosition == .superscript { text = "<sup>\(text)</sup>" }
         if format.verticalPosition == .subscript { text = "<sub>\(text)</sub>" }
@@ -355,16 +506,21 @@ struct WordHTML {
     }
 
     private mutating func table(_ table: WordTable) {
+        let conditions = context.conditions(of: table)
         let starts: [[Int]] = table.rows.map { row in
-            var column = 0
+            var column = row.gridBefore
             return row.cells.map { cell in defer { column += cell.columnSpan }; return column }
         }
         var coveredByRow = Array(repeating: Set<Int>(), count: table.rows.count)
         let clsAttr = table.hasBorders ? " class=\"bordered\"" : ""
         let dirAttr = table.isRightToLeft ? " dir=\"rtl\"" : ""
+        func skip(_ columns: Int) {
+            if columns > 0 { output += "<td\(columns > 1 ? " colspan=\"\(columns)\"" : "") style=\"border: none\"></td>" }
+        }
         output += "<table\(clsAttr)\(dirAttr)>\n"
         for (rowIndex, row) in table.rows.enumerated() {
             output += "<tr>"
+            skip(row.gridBefore)
             for (cellIndex, cell) in row.cells.enumerated() {
                 let colStart = starts[rowIndex][cellIndex]
                 let colSpan = cell.columnSpan
@@ -396,8 +552,13 @@ struct WordHTML {
                     }
                 }
                 var cellCSS: [String] = []
-                if let fill = cell.backgroundColor.flatMap(\.hexString) {
+                let condition = conditions?[rowIndex][cellIndex]
+                if let fill = (cell.backgroundColor ?? condition?.shadingColor)?.hexString {
                     cellCSS.append("background-color: #\(fill)")
+                }
+                // Text on a dark fill of the style is often white.
+                if let color = condition?.text.last(where: { $0.color != nil })?.color?.hexString {
+                    cellCSS.append("color: #\(color)")
                 }
                 if let vAlign = cell.verticalAlignment {
                     let cssVal = vAlign == .center ? "middle" : vAlign.rawValue
@@ -406,10 +567,13 @@ struct WordHTML {
                 if !cellCSS.isEmpty {
                     attributes += " style=\"\(cellCSS.joined(separator: "; "))\""
                 }
-                var inner = WordHTML(noteNumbers: noteNumbers)
+                var inner = WordHTML(context: context, noteNumbers: noteNumbers)
+                inner.context.tableStyle = condition?.text ?? []
                 inner.blocks(cell.blocks)
+                context.counters = inner.context.counters
                 output += "<\(tag)\(attributes)>\(inner.output)</\(tag)>"
             }
+            skip(row.gridAfter)
             output += "</tr>\n"
         }
         output += "</table>\n"
