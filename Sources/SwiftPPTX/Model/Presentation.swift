@@ -51,6 +51,9 @@ struct PreservedPackageStore: Sendable, Equatable {
     var propertyParts: [PropertyPart] = []
 
     var originalSlides: [String: OriginalSlide] = [:]
+    /// The whole file as it was read, for `validate()`.
+    var importedPackage: OPCPackage?
+    /// Without its slides and relationships, which stand on their own here.
     var sourcePackage: OPCPackage?
     var rawParts: PartDictionary<Data>
     var contentTypesByPart: PartDictionary<String>

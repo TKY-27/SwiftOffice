@@ -314,7 +314,7 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
             if let subject = deck.properties.subject { scan(subject) }
             for slide in deck.slides {
                 scan(slide.plainText(options: .everything))
-                for comment in slide.comments { scan(comment.text) }
+                for comment in slide.comments.map(\.text) + deck.modernComments(on: slide) { scan(comment) }
             }
         }
         return tokens
@@ -510,9 +510,9 @@ public enum OfficeDocument: OfficeDocumentModel, Sendable, Hashable, Codable, Cu
             add(deck.properties.title, at: .part("/docProps/core.xml"), "document title")
             add(deck.properties.subject, at: .part("/docProps/core.xml"), "document subject")
             for (idx, slide) in deck.slides.enumerated() {
-                add(slide.plainText(options: .everything), at: .slide(idx), "slide \(idx + 1)")
-                for (number, comment) in slide.comments.enumerated() {
-                    add(comment.text, at: .slide(idx), "slide \(idx + 1), comment \(number + 1)")
+                add(slide.searchText, at: .slide(idx), "slide \(idx + 1)")
+                for (number, comment) in (slide.comments.map(\.text) + deck.modernComments(on: slide)).enumerated() {
+                    add(comment, at: .slide(idx), "slide \(idx + 1), comment \(number + 1)")
                 }
             }
         }

@@ -204,6 +204,7 @@ enum PackageReader {
             preservedHandoutMasterIdLst: preservedHandoutMasterIdLst,
             preservedPresentationNodes: preservedPresentationNodes, customTableStyles: customTableStyles
         )
+        preservedStore.importedPackage = package
         preservedStore.originalSlides = originals
         preservedStore.originalSlidePaths = slideEntries.map(\.partPath)
         preservedStore.originalSlideSize = slideSize

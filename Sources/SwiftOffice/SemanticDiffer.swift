@@ -39,8 +39,8 @@ public struct DocumentDiff: Sendable, Hashable, Codable {
 extension OfficeDocument {
     /// Compares text, values, formulas, structure and metadata. This document is the old one, `other` the new one.
     ///
-    /// Cell styles and column widths are not compared, so documents without differences here can still be unequal. For
-    /// documents of different families the only entry is the format.
+    /// Cell styles, column widths and the places of pictures and charts are not compared, so documents without
+    /// differences here can still be unequal. For documents of different families the only entry is the format.
     public func diff(against other: OfficeDocument) -> DocumentDiff {
         DocumentDiff(entries: SemanticDiffer.diffDocuments(lhs: self, rhs: other))
     }
@@ -311,7 +311,7 @@ enum SemanticDiffer {
             let txt = shape.textBlocks.map(describeWordBlock).joined(separator: " ")
             return "[shape:\(shape.geometry.ooxmlName):\(txt)]"
         case .chart(let chart):
-            return "[chart:\(chart.chart.title ?? chart.chart.kind.rawValue)]"
+            return "[\(describeChart(chart.chart))]"
         case .math(let math):
             return "[math:\(math.text)]"
         case .preserved(let pres):
@@ -439,6 +439,20 @@ extension SemanticDiffer {
                 after: rhs.cells[addr].flatMap(describeCell)
             )
         }
+        for addr in Set(lhs.comments.keys).union(rhs.comments.keys).sorted() {
+            recordChange(
+                into: &entries,
+                path: "\(sheetLabel)!\(addr.description).note",
+                before: lhs.comments[addr].map { "\($0.author): \($0.text)" },
+                after: rhs.comments[addr].map { "\($0.author): \($0.text)" }
+            )
+        }
+        emitAlignedStrings(
+            lhs: lhs.drawings.map(describeDrawing),
+            rhs: rhs.drawings.map(describeDrawing),
+            prefix: "\(sheetLabel)!drawing",
+            into: &entries
+        )
         let lhsTables = Dictionary(
             lhs.tables.map { ($0.name, describeSpreadsheetTable($0)) },
             uniquingKeysWith: { a, _ in a }
@@ -455,6 +469,32 @@ extension SemanticDiffer {
                 after: rhsTables[tName]
             )
         }
+    }
+
+    private static func describeDrawing(_ drawing: WorksheetDrawing) -> String {
+        switch drawing.content {
+        case .picture(let image): describePicture(image)
+        case .chart(let chart): describeChart(chart)
+        }
+    }
+
+    private static func describePicture(_ image: ImageAsset) -> String {
+        "picture(\(image.data.count)B:\(fnv1aHex(image.data)))"
+    }
+
+    private static func describeChart(_ chart: OfficeChart) -> String {
+        func list(_ values: [Double]) -> String { "[\(values.map { String($0) }.joined(separator: ","))]" }
+        let series = chart.series.map { item in
+            var text = "\(item.name)=\(list(item.values))"
+            if let values = item.xValues { text += " x=\(list(values))" }
+            if let sizes = item.bubbleSizes { text += " size=\(list(sizes))" }
+            if !item.blankPoints.isEmpty { text += " blank=\(item.blankPoints.sorted())" }
+            return text
+        }.joined(separator: ";")
+        let axes = [chart.categoryAxisTitle, chart.valueAxisTitle, chart.secondaryValueAxisTitle].map { $0 ?? "" }
+        let titles = axes.allSatisfy(\.isEmpty) ? "" : " axes=\(axes)"
+        let labels = chart.categories.isEmpty ? "" : " labels=\(chart.categories)"
+        return "chart(\(chart.kind.rawValue),\(chart.title ?? ""))\(titles)\(labels):\(series)"
     }
 
     private static func describeSpreadsheetTable(_ table: SpreadsheetTable) -> String {
@@ -503,7 +543,7 @@ extension SemanticDiffer {
             case let .equal(li, ri):
                 let loc = "slide[\(ri + 1)]"
                 usedSlideLocations.insert(loc)
-                diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: loc, into: &entries)
+                diffSingleSlide(lhs.slides[li], rhs.slides[ri], of: (lhs, rhs), loc: loc, into: &entries)
                 stepIdx += 1
 
             case .delete, .insert:
@@ -527,7 +567,7 @@ extension SemanticDiffer {
                     let baseLoc = "slide[\(ri + 1)]"
                     let loc = usedSlideLocations.contains(baseLoc) ? "slide[\(li + 1)->\(ri + 1)]" : baseLoc
                     usedSlideLocations.insert(loc)
-                    diffSingleSlide(lhs.slides[li], rhs.slides[ri], loc: loc, into: &entries)
+                    diffSingleSlide(lhs.slides[li], rhs.slides[ri], of: (lhs, rhs), loc: loc, into: &entries)
                 }
                 for idx in paired ..< delSlides.count {
                     let li = delSlides[idx]
@@ -558,6 +598,7 @@ extension SemanticDiffer {
     private static func diffSingleSlide(
         _ lhs: Slide,
         _ rhs: Slide,
+        of decks: (lhs: Presentation, rhs: Presentation),
         loc: String,
         into entries: inout [DocumentDiff.Entry]
     ) {
@@ -593,8 +634,8 @@ extension SemanticDiffer {
             before: lhs.notes.flatMap { nonEmpty($0.plainText) },
             after: rhs.notes.flatMap { nonEmpty($0.plainText) }
         )
-        let lhsComments = lhs.comments.map { "\($0.author): \($0.text)" }
-        let rhsComments = rhs.comments.map { "\($0.author): \($0.text)" }
+        let lhsComments = lhs.comments.map { "\($0.author): \($0.text)" } + decks.lhs.modernComments(on: lhs)
+        let rhsComments = rhs.comments.map { "\($0.author): \($0.text)" } + decks.rhs.modernComments(on: rhs)
         emitAlignedStrings(lhs: lhsComments, rhs: rhsComments, prefix: "\(loc).comment", into: &entries)
     }
 
@@ -620,18 +661,14 @@ extension SemanticDiffer {
             let txt = shape.text?.plainText ?? ""
             return txt.isEmpty ? "shape(\(shape.geometry.ooxmlName))" : "shape(\(shape.geometry.ooxmlName)):\(txt)"
         case .picture(let pic):
-            return "picture(\(pic.image.data.count)B:\(fnv1aHex(pic.image.data)))"
+            return describePicture(pic.image)
         case .table(let tblElem):
             let grid = tblElem.table.rows.map { row in
                 row.cells.map(\.text.plainText).joined(separator: " | ")
             }.joined(separator: "\n")
             return "table:\(grid)"
         case .chart(let chartElem):
-            let series = chartElem.chart.series.map { item in
-                let vals = item.values.map { String($0) }.joined(separator: ",")
-                return "\(item.name)=[\(vals)]"
-            }.joined(separator: ";")
-            return "chart(\(chartElem.chart.kind.rawValue),\(chartElem.chart.title ?? "")):\(series)"
+            return describeChart(chartElem.chart)
         case .connector(let conn):
             return "connector(\(conn.geometry))"
         case .group(let grp):

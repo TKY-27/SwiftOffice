@@ -23,6 +23,7 @@ extension Presentation {
             total += slides[idx].applyReplacementEngine(engine)
         }
         total += replaceSmartArtText(engine)
+        total += replaceModernComments(engine)
         return total
     }
 
@@ -62,6 +63,13 @@ extension Slide {
     }
 
     public func plainText(options: PlainTextOptions = PlainTextOptions()) -> String {
+        text(options: options, repeatsLabels: true)
+    }
+
+    /// The text and the notes, with each text as often as `replaceText(_:)` counts it.
+    package var searchText: String { text(options: .everything, repeatsLabels: false) }
+
+    private func text(options: PlainTextOptions, repeatsLabels: Bool) -> String {
         var blocks: [String] = []
 
         let heading = headingElements
@@ -69,7 +77,7 @@ extension Slide {
             if let text, !text.isEmpty { blocks.append(text) }
         }
         for (index, element) in elements.enumerated() where !heading.indices.contains(index) {
-            TemplateExtractor.appendPlainText(from: element, into: &blocks)
+            TemplateExtractor.appendPlainText(from: element, repeatsLabels: repeatsLabels, into: &blocks)
         }
 
         if options.includesSpeakerNotes,

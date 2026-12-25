@@ -32,6 +32,9 @@ extension WordDocument {
 
     private func issues(limits: SecurityLimits) -> [ValidationIssue] {
         var issues = importIssues + colorIssues() + nestedTextBoxIssues()
+        if let sourcePackage, let package = try? OPCPackage(data: sourcePackage, limits: limits) {
+            issues += package.missingRelationshipIssues(code: "DOCX_MISSING_RELATIONSHIP", limits: limits)
+        }
         let allSections = sections
         let footnoteIDs = Set(footnotes.map(\.id))
         let endnoteIDs = Set(endnotes.map(\.id))

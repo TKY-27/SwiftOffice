@@ -25,6 +25,7 @@ struct PresentationValidator {
         validateSlideSize(into: &issues)
         validateDocumentProperties(into: &issues)
         if let store = presentation.preservedStore {
+            issues += store.importedPackage?.missingRelationshipIssues(code: "PPTX_MISSING_RELATIONSHIP", limits: limits) ?? []
             checkNamespaces(store.preservedPresentationNodes, attributes: store.presentationRootAttributes, slideIndex: nil, into: &issues)
         }
 
