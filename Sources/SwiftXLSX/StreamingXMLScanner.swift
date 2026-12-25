@@ -100,6 +100,12 @@ final class ChunkedXMLStreamBuffer {
         let second = buffer[ltPos + 1]
         if second == 0x3F {
             let end = try scanUntilSequence(0x3F, 0x3E, from: ltPos + 2)
+            if xmlDepth == 0 {
+                try buffer.withTypedUnsafeBytes { (raw: UnsafeRawBufferPointer) throws(OfficeError) in
+                    let bytes = raw.bindMemory(to: UInt8.self)
+                    try XMLTreeParser.validateUTF8Declaration(UnsafeBufferPointer(rebasing: bytes[ltPos..<end]), limits: limits)
+                }
+            }
             return FramedConstruct(ltPos: ltPos, afterGt: end, kind: .special)
         }
         if second == 0x21 {
@@ -374,24 +380,10 @@ final class IncrementalWorksheetRowScanner {
                 stream.xmlNodeCount = 1
                 defer { stream.xmlNodeCount = 0 }
                 let attrStartRel = localRange.upperBound
-                if isSelfClosing {
-                    let row = stream.buffer.withUnsafeBufferPointer { ptr in
-                        WorksheetByteScannerPrimitives.parseSelfClosingRow(
-                            ptr,
-                            attrStart: attrStartRel,
-                            limit: afterGt,
-                            fallbackRowIndex: lastRowIndex + 1
-                        )
-                    }
-                    lastRowIndex = row.rowIndex
-                    stream.cursor = afterGt
-                    return row
-                }
-
                 let rowDepth = stream.xmlDepth
                 var scanPos = afterGt
                 var rowEnd = afterGt
-                while let innerLt = try stream.findNextLessThan(from: scanPos, discardSkippedBytes: false) {
+                while !isSelfClosing, let innerLt = try stream.findNextLessThan(from: scanPos, discardSkippedBytes: false) {
                     let inner = try stream.frameConstruct(at: innerLt)
                     scanPos = inner.afterGt
                     if case .closeTag(let closeRange, let closeAfterGt) = inner.kind,
@@ -474,19 +466,14 @@ final class IncrementalWorksheetRowScanner {
 // MARK: - UTF-8 Byte Slice Row, Cell and Rich-Text Primitives
 
 enum WorksheetByteScannerPrimitives {
-    private enum RawCellTypeTag: Sendable {
-        case number, sharedString, inlineString, formulaString, boolean, error, isoDate
-    }
-
     private struct ParsedCellHeader: Sendable {
         var row: Int
         var column: Int
-        var cellType: RawCellTypeTag
+        var cellType: String
         var styleIndex: Int?
         /// The attribute `cm`, which Excel only uses for dynamic arrays.
         var hasMetadata = false
         var valueMetadata: Int?
-        var isSelfClosing: Bool
     }
 
     private struct ScannedCellChildren: Sendable {
@@ -498,22 +485,6 @@ enum WorksheetByteScannerPrimitives {
         var arrayAttributes: [XMLAttribute] = []
         var inlineText: String?
         var nextCursor: Int
-    }
-
-    static func parseSelfClosingRow(
-        _ bytes: UnsafeBufferPointer<UInt8>,
-        attrStart: Int,
-        limit: Int,
-        fallbackRowIndex: Int
-    ) -> StreamingRow {
-        var rowIndex = fallbackRowIndex
-        _ = scanAttributes(bytes, from: attrStart, limit: limit) { nameRange, valRange in
-            if sliceEqualsASCII(bytes, range: nameRange, ascii: "r"),
-               let parsedRow = XMLByteSliceDecoder.parsePositiveInt(bytes, range: valRange) {
-                rowIndex = parsedRow
-            }
-        }
-        return StreamingRow(rowIndex: rowIndex, cells: [])
     }
 
     static func parseRowSlice(
@@ -531,11 +502,10 @@ enum WorksheetByteScannerPrimitives {
         var customFormatExplicitFalse = false
 
         _ = scanAttributes(bytes, from: attrStart, limit: bodyStart) { nameRange, valRange in
-            if sliceEqualsASCII(bytes, range: nameRange, ascii: "r"),
-               let parsedRow = XMLByteSliceDecoder.parsePositiveInt(bytes, range: valRange) {
-                rowIndex = parsedRow
+            if sliceEqualsASCII(bytes, range: nameRange, ascii: "r") {
+                rowIndex = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange) ?? 0
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "s") {
-                rawRowStyle = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange)
+                rawRowStyle = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange) ?? -1
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "customFormat") {
                 if sliceEqualsASCII(bytes, range: valRange, ascii: "0") ||
                    sliceEqualsASCII(bytes, range: valRange, ascii: "false") {
@@ -544,10 +514,13 @@ enum WorksheetByteScannerPrimitives {
             }
         }
 
+        guard (1...CellAddress.maxRow).contains(rowIndex) else { throw .invalidAddress(String(rowIndex)) }
         let inheritedRowStyle = customFormatExplicitFalse ? nil : rawRowStyle
         var cells: [StreamingCell] = []
         var cursor = bodyStart
         var lastColumn = 0
+        var unordered = false
+        var emptyColumns: [Int] = []
 
         while cursor < limit {
             guard let ltPos = findByte(0x3C, in: bytes, from: cursor, limit: limit) else { break }
@@ -574,14 +547,25 @@ enum WorksheetByteScannerPrimitives {
                     sharedFormulas: &sharedFormulas,
                     hadUnresolvedShared: &hadUnresolvedShared
                 )
+                if outcome.resolvedColumn <= lastColumn { unordered = true }
                 lastColumn = outcome.resolvedColumn
                 cursor = outcome.nextCursor
                 if let entry = outcome.entry {
                     cells.append(entry)
+                } else {
+                    emptyColumns.append(lastColumn)
                 }
             } else {
                 cursor = findTagEnd(bytes, from: tag.afterName, limit: limit)
             }
+        }
+        if unordered {
+            var seen = Set(emptyColumns)
+            guard seen.count == emptyColumns.count else { throw .invalidCell("Duplicate cell in row \(rowIndex)") }
+            for cell in cells where !seen.insert(cell.column).inserted {
+                throw .invalidCell(CellAddress(uncheckedRow: rowIndex, column: cell.column).description)
+            }
+            cells.sort { $0.column < $1.column }
         }
         return StreamingRow(rowIndex: rowIndex, cells: cells)
     }
@@ -600,20 +584,19 @@ enum WorksheetByteScannerPrimitives {
         var header = ParsedCellHeader(
             row: rowIndex,
             column: fallbackColumn,
-            cellType: .number,
-            styleIndex: nil,
-            isSelfClosing: false
+            cellType: "n",
+            styleIndex: nil
         )
         let headerEnd = scanAttributes(bytes, from: attrStart, limit: limit) { nameRange, valRange in
             if sliceEqualsASCII(bytes, range: nameRange, ascii: "r") {
-                if let coords = XMLByteSliceDecoder.parseA1Coordinates(bytes, range: valRange) {
-                    header.column = coords.column
-                    if let r = coords.row { header.row = r }
-                }
+                let ref = UnsafeBufferPointer(rebasing: bytes[valRange])
+                let address = CellAddress.parseA1UTF8(ref, trimWhitespace: false)?.address
+                header.column = address?.column ?? 0
+                header.row = address?.row ?? 0
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "t") {
-                header.cellType = parseCellTypeAttribute(bytes, range: valRange)
+                header.cellType = String(decoding: bytes[valRange], as: UTF8.self)
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "s") {
-                header.styleIndex = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange)
+                header.styleIndex = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange) ?? -1
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "vm") {
                 header.valueMetadata = XMLByteSliceDecoder.parseNonNegativeInt(bytes, range: valRange)
             } else if sliceEqualsASCII(bytes, range: nameRange, ascii: "cm") {
@@ -623,26 +606,23 @@ enum WorksheetByteScannerPrimitives {
         if header.styleIndex == nil {
             header.styleIndex = inheritedRowStyle
         }
-        header.isSelfClosing = headerEnd.isSelfClosing
-        if header.isSelfClosing {
-            return (header.column, nil, headerEnd.afterGt)
+        guard header.row == rowIndex, (1...CellAddress.maxColumn).contains(header.column) else {
+            throw .invalidCell("Invalid cell reference in row \(rowIndex)")
         }
-
-        var children = scanCellChildren(bytes, from: headerEnd.afterGt, limit: limit)
+        if let style = header.styleIndex, style != 0, !context.dateFormats.indices.contains(style) {
+            throw .invalidCell("Invalid style for \(CellAddress(uncheckedRow: rowIndex, column: header.column))")
+        }
+        var children = scanCellChildren(bytes, from: headerEnd.afterGt, limit: headerEnd.isSelfClosing ? headerEnd.afterGt : limit)
         if let rawFormula = children.formula {
             let cleaned = ExcelNameNormalizer.stripXMLQualification(rawFormula)
             children.formula = cleaned
             if children.isSharedFormula,
-               let si = children.sharedFormulaIndex,
-               (1...CellAddress.maxRow).contains(header.row),
-               (1...CellAddress.maxColumn).contains(header.column) {
+               let si = children.sharedFormulaIndex {
                 let baseAddr = CellAddress(uncheckedRow: header.row, column: header.column)
                 sharedFormulas[si] = (base: baseAddr, formula: cleaned)
             }
         } else if children.isSharedFormula,
-                  let si = children.sharedFormulaIndex,
-                  (1...CellAddress.maxRow).contains(header.row),
-                  (1...CellAddress.maxColumn).contains(header.column) {
+                  let si = children.sharedFormulaIndex {
             if let master = sharedFormulas[si] {
                 let targetAddr = CellAddress(uncheckedRow: header.row, column: header.column)
                 children.formula = SpreadsheetXML.shiftSharedFormula(master.formula, from: master.base, to: targetAddr)
@@ -653,19 +633,6 @@ enum WorksheetByteScannerPrimitives {
 
         let materialized = try materializeCellEntry(header: header, children: children, context: context)
         return (header.column, materialized, children.nextCursor)
-    }
-
-    private static func parseCellTypeAttribute(
-        _ bytes: UnsafeBufferPointer<UInt8>,
-        range: Range<Int>
-    ) -> RawCellTypeTag {
-        if sliceEqualsASCII(bytes, range: range, ascii: "s") { return .sharedString }
-        if sliceEqualsASCII(bytes, range: range, ascii: "inlineStr") { return .inlineString }
-        if sliceEqualsASCII(bytes, range: range, ascii: "str") { return .formulaString }
-        if sliceEqualsASCII(bytes, range: range, ascii: "b") { return .boolean }
-        if sliceEqualsASCII(bytes, range: range, ascii: "e") { return .error }
-        if sliceEqualsASCII(bytes, range: range, ascii: "d") { return .isoDate }
-        return .number
     }
 
     private static func scanCellChildren(
@@ -742,6 +709,7 @@ enum WorksheetByteScannerPrimitives {
 
             let headerEnd = scanTagHeaderEnd(bytes, from: childTag.afterName, limit: limit)
             if headerEnd.isSelfClosing {
+                if sliceEqualsASCII(bytes, range: childTag.range, ascii: "v") { result.rawValue = "" }
                 cursor = headerEnd.afterGt
                 continue
             }
@@ -750,7 +718,7 @@ enum WorksheetByteScannerPrimitives {
                 result.rawValue = XMLByteSliceDecoder.decodeEntities(
                     bytes,
                     range: textEnd.textRange,
-                    unescapeXString: true
+                    unescapeXString: false
                 )
                 cursor = textEnd.nextCursor
             } else if sliceEqualsASCII(bytes, range: childTag.range, ascii: "is") {
@@ -774,8 +742,7 @@ enum WorksheetByteScannerPrimitives {
         guard value != nil || children.formula != nil || !children.arrayAttributes.isEmpty else { return nil }
         var cell = StreamingCell(column: header.column, value: value ?? .blank, formula: children.formula)
         if children.formula != nil { cell.isDynamic = header.hasMetadata }
-        if !children.arrayAttributes.isEmpty, (1...CellAddress.maxRow).contains(header.row),
-           (1...CellAddress.maxColumn).contains(header.column) {
+        if !children.arrayAttributes.isEmpty {
             let address = CellAddress(uncheckedRow: header.row, column: header.column)
             cell.array = StreamingArray(address: address, attributes: children.arrayAttributes)
         }
@@ -787,47 +754,26 @@ enum WorksheetByteScannerPrimitives {
         children: ScannedCellChildren,
         context: StreamingSheetContext
     ) throws(OfficeError) -> CellValue? {
-        switch header.cellType {
-        case .inlineString:
-            return (children.inlineText ?? children.rawValue).map(CellValue.text)
-        case .sharedString:
-            let raw = (children.rawValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else { return nil }
-            guard let sstIndex = Int(raw), context.sharedStrings.indices.contains(sstIndex) else {
-                throw .invalidCell("\(CellAddress(uncheckedRow: header.row, column: header.column))")
-            }
-            return .text(context.sharedStrings[sstIndex])
-        case .formulaString:
-            return children.rawValue.map(CellValue.text)
-        case .boolean:
-            guard let raw = children.rawValue else { return nil }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .boolean(trimmed == "1" || trimmed.lowercased() == "true")
-        case .error:
-            if let vm = header.valueMetadata, let record = context.richErrors[vm] { return .error(record.error) }
-            return children.rawValue.map({ .error(ExcelError(cellText: $0)) })
-        case .isoDate:
-            guard let raw = children.rawValue else { return nil }
-            if let parsedDate = StreamingDateCodec.parseISO8601(
-                raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            ) {
-                return .date(parsedDate)
-            }
-            return .text(raw)
-        case .number:
-            guard let raw = children.rawValue else { return nil }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let numeric = Double(trimmed), numeric.isFinite else {
-                return trimmed.isEmpty ? nil : .text(raw)
-            }
-            if let styleIdx = header.styleIndex,
-               context.dateFormats.indices.contains(styleIdx),
-               context.dateFormats[styleIdx]?.isCalendarDate(numeric) == true,
-               let date = SpreadsheetFormat.date(numeric, epoch1904: context.uses1904DateSystem) {
-                return .date(date)
-            }
-            return .number(numeric)
+        if header.cellType == "inlineStr" {
+            return .text(children.inlineText ?? SpreadsheetXML.unescape(children.rawValue ?? ""))
         }
+        if header.cellType == "s" {
+            let value = SpreadsheetXML.trimmedValue(children.rawValue ?? "")
+            guard !value.isEmpty else { return nil }
+            guard let index = Int(value), context.sharedStrings.indices.contains(index) else {
+                throw .invalidCell(CellAddress(uncheckedRow: header.row, column: header.column).description)
+            }
+            return .text(context.sharedStrings[index])
+        }
+        if header.cellType == "e", let vm = header.valueMetadata, let record = context.richErrors[vm] { return .error(record.error) }
+        let index = header.styleIndex ?? 0
+        let format = context.dateFormats.indices.contains(index) ? context.dateFormats[index] : nil
+        let value = children.rawValue ?? (children.formula != nil || children.isSharedFormula ? nil : "")
+        guard let scalar = SpreadsheetXML.scalar(header.cellType, value, dateFormat: format, epoch1904: context.uses1904DateSystem) else {
+            throw .invalidCell(CellAddress(uncheckedRow: header.row, column: header.column).description)
+        }
+        if case .blank = scalar { return nil }
+        return scalar
     }
 
     /// Extracts display text from `<si>...</si>` or `<is>...</is>`, strictly excluding `<rPh>...</rPh>` phonetic runs.
