@@ -743,7 +743,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 
     /// Replaces text in cells and notes, and gives the number of matches. Changing a table header also
-    /// updates structured references. The search itself skips formulas.
+    /// updates structured references. Cells with formulas keep them and their results.
     @discardableResult
     public mutating func replaceText(_ target: String, with replacement: String) -> Int {
         guard !target.isEmpty else { return 0 }
@@ -760,7 +760,7 @@ public struct Workbook: Sendable, Hashable, Codable, CustomStringConvertible {
         defer { finishSheetEdit() }
         for sIdx in sheetStorage.indices {
             for (addr, var cell) in sheetStorage[sIdx].cells {
-                if case .text(let current) = cell.value {
+                if case .text(let current) = cell.value, cell.formula == nil {
                     let applied = plan.apply(to: current)
                     if applied.count > 0 {
                         count += applied.count
