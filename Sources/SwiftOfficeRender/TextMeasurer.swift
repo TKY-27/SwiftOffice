@@ -95,6 +95,7 @@ extension TextMeasuring {
             var p = paragraph
             p.style.spacingBefore = p.style.spacingBefore.map { $0 * factor }
             p.style.spacingAfter = p.style.spacingAfter.map { $0 * factor }
+            p.style.look = p.style.look?.scaled(by: factor)
             if var endStyle = p.endParagraphStyle {
                 endStyle.fontSize = (endStyle.fontSize ?? defaultFontSize) * factor
                 p.endParagraphStyle = endStyle
@@ -124,7 +125,6 @@ package enum DefaultTextMeasurer {
 // MARK: - Heuristic Measurer
 
 package struct HeuristicTextMeasurer: ScaledTextMeasuring, Sendable {
-    private static let defaultLineSpacing = 1.2
     private static let indentStepPoints = 24.0
 
     package init() {}
@@ -222,9 +222,7 @@ package struct HeuristicTextMeasurer: ScaledTextMeasuring, Sendable {
         wrapsWithConstraint: Bool,
         isVertical: Bool
     ) -> (heights: [Double], maxAdvance: Double) {
-        let lineSpacing = max(0.5, paragraph.style.lineSpacingMultiple ?? defaultLineSpacing)
-        let spaceBefore = max(0.0, (paragraph.style.spacingBefore ?? 0.0) * scale)
-        let spaceAfter = max(0.0, (paragraph.style.spacingAfter ?? 0.0) * scale)
+        let space = paragraph.style.space(around: paragraph.largestSize(default: baseFontSize) * scale, scale: scale)
         let paragraphDefaultSize = dominantFontSize(in: paragraph, fallback: baseFontSize, fontScale: scale)
 
         let indentPoints = Double(paragraph.style.indentLevel) * indentStepPoints
@@ -256,9 +254,9 @@ package struct HeuristicTextMeasurer: ScaledTextMeasuring, Sendable {
                 if fullAdvance > maxAdvance {
                     maxAdvance = fullAdvance
                 }
-                var stackPts = line.maxFontSize * lineSpacing
-                if isFirst { stackPts += spaceBefore }
-                if isLast { stackPts += spaceAfter }
+                var stackPts = paragraph.style.lineHeight(of: line.maxFontSize, scale: scale)
+                if isFirst { stackPts += space.before }
+                if isLast { stackPts += space.after }
                 lineHeights.append(stackPts)
             }
         }
@@ -812,8 +810,8 @@ extension CoreTextMeasurer {
         fontScale: CGFloat
     ) -> CTParagraphStyle {
         var lineHeightMultiple = CGFloat(max(0.5, paragraph.style.lineSpacingMultiple ?? 1.2))
-        var spaceBefore = CGFloat(max(0.0, paragraph.style.spacingBefore ?? 0.0)) * fontScale
-        var spaceAfter = CGFloat(max(0.0, paragraph.style.spacingAfter ?? 0.0)) * fontScale
+        let space = paragraph.style.space(around: paragraph.largestSize(default: 18) * fontScale, scale: fontScale)
+        var (spaceBefore, spaceAfter) = (CGFloat(space.before), CGFloat(space.after))
         var headIndent = CGFloat(paragraph.style.indentLevel) * indentStepPoints
         var firstLineIndent = headIndent
 

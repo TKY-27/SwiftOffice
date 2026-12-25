@@ -400,7 +400,7 @@ struct SheetLayout {
         return result
     }
 
-    /// Stored heights, and the heights Excel would fit to the text of the other rows. Only wrapped text is measured.
+    /// Stored heights, and the heights Excel would fit to the text of the other rows. Only wrapped and turned text is measured.
     private func rowHeights(
         of visible: [(CellAddress, CellAddress)],
         columns: SheetAxis,
@@ -419,6 +419,10 @@ struct SheetLayout {
                 let styled = looks[address]?.applied(to: cell) ?? cell
                 let body = styled.renderedBody(width: width, room: (0, 0), zoom: 1, epoch1904: epoch1904, appearance: appearance)
                 needed = max(needed, KinsokuTextLayout.size(of: body, width: width, defaultFontSize: 11).height + 1)
+            } else if cell.style.textRotation ?? 0 != 0 {
+                let styled = looks[address]?.applied(to: cell) ?? cell
+                let body = styled.renderedBody(width: width, room: (0, 0), zoom: 1, epoch1904: epoch1904, appearance: appearance)
+                needed = max(needed, styled.turnedHeight(of: body) ?? 0)
             }
             if needed > heights[address.row] ?? standard { heights[address.row] = min(page.height, needed) }
         }

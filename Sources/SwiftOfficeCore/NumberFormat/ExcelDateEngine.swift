@@ -123,7 +123,7 @@ extension SpreadsheetFormat {
     }
 
     /// Howard Hinnant's O(1) proleptic Gregorian `civil_from_days`, anchored at `1899-12-30` (`offset == 0`).
-    static func civilFromExcel1899Dec30Offset(_ daysSince1899Dec30: Int) -> (year: Int, month: Int, day: Int) {
+    package static func civilFromExcel1899Dec30Offset(_ daysSince1899Dec30: Int) -> (year: Int, month: Int, day: Int) {
         let z = daysSince1899Dec30 - 25_569 + 719_468
         let era = (z >= 0 ? z : z - 146_096) / 146_097
         let doe = z - era * 146_097
@@ -137,7 +137,7 @@ extension SpreadsheetFormat {
     }
 
     /// Howard Hinnant's O(1) `days_from_civil`, returning days relative to `1970-01-01` (`0`).
-    static func daysSince1970(year: Int, month: Int, day: Int) -> Int {
+    package static func daysSince1970(year: Int, month: Int, day: Int) -> Int {
         let y = year - (month <= 2 ? 1 : 0)
         let era = (y >= 0 ? y : y - 399) / 400
         let yoe = y - era * 400

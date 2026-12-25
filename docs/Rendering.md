@@ -97,6 +97,7 @@ Sheets look as Excel prints them. Paper size, orientation, margins, print areas,
 - Pictures, charts and shapes that cross the edge of a page continue on the next one.
 - Shapes lie above pictures and charts, whatever their order in the file. Form controls, slicers, 3-D effects and SmartArt are not drawn.
 - Pattern fills have their average color.
+- Cells turned by other angles than 90° go over their neighbours. They are not cut at their row, and the best width of a column does not count them.
 
 ### Conditional formats
 
@@ -111,6 +112,8 @@ Rules follow Excel. The one with the lowest number decides on each part of the l
 
 Slides show what their master and layout contain. Titles that are too long shrink into their place. Animations are not played: a slide shows all its objects.
 
+A single line is 1.2 times as high as its largest letters, and distances between paragraphs in percent count from that height. The space before the first and after the last paragraph of a text is left out, unless the file asks for it. These rules, and the places of bullets, were measured in PowerPoint for Mac 16. No specification has them.
+
 SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafiles (`.wmf`, `.emf`) are drawn from their classic records. EMF+ records are ignored.
 
 ## Charts
@@ -118,6 +121,14 @@ SmartArt is drawn from the picture that PowerPoint saves with it. Windows metafi
 Single bars and slices keep their own fill, line and distance from the middle, also in the legend. Single points of other charts look like their series.
 
 Axes run as the file says. As in Office, bar charts start at the bottom, unless their categories are in reverse order. The labels of an axis stand beside it, also when it crosses the middle of the chart. A legend at the side lists clustered bars and stacks in the order in which they stand. Axis titles stay at the left and at the bottom.
+
+Limits, units, logarithmic scales and number formats of value axes are those of the file, also for a second axis and for both axes of a scatter chart. Data beyond the limits is cut off. Where the file leaves the choice to the program, the steps can differ from those in Office. The labels of an axis with too little room are thinned out and never turned.
+
+Categories with dates stand at their dates, by day, month or year. Office does the same if the file names a date axis, or if the data has the format of a date and the axis is automatic.
+
+Labels of points show what the file asks for: value, percentage, names, text of its own, with number format, separator and position. Places that someone dragged by hand, and fonts and fills of labels, are ignored. Labels that cover each other shrink, and then disappear.
+
+Points without a value leave a gap, count as zero, or are bridged by the line, as the file says. As in Office, stacks have no gaps, and without a word in the file the point counts as zero.
 
 ## Limits
 

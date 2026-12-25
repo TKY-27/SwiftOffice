@@ -448,7 +448,7 @@ extension SpreadsheetFormat {
     }
 
     // Excel allows one more character per component of a complex number than in concatenation.
-    static func formulaNumberString(_ value: Double, width: Int = 20) -> String {
+    package static func formulaNumberString(_ value: Double, width: Int = 20) -> String {
         guard value.isFinite, value != 0 else { return canonicalNumberString(value) }
         let dec = DecimalDigits(abs(value))
         let places = max(0, dec.digits.count - 1 - dec.exponent)
@@ -489,7 +489,7 @@ extension SpreadsheetFormat {
             : "\(sign)\(lead).\(rest)E\(expSign)\(expDigits)"
     }
 
-    static func formatGeneralNumber(_ value: Double) -> String {
+    package static func formatGeneralNumber(_ value: Double) -> String {
         guard !value.isNaN && !value.isInfinite else { return "#NUM!" }
         if value == 0.0 { return "0" }
         // A short fixed-point spelling already fits General's ten digits and nine decimal places.
@@ -574,7 +574,7 @@ extension SpreadsheetFormat {
         return out
     }
 
-    static func zeroPad(_ value: Int, minDigits: Int) -> String {
+    package static func zeroPad(_ value: Int, minDigits: Int) -> String {
         let raw = String(abs(value))
         return raw.count >= minDigits ? raw : String(repeating: "0", count: minDigits - raw.count) + raw
     }
