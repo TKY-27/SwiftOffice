@@ -425,10 +425,12 @@ extension VisualElements {
                 geometry: "line", stroke: gridStroke, name: "RadarSpoke_\(idx)"
             )))
             let label = categoryName(at: idx, in: chart)
-            let lblPos = spokePoint(index: idx, fraction: 1.18)
-            let lblW = max(24.0, estimateTextWidth(label, fontSize: axisFontSize) + 8.0)
+            let end = spokePoint(index: idx, fraction: 1)
+            let lblW = estimateTextWidth(label, fontSize: axisFontSize) + 8.0
+            // The name begins where its spoke ends.
+            let (x, y) = (end.x.points + (end.x.points - cx) / radius * lblW / 2, end.y.points + (end.y.points - cy) / radius * lblH / 2)
             elements.append(makeLabel(
-                label, frame: .pt(x: lblPos.x.points - lblW / 2, y: lblPos.y.points - lblH / 2, width: lblW, height: lblH),
+                label, frame: .pt(x: x - lblW / 2, y: y - lblH / 2, width: lblW, height: lblH),
                 fontSize: axisFontSize, bold: false, color: .scheme(.text1), alignment: .center, wraps: false, name: "RadarCat_\(idx)"
             ))
         }
