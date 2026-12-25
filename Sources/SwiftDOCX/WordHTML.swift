@@ -192,14 +192,14 @@ struct WordHTML {
     var context: WordExportContext
     var noteNumbers = WordNoteNumbers()
 
-    /// A reference with a mark of its own, or in a format without numbers, links with an asterisk.
+    /// A reference with a mark of its own links with an asterisk, because the mark is text of its own.
     private static func mark(_ number: WordNoteNumbers.Number?, id: Int) -> String {
-        number.map { $0.label.isEmpty ? "*" : escapeText($0.label) } ?? String(id)
+        number.map { $0.value == nil ? "*" : escapeText($0.label) } ?? String(id)
     }
 
     fileprivate static func listNumber(_ number: WordNoteNumbers.Number?, id: Int) -> String {
         guard let number else { return "value=\"\(id)\"" }
-        guard let value = number.value, !number.label.isEmpty else { return "style=\"list-style-type:none\"" }
+        guard let value = number.value else { return "style=\"list-style-type:none\"" }
         let style = listStyle(number.label + ".", number: value).map { " style=\"list-style-type: \($0)\"" }
         return "value=\"\(value)\"\(style ?? "")"
     }

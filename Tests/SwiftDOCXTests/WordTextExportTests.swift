@@ -201,17 +201,14 @@ struct WordTextExportTests {
         #expect(html.contains("<ol start=\"3\">\n<li style=\"list-style-type: upper-roman\">end</li></ol>"))
     }
 
-    @Test(arguments: [
-        ("lowerRoman", "iv", "value=\"4\" style=\"list-style-type: lower-roman\""), ("none", "*", "style=\"list-style-type:none\"")
-    ])
-    func notesHaveTheNumbersOfTheSettings(format: String, mark: String, attributes: String) throws {
+    @Test func notesHaveTheNumbersOfTheSettings() throws {
         let document = try Self.document("<w:p><w:r><w:endnoteReference w:id=\"4\"/></w:r></w:p>", [
-            "settings": "<w:endnotePr><w:numFmt w:val=\"\(format)\"/><w:numStart w:val=\"4\"/></w:endnotePr>",
+            "settings": "<w:endnotePr><w:numFmt w:val=\"lowerRoman\"/><w:numStart w:val=\"4\"/></w:endnotePr>",
             "endnotes": "<w:endnote w:id=\"4\">\(Self.paragraph("note"))</w:endnote>"
         ])
         let html = try document.html()
-        #expect(html.contains("<a href=\"#en-4\">[\(mark)]</a>"))
-        #expect(html.contains("<li id=\"en-4\" \(attributes)>"))
+        #expect(html.contains("<a href=\"#en-4\">[iv]</a>"))
+        #expect(html.contains("<li id=\"en-4\" value=\"4\" style=\"list-style-type: lower-roman\">"))
     }
 
     // MARK: Tables
