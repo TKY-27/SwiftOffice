@@ -27,6 +27,16 @@ dotnet run -c Release --project Scripts/validate-openxml -- /tmp/samples
 python3 Scripts/validate-openxml/office-rules.py /tmp/samples
 ```
 
+### Files opened in Office
+
+In December 2026, edited copies of real files were opened in Office for Mac 16, and a script recorded whether it asked to repair them:
+
+- **Excel:** 428 of 432 workbooks opened. Of the other four, two have originals that Excel refuses as well, one had been saved with the wrong file extension by the test, and one showed a defect that is fixed since.
+- **Word:** all 68 files from 51 documents opened.
+- **PowerPoint and charts:** samples of slides, charts, patterns and text spacing were compared by eye with pictures of PowerPoint. [Rendering](Rendering.md) names rules that were measured this way.
+
+Office for Windows, Office on the web and mobile versions were not used. A file that opens can still look different from what you expect, so check the kinds of files that matter to you.
+
 ## OpenDocument (OASIS 1.0 to 1.3)
 
 Text documents, spreadsheets and presentations are read in versions 1.0 to 1.3 and written as 1.3, with formulas translated to and from OpenFormula. Encrypted OpenDocument files are refused.

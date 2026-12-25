@@ -23,11 +23,11 @@ SwiftOffice created these documents and rendered them to PNG. The programs are o
 
 ## Install
 
-SwiftOffice needs Swift 6.0 or later. It supports macOS 14, iOS 17, tvOS 17, watchOS 10, visionOS 1, Linux, Windows and WASI. On Linux, install the zlib headers first (`apt-get install zlib1g-dev`). There is no tagged release of the current code yet, so depend on the `main` branch:
+SwiftOffice needs Swift 6.0 or later. It supports macOS 14, iOS 17, tvOS 17, watchOS 10, visionOS 1, Linux, Windows and WASI. On Linux, install the zlib headers first (`apt-get install zlib1g-dev`). Add the package:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftOffice.git", branch: "main")
+    .package(url: "https://github.com/TKY-27/SwiftOffice.git", from: "1.0.0")
 ]
 ```
 

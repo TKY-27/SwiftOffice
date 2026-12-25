@@ -23,11 +23,11 @@ Word、Excel、PowerPointのファイルを、Swiftだけで読み込み、編�
 
 ## インストール
 
-Swift 6.0以降が必要です。macOS 14、iOS 17、tvOS 17、watchOS 10、visionOS 1、Linux、Windows、WASIに対応しています。Linuxでは先にzlibのヘッダーを入れてください（`apt-get install zlib1g-dev`）。現在のコードにはまだリリースタグがないため、`main`ブランチを指定してください。
+Swift 6.0以降が必要です。macOS 14、iOS 17、tvOS 17、watchOS 10、visionOS 1、Linux、Windows、WASIに対応しています。Linuxでは先にzlibのヘッダーを入れてください（`apt-get install zlib1g-dev`）。次のようにパッケージを追加します。
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/TKY-27/SwiftOffice.git", branch: "main")
+    .package(url: "https://github.com/TKY-27/SwiftOffice.git", from: "1.0.0")
 ]
 ```
 
