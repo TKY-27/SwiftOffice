@@ -81,8 +81,8 @@ package enum OOXMLCrypto: Sendable {
         throw .unsupportedEncryption("Unsupported Office encryption version \(version.major).\(version.minor)")
     }
 
-    /// Decrypts an `[MS-OFFCRYPTO]` Agile (v4.4) or Standard (v2.2–v4.2) encrypted OOXML package.
-    /// Agile verifies an HMAC first and throws `.damaged` for a changed file. Standard has no integrity check.
+    /// Decrypts an `[MS-OFFCRYPTO]` Agile (v4.4) or Standard (v2.2, v3.2, v4.2) encrypted OOXML package.
+    /// Agile verifies an HMAC before it decrypts the package and throws `.damaged` for a changed file. Standard has no integrity check.
     package static func decrypt(
         _ data: Data,
         password: String,

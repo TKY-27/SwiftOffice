@@ -292,6 +292,10 @@ struct CLIIntegrationTests {
         #expect(biffReport.isCFBContainer == true)
         #expect(biffReport.encryptionMetadata?.cipherAlgorithm == "RC4-CryptoAPI")
         #expect(biffReport.encryptionMetadata?.keyBits == 128)
+        for (stated, used) in [(0, 40), (56, 56)] as [(UInt8, Int)] {
+            let report = try OfficeDocument.inspect(data: Self.makeEncryptedBIFF8FixtureData(keyBits: stated))
+            #expect(report.encryptionMetadata?.keyBits == used)
+        }
     }
 
     @Test func cliRejectsInvalidOptionsAndSubcommandsWithUsageErrors() throws {
@@ -515,17 +519,19 @@ struct CLIIntegrationTests {
         return try pkg.serialize()
     }
 
-    private static func makeEncryptedBIFF8FixtureData() throws -> Data {
+    private static func makeEncryptedBIFF8FixtureData(keyBits: UInt8 = 128) throws -> Data {
         var stream = Data()
         // BOF (0x0809), length 16, version 0x0600, type 0x0005 (Workbook globals)
         stream.append(contentsOf: [0x09, 0x08, 0x10, 0x00, 0x00, 0x06, 0x05, 0x00])
         stream.append(contentsOf: [UInt8](repeating: 0, count: 12))
-        // FILEPASS (0x002F), length 28: wEncryptionType = 0x0001 (RC4), subType = 0x0002 (CryptoAPI), keyBits = 128
-        var payload = [UInt8](repeating: 0, count: 28)
+        // FILEPASS (0x002F), length 46: wEncryptionType = 0x0001 (RC4), version 2.2 (CryptoAPI), then an EncryptionHeader
+        // with AlgID, AlgIDHash and KeySize ([MS-OFFCRYPTO] 2.3.2)
+        var payload = [UInt8](repeating: 0, count: 46)
         payload[0] = 0x01; payload[1] = 0x00
-        payload[2] = 0x02; payload[3] = 0x00
-        payload[24] = 128; payload[25] = 0; payload[26] = 0; payload[27] = 0
-        stream.append(contentsOf: [0x2F, 0x00, 0x1C, 0x00])
+        payload[2] = 0x02; payload[4] = 0x02; payload[10] = 32
+        payload[22] = 0x01; payload[23] = 0x68; payload[26] = 0x04; payload[27] = 0x80
+        payload[30] = keyBits
+        stream.append(contentsOf: [0x2F, 0x00, 0x2E, 0x00])
         stream.append(contentsOf: payload)
         // EOF (0x000A), length 0
         stream.append(contentsOf: [0x0A, 0x00, 0x00, 0x00])
