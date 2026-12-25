@@ -19,7 +19,7 @@ struct CompareAndCheckTests {
     private static let otherCharts = [
         changed { $0.title = "Costs" }, changed { $0.categories[1] = "East" }, changed { $0.series[1].name = "2027" },
         changed { $0.series[0].values[1] = 5 }, changed { $0.series[0].xValues = [1, 2] }, changed { $0.series[0].bubbleSizes = [1, 2] },
-        changed { $0.valueAxisTitle = "EUR" }
+        changed { $0.valueAxisTitle = "EUR" }, changed { $0.series[0].blankPoints = [1] }
     ]
 
     private static func paths(_ old: OfficeDocument, _ new: OfficeDocument) -> [String] { old.diff(against: new).entries.map(\.path) }
