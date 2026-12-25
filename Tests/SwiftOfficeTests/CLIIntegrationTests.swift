@@ -230,6 +230,7 @@ struct CLIIntegrationTests {
         var input = try OPCPackage(data: original)
         let path = "/customXml/item1.xml"
         input.setBinaryPart(path, contentType: "application/xml", data: Data("<item>".utf8))
+        input.addRelationship(from: "/word/document.xml", type: OPCNamespaces.relationships + "/customXml", target: path)
         let bytes = try input.serialize()
         do {
             _ = try Self.captureCLI(["sanitize", "--profile", "strict", "--json", "-", "-o", output.path], stdin: bytes)

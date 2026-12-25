@@ -200,4 +200,15 @@ struct DynamicFormulaTests {
         array["B2"] = 90
         #expect(try Workbook(sheets: [copied(array)]).validate().issues.map(\.code) == ["XLSX_ARRAY_PART_CHANGED"])
     }
+
+    /// Rows are sorted by a column. Taking its number for that of a row ended the process.
+    @Test("SORT accepts the numbers of the columns or rows that it sorts by", arguments: [
+        ("SORT({5,1,9;4,3,2},3)", "4,3,2;5,1,9"), ("SORT({5,1,9;4,3,2},2,-1)", "4,3,2;5,1,9"), ("SORT({2;3;1},1)", "1;2;3"),
+        ("SORT({5,1,9;4,3,2},2,1,TRUE)", "9,1,5;2,3,4"), ("SORT({2;3;1},2)", nil), ("SORT({5,1,9;4,3,2},3,1,TRUE)", nil),
+        ("SORT({5,1,9;4,3,2},4)", nil), ("SORT({1,2,3},0)", nil)
+    ])
+    func sortIndex(formula: String, expected: String?) {
+        let text = "TEXTJOIN(\";\",TRUE,BYROW(\(formula),LAMBDA(r,TEXTJOIN(\",\",TRUE,r))))"
+        #expect(Workbook(sheets: [Worksheet(name: "S")]).evaluate(text) == expected.map { .text($0) } ?? .error(.value))
+    }
 }
