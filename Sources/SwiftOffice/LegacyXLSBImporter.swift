@@ -81,6 +81,8 @@ struct XLSBWorkbookImporter {
         var color: String?
         var isBold: Bool
         var isItalic: Bool
+        var isUnderlined: Bool
+        var isStrikethrough: Bool
     }
 
     private struct SheetContext {
@@ -176,13 +178,13 @@ struct XLSBWorkbookImporter {
             } else if rec.recordID == 0x009D, rec.payload.count >= 26 {
                 var reader = BinaryCursor(rec.payload)
                 try reader.skip(8)
-                let count = Int(try reader.readUInt32LE())
+                let count = Int(min(32_767, try reader.readUInt32LE()))
                 let delta = try reader.readFloat64LE()
                 try reader.skip(4)
                 let flags = try reader.readUInt16LE()
                 header.precisionAsShown = flags & 0x08 == 0
                 if flags & 0x04 != 0 {
-                    header.iteration = .init(maxIterations: min(32_767, count), maxChange: delta.isFinite ? delta : 0.001)
+                    header.iteration = .init(maxIterations: count, maxChange: delta.isFinite ? delta : 0.001)
                 }
             } else if rec.recordID == 0x009C, rec.payload.count >= 12 {
                 var reader = BinaryCursor(rec.payload)
@@ -203,10 +205,9 @@ struct XLSBWorkbookImporter {
         guard let data = try package.partData("/xl/sharedStrings.bin", limits: limits) else { return [] }
         var stream = XLSBStreamReader(data)
         var strings: [String] = []
-        let maxCount = max(65_536, limits.maxXMLNodeCount * 4)
         while let rec = try stream.nextRecord() {
             guard rec.recordID == 0x0013, rec.payload.count >= 5 else { continue }
-            guard strings.count < maxCount else {
+            guard strings.count < 65_536 || strings.count / 4 < limits.maxXMLNodeCount else {
                 throw .limitExceeded("[MS-XLSB] sharedStrings count exceeds security limit")
             }
             var reader = BinaryCursor(rec.payload)
@@ -222,6 +223,7 @@ struct XLSBWorkbookImporter {
         var formats = BIFFSpec.builtInFormats
         var fonts: [XLSBFontInfo] = []
         var fills: [String?] = []
+        var borders: [CellBorders] = []
         var cellXFs: [CellStyle?] = []
         var fallbackXFs: [CellStyle?] = []
         var insideCellXFs = false
@@ -243,8 +245,10 @@ struct XLSBWorkbookImporter {
                 if let info = try? decodeFont(rec.payload) { fonts.append(info) }
             case 0x002D where rec.payload.count >= 12:
                 fills.append(decodeFill(rec.payload))
+            case 0x002E where rec.payload.count >= 51:
+                borders.append(try decodeBorders(rec.payload))
             case 0x002F where rec.payload.count >= 12:
-                let style = decodeXF(rec.payload, formats: formats, fonts: fonts, fills: fills)
+                let style = decodeXF(rec.payload, formats: formats, fonts: fonts, fills: fills, borders: borders)
                 if insideCellXFs { cellXFs.append(style) } else { fallbackXFs.append(style) }
             default:
                 break
@@ -258,7 +262,9 @@ struct XLSBWorkbookImporter {
         let heightTwips = try reader.readUInt16LE()
         let grbit = try reader.readUInt16LE()
         let weight = try reader.readUInt16LE()
-        try reader.skip(6)
+        try reader.skip(2)
+        let underline = try reader.readUInt8()
+        try reader.skip(3)
         let colorSlice = try reader.readSlice(8)
         _ = try reader.readUInt8()
         let name = try XLSBStreamReader.readWideString(&reader)
@@ -267,7 +273,24 @@ struct XLSBWorkbookImporter {
             size: heightTwips > 0 ? Double(heightTwips) / 20.0 : nil,
             color: decodeBrtColor(colorSlice),
             isBold: weight >= 700,
-            isItalic: (grbit & 0x0002) != 0
+            isItalic: (grbit & 0x0002) != 0,
+            isUnderlined: underline != 0,
+            isStrikethrough: (grbit & 0x0008) != 0
+        )
+    }
+
+    private func decodeBorders(_ payload: Data.SubSequence) throws(OfficeError) -> CellBorders {
+        var reader = BinaryCursor(payload)
+        let diagonals = try reader.readUInt8()
+        func edge() throws(OfficeError) -> CellBorderEdge? {
+            let style = Int(try reader.readUInt8())
+            try reader.skip(1)
+            return LegacyCellLook.edge(style, color: decodeBrtColor(try reader.readSlice(8)))
+        }
+        let (top, bottom, left, right, diagonal) = (try edge(), try edge(), try edge(), try edge(), try edge())
+        return CellBorders(
+            top: top, bottom: bottom, left: left, right: right, diagonal: diagonals & 3 == 0 ? nil : diagonal,
+            hasDiagonalUp: diagonals & 2 != 0, hasDiagonalDown: diagonals & 1 != 0
         )
     }
 
@@ -281,7 +304,10 @@ struct XLSBWorkbookImporter {
     private func decodeBrtColor(_ slice: Data.SubSequence) -> String? {
         guard slice.count >= 8 else { return nil }
         let base = slice.startIndex
-        guard ((slice[base] >> 1) & 0x7F) == 2 else { return nil }
+        // The first bit says that the file holds the color itself, also next to a number in the theme. Kind 0 is automatic.
+        let kind = slice[base] >> 1
+        if kind == 1, slice[base] & 1 == 0 { return slice[base + 1] >= 64 ? nil : BIFFSpec.defaultPalette()[UInt16(slice[base + 1])] }
+        guard kind == 2 || (kind != 0 && slice[base] & 1 != 0) else { return nil }
         return BIFFSpec.formatRGB(slice[base + 4], slice[base + 5], slice[base + 6])
     }
 
@@ -289,33 +315,43 @@ struct XLSBWorkbookImporter {
         _ payload: Data.SubSequence,
         formats: [UInt16: String],
         fonts: [XLSBFontInfo],
-        fills: [String?]
+        fills: [String?],
+        borders: [CellBorders]
     ) -> CellStyle? {
         var reader = BinaryCursor(payload)
         guard (try? reader.readUInt16LE()) != nil,
               let fmtID = try? reader.readUInt16LE(),
               let fontID = try? reader.readUInt16LE(),
-              let fillID = try? reader.readUInt16LE() else {
+              let fillID = try? reader.readUInt16LE(),
+              let borderID = try? reader.readUInt16LE(),
+              let rotation = try? reader.readUInt8(), let indent = try? reader.readUInt8() else {
             return nil
         }
+        // Bits: 0-2 across, 3-5 down, 6 wraps, 8 shrinks, 12 locked, 13 hidden. Locked is usual.
+        let layout = (try? reader.readUInt16LE()) ?? 0x1010
         let font = Int(fontID) < fonts.count ? fonts[Int(fontID)] : nil
         let bgColor = Int(fillID) < fills.count ? fills[Int(fillID)] : nil
         let numFmt = fmtID == 0 ? nil : formats[fmtID]
-        let isBold = font?.isBold ?? false
-        let isItalic = font?.isItalic ?? false
-        if font?.name == nil, font?.size == nil, font?.color == nil,
-           bgColor == nil, !isBold, !isItalic, numFmt == nil {
-            return nil
-        }
-        return CellStyle(
+        let style = CellStyle(
             fontName: font?.name,
             fontSize: font?.size,
             fontColor: (font?.color).map(OfficeColor.hex),
             backgroundColor: bgColor.map(OfficeColor.hex),
-            isBold: isBold,
-            isItalic: isItalic,
+            isBold: font?.isBold ?? false,
+            isItalic: font?.isItalic ?? false,
+            isUnderlined: font?.isUnderlined ?? false,
+            isStrikethrough: font?.isStrikethrough ?? false,
+            wrapsText: layout & 0x40 != 0,
+            shrinksToFit: layout & 0x100 != 0,
+            alignment: LegacyCellLook.alignment(Int(layout)),
+            verticalAlignment: LegacyCellLook.verticalAlignment(Int(layout >> 3)),
+            indent: indent == 0 ? nil : Int(indent),
+            textRotation: LegacyCellLook.rotation(rotation),
+            borders: borders.indices.contains(Int(borderID)) ? borders[Int(borderID)] : nil,
+            protection: LegacyCellLook.protection(isLocked: layout & 0x1000 != 0, isHidden: layout & 0x2000 != 0),
             numberFormat: numFmt
         )
+        return style == CellStyle() ? nil : style
     }
 
     private func parseWorksheetBin(

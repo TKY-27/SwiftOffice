@@ -3,13 +3,13 @@ import SwiftOfficeCore
 
 /// One page with everything on it at a fixed position. Word pages, worksheet pages and slides all become this type.
 ///
-/// `==` compares size, elements and theme.
+/// `==` compares all public properties.
 public struct OfficePage: Sendable, Hashable, Codable {
     public var size: OfficeSize
     public var elements: [PageElement]
     public var theme: Theme
-    /// Colour of the paper where it is not the background of the theme.
-    package var paperColor: OfficeColor?
+    /// Color of the paper. `nil` stands for the background of the theme.
+    public var paperColor: OfficeColor?
     package var pageID: SlideID?
 
     private enum CodingKeys: String, CodingKey {
@@ -204,7 +204,7 @@ extension OfficeExportFormat {
         for (index, file) in files.enumerated() {
             let content = try data(index)
             try OfficeError.accessingFile("Cannot write '\(file.path)'") {
-                try content.write(to: file, options: replacing ? .atomic : .withoutOverwriting)
+                try content.write(to: file, options: replacing ? [] : .withoutOverwriting) // There are no atomic writes.
             }
         }
         #else

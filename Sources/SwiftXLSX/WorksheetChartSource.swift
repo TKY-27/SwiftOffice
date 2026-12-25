@@ -72,7 +72,7 @@ struct WorksheetChartSource: Hashable, Codable, Sendable {
     private func breadth(of range: CellRange) -> Int { seriesInRows ? range.rowCount : range.columnCount }
 
     func checkSize(for kind: ChartKind) throws {
-        guard width * height <= SecurityLimits.standard.maxXMLNodeCount else {
+        guard Int64(width) * Int64(height) <= SecurityLimits.standard.maxXMLNodeCount else {
             throw OfficeError.limitExceeded("Chart reference budget exceeded")
         }
         if kind == .bubble && (width < 3 || width.isMultiple(of: 2)) {

@@ -87,7 +87,7 @@ extension PackageSerializer {
             ("HiddenSlides", before.hiddenSlides, after.hiddenSlides), ("MMClips", before.mediaClips, after.mediaClips)
         ] where old != new {
             guard let value = root.firstChild(localName: name).flatMap({ Int32($0.textContent) }) else { continue }
-            OPCPackage.upsertElementChild(name, value: String(max(0, Int(value) + new - old)), in: &root)
+            OPCPackage.upsertElementChild(name, value: String(max(0, Int64(value) + Int64(new - old))), in: &root)
         }
         if store.originalSlideSize != presentation.slideSize, root.firstChild(localName: "PresentationFormat") != nil {
             OPCPackage.upsertElementChild("PresentationFormat", value: formatName, in: &root)

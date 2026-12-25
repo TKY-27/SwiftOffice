@@ -254,7 +254,7 @@ struct FractionSpec: Sendable, Equatable {
     let numeratorPlaceholders: [PlaceholderKind]
     let preSlashAffix: [AffixPiece]
     let postSlashAffix: [AffixPiece]
-    let fixedDenominator: Int?
+    let fixedDenominator: Int64?
     let denominatorPlaceholders: [PlaceholderKind]
     let suffix: [AffixPiece]
     let useGrouping: Bool
@@ -273,6 +273,11 @@ struct FormatSection: Sendable, Equatable {
     let containsTextPlaceholder: Bool
     let isGeneralOnly: Bool
     let isDirectiveOnly: Bool
+}
+
+extension SpreadsheetFormat {
+    /// The parts of a format for positive and negative numbers, zero and text, as they are written.
+    package static func sections(of code: String) -> [String] { ParsedFormat.splitSections(code) }
 }
 
 struct ParsedFormat: Sendable, Equatable {

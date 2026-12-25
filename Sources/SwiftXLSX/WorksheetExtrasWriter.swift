@@ -86,7 +86,7 @@ extension Worksheet {
     }
 
     func buildCommentsVML(appendingTo existing: String? = nil) -> String {
-        var maxUsedID = 1024
+        var usedIDs = [1024]
         for frag in existing.map({ [$0] }) ?? preservedNonNoteVMLFragments {
             var cursor = frag.startIndex
             while let r = frag.range(of: "_x0000_s", range: cursor..<frag.endIndex) {
@@ -94,12 +94,11 @@ extension Worksheet {
                 while end < frag.endIndex, frag[end].isASCII && frag[end].isNumber {
                     end = frag.index(after: end)
                 }
-                if let parsed = Int(frag[r.upperBound..<end]), parsed > maxUsedID, parsed < Int.max - comments.count {
-                    maxUsedID = parsed
-                }
+                if let parsed = Int(frag[r.upperBound..<end]) { usedIDs.append(parsed) }
                 cursor = end
             }
         }
+        let firstID = nextNumber(after: usedIDs)
         var shapes = existing == nil ? preservedNonNoteVMLFragments.joined() : ""
         let zBase = preservedNonNoteVMLFragments.count
         let namespaces = existing == nil ? "" : """
@@ -107,7 +106,7 @@ extension Worksheet {
         xmlns:x="urn:schemas-microsoft-com:office:excel"
         """
         for (idx, addr) in comments.keys.sorted().enumerated() {
-            let shapeID = maxUsedID + 1 + idx
+            let shapeID = firstID + idx
             let row0 = max(0, addr.row - 1)
             let col0 = max(0, addr.column - 1)
             // Excel refuses a box that reaches beyond the last row.

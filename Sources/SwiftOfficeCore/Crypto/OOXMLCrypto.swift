@@ -88,6 +88,7 @@ package enum OOXMLCrypto: Sendable {
         password: String,
         limits: SecurityLimits = .standard
     ) throws(OfficeError) -> Data {
+        guard !password.isEmpty else { throw .passwordRequired }
         let streams = try extractCryptoStreams(from: data, limits: limits)
         let version = try readEncryptionVersion(from: streams.encryptionInfo)
         if version.major == 4 && version.minor == 4 {
@@ -558,7 +559,7 @@ extension OOXMLCrypto {
         }
         let algID = readLE32(infoBytes, offset: 20)
         let algIDHash = readLE32(infoBytes, offset: 24)
-        let rawKeyBits = Int(readLE32(infoBytes, offset: 28))
+        let rawKeyBits = readLE32(infoBytes, offset: 28)
         guard algIDHash == 0x0000_8004 || algIDHash == 0 else {
             throw .unsupportedEncryption("Unsupported Standard AlgIDHash: 0x\(String(algIDHash, radix: 16))")
         }
@@ -568,11 +569,11 @@ extension OOXMLCrypto {
         guard verifierOffset <= infoBytes.count - 72 else {
             throw .damaged("Standard EncryptionVerifier truncated")
         }
-        let saltSize = Int(readLE32(infoBytes, offset: verifierOffset))
+        let saltSize = readLE32(infoBytes, offset: verifierOffset)
         guard saltSize == 16 else {
             throw .damaged("Invalid Standard AES EncryptionVerifier saltSize (\(saltSize))")
         }
-        let verifierHashSize = Int(readLE32(infoBytes, offset: verifierOffset + 36))
+        let verifierHashSize = readLE32(infoBytes, offset: verifierOffset + 36)
         guard verifierHashSize == 20 else {
             throw .damaged("Invalid Standard SHA-1 verifierHashSize (\(verifierHashSize))")
         }
@@ -580,12 +581,12 @@ extension OOXMLCrypto {
             keyBits: keyBits,
             salt: Array(infoBytes[(verifierOffset + 4)..<(verifierOffset + 20)]),
             encryptedVerifier: Array(infoBytes[(verifierOffset + 20)..<(verifierOffset + 36)]),
-            verifierHashSize: verifierHashSize,
+            verifierHashSize: Int(verifierHashSize),
             encryptedVerifierHash: Array(infoBytes[(verifierOffset + 40)..<(verifierOffset + 72)])
         )
     }
 
-    private static func resolveStandardAESKeyBits(algID: UInt32, rawKeyBits: Int) throws(OfficeError) -> Int {
+    private static func resolveStandardAESKeyBits(algID: UInt32, rawKeyBits: UInt32) throws(OfficeError) -> Int {
         switch algID {
         case 0x0000_660E:
             guard rawKeyBits == 0 || rawKeyBits == 128 else { throw .damaged("Mismatched AES-128 keySize") }
@@ -603,7 +604,7 @@ extension OOXMLCrypto {
             guard rawKeyBits == 128 || rawKeyBits == 192 || rawKeyBits == 256 else {
                 throw .unsupportedEncryption("Unsupported Standard AES keySize (\(rawKeyBits))")
             }
-            return rawKeyBits
+            return Int(rawKeyBits)
         default:
             throw .unsupportedEncryption("Unsupported Standard AlgID: 0x\(String(algID, radix: 16))")
         }

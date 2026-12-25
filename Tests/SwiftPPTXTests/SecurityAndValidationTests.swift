@@ -81,6 +81,7 @@ struct SecurityAndValidationTests {
         #expect(warningCodes.contains("PPTX_A11Y_MISSING_ALT_TEXT"))
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test("Atomic file write succeeds and rejects missing parent directories without leaving temp artifacts")
     func atomicFileWrite() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("swiftpptx_io_\(UUID().uuidString)")
@@ -104,6 +105,7 @@ struct SecurityAndValidationTests {
             try deck.write(to: missingDirURL)
         }
     }
+    #endif
 
     @Test("Reader and ZIPArchive safely handle Int.max chart point indices, NaN/Infinity scrgbClr, and aliased local offsets")
     func malformedChartColorAndAliasedZipDefenses() throws {

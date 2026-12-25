@@ -79,9 +79,9 @@ extension FormulaEvaluationEngine {
             return try liftUnaryString(arguments, context: context) { .text(Self.percentEncoded($0)) }
         case "REPT":
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in
-                let s = try a.str(0), n = try a.int(1)
-                guard (0...32_767).contains(n), s.utf16.count * n <= 32_767 else { throw .value }
-                return .text(String(repeating: s, count: n))
+                let s = try a.str(0), n = trunc(try a.num(1))
+                guard (0...32_767).contains(n), Double(s.utf16.count) * n <= 32_767 else { throw .value }
+                return .text(String(repeating: s, count: Int(n)))
             }
         case "EXACT":
             return try liftArgs(arguments, arity: 2...2, context: context) { a throws(ExcelError) in

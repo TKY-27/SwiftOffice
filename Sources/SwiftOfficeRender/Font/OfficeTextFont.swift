@@ -28,7 +28,7 @@ package final class OfficeTextFont: @unchecked Sendable {
     let usesSystemFonts: Bool
     let shapedRuns = ShapedRunCache()
     /// Advances of U+0020...U+017F in em; NaN where the Latin font has no such character.
-    private let latinAdvances: [Double]
+    let latinAdvances: [Double]
     private let lock = NSLock()
     private var otherAdvances: [Character: Double] = [:]
 
@@ -137,12 +137,22 @@ extension OfficeTextFont {
         (style.fontSize ?? defaultFontSize) * resolve(style, theme: .office).lineHeight
     }
 
+    /// Shared advance formula preserving exact left-associative floating-point order.
+    @inline(__always)
+    static func advanceWidth(factor: Double, baseSize: Double, charScale: Double, tracking: Double) -> Double {
+        guard factor > 0 else { return 0 }
+        return max(0, factor * baseSize * charScale + tracking)
+    }
+
     /// Advance in points of a character of `style` at the nominal `fontSize`, with tracking.
     package func advance(_ character: Character, style: TextStyle, fontSize: Double, fontScale: Double) -> Double {
-        let factor = advanceFactor(character)
-        guard factor > 0 else { return 0 }
-        let size = (style.baselineOffsetPercent ?? 0) == 0 ? fontSize : fontSize * Self.raisedTextScale
-        return max(0, factor * size * (style.characterScale ?? 1) + (style.characterSpacing ?? 0) * fontScale)
+        let baseSize = (style.baselineOffsetPercent ?? 0) == 0 ? fontSize : fontSize * Self.raisedTextScale
+        return Self.advanceWidth(
+            factor: advanceFactor(character),
+            baseSize: baseSize,
+            charScale: style.characterScale ?? 1,
+            tracking: (style.characterSpacing ?? 0) * fontScale
+        )
     }
 }
 

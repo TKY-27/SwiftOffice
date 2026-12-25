@@ -45,6 +45,7 @@ struct CLIIntegrationTests {
         #expect(try Self.captureCLI([]).code == 2)
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func validateReportsEveryFile() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -59,6 +60,7 @@ struct CLIIntegrationTests {
         #expect(lines.contains { $0.contains("UNREADABLE_FILE") && $0.contains("may be incomplete") })
         #expect(throws: OfficeError.self) { try Self.captureCLI(["validate", paths[1].path]) }
     }
+    #endif
 
     @Test func aFailedConversionSaysWhy() throws {
         var sheet = Worksheet(name: "S")
@@ -99,6 +101,7 @@ struct CLIIntegrationTests {
         }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func cliEndToEndInfoValidateReplaceRecalcTextExportAndBench() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftoffice-cli-\(UUID().uuidString)")
@@ -342,6 +345,7 @@ struct CLIIntegrationTests {
         let reopened = try OfficeDocument(contentsOf: eqOutURL)
         #expect(reopened.plainText().contains("Formula X=Y and DONE."))
     }
+    #endif
 
     @Test("Help and completions name every command and option")
     func helpAndCompletionsAreComplete() throws {
@@ -362,6 +366,7 @@ struct CLIIntegrationTests {
         #expect(throws: CLIUsageError.self) { try Self.captureCLI(["completions", "tcsh"]) }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test("Pictures of a document with several pages become numbered files")
     func everyPageIsExported() throws {
         try Self.withFolder { folder in
@@ -415,6 +420,18 @@ struct CLIIntegrationTests {
             #expect(throws: OfficeError.invalidArgument("The file has no password")) {
                 try Self.captureCLI(["decrypt", file.path, "--password", "x", "-o", output])
             }
+            var old = CFBContainer()
+            old.setStream(Data(count: 512), atPath: "WordDocument")
+            let legacy = folder.appendingPathComponent("old.doc")
+            try old.serialize().write(to: legacy)
+            #expect {
+                try Self.captureCLI(["decrypt", legacy.path, "--password", "x", "-o", output])
+            } throws: { "\($0)".contains("convert") }
+            // File systems allow names of 255 bytes.
+            let long = folder.appendingPathComponent(String(repeating: "n", count: 240) + ".txt")
+            #expect(try Self.captureCLI(["export", file.path, "-f", "txt", "-o", long.path]).code == 0)
+            // On Windows, Foundation of Swift 6.0 cannot open a path of this length itself.
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).contains(long.lastPathComponent))
         }
     }
 
@@ -449,6 +466,7 @@ struct CLIIntegrationTests {
             }
         }
     }
+    #endif
 
     @Test("Search, placeholders and limits")
     func searchPlaceholdersAndLimits() throws {
@@ -464,12 +482,14 @@ struct CLIIntegrationTests {
         String(decoding: try captureCLI(args, stdin: stdin).stdout, as: UTF8.self)
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     private static func withFolder(_ body: (URL) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("swiftoffice-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         try body(folder)
     }
+    #endif
 
     private static func makeMacroEnabledWorkbookData() throws -> Data {
         let base = try Workbook(sheets: [Worksheet(name: "MacroSheet", rows: [["Total", 42]])]).data()

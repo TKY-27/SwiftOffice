@@ -278,9 +278,8 @@ struct FormulaEvaluationEngine {
     /// Prepares the range for being read. `isScanned` is false if an index can make that unnecessary.
     mutating func ensureFormulasEvaluated(onSheetAt sheetIndex: Int, in range: CellRange, isScanned: Bool = true) {
         guard isScanned || !usesSavedResults else { return }
-        let (area, isHuge) = range.rowCount.multipliedReportingOverflow(by: range.columnCount)
         let filled = workbook.sheets[sheetIndex].cells.count
-        missingInput.spend((isHuge ? filled : min(area, filled)) + spillRanges.count)
+        missingInput.spend(Int(min(range.cellCount, Int64(filled))) + spillRanges.count)
         guard !usesSavedResults else { return }
         if !spillRanges.isEmpty { // only real multi-cell spills are recorded
             let overlappingAnchors = spillRanges.compactMap { entry -> CellCoordinate? in
@@ -674,7 +673,7 @@ extension FormulaEvaluationEngine {
 
     private mutating func applyEvaluatedResultToCell(_ result: FormulaValue, at origin: CellCoordinate) {
         let fixed = workbook.sheets[origin.sheetIndex].cells[origin.address]?.arrayRange(at: origin.address)
-        if let fixed, fixed.rowCount * fixed.columnCount > 1_048_576 { return }
+        if let fixed, fixed.cellCount > 1_048_576 { return }
         retractSpillForAnchor(origin)
 
         let matrix = valueToMatrix(result)
@@ -828,10 +827,13 @@ extension FormulaEvaluationEngine {
         return max(position, stackStart) - min(position, stackStart) > stackLimit
     }
 
+    #if os(WASI)
+    /// No other thread can go on with more stack. docs/COMPATIBILITY.md asks for 1 MB.
+    static let defaultStackLimit: UInt = 640 * 1024
+    #else
     /// Threads other than the main one often have only 512 KB in total.
     static let defaultStackLimit: UInt = 256 * 1024
 
-    #if !os(WASI)
     static let largeStackLimit: UInt = 12 * 1024 * 1024
 
     /// For the rare workbook with a formula that needs more than `defaultStackLimit`. The caller waits.

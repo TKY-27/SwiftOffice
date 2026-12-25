@@ -100,7 +100,8 @@ void swiftoffice_doc_close(swiftoffice_doc_t *doc);
 /* Returns docx, xlsx, or pptx. A NULL handle returns NULL. */
 const char *swiftoffice_doc_format(const swiftoffice_doc_t *doc);
 
-/* Detection and inspection accept files with macros. Decryption returns the original bytes without opening them. */
+/* Detection and inspection accept files with macros. Decryption returns the original bytes without opening them. An empty
+ * password returns SWIFTOFFICE_ERR_PASSWORD_REQUIRED. */
 swiftoffice_status_t swiftoffice_detect_format(const uint8_t *bytes, size_t len,
     const swiftoffice_open_options_t *options_or_null, char **out_format);
 swiftoffice_status_t swiftoffice_inspect_json(const uint8_t *bytes, size_t len,

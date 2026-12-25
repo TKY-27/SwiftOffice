@@ -5,6 +5,7 @@ import Testing
 /// Opening and saving through the models themselves, and writes that must not lose data.
 @Suite("Model API")
 struct ModelAPITests {
+    #if !os(WASI) // The library opens and saves no files there.
     private func withFolder(_ body: (URL) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -34,6 +35,7 @@ struct ModelAPITests {
         // A password for a file that has none is not an error.
         #expect(try Workbook(data: book.data(), password: "p").sheets.count == 1)
     }
+    #endif
 
     @Test func anEmptyPasswordNeverSavesAnUnprotectedFile() throws {
         let word = WordDocument(blocks: [.paragraph("x")])
@@ -45,6 +47,39 @@ struct ModelAPITests {
             #expect(throws: OfficeError.self) { try document.convertData(to: target, password: "") }
         }
         #expect(throws: OfficeError.self) { try word.data(password: "") }
+    }
+
+    @Test func aProtectedFileIsInspectedWithItsPassword() throws {
+        let data = try Workbook(sheets: [Worksheet(name: "S")]).data(password: "p")
+        #expect(try OfficeDocument.inspect(data: data).parts.contains { $0.contains("worksheet") } == false)
+        #expect(try OfficeDocument.inspect(data: data, password: "p").parts.contains { $0.contains("worksheet") })
+        #expect(throws: OfficeError.wrongPassword) { try OfficeDocument.inspect(data: data, password: "x") }
+        #expect(throws: OfficeError.passwordRequired) { try OOXMLCrypto.decrypt(data, password: "") }
+    }
+
+    @Test func aVariantOfAnotherFormatIsNotTaken() throws {
+        #expect(WordDocument(blocks: [], variant: .xlsx).variant == .docx)
+        #expect(Workbook(sheets: [], variant: .pptx).variant == .xlsx)
+        #expect(Presentation(variant: .docx).variant == .pptx && Presentation(variant: .potx).variant == .potx)
+    }
+
+    /// Excel repairs or refuses such workbooks, and `validate()` always said so.
+    @Test func sheetsWithImpossibleSizesAndMergesAreNotSaved() throws {
+        func code(_ change: (inout Worksheet) throws -> Void) throws -> String? {
+            var sheet = Worksheet(name: "S", rows: [[1]])
+            try change(&sheet)
+            do {
+                _ = try Workbook(sheets: [sheet]).data()
+                return nil
+            } catch OfficeError.invalidContent(let report) { return report.errors.first?.code }
+        }
+        #expect(try code { $0.columnWidths[0] = 5 } == "XLSX_INVALID_COLUMN_WIDTH")
+        #expect(try code { $0.columnWidths[1] = .nan } == "XLSX_INVALID_COLUMN_WIDTH")
+        #expect(try code { $0.rowHeights[1] = 900 } == "XLSX_INVALID_ROW_HEIGHT")
+        let merges = try ["C1:D9", "A2:B2", "A3:B9"].map { try CellRange($0) }
+        #expect(try code { $0.mergedRanges = merges } == nil)
+        #expect(try code { $0.mergedRanges = merges + [try CellRange("B9:B12")] } == "XLSX_OVERLAPPING_MERGES")
+        #expect(try code { sheet in sheet.mergedRanges = try (1...50_000).map { try CellRange("A\($0):B\($0)") } } == nil)
     }
 
     @Test func templatesOpenAndMacroFilesDoNot() throws {
@@ -64,6 +99,7 @@ struct ModelAPITests {
         #expect(book.sheets.map(\.name) == ["A", "C"])
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func aStreamedFileAppearsOnlyWhenItIsComplete() throws {
         try withFolder { folder in
             let url = folder.appendingPathComponent("s.xlsx")
@@ -83,4 +119,5 @@ struct ModelAPITests {
             #expect(try names() == ["s.xlsx"])
         }
     }
+    #endif
 }

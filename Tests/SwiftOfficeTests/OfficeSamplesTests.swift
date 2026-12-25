@@ -7,6 +7,9 @@ struct OfficeSamplesTests {
     /// Every file opens again. With `SWIFTOFFICE_SAMPLES` set to a folder, the files stay there for `Scripts/validate-openxml`.
     @Test("Every sample is written, sanitized, converted and opened again")
     func writesSamples() throws {
+        #if os(WASI) // There are no threads.
+        for (_, data) in try OfficeSamples.files() { _ = try OfficeDocument(data: data) }
+        #else
         let kept = ProcessInfo.processInfo.environment["SWIFTOFFICE_SAMPLES"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         nonisolated(unsafe) var result: Result<Void, any Error>?
         let done = DispatchSemaphore(value: 0)
@@ -29,6 +32,7 @@ struct OfficeSamplesTests {
         thread.start()
         done.wait()
         try result?.get()
+        #endif
     }
 }
 

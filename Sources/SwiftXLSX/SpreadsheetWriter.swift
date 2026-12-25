@@ -471,7 +471,8 @@ extension Workbook {
         let usedTableNumericIDs = Self.collectExistingTableIDs(in: package, limits: limits)
         var usedTableNamesLower = Set<String>()
         for (sIdx, s) in sheets.enumerated() {
-            guard let sp = s.sourcePath, source?.originals[sp]?.tables == s.tables else { continue }
+            // Tables that are written again bring their names themselves.
+            guard let path = s.sourcePath, let original = source?.originals[path], !s.rewritesTables(of: original) else { continue }
             for t in s.tables {
                 usedTableNamesLower.insert(
                     Self.sanitizeTableIdentifier(t.name, fallbackIndex: sIdx + 1).lowercased()
@@ -1055,7 +1056,11 @@ extension Workbook {
         }
         var names = Set<String>()
         for (index, sheet) in sheets.enumerated() {
-            if let issue = sheet.invalidColor(sheetIndex: index) { throw OfficeError.invalidContent(ValidationReport(issues: [issue])) }
+            var issues = sheet.invalidColor(sheetIndex: index).map { [$0] } ?? []
+            let original = sheet.sourcePath.flatMap { source?.originals[$0] }, location = DocumentLocation.sheet(index, name: sheet.name)
+            Self.validateSheetSizes(on: sheet, original: original, sheetLoc: location, into: &issues)
+            if sheet.mergedRanges != original?.mergedRanges { Self.validateMerges(on: sheet, sheetLoc: location, into: &issues) }
+            guard issues.isEmpty else { throw OfficeError.invalidContent(ValidationReport(issues: issues)) }
             let name = sheet.name
             guard !name.isEmpty, sheetNameLength(sheet) <= 31, !name.hasPrefix("'"), !name.hasSuffix("'"),
                   name.rangeOfCharacter(from: CharacterSet(charactersIn: "[]:*?/\\\r\n")) == nil,

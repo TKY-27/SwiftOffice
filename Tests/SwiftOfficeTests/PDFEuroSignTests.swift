@@ -34,4 +34,26 @@ struct PDFEuroSignTests {
             #expect(descriptor.contains("/FontName /\(font) "))
         }
     }
+
+    @Test func hex16AndOctalLiteralWritersCoverBoundaryCodes() {
+        let hexCases: [(UInt16, String)] = [
+            (0x0000, "0000"),
+            (0x0009, "0009"),
+            (0x000A, "000A"),
+            (0xFFFF, "FFFF")
+        ]
+        for (code, expected) in hexCases {
+            var buf: [UInt8] = []
+            PDFPageContext.appendHex16(code, into: &buf)
+            #expect(String(decoding: buf, as: UTF8.self) == expected)
+        }
+
+        // Plain ASCII with PDF special characters.
+        #expect(PDFWinAnsiEncoder.encodeLiteral("a(b)\\c") == "(a\\(b\\)\\\\c)")
+        // WinAnsi bytes above 0x7E are written as 3-digit octal escapes.
+        #expect(PDFWinAnsiEncoder.encodeLiteral("€") == "(\\200)")
+        #expect(PDFWinAnsiEncoder.encodeLiteral("é") == "(\\351)")
+        #expect(PDFWinAnsiEncoder.encodeLiteral("ÿ") == "(\\377)")
+        #expect(PDFWinAnsiEncoder.encodeLiteral("A€é(ÿ)") == "(A\\200\\351\\(\\377\\))")
+    }
 }

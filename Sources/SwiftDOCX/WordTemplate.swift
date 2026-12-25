@@ -100,10 +100,7 @@ struct WordSubstitution: Sendable {
 
     private func patchParagraphOrMath(_ container: inout SwiftOfficeCore.XMLElement) -> Int {
         var totalMatches = 0
-
-        // First recursively patch any `<w:txbxContent>` inside drawings/VML shapes within this paragraph
-        totalMatches += patchNestedDrawings(in: &container)
-
+        var hasNestedDrawing = false
         var spanMatches = 0
         var text: [String] = []
         var result: [String] = []
@@ -117,26 +114,35 @@ struct WordSubstitution: Sendable {
         func collect(_ el: SwiftOfficeCore.XMLElement) {
             let local = el.localName
             if local == "t" && el.prefix != "a" {
-                text.append(el.textContent)
-            } else if Self.skippedContainerNames.contains(local)
-                        || local == "drawing" || local == "pict" || local == "object" {
-                if local == "drawing" || local == "pict" || local == "object" {
-                    flush()
+                if el.children.count == 1, case .text(let s) = el.children[0] {
+                    text.append(s)
+                } else {
+                    text.append(el.textContent)
                 }
+            } else if local == "drawing" || local == "pict" || local == "object" {
+                hasNestedDrawing = true
+                flush()
+            } else if Self.skippedContainerNames.contains(local) {
+                return
             } else if Self.stretchBreakNames.contains(local) {
                 flush()
             } else if local == "AlternateContent" || local == "Choice" || local == "Fallback"
                         || Self.subScopeNames.contains(local) {
                 flush()
-                el.elementChildren.forEach(collect)
+                for case .element(let child) in el.children { collect(child) }
                 flush()
             } else {
-                el.elementChildren.forEach(collect)
+                for case .element(let child) in el.children { collect(child) }
             }
         }
 
-        container.elementChildren.forEach(collect)
+        for case .element(let child) in container.children { collect(child) }
         flush()
+
+        // Patch any `<w:txbxContent>` inside drawings/VML shapes only when present in this paragraph.
+        if hasNestedDrawing {
+            totalMatches += patchNestedDrawings(in: &container)
+        }
         guard spanMatches > 0 else { return totalMatches }
 
         var cursor = 0
@@ -216,7 +222,7 @@ struct WordSubstitution: Sendable {
                 cursor += 1
                 if value.isExactly(child.textContent) {
                     updatedChildren.append(.element(child))
-                } else if !value.contains(where: { $0.isNewline || $0 == "\t" }) {
+                } else if !Self.containsControlBreak(value) {
                     child.children = value.isEmpty ? [] : [.text(value)]
                     child[attribute: "xml:space"] = "preserve"
                     updatedChildren.append(.element(child))
@@ -229,6 +235,20 @@ struct WordSubstitution: Sendable {
             }
         }
         runElement.children = updatedChildren
+    }
+
+    private static func containsControlBreak(_ value: String) -> Bool {
+        var copy = value
+        return copy.withUTF8 { buf in
+            for b in buf {
+                // Tab, line feed, vertical tab, form feed and carriage return.
+                if (0x09...0x0D).contains(b) { return true }
+                if b >= 0xC2 {
+                    return value.contains(where: { $0.isNewline || $0 == "\t" })
+                }
+            }
+            return false
+        }
     }
 
     private static func expandControlBreaks(
@@ -252,7 +272,7 @@ struct WordSubstitution: Sendable {
             case "\t":
                 flushSegment()
                 nodes.append(.element(SwiftOfficeCore.XMLElement("\(prefix)tab")))
-            case "\n", "\r\n", "\r":
+            case _ where ch.isNewline:
                 flushSegment()
                 nodes.append(.element(SwiftOfficeCore.XMLElement("\(prefix)br")))
             default:
@@ -347,17 +367,20 @@ extension WordDocument {
             }
         }
 
+        var repairedCanons: Set<String> = []
         for partPath in xmlPaths {
             guard var xml = try package.xmlPart(partPath, limits: limits) else { continue }
             var partModified = false
             for edit in substitutions where edit.apply(to: &xml.root) > 0 {
                 partModified = true
             }
-            if partModified {
+            let repaired = WordConformance.repairRoot(&xml.root, isSettings: false)
+            repairedCanons.insert(OPCPackage.canonicalKey(OPCPackage.normalizePartPath(partPath)))
+            if partModified || repaired {
                 try package.setXMLPart(partPath, contentType: nil, document: xml)
             }
         }
-        try WordConformance.repair(&package, mainPath: mainPath, limits: limits)
+        try WordConformance.repair(&package, mainPath: mainPath, limits: limits, skipping: repairedCanons)
         return try package.serialize(limits: limits)
     }
 

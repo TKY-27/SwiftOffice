@@ -157,7 +157,7 @@ struct RenderingFidelityTests {
         #expect(!cut.isEmpty && cut.count < 15 && long.hasPrefix(cut))
     }
 
-    @Test("Text finds its room without visiting every hidden column", .timeLimit(.minutes(15)), arguments: [true, false])
+    @Test("Text finds its room without visiting every hidden column", stopsEndlessLoops, arguments: [true, false])
     func overflowBesideManyHiddenColumns(isHidden: Bool) throws {
         let long = "A heading that is much longer than its column"
         let pages = try Self.sheet { sheet in

@@ -632,6 +632,7 @@ struct PPTBinaryImporter {
         var drawing: Data?
         var hasComments = false
         var hasTransition = false
+        var isHidden = false
     }
 
     struct StreamCollector {
@@ -654,9 +655,13 @@ struct PPTBinaryImporter {
                 "Macro-enabled legacy [MS-PPT] presentation blocked (set allowMacros: true to allow)"
             )
         }
-        guard let stream = cfb.streamData(atPath: "PP97_DUALSTORAGE/PowerPoint Document")
-            ?? cfb.streamData(atPath: "PowerPoint Document"), stream.count >= 8 else {
+        let dual = cfb.streamData(atPath: "PP97_DUALSTORAGE/PowerPoint Document")
+        guard let stream = dual ?? cfb.streamData(atPath: "PowerPoint Document"), stream.count >= 8 else {
             throw .damaged("Missing PowerPoint Document stream in [MS-PPT] container")
+        }
+        // Its slides are in other records, and the text is in this stream.
+        if dual == nil, cfb.streamData(atPath: "Text_Content") != nil {
+            throw .wrongFileType("PowerPoint 95 files cannot be opened")
         }
         let summaryAndCP = LegacyCFBHelper.readSummaryAndCodePage(from: cfb)
         let effectiveCP: UInt16 = {
@@ -821,6 +826,7 @@ struct PPTBinaryImporter {
                 if header.body.count >= 10 {
                     let start = header.body.startIndex
                     acc.hasTransition = header.body[start + 9] != 0 || header.body[start + 8] == 1
+                    acc.isHidden = header.body.count > 10 && header.body[start + 10] & 0x04 != 0
                 }
             } else if header.recType == 0x1388 {
                 acc.hasComments = PPTPictures.containsComment(header.body)
@@ -947,6 +953,7 @@ struct PPTBinaryImporter {
             var slide = buildSlide(
                 blocks: blocks, rawNotes: notes + collector.notesHeaders, headers: contPart?.headers ?? collector.slideHeaders
             )
+            slide.isHidden = contPart?.isHidden ?? false
             try pictures.add(contPart, to: &slide, index: idx)
             slides.append(slide)
         }

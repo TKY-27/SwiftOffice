@@ -489,7 +489,7 @@ extension FormulaEvaluationEngine {
                 ensureFormulasEvaluated(onSheetAt: sIdx, in: clamped)
                 let sheetCells = workbook.sheets[sIdx].cells
                 let hiddenSet = excludedRows.inSheet(workbook.sheets[sIdx])
-                if !ignoreNestedSubtotal && clamped.rowCount * clamped.columnCount > sheetCells.count * 2 {
+                if !ignoreNestedSubtotal && clamped.cellCount > sheetCells.count * 2 {
                     var addrs = sheetCells.keys.filter {
                         clamped.contains($0) && !hiddenSet.contains($0.row)
                     }
@@ -545,7 +545,7 @@ extension FormulaEvaluationEngine {
                 let sheetCells = workbook.sheets[sIdx].cells
                 let hiddenSet = excludedRows.inSheet(workbook.sheets[sIdx])
                 let sparseFastPath = clampToUsedBounds && !ignoreNestedSubtotal
-                    && clamped.rowCount * clamped.columnCount > sheetCells.count * 2
+                    && clamped.cellCount > sheetCells.count * 2
                 if sparseFastPath {
                     var addrs = sheetCells.keys.filter {
                         clamped.contains($0) && !hiddenSet.contains($0.row)
@@ -919,6 +919,7 @@ extension FormulaEvaluationEngine {
             return isText ? (f.isEmpty ? .error(.na) : .text("=" + f)) : .boolean(!f.isEmpty)
         }
         if norm.start == norm.end { return .scalar(inspect(norm.start)) }
+        guard allowsArray(rows: norm.rowCount, columns: norm.columnCount) else { throw .num }
         return .array((norm.start.row...norm.end.row).map { r in
             (norm.start.column...norm.end.column).map { c in inspect(CellAddress(uncheckedRow: r, column: c)) }
         })

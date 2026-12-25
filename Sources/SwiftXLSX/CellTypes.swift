@@ -80,6 +80,7 @@ public struct CellAddress: Hashable, Comparable, Sendable, Codable, CustomString
     }
 
     /// Letters of a column counted from 1: 28 gives `AB`. Below 1 the result is empty.
+    /// Excel has no column behind 16,384 (`XFD`), but its letters are given all the same.
     public static func columnName(for index: Int) -> String {
         guard index >= 1 else { return "" }
         var buf: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
@@ -300,6 +301,9 @@ public struct CellRange: Sendable, Hashable, Codable, CustomStringConvertible {
     public var columnCount: Int {
         abs(end.column - start.column) + 1
     }
+
+    /// A whole sheet has 2^34 cells, more than a 32-bit `Int` holds.
+    package var cellCount: Int64 { Int64(rowCount) * Int64(columnCount) }
 
     public func contains(_ address: CellAddress) -> Bool {
         let minR = min(start.row, end.row)
