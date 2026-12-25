@@ -82,8 +82,10 @@ struct ChartPointLooks: Sendable, Hashable {
 }
 
 extension OfficeColor {
-    /// One of `count` shades that run evenly from dark to light around the color itself.
+    /// One of `count` shades that run evenly from dark to light around the color itself. The color of text, mostly black, has
+    /// no darker shades and takes the greys that ECMA-376-1 §21.2.3.46 lists.
     func styleShade(_ index: Int, of count: Int) -> OfficeColor {
+        if self == .scheme(.text1) { return tinted([88.5, 55, 78, 92.5, 70, 30][index % 6]) }
         let step = -70 + 140 * Double(index + 1) / Double(count + 1)
         return step < -0.5 ? shaded(100 + step) : step > 0.5 ? tinted(100 - step) : self
     }

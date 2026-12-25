@@ -110,6 +110,11 @@ struct ChartPointTests {
         #expect(chart.series.allSatisfy { $0.color == nil }, "the public value stays as in the file")
     }
 
+    @Test func theFirstStyleGivesGreys() throws {
+        let fills = try Self.shapes(Self.chart(Self.root("pieChart", rest: "<c:style val=\"1\"/>"))).points.map(\.fill)
+        #expect(fills == [88.5, 55, 78].map { .solid(OfficeColor.scheme(.text1).tinted($0)) })
+    }
+
     @Test func theStyleOfAChartKeepsTheFillOfASeries() throws {
         let gradient = """
         <a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs>\
