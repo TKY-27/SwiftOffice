@@ -12,6 +12,31 @@ import Testing
         #expect(xml == "_xlfn.UNIQUE(" + ref + ")")
     }
 
+    /// Excel shows `#REF!` or refuses the file if it holds the short form.
+    @Test(arguments: [
+        ("Sales[@Net]*2", "Sales[[#This Row],[Net]]*2"),
+        ("[@Net]*2", "[[#This Row],[Net]]*2"),
+        ("SUM(Sales[@[Net sales]])", "SUM(Sales[[#This Row],[Net sales]])"),
+        ("SUM(Sales[@[Net]:[Gross]])", "SUM(Sales[[#This Row],[Net]:[Gross]])"),
+        ("COLUMNS(Sales[@])", "COLUMNS(Sales[#This Row])"),
+        ("SUM(Sales[@['@ home]])", "SUM(Sales[[#This Row],['@ home]])"),
+        ("SUM( Sales['@Net] )&\"[@Net]\"", "SUM( Sales['@Net] )&\"[@Net]\"")
+    ])
+    func rowReferencesAreSavedInTheirLongForm(shown: String, saved: String) throws {
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(shown) == saved)
+        #expect(ExcelNameNormalizer.qualifyFormulaForXML(saved) == saved)
+        #expect(try FormulaParser().parse(shown) == FormulaParser().parse(saved))
+    }
+
+    @Test func aReferenceToTheRowIsNotAnArrayFormula() throws {
+        var book = try sample()
+        book.recalculate()
+        let sheet = try #require(try OPCPackage(data: book.data()).partData("/xl/worksheets/sheet1.xml"))
+        let xml = String(decoding: sheet, as: UTF8.self)
+        #expect(xml.contains("<c r=\"B2\"><f>[[#This Row],[Net]]*2</f><v>6</v></c>"))
+        #expect(xml.contains("<formula>[[#This Row],[Net]]&gt;1</formula>"))
+    }
+
     private func sample() throws -> Workbook {
         let range = try CellRange("A1:B2")
         let table = SpreadsheetTable(name: "Sales", sheetName: "Data", range: range, columnNames: ["Net", "Gross"])
@@ -38,7 +63,7 @@ import Testing
         book.sheets[0]["D2"] = Cell(formula: literal)
         book.sheets[0]["A1"] = "Net sales"
         #expect(book.sheets[0].tables[0].columnNames == ["Net sales", "Gross"])
-        #expect(book.sheets[0]["B2"]?.formula == "[@[Net sales]]*2")
+        #expect(book.sheets[0]["B2"]?.formula == "[[#This Row],[Net sales]]*2")
         book.sheets[0].tables[0].name = "Revenue"
         book.sheets[0].tables[0].columnNames[1] = "Total"
         #expect(book.replaceText("Net sales", with: "Earnings") == 1)
@@ -48,12 +73,12 @@ import Testing
         for result in [book, try Workbook(data: book.data())] {
             let sheet = result.sheets[0]
             #expect(sheet["B1"]?.value == .text("Total"))
-            #expect(sheet["B2"]?.formula == "[@Final]*2")
+            #expect(sheet["B2"]?.formula == "[[#This Row],[Final]]*2")
             #expect(sheet["D1"]?.formula == "SUM(Figures[Final])")
             #expect(sheet["D2"]?.formula == literal)
             #expect(sheet.tables[0].columnNames == ["Final", "Total"])
             #expect(sheet.dataValidations.first?.formula1 == "Figures[Final]")
-            #expect(sheet.conditionalFormats.first?.formulas == ["[@Final]>1"])
+            #expect(sheet.conditionalFormats.first?.formulas == ["[[#This Row],[Final]]>1"])
             #expect(result.definedNames["Span"] == "Figures[[#Headers],[Final]:[Total]]")
             #expect(!result.validate().issues.contains { $0.code.contains("MISSING_TABLE") })
         }
@@ -108,8 +133,8 @@ import Testing
         book.sheets[0].tables[1].columnNames[0] = "Cost"
         let read = try Workbook(data: book.data())
         #expect(read.sheets[0]["A4"]?.value == .number(99))
-        #expect(read.sheets[0]["B4"]?.formula == "[@Cost]+Sales[Delta]")
-        #expect(read.sheets[0]["B2"]?.formula == "[@Delta]*2")
+        #expect(read.sheets[0]["B4"]?.formula == "[[#This Row],[Cost]]+Sales[Delta]")
+        #expect(read.sheets[0]["B2"]?.formula == "[[#This Row],[Delta]]*2")
     }
 
     @Test func shrinkingTableReportsMissingColumnsWithoutRetargeting() throws {
