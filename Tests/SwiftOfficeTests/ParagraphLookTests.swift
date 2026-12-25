@@ -184,7 +184,7 @@ struct ParagraphLookTests {
         #expect(try abs(Self.box(255, height: nil).frame.height.points - 19 * 15) < 1)
         // Without an alignment, falling text ends at the right side, and upright text stands on its bottom.
         #expect(try Self.box(-30).text.paragraphs[0].style.alignment == .trailing && Self.box(90).text.verticalAnchor == .bottom)
-        #expect(try Self.box(90, .leading).text.verticalAnchor == .top && Self.box(-90, .leading).text.verticalAnchor == .bottom)
+        #expect(try Self.box(90, .left).text.verticalAnchor == .top && Self.box(-90, .left).text.verticalAnchor == .bottom)
         #expect(try Self.box(45, height: nil).frame.midY.points - half >= cell.y.points)
     }
 }
