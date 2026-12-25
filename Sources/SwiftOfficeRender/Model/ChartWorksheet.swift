@@ -121,6 +121,7 @@ struct ChartSheetXML {
         switch value {
         case .number(let value): number = value
         case .text(let text): number = wasNumber && !keepsText ? Double(text) : nil
+        case .blank: break
         }
         if let number {
             node.children.insert(.element(XMLElement(prefix + "v", text: DrawingMLChartWriter.formatNumericValue(number))), at: 0)

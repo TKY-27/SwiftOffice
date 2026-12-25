@@ -37,35 +37,29 @@ final class WorksheetReferences {
         let visible = xml.firstChild(localName: "chart")?.firstChild(localName: "plotVisOnly")?[attribute: "val"]
         let skipHidden = rendering && !["0", "false", "off"].contains(visible ?? "1")
         var failure: Error?
-        var format: String?
-        var result = DrawingMLChartReader.read(xml, markGaps: rendering, worksheetValues: { expression, field in
+        let result = DrawingMLChartReader.read(xml, markGaps: rendering, worksheetValues: { expression, field in
             guard failure == nil else { return nil }
             do {
-                let points = try self.points(expression, on: sheet, numeric: field != "cat" && field != "tx",
+                var points = try self.points(expression, on: sheet, numeric: field != "cat" && field != "tx",
                                              visibleOnly: skipHidden && field != "tx", mode: .read)
-                if ["val", "yVal"].contains(field), format == nil { format = points?.format }
-                return points?.values
+                if field != "cat" || !rendering { points?.numbers = nil }
+                // The model shows the format of the chart, and pages that of the cells.
+                if !rendering { points?.format = nil }
+                return points
             } catch {
                 failure = error
                 return nil
             }
         })
         if let failure { throw failure }
-        // The copy of the data in a new chart does not know the format of the cells yet.
-        if rendering, let format, result?.numberFormat == "General" { result?.numberFormat = format }
         return result
     }
 
     private enum Mode { case read, create, update }
 
-    private struct Points {
-        var values: [String] = []
-        var format: String?
-    }
-
     private func points(
         _ expression: String, on sheet: Worksheet, numeric: Bool, visibleOnly: Bool, mode: Mode
-    ) throws -> Points? {
+    ) throws -> ChartCells? {
         guard expression.utf8.count <= 1024 else { return nil }
         var text = expression.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("=") { text.removeFirst() }
@@ -78,7 +72,7 @@ final class WorksheetReferences {
         let original = originals?[target.name.lowercased()]
         // Without an original, the reference meant another sheet in the file, or none.
         var changed = original == nil && (mode == .update || originals != nil), found = false
-        var points = Points()
+        var points = ChartCells(numbers: [])
         for row in area.start.row...area.end.row {
             for column in area.start.column...area.end.column {
                 let cell = target[row, column]
@@ -103,6 +97,13 @@ final class WorksheetReferences {
                         value = SpreadsheetFormat.display(cell, epoch1904: epoch1904)
                     }
                 } else { value = "" }
+                switch cell?.value {
+                case nil, .blank: points.numbers?.append("")
+                case .number(let number): points.numbers?.append(SpreadsheetFormat.losslessXMLNumberString(number))
+                case .date(let date):
+                    points.numbers?.append(SpreadsheetFormat.general(SpreadsheetFormat.serial(date, epoch1904: epoch1904)))
+                default: points.numbers = nil
+                }
                 guard value.utf8.count <= textBytes else { throw OfficeError.limitExceeded("Chart reference budget exceeded") }
                 textBytes -= value.utf8.count
                 points.values.append(value)

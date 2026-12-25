@@ -111,6 +111,14 @@ Single bars and slices keep their own fill, line and distance from the middle, a
 
 Axes run as the file says. As in Office, bar charts start at the bottom, unless their categories are in reverse order. The labels of an axis stand beside it, also when it crosses the middle of the chart. A legend at the side lists clustered bars and stacks in the order in which they stand. Axis titles stay at the left and at the bottom.
 
+Limits, units, logarithmic scales and number formats of value axes are those of the file, also for a second axis and for both axes of a scatter chart. Data beyond the limits is cut off. Where the file leaves the choice to the program, the steps can differ from those in Office. The labels of an axis with too little room are thinned out and never turned.
+
+Categories with dates stand at their dates, by day, month or year. Office does the same if the file names a date axis, or if the data has the format of a date and the axis is automatic.
+
+Labels of points show what the file asks for: value, percentage, names, text of its own, with number format, separator and position. Places that someone dragged by hand, and fonts and fills of labels, are ignored. Labels that cover each other shrink, and then disappear.
+
+Points without a value leave a gap, count as zero, or are bridged by the line, as the file says. As in Office, stacks have no gaps, and without a word in the file there is a gap.
+
 ## Limits
 
 These throw `OfficeError.limitExceeded`:

@@ -1,6 +1,21 @@
 import Foundation
 import SwiftOfficeCore
 
+/// What the cells of a reference in a chart hold now.
+package struct ChartCells {
+    package var values: [String]
+    /// The number format of the first cell with a value.
+    package var format: String?
+    /// The same as numbers, if all of them are, for an axis that shows them in a format of its own.
+    package var numbers: [String]?
+
+    package init(values: [String] = [], format: String? = nil, numbers: [String]? = nil) {
+        self.values = values
+        self.format = format
+        self.numbers = numbers
+    }
+}
+
 package enum DrawingMLChartReader {
     static let ignoredPlotChildren: Set<String> = [
         "layout", "catAx", "valAx", "dateAx", "serAx", "spPr", "dTable", "extLst"
@@ -11,7 +26,7 @@ package enum DrawingMLChartReader {
         values: ((String) -> [String])? = nil,
         preferReferencedValues: Bool = true,
         markGaps: Bool = false,
-        worksheetValues: ((String, String) -> [String]?)? = nil
+        worksheetValues: ((String, String) -> ChartCells?)? = nil
     ) -> OfficeChart? {
         guard let chartEl = chartSpaceRoot.firstChild(localName: "chart"),
               let plotArea = chartEl.firstChild(localName: "plotArea") else {
@@ -24,18 +39,21 @@ package enum DrawingMLChartReader {
             return nil
         }
 
-        let blanks = chartEl.firstChild(localName: "dispBlanksAs")?[attribute: "val"] ?? "gap"
+        // Without the attribute it is `zero` (ECMA-376-1 §21.2.2.42). Without the element, Office leaves gaps.
+        let blanks = chartEl.firstChild(localName: "dispBlanksAs").map { $0[attribute: "val"] ?? "zero" }
+            .flatMap(ChartBlanks.init) ?? .gap
         let resolver = ValueResolver(values: values, preferReferenced: preferReferencedValues,
-                                     worksheetValues: worksheetValues, markGaps: markGaps && blanks == "gap")
+                                     worksheetValues: worksheetValues, markGaps: markGaps && blanks != .zero)
         let titleNode = chartEl.firstChild(localName: "title")
         let inlineTitle = parseChartTitle(titleNode)
         let title: String? = preferReferencedValues
-            ? (resolver.referenced(titleNode?.firstChild(localName: "tx"))?.first ?? inlineTitle)
-            : (inlineTitle ?? resolver.referenced(titleNode?.firstChild(localName: "tx"))?.first)
+            ? (resolver.firstReferenced(titleNode?.firstChild(localName: "tx")) ?? inlineTitle)
+            : (inlineTitle ?? resolver.firstReferenced(titleNode?.firstChild(localName: "tx")))
 
-        let axisMeta = parseAxisMetadata(plotArea: plotArea, primaryKind: primaryKind)
+        var axisMeta = parseAxisMetadata(plotArea: plotArea, primaryKind: primaryKind)
+        axisMeta.layout.blanks = blanks
+        axisMeta.layout.uses1904DateSystem = chartSpaceRoot.uses1904DateSystem
         let legendPosition = parseLegendPosition(chartEl.firstChild(localName: "legend"))
-        let (showsDataLabels, showsPercentLabels) = parseDataLabelFlags(plotCharts: plotCharts)
         let parsedSeries = parseAllPlotSeries(
             plotCharts: plotCharts,
             primaryKind: primaryKind,
@@ -43,9 +61,12 @@ package enum DrawingMLChartReader {
             resolver: resolver
         )
 
-        var categories = parsedSeries.categories
-        let isXYPrimary = primaryKind == .scatter || primaryKind == .scatterLines || primaryKind == .bubble
-        if categories.isEmpty, !isXYPrimary,
+        applySourceFormats(parsedSeries, to: &axisMeta.layout)
+        var categories = parsedSeries.categories.values
+        if let axis = firstCategoryAxis(in: plotArea, kind: primaryKind) {
+            categories = applyNumbers(of: parsedSeries.categories, on: axis, to: &axisMeta.layout) ?? categories
+        }
+        if categories.isEmpty, !primaryKind.isXY,
            let maxLen = parsedSeries.series.map({ $0.values.count }).max(), maxLen > 0 {
             categories = (1...maxLen).map { "\($0)" }
         }
@@ -56,19 +77,23 @@ package enum DrawingMLChartReader {
             categories: categories,
             series: parsedSeries.series,
             legendPosition: legendPosition,
-            showsDataLabels: showsDataLabels,
+            showsDataLabels: parsedSeries.series.contains { !$0.labels.series.isEmpty },
             numberFormat: ownNumberFormat(of: plotArea, kind: primaryKind) ?? parsedSeries.numberFormat,
             categoryAxisTitle: axisMeta.catAxisTitle,
             valueAxisTitle: axisMeta.valAxisTitle,
             secondaryValueAxisTitle: axisMeta.secondaryValAxisTitle,
-            showsPercentDataLabels: showsPercentLabels,
+            showsPercentDataLabels: parsedSeries.series.contains { $0.labels.series.showsPercent },
             primaryAxisCrosses: axisMeta.primaryCrosses,
             primaryAxisCrossesAt: axisMeta.primaryCrossesAt,
             secondaryAxisCrosses: axisMeta.secondaryCrosses,
             secondaryAxisCrossesAt: axisMeta.secondaryCrossesAt,
-            reversesCategories: axisMeta.reversesCategories
+            reversesCategories: axisMeta.reversesCategories,
+            valueAxisScale: axisMeta.valueScale,
+            secondaryValueAxisScale: axisMeta.secondaryValueScale,
+            xAxisScale: axisMeta.xScale
         )
         chart.axes = axisMeta.layout
+        chart.keepLabelsOfFile()
         return chart
     }
 
@@ -76,36 +101,60 @@ package enum DrawingMLChartReader {
     private static func ownNumberFormat(of plotArea: SwiftOfficeCore.XMLElement, kind: ChartKind) -> String? {
         let percent: Set<ChartKind> = [.columnPercentStacked, .barPercentStacked, .linePercentStacked, .areaPercentStacked]
         guard !percent.contains(kind) else { return nil }
-        let axes = plotArea.children(localName: "valAx")
-        let isXY = kind == .scatter || kind == .scatterLines || kind == .bubble
-        let format = (isXY ? axes.dropFirst().first : axes.first)?.firstChild(localName: "numFmt")
-        guard let format, parseOptionalBool(format[attribute: "sourceLinked"]) != true,
-              let code = nonEmpty(format[attribute: "formatCode"]), code != "General" else { return nil }
-        return code
+        let axes = valueAxisIndices(in: plotArea, isXY: kind.isXY)
+        guard let index = kind.isXY ? axes.dropFirst().first : axes.first,
+              case .element(let axis) = plotArea.children[index] else { return nil }
+        return ownNumberFormat(of: axis)
+    }
+
+    /// The number format of an axis, unless it takes that of its data.
+    static func ownNumberFormat(of axis: SwiftOfficeCore.XMLElement?) -> String? {
+        guard let format = axis?.firstChild(localName: "numFmt"),
+              parseOptionalBool(format[attribute: "sourceLinked"]) != true else { return nil }
+        return nonEmpty(format[attribute: "formatCode"])
     }
 
     struct ValueResolver {
         let values: ((String) -> [String])?
         let preferReferenced: Bool
-        let worksheetValues: ((String, String) -> [String]?)?
+        let worksheetValues: ((String, String) -> ChartCells?)?
         let markGaps: Bool
 
-        func referenced(_ container: SwiftOfficeCore.XMLElement?) -> [String]? {
-            guard let container, let reference = container.firstChild(localName: "strRef")
-                    ?? container.firstChild(localName: "numRef"),
-                  let formula = reference.firstChild(localName: "f")?.textContent else { return nil }
+        private func referenced(_ container: SwiftOfficeCore.XMLElement) -> ChartCells? {
+            guard let formula = (container.firstChild(localName: "strRef") ?? container.firstChild(localName: "numRef"))?
+                .firstChild(localName: "f")?.textContent else { return nil }
             if let worksheetValues { return worksheetValues(formula, container.localName) }
-            guard let values else { return nil }
-            let entries = values(formula)
-            return entries.isEmpty ? nil : entries
+            let entries = values?(formula) ?? []
+            return entries.isEmpty ? nil : ChartCells(values: entries)
         }
 
-        func resolvePoints(_ container: SwiftOfficeCore.XMLElement?, cached: [String]) -> [String] {
-            if preferReferenced {
-                return referenced(container) ?? cached
+        func firstReferenced(_ container: SwiftOfficeCore.XMLElement?) -> String? { container.flatMap(referenced)?.values.first }
+
+        /// Names, categories or values: those of the cells, or the copy that the chart has of them.
+        func points(_ container: SwiftOfficeCore.XMLElement?) -> ChartCells {
+            guard let container else { return ChartCells() }
+            let cache = container.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
+                ?? container.firstChild(localName: "numLit")
+            let cached = ChartCells(values: container.points)
+            var result = preferReferenced || cached.values.isEmpty ? referenced(container) ?? cached : cached
+            result.format = result.format ?? nonEmptyElementText(cache?.firstChild(localName: "formatCode"))
+            if worksheetValues == nil, cache != nil, result.values.allSatisfy({ $0.isEmpty || number($0) != nil }) {
+                result.numbers = result.values
             }
-            return cached.isEmpty ? (referenced(container) ?? []) : cached
+            return result
         }
+    }
+
+    static func number(_ text: String) -> Double? {
+        Double(text.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isFinite ? $0 : nil }
+    }
+
+    struct ParsedSeries {
+        var categories = ChartCells()
+        var series: [ChartSeries] = []
+        var numberFormat = "General"
+        /// The number format of X values.
+        var xFormat: String?
     }
 
     private struct AxisMetadata {
@@ -119,6 +168,9 @@ package enum DrawingMLChartReader {
         var secondaryCrossesAt: Double?
         var reversesCategories = false
         var layout = ChartAxisLayout()
+        var valueScale = ChartAxisScale()
+        var secondaryValueScale = ChartAxisScale()
+        var xScale = ChartAxisScale()
     }
 
     private struct ParsedCrossing {
@@ -168,8 +220,9 @@ package enum DrawingMLChartReader {
         meta.layout.valueLabels = labels(of: value)
         let crossing = parseAxisCrossing(from: value)
         meta.layout.valueAxisCrosses = crossing.crosses
-        // On a date axis this is a day, not the number of a category.
-        if category?.localName != "dateAx" { meta.layout.valueAxisCrossesAt = crossing.crossesAt }
+        meta.layout.valueAxisCrossesAt = crossing.crossesAt
+        meta.valueScale = scale(of: value)
+        meta.layout.minorGrid = ChartAxisLayout.MinorGrid(value)
     }
 
     private static func parseAxisMetadata(
@@ -177,13 +230,14 @@ package enum DrawingMLChartReader {
         primaryKind: ChartKind
     ) -> AxisMetadata {
         let valAxes = plotArea.children(localName: "valAx")
-        let isXYPrimary = primaryKind == .scatter || primaryKind == .scatterLines || primaryKind == .bubble
-        if isXYPrimary {
-            return parseXYAxisMetadata(valAxes: valAxes)
+        if primaryKind.isXY {
+            return parseXYAxisMetadata(valAxes: valueAxisIndices(in: plotArea, isXY: true).compactMap { index in
+                if case .element(let axis) = plotArea.children[index] { axis } else { nil }
+            })
         }
 
         var meta = AxisMetadata()
-        let catAxes = plotArea.children(localName: "catAx") + plotArea.children(localName: "dateAx")
+        let catAxes = plotArea.elementChildren.filter { ["catAx", "dateAx"].contains($0.localName) }
         meta.catAxisTitle = catAxes.first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
         meta.valAxisTitle = valAxes.first.flatMap { parseChartTitle($0.firstChild(localName: "title")) }
         for secAx in valAxes.dropFirst() {
@@ -196,9 +250,16 @@ package enum DrawingMLChartReader {
         }
         applyCartesianAxisCrossings(catAxes: catAxes, valAxes: valAxes, into: &meta)
         applyLayout(category: catAxes.first, value: valAxes.first, into: &meta)
-        meta.layout.reversesSecondaryValues = isReversed(valAxes.dropFirst().first)
-        meta.layout.secondaryValueLabels = labels(of: valAxes.dropFirst().first)
+        applySecondary(value: valAxes.dropFirst().first, into: &meta)
         return meta
+    }
+
+    private static func applySecondary(value axis: SwiftOfficeCore.XMLElement?, into meta: inout AxisMetadata) {
+        meta.layout.reversesSecondaryValues = isReversed(axis)
+        meta.layout.secondaryValueLabels = labels(of: axis)
+        meta.layout.secondaryFormat = ownNumberFormat(of: axis)
+        meta.layout.secondaryMinorGrid = ChartAxisLayout.MinorGrid(axis)
+        meta.secondaryValueScale = scale(of: axis)
     }
 
     private static func parseXYAxisMetadata(valAxes: [SwiftOfficeCore.XMLElement]) -> AxisMetadata {
@@ -209,6 +270,21 @@ package enum DrawingMLChartReader {
         meta.primaryCrosses = xCross.crosses
         meta.primaryCrossesAt = xCross.crossesAt
         applyLayout(category: valAxes.first, value: valAxes.dropFirst().first, into: &meta)
+        meta.xScale = scale(of: valAxes.first)
+        meta.layout.xMinorGrid = ChartAxisLayout.MinorGrid(valAxes.first)
+        meta.layout.categoryFormat = ownNumberFormat(of: valAxes.first)
+        if valAxes.count > 3 {
+            meta.secondaryAxisIDs = Set(valAxes.dropFirst(2).compactMap(\.axisID))
+            meta.secondaryValAxisTitle = parseChartTitle(valAxes[3].firstChild(localName: "title"))
+            applySecondary(value: valAxes[3], into: &meta)
+            // Without a second X axis to be seen, all series share the first one.
+            if labels(of: valAxes[2]) != .deleted {
+                meta.layout.secondaryX = ChartAxisLayout.SecondaryX(
+                    scale: scale(of: valAxes[2]), isReversed: isReversed(valAxes[2]), labels: labels(of: valAxes[2]),
+                    format: ownNumberFormat(of: valAxes[2])
+                )
+            }
+        }
         return meta
     }
 
@@ -243,23 +319,91 @@ package enum DrawingMLChartReader {
         return ChartLegendPosition(rawValue: rawPos) ?? .bottom
     }
 
-    private static func parseDataLabelFlags(
-        plotCharts: [SwiftOfficeCore.XMLElement]
-    ) -> (showsValues: Bool, showsPercent: Bool) {
-        var (showsDataLabels, showsPercentLabels) = (false, false)
-        for chartNode in plotCharts {
-            guard let dLbls = chartNode.firstChild(localName: "dLbls") else { continue }
-            let showVal = parseOptionalBool(dLbls.firstChild(localName: "showVal")?.attribute(localName: "val")) == true
-            let showPct = parseOptionalBool(dLbls.firstChild(localName: "showPercent")?.attribute(localName: "val")) == true
-            let showOther = ["showCatName", "showSerName", "showBubbleSize"].contains {
-                parseOptionalBool(dLbls.firstChild(localName: $0)?.attribute(localName: "val")) == true
-            }
-            if showVal || showPct || showOther { showsDataLabels = true }
-            if showPct { showsPercentLabels = true }
+}
+
+// MARK: - Limits, Units and Formats of Axes
+
+extension DrawingMLChartReader {
+    /// The value axes in the order of the model: the main one and the second one, or X and Y of both pairs.
+    static func valueAxisIndices(in plotArea: SwiftOfficeCore.XMLElement, isXY: Bool) -> [Int] {
+        let indices = plotArea.children.indices.filter { index in
+            if case .element(let node) = plotArea.children[index] { node.localName == "valAx" } else { false }
         }
-        return (showsDataLabels, showsPercentLabels)
+        guard isXY else { return indices }
+        func axis(_ index: Int) -> SwiftOfficeCore.XMLElement? {
+            if case .element(let node) = plotArea.children[index] { node } else { nil }
+        }
+        func stands(_ index: Int, at sides: String) -> Bool {
+            sides.contains(axis(index)?.firstChild(localName: "axPos")?.attribute(localName: "val") ?? "-")
+        }
+        var result: [Int] = []
+        for ids in plotArea.elementChildren.filter({ !ignoredPlotChildren.contains($0.localName) }).map(\.axisIDs) {
+            let pair = indices.filter { axis($0)?.axisID.map(ids.contains) == true && !result.contains($0) }
+            guard pair.count == 2 else { continue }
+            result += stands(pair[0], at: "lr") && stands(pair[1], at: "tb") ? pair.reversed() : pair
+        }
+        return result + indices.filter { !result.contains($0) }
     }
 
+    private static func number(_ name: String, of node: SwiftOfficeCore.XMLElement?) -> Double? {
+        node?.firstChild(localName: name)?.attribute(localName: "val").flatMap(number)
+    }
+
+    static func scale(of axis: SwiftOfficeCore.XMLElement?) -> ChartAxisScale {
+        let scaling = axis?.firstChild(localName: "scaling")
+        return ChartAxisScale(
+            minimum: number("min", of: scaling), maximum: number("max", of: scaling), majorUnit: number("majorUnit", of: axis),
+            logarithmBase: number("logBase", of: scaling)
+        )
+    }
+
+    /// Second axes and those of X values show the format of their data, unless they have their own.
+    private static func applySourceFormats(_ parsed: ParsedSeries, to layout: inout ChartAxisLayout) {
+        func special(_ format: String?) -> String? { format == "General" ? nil : format }
+        let second = parsed.series.first(where: \.usesSecondaryAxis)?.labels.sourceFormat, x = special(parsed.xFormat)
+        layout.secondaryFormat = layout.secondaryFormat ?? special(second)
+        layout.categoryFormat = layout.categoryFormat ?? x
+        if layout.secondaryX?.format == nil { layout.secondaryX?.format = x }
+    }
+
+    /// The axis of the categories, if it can have dates.
+    private static func firstCategoryAxis(in plotArea: SwiftOfficeCore.XMLElement, kind: ChartKind) -> SwiftOfficeCore.XMLElement? {
+        guard !kind.isXY else { return nil }
+        return plotArea.elementChildren.first { ["catAx", "dateAx"].contains($0.localName) }
+    }
+
+    /// Sets the format of categories that are numbers, and makes their axis a date axis if they are dates. Gives the
+    /// categories as numbers where the axis needs them.
+    private static func applyNumbers(
+        of cells: ChartCells, on axis: SwiftOfficeCore.XMLElement, to layout: inout ChartAxisLayout
+    ) -> [String]? {
+        // On a date axis this is a day, not the number of a category.
+        let crossing = layout.valueAxisCrossesAt
+        if axis.localName == "dateAx" { layout.valueAxisCrossesAt = nil }
+        guard let numbers = cells.numbers, numbers.contains(where: { !$0.isEmpty }) else { return nil }
+        let own = ownNumberFormat(of: axis)
+        layout.categoryFormat = own ?? cells.format
+        // Office looks at the data unless the file says which of the two axes it is.
+        let isAutomatic = axis.firstChild(localName: "auto").map { parseOptionalBool($0.attribute(localName: "val")) ?? true } ?? true
+        let isDateAxis = axis.localName == "dateAx"
+        let hasDates = isAutomatic ? SpreadsheetFormat.isDate(cells.format) || isDateAxis && SpreadsheetFormat.isDate(own) : isDateAxis
+        guard hasDates, numbers.allSatisfy({ $0.isEmpty || (0..<2_958_466).contains(Double($0) ?? -1) }) else {
+            return own == nil ? nil : numbers
+        }
+        func unit(_ name: String) -> ChartDateAxis.Unit? {
+            axis.firstChild(localName: name).map { ChartDateAxis.Unit(rawValue: $0.attribute(localName: "val") ?? "days") ?? .days }
+        }
+        let scaling = scale(of: axis)
+        layout.dates = ChartDateAxis(
+            base: unit("baseTimeUnit"),
+            major: scaling.majorUnit.map {
+                ChartDateAxis.Step(count: clampedInt($0, min: 1, max: 1_000_000), unit: unit("majorTimeUnit") ?? .days)
+            },
+            minimum: scaling.minimum, maximum: scaling.maximum
+        )
+        layout.valueAxisCrossesAt = crossing
+        return numbers
+    }
 }
 
 // MARK: - Series and XML Cache Helpers
@@ -270,16 +414,12 @@ extension DrawingMLChartReader {
         primaryKind: ChartKind,
         secondaryAxisIDs: Set<String>,
         resolver: ValueResolver
-    ) -> (categories: [String], series: [ChartSeries], numberFormat: String) {
-        var categories: [String] = []
-        var series: [ChartSeries] = []
-        var numberFormat = "General"
-
+    ) -> ParsedSeries {
+        var result = ParsedSeries()
         for (pIdx, chartNode) in plotCharts.enumerated() {
             let nodeKind = parseChartKind(chartNode) ?? primaryKind
             let seriesKindOverride: ChartKind? = (pIdx > 0 && nodeKind != primaryKind) ? nodeKind : nil
-            let nodeAxIDs = Set(chartNode.children(localName: "axId").compactMap { nonEmpty($0.attribute(localName: "val")) })
-            let usesSecondary = !secondaryAxisIDs.isDisjoint(with: nodeAxIDs)
+            let usesSecondary = !secondaryAxisIDs.isDisjoint(with: chartNode.axisIDs)
             let isVaried = parseOptionalBool(chartNode.firstChild(localName: "varyColors")?.attribute(localName: "val")) == true
             let isXY = chartNode.localName == "scatterChart" || chartNode.localName == "bubbleChart"
 
@@ -287,95 +427,50 @@ extension DrawingMLChartReader {
                 let nameNode = serEl.firstChild(localName: "tx")
                 let inlineName = parseChartSeriesName(nameNode)
                 let serName = (resolver.preferReferenced
-                    ? (resolver.referenced(nameNode)?.first ?? inlineName)
-                    : (inlineName ?? resolver.referenced(nameNode)?.first)) ?? ""
+                    ? (resolver.firstReferenced(nameNode) ?? inlineName)
+                    : (inlineName ?? resolver.firstReferenced(nameNode))) ?? ""
                 let spPr = serEl.firstChild(localName: "spPr")
                 let serColor = spPr?.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
                     ?? spPr?.firstChild(localName: "ln")?.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
 
-                if isXY {
-                    let xy = parseXYSeries(
-                        serEl: serEl, serName: serName, serColor: serColor,
-                        seriesKindOverride: seriesKindOverride, usesSecondary: usesSecondary,
-                        resolver: resolver, categories: &categories, numberFormat: &numberFormat
-                    )
-                    series.append(xy)
-                } else {
-                    if categories.isEmpty, let catEl = serEl.firstChild(localName: "cat") {
-                        categories = resolver.resolvePoints(catEl, cached: parseChartStringPoints(catEl))
-                    }
-                    let valueNode = serEl.firstChild(localName: "val")
-                    let cache = valueNode?.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
-                        ?? valueNode?.firstChild(localName: "numLit")
-                    if let fmt = nonEmptyElementText(cache?.firstChild(localName: "formatCode")),
-                       !usesSecondary, numberFormat == "General" {
-                        numberFormat = fmt
-                    }
-                    let points = resolver.resolvePoints(valueNode, cached: extractCachedStringPoints(from: cache))
-                    var item = ChartSeries(
-                        name: serName,
-                        values: points.map { Double($0) ?? 0 },
-                        color: serColor,
-                        seriesKind: seriesKindOverride,
-                        usesSecondaryAxis: usesSecondary
-                    )
-                    item.looks = ChartPointLooks(series: serEl, color: serColor, isVaried: isVaried)
-                    if resolver.markGaps { item.gaps = Set(points.indices.filter { points[$0].isEmpty }) }
-                    series.append(item)
-                }
+                if !isXY, result.categories.values.isEmpty { result.categories = resolver.points(serEl.firstChild(localName: "cat")) }
+                let points = resolver.points(serEl.firstChild(localName: isXY ? "yVal" : "val"))
+                if let format = points.format, !usesSecondary, result.numberFormat == "General" { result.numberFormat = format }
+                // Also a value such as `#N/A` is none.
+                let numbers = points.values.map(number)
+                var item = ChartSeries(
+                    name: serName, values: numbers.map { $0 ?? 0 }, color: serColor, seriesKind: seriesKindOverride,
+                    usesSecondaryAxis: usesSecondary, blankPoints: Set(numbers.indices.filter { numbers[$0] == nil })
+                )
+                if isXY { readXValuesAndSizes(of: serEl, resolver: resolver, into: &item, result: &result) }
+                if !isXY { item.looks = ChartPointLooks(series: serEl, color: serColor, isVaried: isVaried) }
+                item.labels = ChartPointLabels(series: serEl, plot: chartNode, sourceFormat: points.format)
+                result.series.append(item)
             }
         }
-        return (categories, series, numberFormat)
+        return result
     }
 
-    private static func parseXYSeries(
-        serEl: SwiftOfficeCore.XMLElement,
-        serName: String,
-        serColor: OfficeColor?,
-        seriesKindOverride: ChartKind?,
-        usesSecondary: Bool,
-        resolver: ValueResolver,
-        categories: inout [String],
-        numberFormat: inout String
-    ) -> ChartSeries {
-        let xNode = serEl.firstChild(localName: "xVal")
-        let yNode = serEl.firstChild(localName: "yVal")
-        let bNode = serEl.firstChild(localName: "bubbleSize")
-
-        let xPts = resolver.resolvePoints(xNode, cached: parseChartStringPoints(xNode))
-        let yCache = yNode?.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
-            ?? yNode?.firstChild(localName: "numLit")
-        let yPts = resolver.resolvePoints(yNode, cached: extractCachedStringPoints(from: yCache))
-        let bPts = resolver.resolvePoints(bNode, cached: parseChartStringPoints(bNode))
-
-        if let fmt = nonEmptyElementText(yCache?.firstChild(localName: "formatCode")), numberFormat == "General" {
-            numberFormat = fmt
+    private static func readXValuesAndSizes(
+        of serEl: SwiftOfficeCore.XMLElement, resolver: ValueResolver, into item: inout ChartSeries, result: inout ParsedSeries
+    ) {
+        let xPoints = resolver.points(serEl.firstChild(localName: "xVal"))
+        let sizes = resolver.points(serEl.firstChild(localName: "bubbleSize")).values
+        result.xFormat = result.xFormat ?? xPoints.format
+        // A missing X value does not matter where there is no Y value either.
+        let numericX = xPoints.values.indices.compactMap { index in
+            xPoints.values[index].isEmpty && (resolver.markGaps || item.blankPoints.contains(index)) ? 0 : number(xPoints.values[index])
         }
-        let numericX = xPts.compactMap { value in
-            resolver.markGaps && value.isEmpty ? 0 : Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !xPoints.values.isEmpty, numericX.count == xPoints.values.count {
+            item.xValues = numericX
+        } else if result.categories.values.isEmpty {
+            result.categories.values = xPoints.values
         }
-        let xVals: [Double]?
-        if !xPts.isEmpty && numericX.count == xPts.count {
-            xVals = numericX
-        } else {
-            if categories.isEmpty && !xPts.isEmpty { categories = xPts }
-            xVals = nil
+        if !sizes.isEmpty { item.bubbleSizes = sizes.map { max(0, number($0) ?? 0) } }
+        guard resolver.markGaps else { return }
+        for values in [xPoints.values, sizes] {
+            item.blankPoints.formUnion(values.indices.filter { values[$0].isEmpty && item.values.indices.contains($0) })
         }
-        var item = ChartSeries(
-            name: serName,
-            values: yPts.map { Double($0) ?? 0 },
-            xValues: xVals,
-            bubbleSizes: bPts.isEmpty ? nil : bPts.map { Double($0) ?? 0 },
-            color: serColor,
-            seriesKind: seriesKindOverride,
-            usesSecondaryAxis: usesSecondary
-        )
-        if resolver.markGaps {
-            for values in [xPts, yPts, bPts] {
-                item.gaps.formUnion(values.indices.filter { values[$0].isEmpty })
-            }
-        }
-        return item
     }
 
     static func parseChartKind(_ plotEl: SwiftOfficeCore.XMLElement) -> ChartKind? {
@@ -438,7 +533,7 @@ extension DrawingMLChartReader {
             return nonEmpty(paras.joined(separator: "\n"))
         }
         if let strRef = txEl.firstChild(localName: "strRef") {
-            let pts = extractCachedStringPoints(from: strRef.firstChild(localName: "strCache"))
+            let pts = cachedPoints(strRef.firstChild(localName: "strCache"))
             return nonEmpty(pts.joined(separator: " "))
         }
         return nonEmptyElementText(txEl.firstChild(localName: "v"))
@@ -448,7 +543,7 @@ extension DrawingMLChartReader {
         guard let txEl else { return nil }
         if let v = nonEmptyElementText(txEl.firstChild(localName: "v")) { return v }
         if let strRef = txEl.firstChild(localName: "strRef") {
-            return extractCachedStringPoints(from: strRef.firstChild(localName: "strCache")).first
+            return cachedPoints(strRef.firstChild(localName: "strCache")).first
         }
         return nil
     }
@@ -457,22 +552,22 @@ extension DrawingMLChartReader {
         guard let catEl else { return [] }
         if let strCache = catEl.firstChild(localName: "strRef")?.firstChild(localName: "strCache")
             ?? catEl.firstChild(localName: "strLit") {
-            return extractCachedStringPoints(from: strCache)
+            return cachedPoints(strCache)
         }
         if let numCache = catEl.firstChild(localName: "numRef")?.firstChild(localName: "numCache")
             ?? catEl.firstChild(localName: "numLit") {
-            return extractCachedStringPoints(from: numCache)
+            return cachedPoints(numCache)
         }
         // Categories in several levels. The first level is the one next to the axis.
         if let cache = catEl.firstChild(localName: "multiLvlStrRef")?.firstChild(localName: "multiLvlStrCache"),
            var level = cache.firstChild(localName: "lvl") {
             if let count = cache.firstChild(localName: "ptCount") { level.append(count) }
-            return extractCachedStringPoints(from: level)
+            return cachedPoints(level)
         }
         return []
     }
 
-    private static func extractCachedStringPoints(from cacheEl: SwiftOfficeCore.XMLElement?) -> [String] {
+    static func cachedPoints(_ cacheEl: SwiftOfficeCore.XMLElement?) -> [String] {
         guard let cacheEl else { return [] }
         let ptEls = cacheEl.children(localName: "pt")
         guard !ptEls.isEmpty else { return [] }
