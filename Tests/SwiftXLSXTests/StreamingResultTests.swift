@@ -100,12 +100,32 @@ import Testing
         #expect(try Workbook(data: bytes).sheets[0]["A1"]?.value == .number(42))
     }
 
-    @Test func csvKeepsTheStoredNumber() throws {
-        let values = [0.1 + 0.2, 123456789012345.67, 9007199254740992.0, -1.2345678901234567e+20]
-        let sheet = Worksheet(name: "Data", rows: [values.map { Cell(.number($0)) }])
-        let csv = try sheet.csv()
-        #expect(csv.split(separator: ",").compactMap { Double($0) } == values)
-        #expect(try Worksheet(csv: csv)["A1"]?.value == .text("0.30000000000000004"))
+    @Test(arguments: [DelimitedTextOptions.csv, .tsv])
+    func delimitedNumbersRoundTrip(_ options: DelimitedTextOptions) throws {
+        let numbers: [Double] = [
+            0.1 + 0.2, 1.0 / 3, 1e-7 / 3, .leastNonzeroMagnitude, .greatestFiniteMagnitude, -0.0,
+            123456789012345.67, -1.2345678901234567e+20
+        ]
+        let ids = ["007", "1234567890123456", "4111111111111111", "1234567890123456789"]
+        let integers: [Double] = [9_007_199_254_740_992, 9_007_199_254_740_994]
+        let cells = (numbers + integers).map { Cell(.number($0)) } + ids.map { Cell(.text($0)) }
+        let sheet = Worksheet(name: "Data", rows: [cells])
+        let output = try sheet.csv(options: options)
+        let fields = output.split(separator: options.separator).map(String.init)
+        #expect(fields.prefix(numbers.count).compactMap { Double($0) } == numbers)
+        let expectedText = ["9007199254740992", "9007199254740994"] + ids
+        #expect(Array(fields.dropFirst(numbers.count)) == expectedText)
+        let imported = try Worksheet(csv: output, options: options)
+        for (i, value) in numbers.enumerated() {
+            guard case .number(let result) = imported[1, i + 1]?.value else {
+                Issue.record("Expected a number for \(value)")
+                continue
+            }
+            #expect(result.bitPattern == value.bitPattern)
+        }
+        for (i, text) in expectedText.enumerated() {
+            #expect(imported[1, numbers.count + i + 1]?.value == .text(text))
+        }
         #expect(Workbook(sheets: [sheet]).plainText().contains("0.3\t"))
     }
 

@@ -23,8 +23,8 @@ public struct DelimitedTextOptions: Sendable, Hashable {
 
     /// One character other than a quote or line break. Others throw `OfficeError.invalidArgument`.
     public var separator: Character
-    /// Turns numbers, TRUE and FALSE, ISO 8601 dates and error codes into values. Numbers that would change, such as
-    /// `007` or those with more than 15 digits, stay text. If `false`, everything stays text.
+    /// Infers numbers, booleans, ISO 8601 dates and errors. Integers with leading zeros or more than 15 digits
+    /// and decimals that would lose significant digits stay text. If `false`, everything stays text.
     public var infersTypes: Bool
     /// Removes the apostrophe that `formulaEscaping` adds.
     public var unescapesProtectedFormulas: Bool
@@ -338,7 +338,7 @@ enum DelimitedTextCodec {
             idx += 1
         }
         if intDigits > 1 && utf8[sigStart] == 0x30 { return nil }
-        guard intDigits <= 15 else { return nil }
+        if intDigits > 15 && idx == end { return nil }
 
         var fracDigits = 0
         if idx < end && utf8[idx] == 0x2E {
@@ -359,7 +359,6 @@ enum DelimitedTextCodec {
             return isNegative ? -absVal : absVal
         }
 
-        let mantissaEnd = idx
         if idx < end && (utf8[idx] == 0x65 || utf8[idx] == 0x45) {
             idx += 1
             if idx < end && (utf8[idx] == 0x2B || utf8[idx] == 0x2D) { idx += 1 }
@@ -371,20 +370,18 @@ enum DelimitedTextCodec {
         let raw = String(decoding: utf8, as: UTF8.self)
         guard let val = Double(raw), val.isFinite else { return nil }
         if intDigits + fracDigits > 15 || !val.isNormal {
-            var firstNonZero = -1
-            var lastNonZero = -1
-            var digitPos = 0
-            for pos in sigStart..<mantissaEnd where utf8[pos] != 0x2E {
-                if utf8[pos] != 0x30 {
-                    if firstNonZero < 0 { firstNonZero = digitPos }
-                    lastNonZero = digitPos
-                }
-                digitPos += 1
-            }
-            guard firstNonZero >= 0 else { return 0 }
-            guard val.isNormal, lastNonZero - firstNonZero < 15 else { return nil }
+            guard significantDigits(raw) == significantDigits(String(val)) else { return nil }
         }
         return val
+    }
+
+    // The parsed value fixes the scale. Compare the digits independently of decimal point and exponent spelling.
+    private static func significantDigits(_ text: String) -> [UInt8] {
+        let mantissa = text.utf8.prefix { $0 != 69 && $0 != 101 }
+        guard let first = mantissa.firstIndex(where: { (49...57).contains($0) }),
+              let last = mantissa.lastIndex(where: { (49...57).contains($0) }) else { return [] }
+        // The shortest Double has at most 17 digits. Keep one extra to detect longer inputs, plus a possible dot.
+        return mantissa[first...last].prefix(19).filter { $0 != 46 }
     }
 
     /// Write only populated cells and intervening separators, including for sparse sheets.
@@ -500,6 +497,8 @@ enum DelimitedTextCodec {
             }
             return str
         case .number(let num):
+            if num.isZero && num.sign == .minus { return "-0" }
+            if let integer = Int64(exactly: num) { return String(integer) }
             return SpreadsheetFormat.losslessXMLNumberString(num)
         case .boolean(let flag):
             return flag ? "TRUE" : "FALSE"

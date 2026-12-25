@@ -48,13 +48,16 @@ struct DelimitedTextFileTests {
     }
 
     @Test func preservesPrecisionDuringInferenceAndExport() throws {
-        let fields = ["1234567890123456789.0", "0.1234567890123456", "1234567890123456e-3", "1e-400", "-1e-400"]
-        let sheet = try open(Data((fields.joined(separator: ",") + ",0.001230000000000000,0e-400").utf8))
+        let fields = ["1234567890123456789.0", "0.1234567890123456789", "1234567890123456789e-3", "1e-400", "-1e-400"]
+        let numbers = ["0.001230000000000000", "0e-400", "0.1234567890123456", "1234567890123456e-3"]
+        let sheet = try open(Data((fields + numbers).joined(separator: ",").utf8))
         for (index, field) in fields.enumerated() {
             #expect(sheet[1, index + 1]?.value == .text(field))
         }
         #expect(sheet["F1"]?.value == .number(0.00123))
         #expect(sheet["G1"]?.value == .number(0))
+        #expect(sheet["H1"]?.value == .number(0.1234567890123456))
+        #expect(sheet["I1"]?.value == .number(1234567890123.456))
     }
 
     @Test func preservesFractionalSeconds() throws {
