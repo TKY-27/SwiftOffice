@@ -91,9 +91,27 @@ enum SpreadsheetXML {
     }
 
     static func trimmedValue(_ raw: String) -> String {
-        guard let first = raw.utf8.first, let last = raw.utf8.last,
-              first <= 32 || first >= 128 || last <= 32 || last >= 128 else { return raw }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var copy = raw
+        let needsTrim = copy.withUTF8 { buf -> Bool in
+            // buf.first and buf.last are bounds-checked optionals returning nil on empty buffers.
+            guard let first = buf.first, let last = buf.last else { return false }
+            return first <= 0x20 || first >= 0x80 || last <= 0x20 || last >= 0x80
+        }
+        guard needsTrim else { return raw }
+        if raw.first?.isWhitespace == true || raw.last?.isWhitespace == true {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw
+    }
+
+    @inline(__always)
+    static func numericValue(_ value: String, dateFormat: ParsedFormat?, epoch1904: Bool) -> CellValue? {
+        guard !value.isEmpty else { return .blank }
+        guard let number = Double(value), number.isFinite else { return nil }
+        if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
+            return .date(date)
+        }
+        return .number(number)
     }
 
     /// A missing formula cache is blank. An explicit empty string is a saved result.
@@ -107,13 +125,7 @@ enum SpreadsheetXML {
         if type == "str" { return .text(unescape(raw)) }
         let value = trimmedValue(raw)
         switch type {
-        case "n":
-            guard !value.isEmpty else { return .blank }
-            guard let number = Double(value), number.isFinite else { return nil }
-            if dateFormat?.isCalendarDate(number) == true, let date = SpreadsheetFormat.date(number, epoch1904: epoch1904) {
-                return .date(date)
-            }
-            return .number(number)
+        case "n": return numericValue(value, dateFormat: dateFormat, epoch1904: epoch1904)
         case "b":
             switch value.lowercased() {
             case "0", "false": return .boolean(false)
@@ -150,10 +162,25 @@ enum SpreadsheetXML {
         in parent: [String],
         _ body: (SwiftOfficeCore.XMLElement) throws -> Void
     ) throws -> SwiftOfficeCore.XMLElement? {
+        guard let data = try package.partData(path, limits: limits) else { return nil }
+        return try streamData(
+            data, package: package, path: path, limits: limits, element: element, in: parent, body
+        )
+    }
+
+    static func streamData(
+        _ data: Data,
+        package: OPCPackage,
+        path: String,
+        limits: SecurityLimits,
+        element: String,
+        in parent: [String],
+        _ body: (SwiftOfficeCore.XMLElement) throws -> Void
+    ) throws -> SwiftOfficeCore.XMLElement {
         var failure: (any Error)?
         do {
             return try package.xmlPart(
-                path, limits: limits, streaming: element, in: parent
+                data: data, path: path, limits: limits, streaming: element, in: parent
             ) { (node: SwiftOfficeCore.XMLElement) throws(OfficeError) in
                 do {
                     try body(node)
@@ -161,7 +188,7 @@ enum SpreadsheetXML {
                     failure = error
                     throw (error as? OfficeError) ?? .damaged("Invalid <\(element)>", part: path)
                 }
-            }?.root
+            }.root
         } catch {
             throw failure ?? error
         }
@@ -256,7 +283,19 @@ enum SpreadsheetXML {
 
     // SpreadsheetML uses literal _xHHHH_ escapes for characters XML cannot represent.
     static func unescape(_ text: String) -> String {
-        guard text.contains("_x") else { return text }
+        var copy = text
+        let hasEscapePrefix = copy.withUTF8 { buf -> Bool in
+            // buf.count >= 7 ensures limit = buf.count - 6 >= 1 and i + 1 < buf.count for all i < limit.
+            guard buf.count >= 7 else { return false }
+            let limit = buf.count - 6
+            var i = 0
+            while i < limit {
+                if buf[i] == 0x5F && buf[i + 1] == 0x78 { return true }
+                i += 1
+            }
+            return false
+        }
+        guard hasEscapePrefix else { return text }
         var utf16 = [UInt16]()
         utf16.reserveCapacity(text.utf16.count)
         var input = text.utf16[...]
@@ -584,8 +623,8 @@ extension Workbook {
         let dateFormats: [ParsedFormat?]
         let dxfStyles: [CellStyle]
         let strings: [String]
-        let phonetics: [String?]
-        let richSIs: [SwiftOfficeCore.XMLElement?]
+        let phonetics: [Int: String]
+        let richSIs: [Int: SwiftOfficeCore.XMLElement]
         let appearance: WorkbookAppearance
         let dynamicArrayCMIndices: Set<Int>
         let richErrors: [Int: RichError]
@@ -810,7 +849,10 @@ extension Workbook {
             throw OfficeError.invalidWorkbook("The styles part has other content")
         }
         let styles = SpreadsheetStyles.read(styleRoot, themePalette: themePalette)
-        let dateFormats = styles.map { $0.numberFormat.map(ParsedFormat.parse) }
+        let dateFormats: [ParsedFormat?] = styles.map {
+            guard let fmt = $0.numberFormat.map(ParsedFormat.parse), fmt.canBeCalendarDate else { return nil }
+            return fmt
+        }
         let home = SpreadsheetImport(
             package: package, theme: themePalette, indexed: SpreadsheetStyles.resolvedIndexedPalette(styleRoot)
         )
@@ -818,15 +860,30 @@ extension Workbook {
 
         let sharedStringsPath = try target("sharedStrings")
         var strings = [String]()
-        var phonetics = [String?]()
-        var richSIs = [SwiftOfficeCore.XMLElement?]()
+        var phonetics = [Int: String]()
+        var richSIs = [Int: SwiftOfficeCore.XMLElement]()
         if let stringPath = sharedStringsPath {
             let found = try SpreadsheetXML.forEachSharedString(package, stringPath, limits) { si in
+                let idx = strings.count
+                if si.children.count == 1, case .element(let t) = si.children[0], t.name == "t" {
+                    let raw: String
+                    if t.children.count == 1, case .text(let s) = t.children[0] {
+                        raw = s
+                    } else if t.children.isEmpty {
+                        raw = ""
+                    } else {
+                        raw = t.textContent
+                    }
+                    let text = SpreadsheetXML.unescape(raw)
+                    try SpreadsheetXML.chargeMemory(text.utf8.count, to: &remaining)
+                    strings.append(text)
+                    return
+                }
                 let parsed = SpreadsheetXML.richStringWithPhonetic(si)
                 try SpreadsheetXML.chargeMemory(parsed.text.utf8.count, to: &remaining)
                 strings.append(parsed.text)
-                phonetics.append(parsed.phonetic)
-                richSIs.append(si.firstChild(localName: "r") != nil ? si : nil)
+                if let ph = parsed.phonetic { phonetics[idx] = ph }
+                if si.firstChild(localName: "r") != nil { richSIs[idx] = si }
             }
             guard found else { throw OfficeError.missingPart(stringPath) }
         }

@@ -26,6 +26,15 @@ enum WordThreats {
 
     static let shared: [Threat] = [
         Threat(name: "document properties and thumbnail", promise: .everyProfile) { $0.addProperties() },
+        Threat(name: "numbers of editing sessions", promise: .everyProfile, forbidden: ["rsid"], kept: ["KEPT"]) { pkg in
+            try body("<w:p w:rsidR=\"THREAT\" w:rsidRDefault=\"THREAT\"><w:r w:rsidRPr=\"THREAT\"><w:t>KEPT</w:t></w:r></w:p>")(&pkg)
+            try pkg.insert("<w:rsids><w:rsidRoot w:val=\"THREAT\"/><w:rsid w:val=\"THREAT\"/></w:rsids>",
+                           before: "</w:settings>", in: "/word/settings.xml")
+        },
+        Threat(name: "printer settings", promise: .everyProfile, forbidden: ["printerSettings"]) { pkg in
+            pkg.addPrinterSettings(from: main)
+            try pkg.insert("<w:printerSettings \(r) r:id=\"rIdPrinter\"/>", before: "</w:sectPr>", in: main)
+        },
         Threat(name: "comments, comment extensions and people", promise: .everyProfile,
                forbidden: ["commentReference", "commentRangeStart"], kept: ["KEPT"]) { pkg in
             let w = "xmlns:w=\"\(OOX.word)\""
@@ -314,6 +323,10 @@ enum WordThreats {
     }
 
     static let hidden: [Threat] = [
+        Threat(name: "document variables", promise: .linksAndHidden, forbidden: ["docVar"]) { pkg in
+            try pkg.insert("<w:docVars><w:docVar w:name=\"THREAT\" w:val=\"THREAT\"/></w:docVars>",
+                           before: "</w:settings>", in: "/word/settings.xml")
+        },
         Threat(name: "hidden runs in every story", promise: .linksAndHidden, kept: ["KEPT"]) { pkg in
             let paragraph = "<w:p>\(hiddenRun)\(run("THREAT", "<w:webHidden/>"))\(run("KEPT"))</w:p>"
             for (path, anchor) in [("document", "<w:sectPr"), ("header1", "</w:hdr>"), ("footer1", "</w:ftr>"),
