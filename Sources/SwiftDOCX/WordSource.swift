@@ -308,6 +308,11 @@ enum WordFieldMarkup {
     /// Elements whose text is a story of its own; no field reaches out of one.
     private static let stories: Set<String> = ["txbxContent", "footnote", "endnote", "comment"]
 
+    /// Takes the number away from a marker that is written again as part of a new, complete field.
+    static func removeNumber(from marker: inout SwiftOfficeCore.XMLElement) {
+        marker.attributes.removeAll { $0.name == pairAttribute }
+    }
+
     static func run(_ marker: SwiftOfficeCore.XMLElement) -> SwiftOfficeCore.XMLElement {
         SwiftOfficeCore.XMLElement("w:r", elements: [marker])
     }
