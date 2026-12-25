@@ -300,16 +300,26 @@ struct ParsedFormat: Sendable, Equatable {
         return (value == 0 && numeric.count == 3 ? 2 : 0, false)
     }
 
+    private static func isCalendarDateToken(_ token: DateToken) -> Bool {
+        switch token {
+        case .year, .month, .day, .japaneseWeekday, .eraName, .eraYear: return true
+        default: return false
+        }
+    }
+
+    /// True if any section can format a numeric value as a calendar date.
+    var canBeCalendarDate: Bool {
+        sections.contains { section in
+            guard case .dateTime(let tokens, _, _) = section.kind else { return false }
+            return tokens.contains(where: Self.isCalendarDateToken)
+        }
+    }
+
     // A clock or elapsed time is measured in days from zero, independent of the workbook epoch.
     func isCalendarDate(_ value: Double) -> Bool {
         guard let chosen = numericSection(for: value),
               case .dateTime(let tokens, _, _) = sections[chosen.index].kind else { return false }
-        return tokens.contains {
-            switch $0 {
-            case .year, .month, .day, .japaneseWeekday, .eraName, .eraYear: return true
-            default: return false
-            }
-        }
+        return tokens.contains(where: Self.isCalendarDateToken)
     }
 
     static func parse(_ formatCode: String) -> ParsedFormat {
