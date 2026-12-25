@@ -147,16 +147,6 @@ extension Presentation {
         return (result, resolvedTheme)
     }
 
-    private static func visible(_ elements: [PageElement], hidden: Set<UInt32>) -> [PageElement] {
-        guard !hidden.isEmpty else { return elements }
-        return elements.compactMap { element in
-            if let id = element.shapeID, hidden.contains(id) { return nil }
-            guard case .group(var group) = element else { return element }
-            group.elements = visible(group.elements, hidden: hidden)
-            return .group(group)
-        }
-    }
-
     private func resolveRenderingLayers(
         for slide: Slide,
         hasPlaceholders: Bool,
@@ -266,6 +256,16 @@ extension Presentation {
             return .shape(shape)
         default:
             return element
+        }
+    }
+
+    private static func visible(_ elements: [PageElement], hidden: Set<UInt32>) -> [PageElement] {
+        guard !hidden.isEmpty else { return elements }
+        return elements.compactMap { element in
+            if let id = element.shapeID, hidden.contains(id) { return nil }
+            guard case .group(var group) = element else { return element }
+            group.elements = visible(group.elements, hidden: hidden)
+            return .group(group)
         }
     }
 }
