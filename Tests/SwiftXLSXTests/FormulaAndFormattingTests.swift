@@ -8,6 +8,19 @@ struct FormulaAndFormattingTests {
         base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     )!
 
+    /// Results of Excel for Mac 16.
+    @Test func subtotalsReadTextsAndPairsHaveOneError() throws {
+        var book = Workbook(sheets: [Worksheet(name: "S", rows: [
+            [10, -1000, 45000, Cell(formula: "SUBTOTAL(9,A1:A5)")],
+            [Cell(formula: "IF(1=1,5,\"SUBTOTAL(\")"), 300, 45100, Cell(formula: "XIRR(B1:B3,C1:C2)")],
+            [Cell(formula: "SUBTOTAL(9,A1)"), 900, 45300, Cell(formula: "XNPV(0.1,B1:B3,C1:C2)")],
+            [Cell(formula: "LEN(\"AGGREGATE(9\")")], [7]
+        ])])
+        book.recalculate()
+        #expect(book.sheets[0]["D1"]?.value == .number(33))
+        #expect(book.sheets[0]["D2"]?.value == .error(.num) && book.sheets[0]["D3"]?.value == .error(.num))
+    }
+
     @Test func uniqueKeepsEachKindOfErrorAndBlankCells() throws {
         // Excel counts 4: #N/A, #DIV/0!, the empty cell and the text.
         var book = Workbook(sheets: [Worksheet(name: "S", rows: [
