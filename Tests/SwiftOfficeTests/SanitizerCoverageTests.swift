@@ -109,6 +109,12 @@ extension OPCPackage {
         link(source, "customXml", id: "rIdStore", to: "/customXml/item1.xml")
     }
 
+    mutating func addPrinterSettings(from source: String) {
+        let path = "/printerSettings/printerSettings1.bin"
+        setBinaryPart(path, contentType: OOX.sheetType + "printerSettings", data: Data("THREAT".utf8))
+        link(source, "printerSettings", id: "rIdPrinter", to: path)
+    }
+
     /// Every part, relationship and content type as text, descending into embedded packages.
     func searchableText(_ prefix: String = "") throws -> [(place: String, text: String)] {
         var out: [(String, String)] = []

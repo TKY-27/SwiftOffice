@@ -556,6 +556,17 @@ extension OPCPackage {
         _ body: (XMLElement) throws(OfficeError) -> Void
     ) throws(OfficeError) -> XMLDocument? {
         guard let data = try partData(path, limits: limits) else { return nil }
+        return try xmlPart(data: data, path: path, limits: limits, streaming: element, in: parent, body)
+    }
+
+    package func xmlPart(
+        data: Data,
+        path: String,
+        limits: SecurityLimits,
+        streaming element: String,
+        in parent: [String],
+        _ body: (XMLElement) throws(OfficeError) -> Void
+    ) throws(OfficeError) -> XMLDocument {
         let norm = Self.normalizePartPath(path)
         try meter?.countRead(of: Self.canonicalKey(norm), size: data.count)
         return try XMLTreeParser.parse(

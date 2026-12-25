@@ -22,6 +22,8 @@ struct DocumentSanitizerPackageScrubber {
     private var package = OPCPackage()
     private var format = OfficeFormat.word
     private var modified = false
+    /// Lowercased names of the parts that lost their printer settings, which can name printers and computers.
+    private var partsWithPrinters = Set<String>()
 
     var stripsHidden: Bool { options.removesHiddenContent }
 
@@ -63,7 +65,7 @@ struct DocumentSanitizerPackageScrubber {
 
     // MARK: Relationships
 
-    private static let metadataTypes: Set<String> = ["custom-properties", "customproperties", "thumbnail"]
+    private static let metadataTypes: Set<String> = ["custom-properties", "customproperties", "thumbnail", "printersettings"]
     /// PowerPoint regenerates these two parts from the cleared model on every save.
     private static let regeneratedMetadataTypes: Set<String> = [
         "core-properties", "coreproperties", "extended-properties", "extendedproperties"
@@ -77,7 +79,7 @@ struct DocumentSanitizerPackageScrubber {
         "frame", "externallink", "externallinkpath", "connections", "querytable", "volatiledependencies", "webextension",
         "webextensiontaskpanes", "powerpivotdata"
     ]
-    private static let hiddenTypes: Set<String> = ["glossarydocument", "powerpivotdata"]
+    private static let hiddenTypes: Set<String> = ["glossarydocument", "powerpivotdata", "tags"]
 
     private func isRemoved(_ relationship: OPCRelationship, from source: String) throws -> Bool {
         if relationship.isExternal { return options.removesExternalLinks }
@@ -105,6 +107,7 @@ struct DocumentSanitizerPackageScrubber {
                 let kind = relationship.type.lowercased()
                 let isLink = relationship.isExternal || Self.linkTypes.contains { kind.hasSuffix("/" + $0) }
                 if isLink { report.removedExternalLinks += 1 }
+                if kind.hasSuffix("/printersettings") { partsWithPrinters.insert(normalized.lowercased()) }
             }
             guard !removed.isEmpty else { continue }
             package.relationshipsByPart[source] = relationships.filter { !removed.contains($0.id) }
@@ -129,8 +132,8 @@ struct DocumentSanitizerPackageScrubber {
 
     private mutating func scrubMarkup() throws {
         let workbookPath = format == .spreadsheet ? try package.mainPartPath().lowercased() : nil
-        // Metadata and comments live in the workbook part and, for Word, are handled before the model pass.
-        let needsEveryPart = options.removesExternalLinks || stripsHidden
+        // Revision numbers of Word can be in any part.
+        let needsEveryPart = options.removesExternalLinks || stripsHidden || options.removesMetadata && format == .word
         var usedStrings = Set<Int>()
         var sheetNames: Set<String>?
         if let workbookPath, stripsHidden {
@@ -138,7 +141,9 @@ struct DocumentSanitizerPackageScrubber {
             sheetNames = Set((sheets?.children(localName: "sheet") ?? []).compactMap { $0.attribute(localName: "name")?.lowercased() })
         }
         let customXML = package.customXMLParts()
-        for path in package.partPaths where needsEveryPart || path.lowercased() == workbookPath {
+        var otherParts = partsWithPrinters
+        if let workbookPath { otherParts.insert(workbookPath) }
+        for path in package.partPaths where needsEveryPart || otherParts.contains(path.lowercased()) {
             // Custom XML is the user's own data, not Office markup: it must parse, but its element names mean nothing here.
             guard var document = try package.sanitizerXMLPart(path, limits: limits),
                   !customXML.contains(path.lowercased()) else { continue }

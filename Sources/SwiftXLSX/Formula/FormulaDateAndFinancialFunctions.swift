@@ -566,7 +566,7 @@ extension FormulaEvaluationEngine {
         try requireArgs(arguments, isXIRR ? 2...3 : 3...3)
         let valIdx = isXIRR ? 0 : 1, dateIdx = isXIRR ? 1 : 2
         let pairs = try extractPairedMatrixNumbers(
-            arguments[valIdx], arguments[dateIdx], requireSameShape: false, context: context
+            arguments[valIdx], arguments[dateIdx], requireSameShape: false, mismatch: .num, context: context
         )
         guard !pairs.isEmpty else { throw .num }
         let d0 = floor(pairs[0].1)
