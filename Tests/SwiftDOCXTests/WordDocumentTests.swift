@@ -107,12 +107,14 @@ struct WordImportTests {
         #expect(throws: OfficeError.self) { try WordDocument(data: WordFixtures.package(), limits: tight) }
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func readsFromFileURL() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("swiftdocx-\(UUID().uuidString).docx")
         defer { try? FileManager.default.removeItem(at: url) }
         try WordFixtures.package().write(to: url)
         #expect(try WordDocument(contentsOf: url).blocks == document.blocks)
     }
+    #endif
 }
 
 @Suite("DOCX export and editing")
@@ -264,6 +266,7 @@ struct WordExportTests {
         #expect(reread.sections[0].pageSetup == document.sections[0].pageSetup)
     }
 
+    #if !os(WASI) // The library opens and saves no files there.
     @Test func writesToFileURLAtomically() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("swiftdocx-\(UUID().uuidString).docx")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -272,6 +275,7 @@ struct WordExportTests {
         #expect(try WordDocument(contentsOf: url).plainText() == "Saved")
         #expect(throws: OfficeError.self) { try document.write(to: URL(string: "https://example.com/x.docx")!) }
     }
+    #endif
 
     @Test func codableKeepsContentButNotTheSourcePackage() throws {
         let imported = try WordDocument(data: WordFixtures.package())

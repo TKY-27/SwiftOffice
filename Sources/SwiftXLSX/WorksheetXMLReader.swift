@@ -412,7 +412,7 @@ extension Worksheet {
             guard let ref = linkNode[attribute: "ref"],
                   let target = hyperlinkTarget(of: linkNode, relationships: sheetRels) else { continue }
             let targetAddrs: [CellAddress]
-            if let range = try? CellRange(ref), range.rowCount * range.columnCount > 4096 {
+            if let range = try? CellRange(ref), range.cellCount > 4096 {
                 result.hyperlinkRanges[range.start] = range
                 targetAddrs = [range.start]
             } else {
@@ -441,7 +441,7 @@ extension Worksheet {
             return [single]
         }
         guard let range = try? CellRange(ref),
-              range.rowCount * range.columnCount <= 4096 else {
+              range.cellCount <= 4096 else {
             return []
         }
         var addrs: [CellAddress] = []

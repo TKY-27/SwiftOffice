@@ -101,10 +101,7 @@ struct DecryptionIntegrityTests {
 
     @Test("Standard encryption has no integrity check: a wrong password is detected, a changed byte is not")
     func standardEncryption() throws {
-        let url = try #require(Bundle.module.url(
-            forResource: "standard_v42_encrypted", withExtension: "xlsx", subdirectory: "Fixtures/Interop"
-        ))
-        let data = try Data(contentsOf: url)
+        let data = try fixtureData("Interop/standard_v42_encrypted.xlsx")
         #expect(failure(data, password: "Wrong-1") == .wrongPassword)
         #expect(try OOXMLCrypto.inspect(data).scheme == .standard)
 

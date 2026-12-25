@@ -61,12 +61,12 @@ package final class SFNTFontFace: Sendable {
         guard data.count >= 16 else { return [] }
         let tag = u32BE(data, 0)
         if tag == 0x7474_6366 {
-            let count = min(64, Int(u32BE(data, 8)))
+            let count = Int(min(64, u32BE(data, 8)))
             guard count > 0, 12 + count * 4 <= data.count else { return [] }
             var faces = [SFNTFontFace]()
             faces.reserveCapacity(count)
             for idx in 0..<count {
-                let dirOff = Int(u32BE(data, 12 + idx * 4))
+                let dirOff = Int(clamping: u32BE(data, 12 + idx * 4))
                 if let face = SFNTFontFace(data: data, directoryOffset: dirOff, familyAlias: familyAlias) {
                     faces.append(face)
                 }
@@ -225,7 +225,7 @@ extension SFNTFontFace {
 
     private static func parseTableDirectory(in raw: Data, directoryOffset dirOff: Int) -> [UInt32: TableSlice]? {
         let len = raw.count
-        guard dirOff >= 0, dirOff + 12 <= len else { return nil }
+        guard dirOff >= 0, dirOff <= len - 12 else { return nil }
         let sfntVersion = u32BE(raw, dirOff)
         guard sfntVersion == 0x0001_0000 || sfntVersion == 0x7472_7565 || sfntVersion == 0x4F54_544F else {
             return nil
@@ -235,7 +235,7 @@ extension SFNTFontFace {
         var dir = [UInt32: TableSlice](minimumCapacity: numTables)
         for idx in 0..<numTables {
             let rec = dirOff + 12 + idx * 16
-            let (tOff, tLen) = (Int(u32BE(raw, rec + 8)), Int(u32BE(raw, rec + 12)))
+            let (tOff, tLen) = (Int(clamping: u32BE(raw, rec + 8)), Int(clamping: u32BE(raw, rec + 12)))
             if tOff >= 0 && tLen >= 0 && tOff <= len - tLen {
                 dir[u32BE(raw, rec)] = TableSlice(offset: tOff, length: tLen)
             }
@@ -381,8 +381,9 @@ extension SFNTFontFace {
             let rec = cmap.offset + 4 + idx * 8
             guard rec + 8 <= cmap.end else { break }
             let (plat, enc) = (u16BE(raw, rec), u16BE(raw, rec + 2))
-            let subOff = cmap.offset + Int(u32BE(raw, rec + 4))
-            guard subOff >= cmap.offset, subOff + 6 <= cmap.end else { continue }
+            let relOff = Int(clamping: u32BE(raw, rec + 4))
+            guard relOff <= cmap.length - 6 else { continue }
+            let subOff = cmap.offset + relOff
             let fmt = u16BE(raw, subOff)
             if fmt == 4 {
                 let score = (plat == 3 && enc == 1) ? 100 : (plat == 0 ? 90 : (plat == 3 && enc == 0 ? 50 : 10))
@@ -416,9 +417,9 @@ extension SFNTFontFace {
 
     private func lookupFormat12(scalar: UInt32, subtableOffset off: Int) -> UInt16? {
         guard off + 16 <= dataLength else { return nil }
-        let nGroups = Int(u32At(off + 12))
+        let nGroups = Int(clamping: u32At(off + 12))
         let groupsBase = off + 16
-        guard nGroups > 0, groupsBase + nGroups * 12 <= dataLength else { return nil }
+        guard nGroups > 0, nGroups <= (dataLength - groupsBase) / 12 else { return nil }
 
         var (lo, hi) = (0, nGroups - 1)
         while lo <= hi {
@@ -473,9 +474,9 @@ extension SFNTFontFace {
 
     private func lookupFormat14(baseScalar: UInt32, selector: UInt32, subtableOffset off: Int) -> UInt16? {
         guard off + 10 <= dataLength else { return nil }
-        let nRecs = Int(u32At(off + 6))
+        let nRecs = Int(clamping: u32At(off + 6))
         let recsBase = off + 10
-        guard nRecs > 0, recsBase + nRecs * 11 <= dataLength else { return nil }
+        guard nRecs > 0, nRecs <= (dataLength - recsBase) / 11 else { return nil }
 
         var (lo, hi, matchedRec): (Int, Int, Int?) = (0, nRecs - 1, nil)
         while lo <= hi {
@@ -493,11 +494,12 @@ extension SFNTFontFace {
         }
         guard let recOff = matchedRec else { return nil }
 
-        let (defRel, nonDefRel) = (Int(u32At(recOff + 3)), Int(u32At(recOff + 7)))
-        if nonDefRel > 0, let gid = searchNonDefaultUVS(baseScalar: baseScalar, at: off + nonDefRel) {
+        let (defRel, nonDefRel) = (Int(clamping: u32At(recOff + 3)), Int(clamping: u32At(recOff + 7)))
+        let maxRel = dataLength - off
+        if nonDefRel > 0, nonDefRel <= maxRel, let gid = searchNonDefaultUVS(baseScalar: baseScalar, at: off + nonDefRel) {
             return gid != 0 ? gid : nil
         }
-        if defRel > 0, matchesDefaultUVSRange(baseScalar: baseScalar, at: off + defRel) {
+        if defRel > 0, defRel <= maxRel, matchesDefaultUVSRange(baseScalar: baseScalar, at: off + defRel) {
             return glyphID(for: baseScalar)
         }
         return nil
@@ -505,9 +507,9 @@ extension SFNTFontFace {
 
     private func searchNonDefaultUVS(baseScalar: UInt32, at tableOff: Int) -> UInt16? {
         guard tableOff + 4 <= dataLength else { return nil }
-        let count = Int(u32At(tableOff))
+        let count = Int(clamping: u32At(tableOff))
         let base = tableOff + 4
-        guard count > 0, base + count * 5 <= dataLength else { return nil }
+        guard count > 0, count <= (dataLength - base) / 5 else { return nil }
         var (lo, hi) = (0, count - 1)
         while lo <= hi {
             let mid = (lo + hi) >> 1
@@ -526,9 +528,9 @@ extension SFNTFontFace {
 
     private func matchesDefaultUVSRange(baseScalar: UInt32, at tableOff: Int) -> Bool {
         guard tableOff + 4 <= dataLength else { return false }
-        let count = Int(u32At(tableOff))
+        let count = Int(clamping: u32At(tableOff))
         let base = tableOff + 4
-        guard count > 0, base + count * 4 <= dataLength else { return false }
+        guard count > 0, count <= (dataLength - base) / 4 else { return false }
         for idx in 0..<count {
             let eOff = base + idx * 4
             let startUV = u24At(eOff)
@@ -661,7 +663,7 @@ extension SFNTFontFace {
         } else {
             let p = loca.offset + gid * 4
             guard p + 8 <= loca.end else { return nil }
-            (sRel, eRel) = (Int(u32At(p)), Int(u32At(p + 4)))
+            (sRel, eRel) = (Int(clamping: u32At(p)), Int(clamping: u32At(p + 4)))
         }
         guard eRel >= sRel, eRel <= glyf.length else { return nil }
         return (glyf.offset + sRel, glyf.offset + eRel)

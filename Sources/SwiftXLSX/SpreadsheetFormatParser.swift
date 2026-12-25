@@ -254,7 +254,7 @@ struct FractionSpec: Sendable, Equatable {
     let numeratorPlaceholders: [PlaceholderKind]
     let preSlashAffix: [AffixPiece]
     let postSlashAffix: [AffixPiece]
-    let fixedDenominator: Int?
+    let fixedDenominator: Int64?
     let denominatorPlaceholders: [PlaceholderKind]
     let suffix: [AffixPiece]
     let useGrouping: Bool

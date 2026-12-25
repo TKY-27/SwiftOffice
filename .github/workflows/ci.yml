@@ -322,23 +322,72 @@ jobs:
           }
           node --test Bindings/Node/test/swiftoffice.test.mjs
 
-  wasi-check:
-    name: WebAssembly (Swift 6.0.3)
+  webassembly:
+    name: WebAssembly (Swift 6.4.4)
     runs-on: ubuntu-24.04
-    # The official image pins the exact compiler the SwiftWasm 6.0.3 SDK requires
-    # (swift-actions/setup-swift still runs on the deprecated Node 20 runtime).
+    # A Swift SDK works only with the compiler of the same version.
     container:
-      image: swift:6.0.3-noble
+      image: swift:6.4.4-noble
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the WebAssembly SDK
+      - name: Install the WebAssembly SDK and Wasmtime
         run: |
-          swift --version
           swift sdk install \
-            https://github.com/swiftwasm/swift/releases/download/swift-wasm-6.0.3-RELEASE/swift-wasm-6.0.3-RELEASE-wasm32-unknown-wasi.artifactbundle.zip \
-            --checksum 31d3585b06dd92de390bacc18527801480163188cd7473f492956b5e213a8618
-      - name: Build all modules for wasm32-unknown-wasi
-        run: swift build --swift-sdk 6.0.3-RELEASE-wasm32-unknown-wasi --target SwiftOffice
+            https://download.swift.org/swift-6.4.4-release/wasm-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_wasm.artifactbundle.tar.gz \
+            --checksum 01e9c7af493f398d545050d5279901fff0fd9f3d0bd2fb345fd5ea862063a734
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl python3 xz-utils
+          curl -sSfLo /tmp/wasmtime.tar.xz \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
+          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
+          tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
+      # Only the tests: WebAssembly has no dynamic libraries, which the C library is. Without optimization,
+      # nested formulas need more stack than the 1 MB that docs/COMPATIBILITY.md recommends.
+      - name: Build
+        run: |
+          swift build -c release --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm \
+            -Xswiftc -enable-testing -Xlinker -z -Xlinker stack-size=1048576
+      # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
+      - name: Test
+        timeout-minutes: 30
+        run: python3 Scripts/test-wasm.py "$(swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
+
+  # At most five macOS runners work for all pull requests at a time, so these two jobs run after a merge, before a release
+  # and by hand: gh workflow run ci.yml --ref <branch>
+  apple-devices:
+    name: Apple devices
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The C library contains all six Swift libraries.
+      - name: Build every library for iOS, tvOS, watchOS and visionOS
+        run: |
+          for platform in iOS tvOS watchOS visionOS; do
+            xcodebuild build -quiet -scheme SwiftOfficeC -destination "generic/platform=$platform" \
+              -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+          done
+          find .build/xcode/Build/Products -maxdepth 2 -name '*.o' -print0 | xargs -0 -n1 lipo -info
+      # Apple Watch Series 4 to 8 use 64-bit instructions with 32-bit pointers.
+      - name: Check the architectures of the watch
+        run: lipo .build/xcode/Build/Products/Debug-watchos/SwiftOffice.o -verify_arch arm64_32 arm64
+
+  ios-simulator:
+    name: iOS simulator
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test
+        run: |
+          device="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for name in sorted(runtimes) if ".iOS-" in name for d in runtimes[name] if "iPhone" in d["name"]))
+          ')"
+          # The tool "swiftoffice" and the module "SwiftOffice" need two folders.
+          hdiutil create -quiet -size 20g -type SPARSE -fs "Case-sensitive APFS" -volname xcode /tmp/xcode
+          hdiutil attach -quiet /tmp/xcode.sparseimage
+          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath /Volumes/xcode/build
 
   supply-chain-audit:
     name: Dependencies and SBOM

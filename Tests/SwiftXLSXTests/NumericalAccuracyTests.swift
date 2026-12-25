@@ -308,7 +308,7 @@ struct NumericalAccuracyTests {
 
     @Test func cellAndStyleLayoutStaysCompactWithCopyOnWriteSemantics() throws {
         #expect(MemoryLayout<Cell>.stride <= 80, "Cell stride \(MemoryLayout<Cell>.stride)")
-        #expect(MemoryLayout<CellStyle>.stride == 8)
+        #expect(MemoryLayout<CellStyle>.stride == MemoryLayout<Int>.stride)
         #expect(CellStyle().sharesStorage(with: CellStyle()))
         // The formula evaluator has them in every frame of a stack that may have 512 KB.
         #expect(MemoryLayout<Worksheet>.stride <= 512, "Worksheet stride \(MemoryLayout<Worksheet>.stride)")
@@ -345,6 +345,7 @@ struct NumericalAccuracyTests {
 
     // MARK: - Stack-safe dependency evaluation
 
+    #if !os(WASI) // There are no threads.
     @Test func deepDownwardChainEvaluatesOnSmallThreadStack() {
         final class ResultBox: @unchecked Sendable {
             var top: CellValue?
@@ -369,6 +370,7 @@ struct NumericalAccuracyTests {
         #expect(box.top == .number(Double(depth)))
         #expect(box.bottom == .number(1))
     }
+    #endif
 
     @Test func cyclesAndConditionalBackEdgesKeepDynamicSemantics() {
         var sheet = Worksheet(name: "Cyc")
@@ -491,8 +493,11 @@ struct NumericalAccuracyTests {
         #expect(baseCell.phoneticText == "オリジン")
         #expect(clonedCell.hyperlink == "https://b.example")
         #expect(clonedCell.phoneticText == "オリジン")
+    }
 
-        // Coupled downward + upward range precedents stay stack-safe on a 512 KB thread stack.
+    #if !os(WASI) // There are no threads.
+    @Test("Coupled downward and upward ranges stay safe on a thread stack of 512 KB")
+    func coupledRangesOnSmallThreadStack() {
         final class CoupledResult: @unchecked Sendable { var topA: CellValue? }
         let coupled = CoupledResult()
         let sem = DispatchSemaphore(value: 0)
@@ -523,6 +528,7 @@ struct NumericalAccuracyTests {
             Issue.record("Expected finite number at A1, got \(String(describing: coupled.topA))")
         }
     }
+    #endif
 
     @Test func preservedMacroSheetRetainsSharedStringIndicesAndShiftsSheetNumbers() throws {
         // Preserved macrosheet tab keeps original sharedStrings.xml index 0, blocks duplicate tab names, and shifts SHEET()/SHEETS().

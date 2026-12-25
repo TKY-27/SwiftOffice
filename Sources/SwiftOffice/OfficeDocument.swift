@@ -875,8 +875,8 @@ extension OfficeDocument {
         if recLen >= 28 {
             let loWord = UInt32(bytes[offset + 24]) | (UInt32(bytes[offset + 25]) << 8)
             let hiWord = (UInt32(bytes[offset + 26]) << 16) | (UInt32(bytes[offset + 27]) << 24)
-            let rawBits = Int(loWord | hiWord)
-            if rawBits >= 40 && rawBits <= 256 { keyBits = rawBits }
+            let rawBits = loWord | hiWord
+            if rawBits >= 40 && rawBits <= 256 { keyBits = Int(rawBits) }
         }
         return EncryptionMetadata(
             scheme: .standard, cipherAlgorithm: "RC4-CryptoAPI", keyBits: keyBits, hashAlgorithm: "SHA-1", spinCount: 0

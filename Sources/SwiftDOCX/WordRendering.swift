@@ -535,7 +535,7 @@ extension WordDocument {
     ) {
         if let start = section.pageNumberStart {
             // A file may ask for any number, and the pages after it count on. On a page that has begun, the next one does.
-            state.displayPage = min(max(start, 0), Int(Int32.max)) + (startsPage ? 0 : 1)
+            state.displayPage = min(max(start, 0), Int(Int32.max) / 2) + (startsPage ? 0 : 1)
         } else if startsPage, !isFirst {
             if section.breakType == .evenPage && state.displayPage % 2 != 0 {
                 state.displayPage += 1

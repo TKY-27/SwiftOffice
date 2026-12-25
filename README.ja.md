@@ -128,7 +128,8 @@ swiftoffice diff old.xlsx new.xlsx
 - `.doc`からは文字、表、ヘッダー、フッター、脚注と、文字に直接付けた書式を取り込みます。`.ppt`からはスライドの文字、表、ほとんどの画像を取り込みます。スタイル、スライドのデザイン、`.doc`の画像は取り込みません。
 - 保存時にはシート全体をメモリに読み込みます。`StreamingXLSXReader`での読み込みでは、その必要はありません。
 - 保存したファイルをMicrosoft Officeで網羅的に開く確認はしていません。確認にはLibreOffice、公式スキーマ、ほかのライブラリを使っています。
-- WindowsとIntel版Linuxは2026年12月23日を最後にテストしていません。その後も多くの変更があります。macOSとARM版Linuxは変更のたびにテストしています。WebAssemblyはビルドの確認だけで、テストは実行していません。
+- macOS、Linux（Intel版）、Windows、WebAssemblyでは変更のたびに、iOSシミュレータではマージのたびにテストを実行しています。iOS、tvOS、watchOS、visionOSの実機向けはビルドの確認だけで、実機でのテストは行っていません。
+- WebAssemblyではファイルを直接開いたり保存したりできません。`Data`で読み書きしてください。また、[1 MBのスタック](docs/COMPATIBILITY.md#platforms)が必要です。
 - 暗号処理とサニタイズ機能は、第三者による監査を受けていません。詳しくは[セキュリティ](docs/SECURITY.md)（英語）をご覧ください。
 
 ## 関連資料

@@ -177,7 +177,7 @@ private struct WordReferenceResolver {
             }
         }
         if needsNumber.contains(true) { taken.formUnion(mentioned()) }
-        var next = WordXML.nextNumber(after: taken)
+        var next = nextNumber(after: taken)
         for index in items.indices {
             let old = items[index][keyPath: id]
             if needsNumber[index] {
@@ -260,7 +260,7 @@ private struct WordReferenceResolver {
             used[kind] = mentioned().union(importedComments).union((footnotes + endnotes).map(\.id)).union(comments.map(\.id))
         }
         let last = copies[kind]?.last?.number
-        var next = last.map { $0 + 1 } ?? WordXML.nextNumber(after: used[kind] ?? [])
+        var next = last.map { $0 + 1 } ?? nextNumber(after: used[kind] ?? [])
         while used[kind]?.insert(next).inserted == false { next += 1 }
         copies[kind, default: []].append((of: number, number: next))
         return next

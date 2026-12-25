@@ -589,7 +589,7 @@ extension SpecialMath {
             return sign * besselJYAsymptotic(n: n, x: ax, isY: false)
         }
         // Miller's downward recurrence normalized via Neumann identity `J_0 + 2 * sum_{m>=1} J_{2m} == 1`
-        let startM = 2 * ((max(n, Int(ceil(ax))) + 24) / 2)
+        let startM = 2 * ((max(n, try FormulaEvaluationEngine.stepCount(ceil(ax))) + 24) / 2)
         var jNext = 0.0, jCurr = 1e-30, normSum = 0.0, targetVal = 0.0
         for m in stride(from: startM, through: 0, by: -1) {
             if m == n { targetVal = jCurr }

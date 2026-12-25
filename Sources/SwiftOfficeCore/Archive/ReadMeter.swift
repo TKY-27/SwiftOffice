@@ -21,10 +21,10 @@ package final class ReadMeter: @unchecked Sendable {
         defer { lock.unlock() }
         reads[key, default: 0] += 1
         guard reads[key, default: 0] > Self.freeReads else { return }
-        repeatedBytes += size
-        guard repeatedBytes <= limits.maxTotalUncompressedSize else {
+        guard size <= limits.maxTotalUncompressedSize - repeatedBytes else {
             throw .limitExceeded("Repeated references to the same parts exceed maxTotalUncompressedSize")
         }
+        repeatedBytes += size
     }
 
     /// `count` is the number of comments that a piece of text belongs to.
@@ -32,7 +32,7 @@ package final class ReadMeter: @unchecked Sendable {
         guard count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
+        guard count <= limits.maxXMLNodeCount - links else { throw .limitExceeded("Too many comments span the same text") }
         links += count
-        guard links <= limits.maxXMLNodeCount else { throw .limitExceeded("Too many comments span the same text") }
     }
 }

@@ -84,7 +84,8 @@ extension SpreadsheetFormat {
         let carryDays = dayTicks / ticksPerDay
         let remTicks = dayTicks % ticksPerDay
         let totalTicks = wholeDays * ticksPerDay + dayTicks
-        let daySerial = Int(wholeDays + carryDays)
+        // The calendar adds less than a million days, which must fit a 32-bit `Int` as well.
+        guard let daySerial = Int(exactly: wholeDays + carryDays), daySerial < Int.max - 1_000_000 else { return nil }
 
         let totalSecondsInDay = Int(remTicks / ticksPerSecond)
         let fractionalTicks = Int(remTicks % ticksPerSecond)
@@ -560,7 +561,8 @@ package enum ExcelDateEngine {
     }
 
     package static func formatISO8601UTC(_ date: Date) -> String {
-        let seconds = date.timeIntervalSince1970
+        // The years 1 to 9999, like `formatW3CDTF`. This order of the arguments also replaces NaN.
+        let seconds = min(253_402_300_799, max(-62_135_596_800, date.timeIntervalSince1970))
         let whole = floor(seconds)
         let micros = Int(((seconds - whole) * 1_000_000).rounded())
         let totalSecs = Int64(whole) + Int64(micros / 1_000_000)

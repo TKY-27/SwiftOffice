@@ -20,7 +20,7 @@ enum OfficeSamples {
             description: awkwardText, category: "Category", contentStatus: "Draft", revision: 3, company: "Company", manager: "Manager",
             application: "Samples", appVersion: "1.2", totalEditingMinutes: 12, created: date, modified: date, lastPrinted: date,
             customProperties: [
-                "text": .string(awkwardText), "empty": .string(""), "whole": .integer(-5), "big": .integer(9_000_000_000),
+                "text": .string(awkwardText), "empty": .string(""), "whole": .integer(-5), "big": .integer(.max),
                 "unsigned": .unsignedInteger(UInt64.max), "real": .double(1.5), "yes": .boolean(true), "day": .date(date),
                 "名前 & <x>": .string("値")
             ]

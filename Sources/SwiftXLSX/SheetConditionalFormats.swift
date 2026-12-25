@@ -427,10 +427,10 @@ private struct ConditionalCells {
             visited += 1
             guard visited <= limit else { return nil }
             guard let area = range.intersection(with: content) else { continue }
-            let size = area.rowCount * area.columnCount
+            let size = area.cellCount
             if size <= max(Self.maxArea, sorted.count) {
                 guard size <= limit - visited else { return nil }
-                visited += size
+                visited += Int(size)
                 for row in area.start.row...area.end.row {
                     for column in area.start.column...area.end.column {
                         let address = CellAddress(uncheckedRow: row, column: column)
