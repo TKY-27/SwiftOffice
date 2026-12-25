@@ -342,12 +342,33 @@ extension DrawingMLShapeReader {
 
     private static func buildExplicitLineStroke(_ lnEl: SwiftOfficeCore.XMLElement, color reference: OfficeColor?) -> OfficeStrokeStyle {
         let width = lnEl.attribute(localName: "w").flatMap(Int64.init).map(Length.init(emu:)) ?? .pt(1)
-        let color = lnEl.firstChild(localName: "solidFill").flatMap(DrawingMLColorReader.read)
+        // shortcut: a line in a gradient has its middle color; strokes in several colors need painters of their own.
+        let stops = lnEl.firstChild(localName: "gradFill")?.firstChild(localName: "gsLst")?.children(localName: "gs") ?? []
+        let middle = stops.min { abs(position(of: $0) - 50_000) < abs(position(of: $1) - 50_000) }
+        let color = (lnEl.firstChild(localName: "solidFill") ?? middle).flatMap(DrawingMLColorReader.read)
             ?? reference ?? .scheme(.text1)
         let dash = lnEl.firstChild(localName: "prstDash")?.attribute(localName: "val").flatMap(LineDash.init(rawValue:)) ?? .solid
         let head = lnEl.firstChild(localName: "headEnd")?.attribute(localName: "type").flatMap(ArrowHead.init(rawValue:)) ?? .none
         let tail = lnEl.firstChild(localName: "tailEnd")?.attribute(localName: "type").flatMap(ArrowHead.init(rawValue:)) ?? .none
         return OfficeStrokeStyle(width: width, color: color, dash: dash, headArrow: head, tailArrow: tail)
+    }
+
+    private static func position(of stop: SwiftOfficeCore.XMLElement) -> Double {
+        stop.attribute(localName: "pos").flatMap(Double.init) ?? 0
+    }
+
+    /// The part of a picture that fills a shape, after `a:srcRect` and after `a:fillRect`, which can reach beyond the shape.
+    package static func parseCrop(of fill: SwiftOfficeCore.XMLElement) -> ImageCrop {
+        func sides(_ node: SwiftOfficeCore.XMLElement?) -> [Double] {
+            ["l", "t", "r", "b"].map { (node?.attribute(localName: $0).flatMap(Double.init) ?? 0) / 1_000 }
+        }
+        let own = sides(fill.firstChild(localName: "srcRect"))
+        let place = sides(fill.firstChild(localName: "stretch")?.firstChild(localName: "fillRect")).map { min($0, 0) }
+        func cut(_ side: Int) -> Double {
+            let other = (side + 2) % 4, shown = 100 - own[side] - own[other]
+            return own[side] - place[side] / (100 - place[side] - place[other]) * shown
+        }
+        return ImageCrop(leadingPercent: cut(0), topPercent: cut(1), trailingPercent: cut(2), bottomPercent: cut(3))
     }
 
     /// In percent.

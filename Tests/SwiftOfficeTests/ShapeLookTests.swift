@@ -102,6 +102,8 @@ struct ShapeLookTests {
                 + Self.shape("", style: Self.style(fill: 1_002, line: 3), id: 10)
                 + Self.shape("<a:noFill/><a:ln><a:noFill/></a:ln>", style: Self.style(fill: 2, line: 1), id: 11)
                 + Self.shape("<a:ln w=\"25400\"/>", id: 12)
+                + Self.shape("<a:ln><a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"FF0000\"/></a:gs>"
+                    + "<a:gs pos=\"40000\"><a:srgbClr val=\"00FF00\"/></a:gs></a:gsLst></a:gradFill></a:ln>", id: 13)
         ))
         guard case .linearGradient(let stops, 90) = drawn[0].fill else { return #expect(Bool(false), "no gradient") }
         #expect(stops.map { Self.hex($0.color) } == ["385D8A", "4F81BD"])
@@ -110,6 +112,7 @@ struct ShapeLookTests {
         #expect(drawn[2].stroke?.width == .pt(2) && drawn[2].stroke?.dash == .dot && Self.hex(drawn[2].stroke?.color) == "4A7EBB")
         #expect(Self.hex({ if case .solid(let color) = drawn[3].fill { color } else { nil } }()) == "4F81BD" && drawn[3].stroke == nil)
         #expect(drawn[4].fill == .none && drawn[4].stroke == nil && drawn[5].stroke == nil)
+        #expect(Self.hex(drawn[6].stroke?.color) == "00FF00")
     }
 
     @Test func sheetsUseTheirTheme() throws {
@@ -186,6 +189,19 @@ struct ShapeLookTests {
         let direct = try JPEGCodec.decodeToRGBA(page.export(.png(scale: 1)))
         #expect(abs(Int(direct.rgba[(40 * direct.width + 40) * 4]) - 153) <= 2)
     }
+
+    @Test func picturesReachBeyondTheirShape() throws {
+        func crop(_ inner: String) throws -> ImageCrop {
+            ShapeReader.parseCrop(of: try XMLTreeParser.parse(Data("<f>\(inner)</f>".utf8), partName: "f", limits: .standard).root)
+        }
+        #expect(try crop("<stretch><fillRect/></stretch>") == .none)
+        #expect(try crop("<srcRect l=\"10000\" b=\"20000\"/>") == ImageCrop(leadingPercent: 10, bottomPercent: 20))
+        // The picture is twice as wide as the shape and reaches as far beyond its left side as beyond its right one.
+        let wide = "<srcRect l=\"20000\"/><stretch><fillRect l=\"-50000\" r=\"-50000\"/></stretch>"
+        #expect(try crop(wide) == ImageCrop(leadingPercent: 40, trailingPercent: 20))
+    }
+
+    private struct ShapeReader: DrawingMLShapeReader {}
 
     @Test func aBackgroundIsTransparent() throws {
         let slide = Slide(background: .picture(try Self.picture([0, 0, 0]), opacityPercent: 40))

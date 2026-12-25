@@ -185,7 +185,7 @@ extension PackageReader {
             return nil
         }
         return .picture(
-            asset, crop: parseSrcRectCrop(bf.firstChild(localName: "srcRect")), opacityPercent: parseOpacity(of: blip)
+            asset, crop: parseCrop(of: bf), opacityPercent: parseOpacity(of: blip)
         )
     }
 
@@ -306,7 +306,7 @@ extension PackageReader {
         let hyperlink = isMediaClick ? nil : parseHyperlink(hlinkEl, context: &context)
         let media = try parsePictureMedia(nvPr: nvPr, hasMediaClickAction: isMediaClick, context: &context)
         let placeholder = parsePlaceholderDescriptor(nvPr?.firstChild(localName: "ph"))
-        let crop = parseSrcRectCrop(blipFill?.firstChild(localName: "srcRect"))
+        let crop = blipFill.map(parseCrop) ?? .none
 
         let maskName = nonEmpty(spPr?.firstChild(localName: "prstGeom")?.attribute(localName: "prst")) ?? "rect"
         let stroke = parseStroke(
@@ -334,15 +334,6 @@ extension PackageReader {
         )
         picture.isGrayscale = blip.firstChild(localName: "grayscl") != nil
         return .picture(picture)
-    }
-
-    private static func parseSrcRectCrop(_ srcRect: SwiftOfficeCore.XMLElement?) -> ImageCrop {
-        guard let srcRect else { return .none }
-        let l = (Double(srcRect.attribute(localName: "l") ?? "0") ?? 0) / 1_000.0
-        let t = (Double(srcRect.attribute(localName: "t") ?? "0") ?? 0) / 1_000.0
-        let r = (Double(srcRect.attribute(localName: "r") ?? "0") ?? 0) / 1_000.0
-        let b = (Double(srcRect.attribute(localName: "b") ?? "0") ?? 0) / 1_000.0
-        return ImageCrop(leadingPercent: l, topPercent: t, trailingPercent: r, bottomPercent: b)
     }
 
     private static func parsePictureMedia(

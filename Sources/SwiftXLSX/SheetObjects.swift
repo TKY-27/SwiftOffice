@@ -311,7 +311,7 @@ struct SheetShapeReader: DrawingMLShapeReader {
 
     private func pictureFill(_ fill: SwiftOfficeCore.XMLElement) -> OfficeFillStyle? {
         image(fill).map { image in
-            .picture(image, opacityPercent: fill.firstChild(localName: "blip").map(Self.parseOpacity) ?? 100)
+            .picture(image, crop: Self.parseCrop(of: fill), opacityPercent: fill.firstChild(localName: "blip").map(Self.parseOpacity) ?? 100)
         }
     }
 
