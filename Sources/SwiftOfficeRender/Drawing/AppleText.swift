@@ -264,7 +264,8 @@ struct AppleText {
             }
 
             if let bulletLine, !paragraphLines.isEmpty {
-                paragraphLines[0].bullet = (bulletLine, isRightToLeft ? width - starts.bullet - (bulletWidth ?? 0) : starts.bullet)
+                let bulletX: CGFloat = isRightToLeft ? width - CGFloat(starts.bullet + (bulletWidth ?? 0)) : CGFloat(starts.bullet)
+                paragraphLines[0].bullet = (bulletLine, bulletX)
             }
             if !paragraphLines.isEmpty {
                 let space = style.space(around: paragraph.largestSize(default: Self.defaultFontSize) * fontScale, scale: fontScale)
