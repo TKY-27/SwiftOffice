@@ -315,7 +315,7 @@ struct WordPartReader {
         activeSDT: WordContentControlInfo?,
         comments: [Int]
     ) throws(OfficeError) -> (head: SwiftOfficeCore.XMLElement, tail: SwiftOfficeCore.XMLElement, id: WordSplitParagraph)? {
-        var state = InlineCollectorState(activeComments: comments)
+        var state = InlineCollectorState(activeComments: comments, token: token)
         try collectInlines(children.tail, link: nil, activeSDT: activeSDT, inDeletion: false, state: &state)
         state.finalizeUnclosedFields()
         guard !WordInline.coalescedTextRuns(state.output).isEmpty else { return nil }
@@ -438,7 +438,7 @@ struct WordPartReader {
         }
 
         let initialComments = activeComments
-        var state = InlineCollectorState(activeComments: activeComments)
+        var state = InlineCollectorState(activeComments: activeComments, token: token)
         var (inlineCount, unitCount) = (0, 0)
         let children = element.elementChildren
         for (index, child) in children.enumerated() {
