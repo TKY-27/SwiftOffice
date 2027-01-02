@@ -1,0 +1,362 @@
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]*"]
+  # A rehearsal: builds and checks every file of a release, but signs and publishes nothing, even on a tag.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      python-version: ${{ steps.version.outputs.python-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        run: |
+          echo "version=$(python3 Scripts/version.py)" >> "$GITHUB_OUTPUT"
+          echo "python-version=$(python3 Scripts/version.py --python)" >> "$GITHUB_OUTPUT"
+      - name: The tag, the sources and the changelog must name the same version
+        if: github.ref_type == 'tag'
+        run: |
+          test "$(python3 Scripts/version.py)" = "$GITHUB_REF_NAME"
+          python3 Scripts/version.py --notes > /dev/null
+
+  test:
+    needs: check-version
+    uses: ./.github/workflows/ci.yml
+
+  build-macos:
+    needs: test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build for macOS
+        run: |
+          build=(swift build -c release --arch arm64 --arch x86_64)
+          "${build[@]}" --product swiftoffice -Xswiftc -warnings-as-errors
+          # The library exports its C interface only, not every Swift symbol.
+          "${build[@]}" --product SwiftOfficeC -Xswiftc -warnings-as-errors \
+            -Xlinker -exported_symbols_list -Xlinker "$PWD/Scripts/exports/macos.txt" -Xlinker -dead_strip
+          mkdir -p stage/bin stage/lib
+          folder="$("${build[@]}" --show-bin-path)"
+          cp "$folder/swiftoffice" stage/bin/
+          cp "$folder/libSwiftOfficeC.dylib" stage/lib/
+          lipo stage/bin/swiftoffice -verify_arch arm64 x86_64
+          lipo stage/lib/libSwiftOfficeC.dylib -verify_arch arm64 x86_64
+          python3 Scripts/exports/check.py stage/lib/libSwiftOfficeC.dylib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-unsigned
+          path: stage
+
+  # Apart from the build, so that the build never runs where the signing keys are.
+  package-macos:
+    needs: [check-version, build-macos]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: stage
+      - name: Sign and notarize, if the secrets are set
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          KEY_P8: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ]; then
+            printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > cert.p12
+            EXISTING_KEYCHAINS="$(security list-keychains -d user | tr -d '"')"
+            security create-keychain -p temp build.keychain
+            security set-keychain-settings -lut 21600 build.keychain
+            security unlock-keychain -p temp build.keychain
+            # shellcheck disable=SC2086
+            security list-keychains -d user -s build.keychain $EXISTING_KEYCHAINS
+            security import cert.p12 -k build.keychain -P "$CERT_PASS" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k temp build.keychain
+            codesign --force --options runtime --timestamp --sign "$SIGN_ID" stage/bin/swiftoffice stage/lib/libSwiftOfficeC.dylib
+            printf '%s\n' "$KEY_P8" > AuthKey.p8
+            ditto -c -k --keepParent stage swiftoffice-notarize.zip
+            xcrun notarytool submit swiftoffice-notarize.zip --key AuthKey.p8 --key-id "$KEY_ID" --issuer "$APPLE_ID" --wait
+            rm -f cert.p12 AuthKey.p8 swiftoffice-notarize.zip
+          else
+            echo "APPLE_CERTIFICATE_BASE64 not configured; skipping codesign and notarization."
+          fi
+      - run: python3 Scripts/package.py stage "dist/swiftoffice-${{ needs.check-version.outputs.version }}-macos-universal.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: dist
+
+  build-linux:
+    needs: [check-version, test]
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      # Noble would need glibc 2.39. The SBOM names this version of Swift.
+      image: swift:6.0.3-jammy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and package for Linux
+        run: |
+          apt-get update -qq && apt-get install -y -qq zlib1g-dev python3
+          mkdir -p stage/bin stage/lib
+          swift build -c release --product swiftoffice --static-swift-stdlib -Xswiftc -warnings-as-errors
+          cp .build/release/swiftoffice stage/bin/
+          # SwiftPM 6.0.3 omits -static-stdlib from the shared library link unless passed explicitly.
+          # The default linker, gold, leaves local Swift symbols in the table of dynamic symbols.
+          swift build -c release --product SwiftOfficeC --static-swift-stdlib -Xswiftc -static-stdlib -Xswiftc -warnings-as-errors \
+            -Xswiftc -use-ld=lld -Xlinker --version-script="$PWD/Scripts/exports/linux.map"
+          strip --strip-unneeded -o stage/lib/libSwiftOfficeC.so .build/release/libSwiftOfficeC.so
+          python3 Scripts/exports/check.py stage/lib/libSwiftOfficeC.so
+          git config --global --add safe.directory "$PWD"
+          python3 Scripts/package.py stage "dist/swiftoffice-${{ needs.check-version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist
+
+  build-windows:
+    needs: [check-version, test]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # swift-actions/setup-swift does not support Windows; install the official swift.org toolchain.
+      # The SBOM names this version of Swift.
+      - name: Setup Swift 6.3.3 on Windows
+        uses: compnerd/gha-setup-swift@9ff1ee4c44888c5817fc14d1b257ac8cabb4935f # v0.5.1
+        with:
+          swift-version: swift-6.3.3-release
+          swift-build: 6.3.3-RELEASE
+      - name: Build and package for Windows
+        run: |
+          swift build -c release --product swiftoffice -Xswiftc -warnings-as-errors
+          swift build -c release --product SwiftOfficeC -Xswiftc -warnings-as-errors
+          folder="$(cygpath -u "$(swift build -c release --show-bin-path)")"
+          mkdir -p stage/bin stage/lib
+          cp "$folder/swiftoffice.exe" "$folder/SwiftOfficeC.dll" stage/bin/
+          cp "$folder/SwiftOfficeC.lib" stage/lib/
+          python Scripts/exports/check.py stage/bin/SwiftOfficeC.dll
+          python Scripts/windows-runtime.py stage/bin
+          python Scripts/package.py stage "dist/swiftoffice-${{ needs.check-version.outputs.version }}-windows-x86_64.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-x86_64
+          path: dist
+
+  build-sdks:
+    needs: [package-macos, build-linux, build-windows]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: archives
+          merge-multiple: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+      - name: Put the libraries into Python wheels and an npm package
+        run: |
+          python -m pip install --quiet --upgrade pip==25.3 wheel==0.45.1 setuptools==80.9.0 \
+            auditwheel==6.8.2 packaging==25.0 pyelftools==0.32
+          Scripts/package-sdks.sh archives dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sdks
+          path: dist
+
+  verify:
+    needs: [check-version, build-sdks]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, archive: macos-universal }
+          - { runner: macos-15-intel, archive: macos-universal }
+          # The runners for Linux have Swift. This image has the oldest glibc that the files support.
+          - { runner: ubuntu-24.04, archive: linux-x86_64, container: "ubuntu:22.04" }
+          - { runner: ubuntu-24.04-arm, archive: linux-aarch64, container: "ubuntu:22.04" }
+          - { runner: windows-2022, archive: windows-x86_64 }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      PYTHON_VERSION: ${{ needs.check-version.outputs.python-version }}
+    steps:
+      # Without a checkout, where the packages could find another library.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+      - if: matrix.container
+        run: apt-get update -qq && apt-get install -y -qq python3-pip python-is-python3
+      - if: "!matrix.container"
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+      - name: Nothing may come from an installed Swift
+        run: |
+          tar -xzf ./*-${{ matrix.archive }}.tar.gz
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Xcode brings Swift, so look at what the files load.
+            otool -L bin/swiftoffice lib/libSwiftOfficeC.dylib | tee libraries
+            if grep '^[[:space:]]' libraries | grep -v -E '^\s+(/usr/lib/|/System/Library/|@rpath/libSwiftOfficeC.dylib )'; then
+              echo "::error::The files need more than the libraries of the system"; exit 1
+            fi
+          elif command -v swift; then
+            echo "::error::Swift is installed here"; exit 1
+          fi
+      - name: Run the command line tool
+        run: |
+          test "$(bin/swiftoffice --version | tr -d '\r')" = "swiftoffice $VERSION"
+          printf 'Item,Price\nDesk,340\n' > prices.csv
+          bin/swiftoffice convert prices.csv -o prices.xlsx
+          bin/swiftoffice convert prices.xlsx -o prices.pdf
+          bin/swiftoffice text prices.xlsx | grep Desk
+          head -c 5 prices.pdf | grep %PDF-
+      - name: Edit, save and reopen a workbook with the installed SDKs
+        run: |
+          python -m pip install --no-index --find-links . "swiftoffice==$PYTHON_VERSION"
+          python - <<'PY'
+          import os
+          import swiftoffice
+          assert swiftoffice.version() == os.environ["VERSION"]
+          with swiftoffice.Document.from_file("prices.xlsx") as doc:
+              assert doc.get_cell("A2") == "Desk"
+              doc.set_cell_number("B2", 42)
+              saved = doc.save_bytes()
+          with swiftoffice.Document.from_bytes(saved) as doc:
+              assert (doc.get_cell("A2"), doc.get_cell("B2")) == ("Desk", "42")
+          PY
+          npm install --offline --ignore-scripts --no-audit --no-fund "./swiftoffice-sdk-$VERSION.tgz"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { Document, version } from "@swiftoffice/sdk";
+          assert.equal(version(), process.env.VERSION);
+          const doc = new Document("prices.xlsx");
+          let saved;
+          try {
+            assert.equal(doc.getCell("A2"), "Desk");
+            doc.setCellNumber("B2", 73);
+            saved = doc.saveBytes();
+          } finally { doc.close(); }
+          const reopened = new Document(saved);
+          try {
+            assert.equal(reopened.getCell("A2"), "Desk");
+            assert.equal(reopened.getCell("B2"), "73");
+          } finally { reopened.close(); }
+          JS
+
+  collect:
+    needs: [check-version, verify]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      PYTHON_VERSION: ${{ needs.check-version.outputs.python-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Write the Homebrew formula and the SBOMs
+        run: |
+          curl -fsSL --retry 5 -o source.tar.gz "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_REF.tar.gz"
+          # Fails if the tag or the branch has moved since the start.
+          test "$(gzip -dc source.tar.gz | git get-tar-commit-id)" = "$GITHUB_SHA"
+          SHA="$(sha256sum source.tar.gz | cut -d ' ' -f 1)"
+          sed -e "s|/refs/tags/[0-9A-Za-z._-]*\.tar\.gz|/refs/tags/$VERSION.tar.gz|" \
+              -e "s|RELEASE_SHA256 = \"[0-9a-f]*\"|RELEASE_SHA256 = \"$SHA\"|" Formula/swiftoffice.rb > dist/swiftoffice.rb
+          grep -q "RELEASE_SHA256 = \"$SHA\"" dist/swiftoffice.rb
+          grep -q "/refs/tags/$VERSION.tar.gz" dist/swiftoffice.rb
+          ruby -c dist/swiftoffice.rb
+
+          # Last, so that it lists every file but SHA256SUMS.txt, which has the checksums of the SBOMs.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 Scripts/generate-sbom.py \
+            --version "$VERSION" --linux-swift 6.0.3 --windows-swift 6.3.3 --out-dir dist dist/*
+      - name: Write the checksums and the release notes
+        run: |
+          (cd dist && sha256sum -- * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .)
+          {
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 Scripts/version.py --notes; else echo "Rehearsal"; fi
+            printf '\n### SHA-256 checksums\n\n~~~text\n'
+            cat dist/SHA256SUMS.txt
+            echo '~~~'
+          } | tee RELEASE_NOTES.md
+      - name: The release must have exactly these files
+        run: |
+          printf '%s\n' SHA256SUMS.txt swiftoffice.rb "swiftoffice-$VERSION".{cdx,spdx}.json \
+            "swiftoffice-$VERSION"-{linux-aarch64,linux-x86_64,macos-universal,windows-x86_64}.tar.gz \
+            "swiftoffice-$PYTHON_VERSION"-py3-none-{macosx_14_0_universal2,manylinux_2_35_aarch64,manylinux_2_35_x86_64,win_amd64}.whl \
+            "swiftoffice-sdk-$VERSION.tgz" | LC_ALL=C sort > expected
+          diff expected <(LC_ALL=C ls dist)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist
+            RELEASE_NOTES.md
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: collect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.whl
+            dist/*.tgz
+          sbom-path: "dist/swiftoffice-${{ github.ref_name }}.spdx.json"
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The tag must still name the commit that the files come from.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          PRERELEASE=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then PRERELEASE=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "SwiftOffice $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md "${PRERELEASE[@]}" dist/*

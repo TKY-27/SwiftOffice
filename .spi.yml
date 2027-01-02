@@ -1,0 +1,10 @@
+version: 1
+builder:
+  configs:
+    - documentation_targets:
+        - SwiftOffice
+        - SwiftDOCX
+        - SwiftXLSX
+        - SwiftPPTX
+        - SwiftOfficeRender
+        - SwiftOfficeCore

@@ -1,0 +1,22 @@
+name: Feature request / 機能提案
+description: Suggest an improvement or new format capability. 日本語でも提案できます。
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: Problem or use case / 解決したい課題・ユースケース
+      description: What are you trying to build or automate with SwiftOffice? どのような用途・課題を解決したいですか？
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed API or behavior / 期待する API・動作
+      description: Share a short Swift, CLI, Python, Node.js or C example if you have one in mind.
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Standards or reference behavior / 規格・Office での挙動
+      description: Link to ECMA-376, ODF, PDF/A, or Microsoft Office behavior if applicable.
+    validations:
+      required: false

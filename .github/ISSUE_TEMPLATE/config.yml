@@ -1,0 +1,6 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability / 脆弱性の非公開報告
+    url: https://github.com/TKY-27/SwiftOffice/security/advisories/new
+    about: Share security concerns privately with the maintainer. 管理者に非公開で報告します。
+

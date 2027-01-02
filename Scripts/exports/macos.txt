@@ -1,0 +1,3 @@
+# Symbols of libSwiftOfficeC on macOS (ld -exported_symbols_list)
+_swiftoffice_*
+_napi_register_module_v1

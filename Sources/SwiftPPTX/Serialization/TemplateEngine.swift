@@ -1,0 +1,542 @@
+import Foundation
+import SwiftOfficeCore
+import SwiftOfficeRender
+
+extension Presentation {
+    /// Replaces several texts at once and gives the number of matches. Replaced text is not searched again. See
+    /// `replaceText(_:with:)` for where it looks.
+    @discardableResult
+    public mutating func replaceText(_ replacements: [String: String]) -> Int {
+        let engine = CrossRunReplacementEngine(replacements)
+        guard !engine.isEmpty else { return 0 }
+
+        var total = 0
+        if var title = properties.title {
+            total += engine.replace(in: &title)
+            properties.title = title
+        }
+        if var subject = properties.subject {
+            total += engine.replace(in: &subject)
+            properties.subject = subject
+        }
+        for idx in slides.indices {
+            total += slides[idx].applyReplacementEngine(engine)
+        }
+        total += replaceSmartArtText(engine)
+        total += replaceModernComments(engine)
+        return total
+    }
+
+    /// The text of all slides, also hidden ones, separated by empty lines.
+    public func plainText(options: PlainTextOptions = PlainTextOptions()) -> String {
+        slides
+            .map { $0.plainText(options: options) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    /// All slides, also hidden ones, each with a heading that has its number and title.
+    public func markdown(includesSpeakerNotes: Bool = false) -> String {
+        slides
+            .enumerated()
+            .map { idx, slide in
+                slide.renderMarkdown(slideNumber: idx + 1, includesSpeakerNotes: includesSpeakerNotes)
+            }
+            .joined(separator: "\n\n")
+    }
+}
+
+extension Slide {
+    /// Replaces several texts on this slide, in its notes and its comments at once, and gives the number of matches.
+    /// SmartArt is left out, because its text is not part of the slide. Use `Presentation.replaceText(_:)` for it.
+    @discardableResult
+    public mutating func replaceText(_ replacements: [String: String]) -> Int {
+        let engine = CrossRunReplacementEngine(replacements)
+        guard !engine.isEmpty else { return 0 }
+        return applyReplacementEngine(engine)
+    }
+
+    @discardableResult
+    public mutating func replaceText(_ target: String, with replacement: String) -> Int {
+        guard !target.isEmpty else { return 0 }
+        return replaceText([target: replacement])
+    }
+
+    public func plainText(options: PlainTextOptions = PlainTextOptions()) -> String {
+        text(options: options, repeatsLabels: true)
+    }
+
+    /// The text and the notes, with each text as often as `replaceText(_:)` counts it.
+    package var searchText: String { text(options: .everything, repeatsLabels: false) }
+
+    private func text(options: PlainTextOptions, repeatsLabels: Bool) -> String {
+        var blocks: [String] = []
+
+        let heading = headingElements
+        for text in [title, heading.leavesSubtitle ? nil : subtitle] {
+            if let text, !text.isEmpty { blocks.append(text) }
+        }
+        for (index, element) in elements.enumerated() where !heading.indices.contains(index) {
+            TemplateExtractor.appendPlainText(from: element, repeatsLabels: repeatsLabels, into: &blocks)
+        }
+
+        if options.includesSpeakerNotes,
+           let notesText = notes?.plainText,
+           !notesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            blocks.append(notesText)
+        }
+
+        return blocks.joined(separator: "\n")
+    }
+
+    public func markdown(includesSpeakerNotes: Bool = false) -> String {
+        renderMarkdown(slideNumber: nil, includesSpeakerNotes: includesSpeakerNotes)
+    }
+}
+
+// MARK: - Cross-Run Replacement Wrapper around SwiftOfficeCore.TemplateReplacementPlan
+
+struct CrossRunReplacementEngine {
+    private struct SpanRule {
+        let spellings: [[UInt8]]
+        let replacement: String
+
+        init(_ key: String, _ value: String) {
+            let bytes = Array(key.utf8)
+            var forms = [bytes]
+            if bytes.contains(where: { $0 >= 0x80 }) {
+                for form in [key.precomposedStringWithCanonicalMapping, key.decomposedStringWithCanonicalMapping]
+                where !bytes.elementsEqual(form.utf8) {
+                    forms.append(Array(form.utf8))
+                }
+            }
+            spellings = forms
+            replacement = value
+        }
+    }
+
+    private let corePlan: TemplateReplacementPlan
+    private let spanPlan: TemplateReplacementPlan
+    private let rules: [SpanRule]
+
+    var isEmpty: Bool { corePlan.isEmpty }
+
+    init(_ replacements: [String: String]) {
+        corePlan = TemplateReplacementPlan(replacements)
+        // The Core API returns the output only. Emit rule IDs for styled runs, escaping literal NUL as an empty ID.
+        var markers = ["\0": "\0\0"]
+        var rules: [SpanRule] = []
+        for (key, value) in replacements where !key.isEmpty {
+            markers[key] = "\0\(rules.count)\0"
+            rules.append(SpanRule(key, value))
+        }
+        self.rules = rules
+        spanPlan = TemplateReplacementPlan(markers)
+    }
+
+    func replace(in string: inout String) -> Int {
+        let (updated, count) = corePlan.apply(to: string)
+        if count > 0 {
+            string = updated
+        }
+        return count
+    }
+
+    func replace(in body: inout TextBody) -> Int {
+        var total = 0
+        for pIdx in body.paragraphs.indices {
+            total += replace(in: &body.paragraphs[pIdx])
+        }
+        return total
+    }
+
+    func replace(in paragraph: inout TextParagraph) -> Int {
+        guard !isEmpty, !paragraph.runs.isEmpty else { return 0 }
+
+        var newRuns: [TextRun] = []
+        newRuns.reserveCapacity(paragraph.runs.count)
+        var totalMatches = 0
+
+        var idx = 0
+        while idx < paragraph.runs.count {
+            guard case .text = paragraph.runs[idx].content else {
+                var run = paragraph.runs[idx]
+                if case .field(let kind, let id, var display) = run.content {
+                    totalMatches += replace(in: &display)
+                    run.content = .field(kind, id: id, displayText: display)
+                }
+                newRuns.append(run)
+                idx += 1
+                continue
+            }
+
+            let segStart = idx
+            var segEnd = idx + 1
+            while segEnd < paragraph.runs.count {
+                if case .text = paragraph.runs[segEnd].content {
+                    segEnd += 1
+                } else {
+                    break
+                }
+            }
+
+            let slice = Array(paragraph.runs[segStart..<segEnd])
+            if slice.count == 1, case .text(let singleText) = slice[0].content {
+                let (replaced, count) = corePlan.apply(to: singleText)
+                if count > 0 {
+                    newRuns.append(contentsOf: Self.splitMultilineRun(replaced, template: slice[0]))
+                    totalMatches += count
+                } else {
+                    newRuns.append(slice[0])
+                }
+            } else {
+                let (replacedSlice, matchCount) = replaceAcrossTextRunSlice(slice)
+                newRuns.append(contentsOf: replacedSlice)
+                totalMatches += matchCount
+            }
+            idx = segEnd
+        }
+
+        if totalMatches > 0 {
+            paragraph.runs = newRuns
+        }
+        return totalMatches
+    }
+
+    private static func splitMultilineRun(_ raw: String, template: TextRun) -> [TextRun] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard normalized.contains("\n") else {
+            return [TextRun(normalized, style: template.style, hyperlink: template.hyperlink)]
+        }
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var out: [TextRun] = []
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 {
+                out.append(TextRun(content: .lineBreak, style: template.style, hyperlink: template.hyperlink))
+            }
+            if !line.isEmpty {
+                out.append(TextRun(line, style: template.style, hyperlink: template.hyperlink))
+            }
+        }
+        return out
+    }
+
+    private func replaceAcrossTextRunSlice(_ slice: [TextRun]) -> ([TextRun], Int) {
+        let (updated, count) = replaceAcrossRawStrings(slice.map(\.plainText))
+        guard count > 0 else { return (slice, 0) }
+        var runs: [TextRun] = []
+        for (text, template) in zip(updated, slice) where !text.isEmpty {
+            runs += Self.splitMultilineRun(text, template: template)
+        }
+        return (runs, count)
+    }
+
+    func replace(in element: inout PageElement) -> Int {
+        switch element {
+        case .textBox(var tb):
+            let count = replace(in: &tb.text)
+            if count > 0 { element = .textBox(tb) }
+            return count
+
+        case .shape(var sh):
+            guard var body = sh.text else { return 0 }
+            let count = replace(in: &body)
+            if count > 0 {
+                sh.text = body
+                element = .shape(sh)
+            }
+            return count
+
+        case .table(var tblEl):
+            var count = 0
+            for r in tblEl.table.rows.indices {
+                for c in tblEl.table.rows[r].cells.indices {
+                    count += replace(in: &tblEl.table.rows[r].cells[c].text)
+                }
+            }
+            if count > 0 { element = .table(tblEl) }
+            return count
+
+        case .chart(var chEl):
+            var count = 0
+            if var chartTitle = chEl.chart.title {
+                let c = replace(in: &chartTitle)
+                if c > 0 {
+                    chEl.chart.title = chartTitle
+                    count += c
+                }
+            }
+            for cIdx in chEl.chart.categories.indices {
+                count += replace(in: &chEl.chart.categories[cIdx])
+            }
+            for sIdx in chEl.chart.series.indices {
+                count += replace(in: &chEl.chart.series[sIdx].name)
+            }
+            if count > 0 { element = .chart(chEl) }
+            return count
+
+        case .group(var grp):
+            var count = 0
+            for idx in grp.elements.indices {
+                count += replace(in: &grp.elements[idx])
+            }
+            if count > 0 { element = .group(grp) }
+            return count
+
+        case .preserved(var pres):
+            let count = replaceInPreservedXML(&pres.xml, countMatches: true)
+            guard count > 0 else { return 0 }
+            for idx in pres.fallbackElements.indices {
+                _ = replace(in: &pres.fallbackElements[idx])
+            }
+            element = .preserved(pres)
+            return count
+
+        case .picture, .connector:
+            return 0
+        }
+    }
+
+    func replaceInPreservedXML(
+        _ element: inout SwiftOfficeCore.XMLElement,
+        countMatches: Bool
+    ) -> Int {
+        let local = element.localName
+        if local == "AlternateContent" {
+            // SmartArt counts its text in the diagram parts and updates the fallback there.
+            let choiceText = element.firstChild(localName: "Choice").map(TemplateExtractor.extractPreservedXMLText) ?? ""
+            let isDiagram = SmartArtParts.frames(in: element).contains { SmartArtParts.dataID(in: $0) != nil }
+            let selected = element.childIndex(choiceText.isEmpty && !isDiagram ? "Fallback" : "Choice")
+            var total = 0
+            for idx in element.children.indices {
+                if case .element(var child) = element.children[idx] {
+                    total += replaceInPreservedXML(&child, countMatches: countMatches && idx == selected)
+                    element.children[idx] = .element(child)
+                }
+            }
+            return total
+        }
+        if local == "p" {
+            return replaceInPreservedParagraph(&element, countMatches: countMatches)
+        }
+        // A dgm:t wraps paragraphs; only leaf a:t elements contain editable run text.
+        if local == "t" && element.elementChildren.isEmpty {
+            var text = element.textContent
+            let count = replace(in: &text)
+            if count > 0 {
+                element.children = text.isEmpty ? [] : [.text(text)]
+            }
+            return countMatches ? count : 0
+        }
+        var total = 0
+        for idx in element.children.indices {
+            if case .element(var child) = element.children[idx] {
+                total += replaceInPreservedXML(&child, countMatches: countMatches)
+                element.children[idx] = .element(child)
+            }
+        }
+        return total
+    }
+
+    private func replaceInPreservedParagraph(
+        _ pEl: inout SwiftOfficeCore.XMLElement,
+        countMatches: Bool
+    ) -> Int {
+        var total = 0
+        var runStretchIndices: [Int] = []
+
+        func flushStretch() {
+            guard !runStretchIndices.isEmpty else { return }
+            let rawStrings = runStretchIndices.map { idx -> String in
+                guard case .element(let rEl) = pEl.children[idx] else { return "" }
+                return rEl.firstChild(localName: "t")?.textContent ?? ""
+            }
+            let (updated, matchCount) = replaceAcrossRawStrings(rawStrings)
+            if matchCount > 0 {
+                if countMatches { total += matchCount }
+                for (offset, childIdx) in runStretchIndices.enumerated() {
+                    guard case .element(var rEl) = pEl.children[childIdx],
+                          let tPos = rEl.children.firstIndex(where: {
+                              if case .element(let el) = $0 { return el.localName == "t" }
+                              return false
+                          }),
+                          case .element(var tEl) = rEl.children[tPos] else { continue }
+                    let val = updated[offset]
+                    tEl.children = val.isEmpty ? [] : [.text(val)]
+                    rEl.children[tPos] = .element(tEl)
+                    pEl.children[childIdx] = .element(rEl)
+                }
+            }
+            runStretchIndices.removeAll(keepingCapacity: true)
+        }
+
+        for idx in pEl.children.indices {
+            guard case .element(var child) = pEl.children[idx] else { continue }
+            if child.localName == "r", child.firstChild(localName: "t") != nil {
+                runStretchIndices.append(idx)
+            } else {
+                flushStretch()
+                if child.localName != "rPr" && child.localName != "pPr" && child.localName != "endParaRPr" {
+                    total += replaceInPreservedXML(&child, countMatches: countMatches)
+                    pEl.children[idx] = .element(child)
+                }
+            }
+        }
+        flushStretch()
+        return total
+    }
+
+    private func replaceAcrossRawStrings(_ strings: [String]) -> ([String], Int) {
+        guard !strings.isEmpty else { return (strings, 0) }
+        if strings.count == 1 {
+            var single = strings[0]
+            let c = replace(in: &single)
+            return ([single], c)
+        }
+        let combined = strings.joined()
+        let (marked, hits) = spanPlan.apply(to: combined)
+        guard hits > 0 else { return (strings, 0) }
+
+        let source = Array(combined.utf8)
+        var output = Array(repeating: "", count: strings.count)
+        var cursor = 0, owner = 0, end = strings[0].utf8.count
+        func advanceOwner() {
+            while cursor >= end, owner + 1 < strings.count {
+                owner += 1
+                end += strings[owner].utf8.count
+            }
+        }
+        func copy(_ length: Int) {
+            let limit = cursor + length
+            while cursor < limit {
+                advanceOwner()
+                let next = min(end, limit)
+                output[owner] += String(decoding: source[cursor..<next], as: UTF8.self)
+                cursor = next
+            }
+        }
+
+        // Unchanged bytes stay in their original runs. Each replacement belongs to the run of the first matched byte.
+        var markedBytes = marked.utf8[...]
+        var count = 0
+        while let start = markedBytes.firstIndex(of: 0) {
+            copy(markedBytes[..<start].count)
+            markedBytes = markedBytes[markedBytes.index(after: start)...]
+            guard let stop = markedBytes.firstIndex(of: 0) else { break }
+            let tag = markedBytes[..<stop]
+            markedBytes = markedBytes[markedBytes.index(after: stop)...]
+            if tag.isEmpty {
+                copy(1)
+                continue
+            }
+            guard let index = Int(String(decoding: tag, as: UTF8.self)), rules.indices.contains(index),
+                  let bytes = rules[index].spellings.first(where: { source[cursor...].starts(with: $0) }) else {
+                assertionFailure("Unexpected template match")
+                return (strings, 0)
+            }
+            advanceOwner()
+            output[owner] += rules[index].replacement
+            cursor += bytes.count
+            count += 1
+        }
+        copy(markedBytes.count)
+        assert(cursor == source.count)
+        return (output, count)
+    }
+}
+
+// MARK: - Slide Replacement and Extraction Helpers
+
+extension Slide {
+    mutating func applyReplacementEngine(_ engine: CrossRunReplacementEngine) -> Int {
+        var total = 0
+        for idx in elements.indices {
+            total += engine.replace(in: &elements[idx])
+        }
+        // Titles with a look of their own are elements, so they were replaced above.
+        if elementIndex(of: .title) == nil, var text = storedTitle {
+            total += engine.replace(in: &text)
+            storedTitle = text
+        }
+        if elementIndex(of: .subtitle) == nil, var text = storedSubtitle {
+            total += engine.replace(in: &text)
+            storedSubtitle = text
+        }
+
+        if var currentNotes = notes {
+            let c = engine.replace(in: &currentNotes.body)
+            if c > 0 {
+                notes = currentNotes
+                total += c
+            }
+        }
+
+        for cIdx in comments.indices {
+            total += engine.replace(in: &comments[cIdx].text)
+        }
+
+        return total
+    }
+
+    /// The elements whose text comes first in exported text. A body in the second placeholder stays in its place.
+    private var headingElements: (indices: Set<Int>, leavesSubtitle: Bool) {
+        var indices = Set([elementIndex(of: .title)].compactMap { $0 })
+        guard let subtitle = elementIndex(of: .subtitle) else { return (indices, false) }
+        let kind: PlaceholderDescriptor.Kind? = switch elements[subtitle] {
+        case .textBox(let box): box.placeholder?.kind
+        case .shape(let shape): shape.placeholder?.kind
+        default: nil
+        }
+        guard kind == .subtitle else { return (indices, true) }
+        indices.insert(subtitle)
+        return (indices, false)
+    }
+
+    func renderMarkdown(slideNumber: Int?, includesSpeakerNotes: Bool) -> String {
+        var sections: [String] = []
+
+        let resolvedTitle = title?
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if let slideNumber {
+            if let resolvedTitle, !resolvedTitle.isEmpty {
+                sections.append("## Slide \(slideNumber): \(resolvedTitle)")
+            } else {
+                sections.append("## Slide \(slideNumber)")
+            }
+        } else if let resolvedTitle, !resolvedTitle.isEmpty {
+            sections.append("## \(resolvedTitle)")
+        }
+
+        let heading = headingElements
+        let resolvedSubtitle = heading.leavesSubtitle ? nil : subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let resolvedSubtitle, !resolvedSubtitle.isEmpty {
+            sections.append("*\(resolvedSubtitle)*")
+        }
+
+        for (index, element) in elements.enumerated() where !heading.indices.contains(index) {
+            if let rendered = TemplateExtractor.renderMarkdown(for: element), !rendered.isEmpty {
+                sections.append(rendered)
+            }
+        }
+
+        if includesSpeakerNotes,
+           let notesText = notes?.plainText.trimmingCharacters(in: .whitespacesAndNewlines),
+           !notesText.isEmpty {
+            let lines = notesText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            var quoteLines: [String] = []
+            for (idx, line) in lines.enumerated() {
+                if idx == 0 {
+                    quoteLines.append("> **Notes:** \(line)")
+                } else {
+                    quoteLines.append(line.isEmpty ? ">" : "> \(line)")
+                }
+            }
+            sections.append(quoteLines.joined(separator: "\n"))
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+}

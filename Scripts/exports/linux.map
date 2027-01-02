@@ -1,0 +1,5 @@
+/* Symbols of libSwiftOfficeC on Linux (ld --version-script) */
+{
+  global: swiftoffice_*; napi_register_module_v1;
+  local: *;
+};
