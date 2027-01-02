@@ -709,7 +709,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "vectors.json"
         path.write_text(json.dumps(results))
-        subprocess.run(["swift", "test", "-j", "4", "--filter", "ModelComparisonTests"],
+        subprocess.run(["swift", "test", "-debug-info-format", "none", "-j", "4", "--filter", "ModelComparisonTests"],
                        cwd=Path(__file__).resolve().parents[1], check=True,
                        env={**os.environ, "SWIFTOFFICE_VECTORS": str(path)})
         if not path.with_suffix(".checked").is_file():

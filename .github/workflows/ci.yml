@@ -27,22 +27,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Compare the public API with the last release
-        if: matrix.configuration == 'debug'
+      - name: Select Swift 6 toolchain
+        id: swift
         run: |
-          git fetch --quiet --tags --depth 1 origin
-          current=""
-          if [ "$GITHUB_REF_TYPE" = tag ]; then current="$GITHUB_REF_NAME"; fi
-          last=$(git tag --list '[1-9]*' --sort=-version:refname |
-            awk -v current="$current" '/^[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != current { print; exit }')
-          if [ -z "$last" ]; then
-            echo "There is no release yet."
-          elif [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
-            echo "HEAD matches release $last."
-          else
-            swift package diagnose-api-breaking-changes "$last" \
-              --products SwiftOffice SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX
-          fi
+          swift --version
+          echo "id=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 20
         if: matrix.configuration == 'debug'
@@ -50,31 +39,64 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Select Swift 6 toolchain
-        run: swift --version
+      - name: Cache SwiftLint
+        if: matrix.configuration == 'debug'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/swiftoffice-swiftlint/0.65.1
+          key: macos-swiftlint-0.65.1
 
       - name: Lint
         if: matrix.configuration == 'debug'
         run: |
-          curl -fsSL --retry 3 https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip -o "$RUNNER_TEMP/SwiftLint.zip"
-          echo "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  $RUNNER_TEMP/SwiftLint.zip" | shasum -a 256 -c -
-          unzip -q "$RUNNER_TEMP/SwiftLint.zip" -d "$RUNNER_TEMP/SwiftLint"
-          "$RUNNER_TEMP/SwiftLint/swiftlint" lint --strict
-
-      - name: Build the package and the examples
-        run: |
-          swift build -c ${{ matrix.configuration }} -Xswiftc -warnings-as-errors
-          if [ "${{ matrix.configuration }}" = "debug" ]; then
-            swift build --package-path Examples -Xswiftc -warnings-as-errors
+          SWIFTLINT_DIR="$HOME/.cache/swiftoffice-swiftlint/0.65.1"
+          if [ ! -x "$SWIFTLINT_DIR/swiftlint" ]; then
+            mkdir -p "$SWIFTLINT_DIR"
+            curl -fsSL --retry 3 https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip -o "$RUNNER_TEMP/SwiftLint.zip"
+            echo "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  $RUNNER_TEMP/SwiftLint.zip" | shasum -a 256 -c -
+            unzip -q -o "$RUNNER_TEMP/SwiftLint.zip" -d "$SWIFTLINT_DIR"
           fi
+          "$SWIFTLINT_DIR/swiftlint" lint --strict
 
-      - name: Run the examples of the README and the guide
+      - name: Cache Swift build (debug)
         if: matrix.configuration == 'debug'
-        run: python3 Scripts/check-examples.py
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: macos-debug-opt-${{ steps.swift.outputs.id }}-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            macos-debug-opt-${{ steps.swift.outputs.id }}-v1-
+
+      - name: Cache Swift build (release)
+        if: matrix.configuration == 'release'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: macos-release-${{ steps.swift.outputs.id }}-v1-${{ hashFiles('Package.swift', 'Sources/**') }}
+          restore-keys: |
+            macos-release-${{ steps.swift.outputs.id }}-v1-
+
+      - name: Cache pip
+        if: matrix.configuration == 'debug'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/pip
+          key: macos-pip-v1-${{ hashFiles('Bindings/Python/pyproject.toml') }}
+          restore-keys: |
+            macos-pip-v1-
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.configuration }}" = "debug" ]; then
+            swift build --build-tests -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
+            swift build --product SwiftOfficeC -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
+          else
+            swift build -c release -Xswiftc -warnings-as-errors
+          fi
 
       - name: Test
         if: matrix.configuration == 'debug'
-        run: swift test --parallel -Xswiftc -warnings-as-errors
+        run: swift test --skip-build --parallel
 
       - name: Test the C, Python and Node.js packages
         if: matrix.configuration == 'debug'
@@ -91,9 +113,8 @@ jobs:
           "${LIB_DIR}/test_c_api"
 
           python3 -m venv /tmp/swiftoffice_py_venv
-          /tmp/swiftoffice_py_venv/bin/pip install --quiet --upgrade pip wheel
-          /tmp/swiftoffice_py_venv/bin/pip wheel --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
-          /tmp/swiftoffice_py_venv/bin/pip install --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
+          /tmp/swiftoffice_py_venv/bin/pip wheel --quiet --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
+          /tmp/swiftoffice_py_venv/bin/pip install --quiet --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
           (cd /tmp && /tmp/swiftoffice_py_venv/bin/python -m unittest discover -s "${GITHUB_WORKSPACE}/Bindings/Python/tests" -v)
 
           node --test Bindings/Node/test/swiftoffice.test.mjs
@@ -104,13 +125,60 @@ jobs:
           .build/release/swiftoffice --version
           .build/release/swiftoffice bench --iterations 2 --json
 
+  # Runs in parallel with macOS (debug) and macOS (release) so Docs, Examples, and API diff
+  # never block unit tests while staying within GitHub's 5-runner macOS concurrency limit.
+  macos-docs:
+    name: macOS (docs, examples & API)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Select Swift 6 toolchain
+        id: swift
+        run: |
+          swift --version
+          echo "id=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache docs and examples builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .build
+            Examples/.build
+          key: macos-docs-${{ steps.swift.outputs.id }}-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Examples/**', 'README*.md', 'docs/**') }}
+          restore-keys: |
+            macos-docs-${{ steps.swift.outputs.id }}-v1-
+
+      - name: Compare the public API with the last release
+        run: |
+          git fetch --quiet --tags --depth 1 origin
+          current=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then current="$GITHUB_REF_NAME"; fi
+          last=$(git tag --list '[1-9]*' --sort=-version:refname |
+            awk -v current="$current" '/^[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != current { print; exit }')
+          if [ -z "$last" ]; then
+            echo "There is no release yet."
+          elif [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "HEAD matches release $last."
+          elif git diff --quiet "$last" -- Package.swift Sources/; then
+            echo "No changes in Package.swift or Sources/ since $last."
+          else
+            swift package diagnose-api-breaking-changes "$last" \
+              --products SwiftOffice SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX
+          fi
+
+      - name: Build the examples (unoptimized debug)
+        run: swift build --package-path Examples -debug-info-format none -Xswiftc -warnings-as-errors
+
+      - name: Run the examples of the README and the guide
+        run: python3 Scripts/check-examples.py --build-path .build/doc-examples
+
       - name: Build the API documentation
-        if: matrix.configuration == 'debug'
         run: |
           SG_ALL="$(pwd)/.build/docc-symbol-graphs"
           rm -rf /tmp/docc_sg /tmp/docc_out
           mkdir -p "$SG_ALL" /tmp/docc_out
-          swift build \
+          swift build -debug-info-format none \
             -Xswiftc -emit-symbol-graph \
             -Xswiftc -emit-symbol-graph-dir \
             -Xswiftc "$SG_ALL"
@@ -148,13 +216,34 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Build the package and the examples
+      - name: Cache Swift build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .build
+            Examples/.build
+          key: linux-swift60-opt-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**', 'Examples/**') }}
+          restore-keys: |
+            linux-swift60-opt-v1-
+
+      - name: Cache pip and NuGet
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.nuget/packages
+          key: linux-deps-v1-${{ hashFiles('Bindings/Python/pyproject.toml', 'Scripts/validate-openxml/packages.lock.json') }}
+          restore-keys: |
+            linux-deps-v1-
+
+      - name: Build the package, tests and examples
         run: |
-          swift build -Xswiftc -warnings-as-errors
-          swift build --package-path Examples -Xswiftc -warnings-as-errors
+          swift build --build-tests -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
+          swift build --product SwiftOfficeC -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
+          swift build --package-path Examples -debug-info-format none -Xswiftc -warnings-as-errors
 
       - name: Test, and keep the files that use every feature
-        run: SWIFTOFFICE_SAMPLES=/tmp/swiftoffice_pkg_audit/samples swift test --parallel -Xswiftc -warnings-as-errors
+        run: SWIFTOFFICE_SAMPLES=/tmp/swiftoffice_pkg_audit/samples swift test --skip-build --parallel
 
       - name: Cache the ECMA-376 and ODF 1.2/1.3 schemas
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -218,9 +307,8 @@ jobs:
           "${LIB_DIR}/test_c_api"
 
           python3 -m venv /tmp/swiftoffice_py_venv
-          /tmp/swiftoffice_py_venv/bin/pip install --quiet --upgrade pip wheel
-          /tmp/swiftoffice_py_venv/bin/pip wheel --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
-          /tmp/swiftoffice_py_venv/bin/pip install --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
+          /tmp/swiftoffice_py_venv/bin/pip wheel --quiet --no-deps Bindings/Python -w /tmp/swiftoffice_wheels
+          /tmp/swiftoffice_py_venv/bin/pip install --quiet --no-deps /tmp/swiftoffice_wheels/swiftoffice-*.whl
           (cd /tmp && /tmp/swiftoffice_py_venv/bin/python -m unittest discover -s "${GITHUB_WORKSPACE}/Bindings/Python/tests" -v)
 
           node --test Bindings/Node/test/swiftoffice.test.mjs
@@ -267,6 +355,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Cache pip and Swift build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pip
+            .build
+          key: z3-ubuntu24-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/SwiftOfficeTests/ModelComparisonTests.swift') }}
+          restore-keys: |
+            z3-ubuntu24-v1-
       - name: Check the models and compare with the package
         run: |
           python -m pip install --quiet z3-solver==4.15.4.0
@@ -306,18 +403,32 @@ jobs:
           Get-ChildItem $include -Directory | Where-Object { $_.Name -match '^10\.' -and [version]$_.Name -gt [version]"10.0.22621.0" } |
             Rename-Item -NewName { "hidden-$($_.Name)" }
           Get-ChildItem $include -Directory | Select-Object -ExpandProperty Name
+      - name: Cache Swift build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: windows-${{ matrix.swift }}-opt-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            windows-${{ matrix.swift }}-opt-v1-
+      - name: Cache pip
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/pip/Cache
+          key: windows-pip-v1-${{ hashFiles('Bindings/Python/pyproject.toml') }}
+          restore-keys: |
+            windows-pip-v1-
       # The runner only checks the exit code of the last command in a pwsh script, so every step
       # opts into PowerShell 7.4's native-command error handling to fail on the first non-zero exit.
       - name: Build
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           swift --version
-          swift build -Xswiftc -warnings-as-errors
-          swift build --product SwiftOfficeC -Xswiftc -warnings-as-errors
+          swift build --build-tests -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
+          swift build --product SwiftOfficeC -debug-info-format none -Xswiftc -O -Xswiftc -warnings-as-errors
       - name: Test
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          swift test -Xswiftc -warnings-as-errors
+          swift test --skip-build --parallel
       - name: Test the Python and Node.js packages
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -325,11 +436,10 @@ jobs:
           $env:SWIFTOFFICE_LIB_PATH = Join-Path $binDir "SwiftOfficeC.dll"
           if (-not (Test-Path -LiteralPath $env:SWIFTOFFICE_LIB_PATH)) { throw "Missing SwiftOfficeC library" }
           python -m venv C:\Temp\swiftoffice_venv
-          C:\Temp\swiftoffice_venv\Scripts\python -m pip install --quiet --upgrade pip wheel
-          C:\Temp\swiftoffice_venv\Scripts\python -m pip wheel --no-deps Bindings/Python -w C:\Temp\swiftoffice_wheels
+          C:\Temp\swiftoffice_venv\Scripts\python -m pip wheel --quiet --no-deps Bindings/Python -w C:\Temp\swiftoffice_wheels
           $whl = (Get-ChildItem C:\Temp\swiftoffice_wheels\swiftoffice-*.whl | Select-Object -First 1).FullName
           if (-not $whl) { throw "swiftoffice wheel was not built" }
-          C:\Temp\swiftoffice_venv\Scripts\python -m pip install --no-deps $whl
+          C:\Temp\swiftoffice_venv\Scripts\python -m pip install --quiet --no-deps $whl
           Push-Location C:\Temp
           try {
             C:\Temp\swiftoffice_venv\Scripts\python -m unittest discover -s "$env:GITHUB_WORKSPACE\Bindings\Python\tests" -v
@@ -356,16 +466,24 @@ jobs:
             https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
           echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
           tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
+      - name: Cache WebAssembly build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: wasm-6.4.4-opt-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            wasm-6.4.4-opt-v1-
       # Only the tests: WebAssembly has no dynamic libraries, which the C library is. Without optimization,
       # nested formulas need more stack than the 1 MB that docs/COMPATIBILITY.md recommends.
       - name: Build
         run: |
-          swift build -c release --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm \
-            -Xswiftc -enable-testing -Xlinker -z -Xlinker stack-size=1048576
+          swift build -debug-info-format none --product SwiftOfficePackageTests \
+            --swift-sdk swift-6.4.4-RELEASE_wasm \
+            -Xswiftc -O -Xlinker -z -Xlinker stack-size=1048576
       # `Int` has 32 bits here, so this also finds arithmetic that only fits into 64.
       - name: Test
         timeout-minutes: 30
-        run: python3 Scripts/test-wasm.py "$(swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
+        run: python3 Scripts/test-wasm.py "$(swift build --swift-sdk swift-6.4.4-RELEASE_wasm --show-bin-path)"
 
   # At most five macOS runners work for all pull requests at a time, so these two jobs run after a merge, before a release
   # and by hand: gh workflow run ci.yml --ref <branch>
@@ -375,12 +493,24 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Swift 6 toolchain
+        id: swift
+        run: |
+          swift --version
+          echo "id=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Apple device builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/xcode
+          key: apple-devices-${{ steps.swift.outputs.id }}-v1-${{ hashFiles('Package.swift', 'Sources/**') }}
+          restore-keys: |
+            apple-devices-${{ steps.swift.outputs.id }}-v1-
       # The C library contains all six Swift libraries.
       - name: Build every library for iOS, tvOS, watchOS and visionOS
         run: |
           for platform in iOS tvOS watchOS visionOS; do
             xcodebuild build -quiet -scheme SwiftOfficeC -destination "generic/platform=$platform" \
-              -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+              -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
           done
           find .build/xcode/Build/Products -maxdepth 2 -name '*.o' -print0 | xargs -0 -n1 lipo -info
       # Apple Watch Series 4 to 8 use 64-bit instructions with 32-bit pointers.
@@ -403,7 +533,8 @@ jobs:
           # The tool "swiftoffice" and the module "SwiftOffice" need two folders.
           hdiutil create -quiet -size 20g -type SPARSE -fs "Case-sensitive APFS" -volname xcode /tmp/xcode
           hdiutil attach -quiet /tmp/xcode.sparseimage
-          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath /Volumes/xcode/build
+          xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath /Volumes/xcode/build \
+            SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO
 
   supply-chain-audit:
     name: Dependencies and SBOM

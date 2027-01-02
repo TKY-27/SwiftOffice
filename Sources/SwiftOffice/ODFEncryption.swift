@@ -9,12 +9,16 @@ enum ODFEncryption {
     private static let aes = "http://www.w3.org/2001/04/xmlenc#aes256-cbc"
     private static let sha256 = "http://www.w3.org/2000/09/xmldsig#sha256"
     private static let checksum = ODFNamespaces.manifest + "#sha256-1k"
-    private static let iterations = 100_000
+    static let defaultIterations = 100_000
 
     static func encrypt(
-        _ parts: inout [ODFArchivePart], manifest: inout SwiftOfficeCore.XMLDocument, password: String
+        _ parts: inout [ODFArchivePart],
+        manifest: inout SwiftOfficeCore.XMLDocument,
+        password: String,
+        iterations: Int = defaultIterations
     ) throws(OfficeError) {
         guard !password.isEmpty else { throw .invalidArgument("Empty OpenDocument password") }
+        guard iterations > 0 else { throw .invalidArgument("Invalid OpenDocument iteration count") }
         guard parts.count <= SecurityLimits.standard.maxEntryCount - 2 else {
             throw .limitExceeded("OpenDocument entry count limit")
         }

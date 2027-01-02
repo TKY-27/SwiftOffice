@@ -330,7 +330,8 @@ extension MetamorphicAndPropertyTests {
                 parts.append(ODFArchivePart(path: path, data: payload, compress: true))
             }
             let expected = parts
-            try ODFEncryption.encrypt(&parts, manifest: &manifest, password: password)
+            // 1,000 rounds still exercises PBKDF2 while keeping all 216 tamper permutations fast across platforms.
+            try ODFEncryption.encrypt(&parts, manifest: &manifest, password: password, iterations: 1_000)
             let mime = String(decoding: try #require(plain["mimetype"]), as: UTF8.self)
             let metadata = ODFArchivePart(path: manifestPath, data: try XMLWriter.serialize(manifest), compress: true)
             let data = try ODFZIPPacker.pack(mimeType: mime, parts: [metadata] + parts)

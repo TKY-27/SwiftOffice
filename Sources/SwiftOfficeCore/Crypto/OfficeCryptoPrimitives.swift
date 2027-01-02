@@ -401,33 +401,38 @@ package enum PureSHA1: Sendable {
             words[idx] = (UInt32(padded[pos]) << 24) | (UInt32(padded[pos + 1]) << 16)
                 | (UInt32(padded[pos + 2]) << 8) | UInt32(padded[pos + 3])
         }
+        compressWords(words: &words, state: &state)
+    }
+
+    static func compressWords(words: inout [UInt32], state: inout [UInt32]) {
         for idx in 16..<80 {
             let xored = words[idx - 3] ^ words[idx - 8] ^ words[idx - 14] ^ words[idx - 16]
             words[idx] = (xored << 1) | (xored >> 31)
         }
         var regA = state[0], regB = state[1], regC = state[2], regD = state[3], regE = state[4]
-        for round in 0..<80 {
-            let pair = roundFunction(round: round, regB: regB, regC: regC, regD: regD)
-            let temp = ((regA << 5) | (regA >> 27)) &+ pair.0 &+ regE &+ pair.1 &+ words[round]
-            regE = regD
-            regD = regC
-            regC = (regB << 30) | (regB >> 2)
-            regB = regA
-            regA = temp
+        for round in 0..<20 {
+            let f = (regB & regC) | ((~regB) & regD)
+            let temp = ((regA << 5) | (regA >> 27)) &+ f &+ regE &+ 0x5A827999 &+ words[round]
+            regE = regD; regD = regC; regC = (regB << 30) | (regB >> 2); regB = regA; regA = temp
+        }
+        for round in 20..<40 {
+            let temp = ((regA << 5) | (regA >> 27)) &+ (regB ^ regC ^ regD) &+ regE &+ 0x6ED9EBA1 &+ words[round]
+            regE = regD; regD = regC; regC = (regB << 30) | (regB >> 2); regB = regA; regA = temp
+        }
+        for round in 40..<60 {
+            let f = (regB & regC) | (regB & regD) | (regC & regD)
+            let temp = ((regA << 5) | (regA >> 27)) &+ f &+ regE &+ 0x8F1BBCDC &+ words[round]
+            regE = regD; regD = regC; regC = (regB << 30) | (regB >> 2); regB = regA; regA = temp
+        }
+        for round in 60..<80 {
+            let temp = ((regA << 5) | (regA >> 27)) &+ (regB ^ regC ^ regD) &+ regE &+ 0xCA62C1D6 &+ words[round]
+            regE = regD; regD = regC; regC = (regB << 30) | (regB >> 2); regB = regA; regA = temp
         }
         state[0] &+= regA
         state[1] &+= regB
         state[2] &+= regC
         state[3] &+= regD
         state[4] &+= regE
-    }
-
-    @inline(__always)
-    private static func roundFunction(round: Int, regB: UInt32, regC: UInt32, regD: UInt32) -> (UInt32, UInt32) {
-        if round < 20 { return ((regB & regC) | ((~regB) & regD), 0x5A827999) }
-        if round < 40 { return (regB ^ regC ^ regD, 0x6ED9EBA1) }
-        if round < 60 { return ((regB & regC) | (regB & regD) | (regC & regD), 0x8F1BBCDC) }
-        return (regB ^ regC ^ regD, 0xCA62C1D6)
     }
 }
 
@@ -495,6 +500,10 @@ package enum PureSHA256: Sendable {
             words[idx] = (UInt32(padded[pos]) << 24) | (UInt32(padded[pos + 1]) << 16)
                 | (UInt32(padded[pos + 2]) << 8) | UInt32(padded[pos + 3])
         }
+        compressWords(words: &words, state: &state)
+    }
+
+    static func compressWords(words: inout [UInt32], state: inout [UInt32]) {
         for idx in 16..<64 {
             let prev15 = words[idx - 15], prev2 = words[idx - 2]
             let sig0 = rotr32(prev15, 7) ^ rotr32(prev15, 18) ^ (prev15 >> 3)

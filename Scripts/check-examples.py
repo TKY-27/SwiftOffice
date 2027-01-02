@@ -80,15 +80,31 @@ def main() -> None:
             calls.append(f'    print("{document}:{line}")\n    try await {function}(try Sample())')
     source.append("@main struct Main {\n  static func main() async throws {\n" + "\n".join(calls) + "\n  }\n}\n")
 
-    with tempfile.TemporaryDirectory() as folder:
-        package = pathlib.Path(folder)
-        (package / "Package.swift").write_text(MANIFEST.replace("{root}", str(ROOT)), encoding="utf-8")
-        (package / "Sources/Examples").mkdir(parents=True)
-        (package / "Sources/Examples/Examples.swift").write_text("\n".join(source), encoding="utf-8")
-        command = ["swift", "run", "--package-path", folder, "-j", "4"]
-        if arguments.build_path:
-            command += ["--build-path", str(pathlib.Path(arguments.build_path).resolve())]
-        sys.exit(subprocess.run(command, cwd=folder, check=False).returncode)
+    manifest_text = MANIFEST.replace("{root}", str(ROOT))
+    source_text = "\n".join(source)
+
+    def write_if_changed(path: pathlib.Path, content: str) -> None:
+        if not path.is_file() or path.read_text(encoding="utf-8") != content:
+            path.write_text(content, encoding="utf-8")
+
+    def run_in(package: pathlib.Path, build_path: pathlib.Path | None) -> int:
+        (package / "Sources/Examples").mkdir(parents=True, exist_ok=True)
+        write_if_changed(package / "Package.swift", manifest_text)
+        write_if_changed(package / "Sources/Examples/Examples.swift", source_text)
+        command = ["swift", "run", "-debug-info-format", "none", "--package-path", str(package), "-j", "4"]
+        if build_path is not None:
+            command += ["--build-path", str(build_path)]
+        with tempfile.TemporaryDirectory() as run_dir:
+            return subprocess.run(command, cwd=run_dir, check=False).returncode
+
+    if arguments.build_path:
+        build_path = pathlib.Path(arguments.build_path).resolve()
+        package = build_path / "doc-examples-package"
+        package.mkdir(parents=True, exist_ok=True)
+        sys.exit(run_in(package, build_path))
+    else:
+        with tempfile.TemporaryDirectory() as folder:
+            sys.exit(run_in(pathlib.Path(folder), None))
 
 
 if __name__ == "__main__":
