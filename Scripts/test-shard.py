@@ -55,11 +55,22 @@ def main() -> None:
         sys.exit("No tests discovered by `swift test --skip-build list`.")
 
     # Longest-processing-time-first greedy bin packing with deterministic tie-breaking.
-    # Weight SwiftOfficeTests 2x because its integration/rendering tests are heavier per test.
+    # Heavy integration suites get explicit weights so slow single-test suites don't pile into shard 1.
+    heavy_weights = {
+        "SwiftOfficeTests.OfficeSamplesTests/": 420,
+        "SwiftOfficeTests.MetamorphicAndPropertyTests/": 260,
+        "SwiftOfficeTests.CLIIntegrationTests/": 220,
+        "SwiftOfficeTests.NonInterferenceSanitizerTests/": 180,
+        "SwiftPPTXTests.SlideEditPropertyTests/": 180,
+        "SwiftOfficeTests.RenderingFidelityTests/": 150,
+    }
     buckets: list[list[str]] = [[] for _ in range(total_shards)]
     loads = [0] * total_shards
-    for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
-        weight = count * (2 if key.startswith("SwiftOfficeTests.") else 1)
+    weighted = [
+        (max(heavy_weights.get(key, 0), count * (2 if key.startswith("SwiftOfficeTests.") else 1)), key)
+        for key, count in counts.items()
+    ]
+    for weight, key in sorted(weighted, key=lambda item: (-item[0], item[1])):
         target = min(range(total_shards), key=lambda idx: (loads[idx], idx))
         buckets[target].append(key)
         loads[target] += weight
