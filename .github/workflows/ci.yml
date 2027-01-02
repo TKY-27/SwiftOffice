@@ -660,19 +660,33 @@ jobs:
       image: swift:6.4.4-noble
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache WebAssembly SDK and Wasmtime
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.swiftpm/swift-sdks
+            ~/.local/wasmtime-52.0.1
+          key: wasm-sdk-6.4.4-wasmtime-52.0.1-v1
       - name: Install the WebAssembly SDK and Wasmtime
         run: |
-          swift sdk install \
-            https://download.swift.org/swift-6.4.4-release/wasm-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_wasm.artifactbundle.tar.gz \
-            --checksum 01e9c7af493f398d545050d5279901fff0fd9f3d0bd2fb345fd5ea862063a734
           apt-get update -qq && apt-get install -y -qq --no-install-recommends curl python3 xz-utils
-          curl -sSfLo /tmp/wasmtime.tar.xz \
-            https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
-          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
-          tar -xJf /tmp/wasmtime.tar.xz -C /usr/local/bin --strip-components 1 --wildcards '*/wasmtime'
+          if ! swift sdk list | grep -q '^swift-6\.4\.4-RELEASE_wasm$'; then
+            swift sdk install \
+              https://download.swift.org/swift-6.4.4-release/wasm-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_wasm.artifactbundle.tar.gz \
+              --checksum 01e9c7af493f398d545050d5279901fff0fd9f3d0bd2fb345fd5ea862063a734
+          fi
+          if [ ! -x "$HOME/.local/wasmtime-52.0.1/wasmtime" ]; then
+            mkdir -p "$HOME/.local/wasmtime-52.0.1"
+            curl -sSfLo /tmp/wasmtime.tar.xz \
+              https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
+            echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum --check
+            tar -xJf /tmp/wasmtime.tar.xz -C "$HOME/.local/wasmtime-52.0.1" --strip-components 1 --wildcards '*/wasmtime'
+          fi
+          ln -sf "$HOME/.local/wasmtime-52.0.1/wasmtime" /usr/local/bin/wasmtime
       - name: Sync deterministic file timestamps
         run: python3 Scripts/sync-mtimes.py
       - name: Cache WebAssembly build
+        id: wasm-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
@@ -682,6 +696,7 @@ jobs:
       # Only the tests: WebAssembly has no dynamic libraries, which the C library is. Without optimization,
       # nested formulas need more stack than the 1 MB that docs/COMPATIBILITY.md recommends.
       - name: Build
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |
           swift build -c release --product SwiftOfficePackageTests --swift-sdk swift-6.4.4-RELEASE_wasm \
             -Xswiftc -enable-testing -Xlinker -z -Xlinker stack-size=1048576
@@ -730,6 +745,25 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Sync deterministic file timestamps
+        run: python3 Scripts/sync-mtimes.py
+      - name: Select Swift 6 toolchain
+        id: swift
+        run: |
+          swift --version
+          echo "id=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Mount case-sensitive build volume
+        run: |
+          # The tool "swiftoffice" and the module "SwiftOffice" need two folders.
+          hdiutil create -quiet -size 20g -type SPARSE -fs "Case-sensitive APFS" -volname xcode /tmp/xcode
+          hdiutil attach -quiet /tmp/xcode.sparseimage
+      - name: Cache iOS simulator build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /Volumes/xcode/build
+          key: ios-sim-${{ steps.swift.outputs.id }}-v1-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ios-sim-${{ steps.swift.outputs.id }}-v1-
       - name: Test
         run: |
           device="$(xcrun simctl list devices available --json | python3 -c '
@@ -737,9 +771,6 @@ jobs:
           runtimes = json.load(sys.stdin)["devices"]
           print(next(d["udid"] for name in sorted(runtimes) if ".iOS-" in name for d in runtimes[name] if "iPhone" in d["name"]))
           ')"
-          # The tool "swiftoffice" and the module "SwiftOffice" need two folders.
-          hdiutil create -quiet -size 20g -type SPARSE -fs "Case-sensitive APFS" -volname xcode /tmp/xcode
-          hdiutil attach -quiet /tmp/xcode.sparseimage
           xcodebuild test -scheme SwiftOffice-Package -destination "id=$device" -derivedDataPath /Volumes/xcode/build \
             SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO
 
