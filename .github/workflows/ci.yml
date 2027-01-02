@@ -35,7 +35,14 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then current="$GITHUB_REF_NAME"; fi
           last=$(git tag --list '[1-9]*' --sort=-version:refname |
             awk -v current="$current" '/^[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != current { print; exit }')
-          if [ -z "$last" ]; then echo "There is no release yet."; else swift package diagnose-api-breaking-changes "$last"; fi
+          if [ -z "$last" ]; then
+            echo "There is no release yet."
+          elif [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "HEAD matches release $last."
+          else
+            swift package diagnose-api-breaking-changes "$last" \
+              --products SwiftOffice SwiftOfficeCore SwiftOfficeRender SwiftDOCX SwiftXLSX SwiftPPTX
+          fi
 
       - name: Setup Node.js 20
         if: matrix.configuration == 'debug'
