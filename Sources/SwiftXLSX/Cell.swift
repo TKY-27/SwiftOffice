@@ -1,7 +1,7 @@
 import Foundation
 import SwiftOfficeCore
 
-/// Value, formula and look of one cell. Can be written as a literal: `"Item"`, `12`, `1.5` or `true`.
+/// Value, formula, and formatting of a single worksheet cell. Expressible as a literal (`"Item"`, `12`, `1.5`, `true`).
 ///
 /// `==` compares value, style, formula, link and phonetic text.
 public struct Cell: Sendable, Hashable, Codable, ExpressibleByStringLiteral, ExpressibleByIntegerLiteral,

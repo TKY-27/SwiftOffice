@@ -59,7 +59,7 @@ public enum ImageFormat: String, Sendable, Hashable, Codable, CaseIterable {
     }
 }
 
-/// What the header of a picture says about it.
+/// Image dimensions and color metadata parsed from the file header.
 public struct ImageMetadata: Sendable, Hashable, Codable {
     public var format: ImageFormat
     /// Width as stored. Swap it with `pixelHeight` when `exifOrientation` is 5 to 8.

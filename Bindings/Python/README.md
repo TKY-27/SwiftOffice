@@ -2,7 +2,7 @@
 
 Read, change, calculate, convert and export Word, Excel and PowerPoint files from Python 3.9 or later. The package uses only the standard library and includes type information.
 
-## Install
+## Installation
 
 Download the wheel for your platform from the [GitHub release](https://github.com/TKY-27/SwiftOffice/releases) and install it with `python -m pip install <wheel>`. The wheels contain the native library, so you do not need Swift:
 
@@ -20,7 +20,7 @@ export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
 
 The library is called `libSwiftOfficeC.so` on Linux and `SwiftOfficeC.dll` on Windows. Call `swiftoffice.load_library(path)` before first use or set `SWIFTOFFICE_LIB_PATH` to select a library explicitly. An invalid selection raises `SwiftOfficeError`. Otherwise the SDK searches the package, checkout builds and system library folders. On Windows, set `SWIFTOFFICE_SWIFT_RUNTIME_DIR` if the DLLs of the Swift runtime are neither beside the library nor on `PATH`.
 
-## Open a document, change it and save it
+## Quick Start
 
 ```python
 from pathlib import Path

@@ -2,7 +2,7 @@
 
 Read, change, calculate, convert and export Word, Excel and PowerPoint files from Node.js 20 or later. The package runs in your process through Node-API, has no dependencies and includes TypeScript types.
 
-## Install
+## Installation
 
 Download the npm package from the [GitHub release](https://github.com/TKY-27/SwiftOffice/releases) and install it with `npm install <tarball>`. It contains the native library, so you do not need Swift:
 
@@ -20,7 +20,7 @@ export SWIFTOFFICE_LIB_PATH="$PWD/.build/release/libSwiftOfficeC.dylib"
 
 The library is called `libSwiftOfficeC.so` on Linux and `SwiftOfficeC.dll` on Windows. On Windows, the DLLs of the Swift runtime must be beside a library that you built, or on `PATH`.
 
-## Open a document, change it and save it
+## Quick Start
 
 On Node.js 24 or later, `using` closes the document at the end of the scope.
 

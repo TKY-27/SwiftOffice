@@ -1,35 +1,37 @@
 # SwiftOffice
 
+[English](README.md) | 日本語 | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
+
 [![CI](https://github.com/TKY-27/SwiftOffice/actions/workflows/ci.yml/badge.svg)](https://github.com/TKY-27/SwiftOffice/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TKY-27/SwiftOffice)](https://github.com/TKY-27/SwiftOffice/releases/latest)
 [![Swift 6.0+](https://img.shields.io/badge/Swift-6.0%2B-F05138.svg)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20iOS%20%7C%20Linux%20%7C%20Windows%20%7C%20WASI-blue.svg)](docs/COMPATIBILITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[English](README.md) | 日本語
+Word・Excel・PowerPoint・OpenDocument・CSV/TSV ファイルを純 Swift で読み込み・編集・数式計算・変換・レンダリングするライブラリ、CLI、および C99 / Python / Node.js バインディングです。SwiftPM の外部依存や Microsoft Office のインストールは不要です。
 
-Word、Excel、PowerPointのファイルを、Swiftだけで読み込み、編集、計算、変換、描画できるライブラリです。SwiftPMの外部パッケージに依存せず、Officeのインストールも必要ありません。Appleプラットフォーム、Linux、Windows、WebAssemblyで動作します。コマンドラインツールと、C、Python、Node.js用のライブラリもあります。
-
-![SwiftOfficeで描画したスライド。3つの数値、棒グラフ、表が並んでいる](docs/images/quickstart.png)
+![KPI カード・縦棒グラフ・表を含む PowerPoint スライドのレンダリング結果](docs/images/quickstart.png)
 
 | Word | Excel |
 |---|---|
-| ![棒グラフの横に本文が回り込み、下に表がある報告書](docs/images/report.png) | ![数式、カラースケール、セルから作った棒グラフのある予算表](docs/images/budget.png) |
+| ![回り込み本文・棒グラフ・表を含む Word レポートのレンダリング結果](docs/images/report.png) | ![数式・カラースケール・横棒グラフを含む Excel 予算表のレンダリング結果](docs/images/budget.png) |
 
-どれもSwiftOfficeで作成し、PNGに書き出したものです。プログラムはそれぞれ1つのファイルに収まっています（[スライド](Examples/Sources/QuickStart/QuickStart.swift)、[報告書と予算表](Examples/Sources/Gallery/Gallery.swift)）。
+上図はすべて SwiftOffice で生成し PNG へレンダリングした出力です：[QuickStart.swift](Examples/Sources/QuickStart/QuickStart.swift) · [Gallery.swift](Examples/Sources/Gallery/Gallery.swift)
 
-## できること
+## 主な機能
 
-- **既存ファイルの編集**：文字の置き換え、セルの変更、スライドの結合ができます。変更していない部分は可能な限り保持しますが、構造の変更や形式変換で書き換わったり失われたりすることがあります。詳しくは[保存時に保持される内容](docs/COMPATIBILITY.md#what-a-save-preserves)（英語）をご覧ください。
-- **ブックの計算**：動的配列、`LAMBDA`、`XLOOKUP`、債券関数を含む450以上のExcel関数を計算できます。
-- **Officeなしでの描画**：PDF、SVG、PNG、JPEG、HTML、Markdownに書き出せます。PDF/A-2とタグ付きPDFにも対応しています。
-- **形式の変換**：`.doc`、`.xls`、`.ppt`、`.xlsb`、OpenDocument、CSVを読み込み、OOXML、OpenDocument、CSVで保存できます。
-- **信頼できないファイルへの備え**：読み込むサイズや階層の深さなどを制限します。サーバーで外部からのファイルを扱う場合は、処理を別プロセスに隔離し、メモリと実行時間にも上限を設けてください。マクロは実行せず、外部リンクにもアクセスしません。
-- **保護されたファイルの処理**：パスワード付きのOffice文書とOpenDocument文書の読み書き、Office文書のデジタル署名の検証と作成、メタデータ・マクロ・外部リンクの除去ができます。
+- **既存 OOXML のインプレース編集**：未変更パーツを可能な限り保持したままテキスト置換・セル更新・スライド結合を行えます。構造変更やフォーマット変換では一部要素が再構築または省略される場合があります（詳細は [Round-Trip Preservation](docs/COMPATIBILITY.md#round-trip-preservation) 参照）。
+- **Excel 数式計算エンジン**：動的配列、`LAMBDA`、`LET`、`XLOOKUP`、`TRIMRANGE`、`GETPIVOTDATA`、`FORECAST.ETS*`、債券・財務関数を含む 450 種以上の Excel 関数を評価します。
+- **オフラインレンダリング**：Microsoft Office なしで全プラットフォームから PDF・SVG・PNG・JPEG・HTML・Markdown・プレーンテキストへエクスポートできます。PDF/A-2（2b/2u/2a）とタグ付き PDF（PDF/UA-1）にも対応します。
+- **フォーマット変換**：`.docx` / `.xlsx` / `.pptx`、旧バイナリ形式（`.doc` / `.xls` / `.ppt` / `.xlsb`）、OpenDocument（`.odt` / `.ods` / `.odp`）、CSV/TSV を読み込み、OOXML（Transitional / Strict）・OpenDocument・CSV/TSV で出力します。
+- **セキュリティと入力制限**：`SecurityLimits` によりアーカイブサイズ・XML 階層深度・展開倍率を制限します。マクロは実行せず外部リンクにも接続しません。信頼できない入力をサーバー処理する場合は、別プロセスへの隔離とメモリ・実行時間上限の設定を併用してください。
+- **暗号化・電子署名・サニタイズ**：パスワード暗号化された Office / OpenDocument ファイルの読み書き、OPC XMLDSig 電子署名の検証・生成、メタデータ・コメント・非表示要素・外部リンク・マクロの除去を行えます。
 
 ## インストール
 
-Swift 6.0以降が必要です。macOS 14、iOS 17、tvOS 17、watchOS 10、visionOS 1、Linux、Windows、WASIに対応しています。Linuxでは先にzlibのヘッダーを入れてください（`apt-get install zlib1g-dev`）。次のようにパッケージを追加します。
+**Swift 6.0 以降**が必要です。macOS 14+ / iOS 17+ / tvOS 17+ / watchOS 10+ / visionOS 1+ / Linux / Windows / WebAssembly（WASI）に対応します。Linux では事前に zlib 開発ヘッダーを導入してください（`apt-get install zlib1g-dev`）。
+
+### Swift Package Manager
 
 ```swift
 dependencies: [
@@ -37,11 +39,23 @@ dependencies: [
 ]
 ```
 
-最新の互換リリースへ更新するには `swift package update SwiftOffice` を実行します。すべての形式を扱う場合は、ターゲットに`SwiftOffice`を追加します。必要な形式だけなら、`SwiftDOCX`、`SwiftXLSX`、`SwiftPPTX`を個別に追加できます。
+全フォーマットを扱う場合は `SwiftOffice` を、個別形式のみ使う場合は `SwiftDOCX`・`SwiftXLSX`・`SwiftPPTX` をターゲットへ追加してください。最新互換版への更新は `swift package update SwiftOffice` を実行します。
 
-## Swiftから使う
+### Homebrew・ビルド済みバイナリ
 
-`{{CAMPUS}}` を含む `template.pptx` があるフォルダーで実行すると、同じ場所にプレゼンテーションと PDF を書き出します。
+```bash
+# Homebrew（macOS / Linux）
+brew install https://github.com/TKY-27/SwiftOffice/releases/latest/download/swiftoffice.rb
+
+# ソースから CLI をビルド
+swift build -c release --product swiftoffice
+```
+
+CLI アーカイブ・C99 共有ライブラリ・Python wheel・Node.js パッケージは [GitHub Releases](https://github.com/TKY-27/SwiftOffice/releases/latest) から取得できます（実行時に Swift 環境は不要です）。
+
+## クイックスタート
+
+`template.pptx` 内のプレースホルダーを置換し、更新済みプレゼンテーションと PDF を出力します。
 
 ```swift
 import Foundation
@@ -58,7 +72,7 @@ try document.write(to: output.appendingPathComponent("report-north.pptx"))
 try document.export(.pdf).write(to: output.appendingPathComponent("report-north.pdf"))
 ```
 
-ブックを作成して計算する例です。
+ワークブックを作成して数式を再計算します。
 
 ```swift
 var sheet = Worksheet(name: "Budget", rows: [
@@ -77,7 +91,7 @@ var workbook = Workbook(sheets: [sheet])
 workbook.recalculate()
 ```
 
-フラットな `Codable` 型の配列を表に書き込み、見出しから読み戻せます。`insertRows` は指定範囲を上書きします。変換結果には出力データと警告が含まれます。
+フラットな `Codable` 配列をシートへ書き込み、ヘッダー名でデコードし、警告付きで ODS 変換します。
 
 ```swift
 struct Item: Codable {
@@ -91,7 +105,7 @@ let result = try OfficeDocument(Workbook(sheets: [stock])).conversion(to: .ods)
 print(items.count, result.data.count, result.issues)
 ```
 
-大きなブックを1行ずつ読み込む例です。
+大規模ワークブックをシート全体を展開せず 1 行ずつストリーミング読み込みします。
 
 ```swift
 let reader = try StreamingXLSXReader(url: url)
@@ -100,19 +114,11 @@ for try await row in try reader.rows(ofSheetAt: 0) {
 }
 ```
 
-暗号化、サニタイズ、文書の比較と検証については[APIガイド](docs/SwiftOffice.md)をご覧ください。実行できるプログラムは[Examples](Examples)にあります。
+暗号化・サニタイズ・差分比較・バリデーションの詳細は [API Guide](docs/SwiftOffice.md) を、実行可能なサンプルは [Examples](Examples) を参照してください。
 
-## コマンドラインから使う
-
-最新の [GitHub Releases](https://github.com/TKY-27/SwiftOffice/releases/latest) から Homebrew でインストールするか、ビルド済みアーカイブをダウンロード、またはソースからビルドできます。
+## CLI
 
 ```bash
-# Homebrew（macOS / Linux）
-brew install https://github.com/TKY-27/SwiftOffice/releases/latest/download/swiftoffice.rb
-
-# またはソースからビルド
-swift build -c release --product swiftoffice
-
 swiftoffice convert report.docx -o report.pdf
 swiftoffice text slides.pptx --markdown
 swiftoffice recalc budget.xlsx -o budget.xlsx
@@ -122,27 +128,27 @@ swiftoffice export slides.pptx -o slide.png
 swiftoffice diff old.xlsx new.xlsx
 ```
 
-すべてのコマンドは`swiftoffice --help`で確認できます。`-`を指定すると、標準入力から読み込み、標準出力に書き出せます。
+全コマンドとオプションは `swiftoffice --help` または `swiftoffice <command> --help` で確認できます。ファイル名に `-` を指定すると標準入出力を利用できます。
 
-## C、Python、Node.jsから使う
+## C・Python・Node.js バインディング
 
-各 [GitHub Release](https://github.com/TKY-27/SwiftOffice/releases/latest) では、次の環境向けに、コマンドラインツールとCライブラリのアーカイブ、Python wheel、npmパッケージを配布しています。Swiftのインストールは必要ありません。
+3 言語すべてが [GitHub Releases](https://github.com/TKY-27/SwiftOffice/releases/latest) で配布される共通ネイティブライブラリ `SwiftOfficeC` を利用します。
 
-| 環境 | プロセッサ | 別途必要なもの |
+| プラットフォーム | アーキテクチャ | 実行時要件 |
 |---|---|---|
-| macOS 14以降 | arm64、x86-64 | |
-| glibc 2.35以降のLinux（Ubuntu 22.04など） | arm64、x86-64 | zlib、libgcc、libstdc++ |
-| Windows（Windows Server 2022で確認） | x86-64 | [Microsoft Visual C++ランタイム](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+| macOS 14 以降 | arm64, x86-64 | なし |
+| Linux（glibc 2.35 以降 / Ubuntu 22.04+ 等） | arm64, x86-64 | `zlib`, `libgcc`, `libstdc++` |
+| Windows（Windows Server 2022 検証済み） | x86-64 | [Microsoft Visual C++ 再頒布可能パッケージ](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
 
-アップデート時は最新リリースの wheel または npm パッケージをインストールしてください（`pip install --upgrade ./swiftoffice-*.whl` または `npm install ./swiftoffice-sdk-*.tgz`）。それ以外の環境やソースから使う場合は、`swift build -c release --product SwiftOfficeC`でビルドし、`SWIFTOFFICE_LIB_PATH`にそのパスを指定してください。
-
-| 言語 | パッケージ | 特徴 |
+| 言語 | パッケージ | インターフェース |
 |---|---|---|
-| C99 | [`swiftoffice.h`](Sources/SwiftOfficeC/include/swiftoffice.h) | 不透明ハンドル、ステータスコード、スレッドごとのエラーメッセージ |
-| Python | [`Bindings/Python`](Bindings/Python) | `with`で開く`Document`、標準ライブラリの`ctypes`を使用、型情報付き |
-| Node.js | [`Bindings/Node`](Bindings/Node) | Node-APIで動作する`Document`、`using`または`close()`で解放、TypeScriptの型定義付き |
+| C99 | [`swiftoffice.h`](Sources/SwiftOfficeC/include/swiftoffice.h) | 不透明ハンドル、ステータスコード、スレッドローカルエラーメッセージ |
+| Python | [`Bindings/Python`](Bindings/Python) | 標準ライブラリ `ctypes` ベースの型付き `Document`（`with` 文対応） |
+| Node.js | [`Bindings/Node`](Bindings/Node) | 同期 Node-API `Document`（`using` / `close()` 対応・TypeScript 型定義付き） |
 
-同じ[リリース](https://github.com/TKY-27/SwiftOffice/releases/latest)の `SHA256SUMS.txt` と対象ファイルをダウンロードし、チェックサムと GitHub のビルド証明を確認できます。例では macOS 用を使います。
+アップデート時は最新リリースの wheel または tarball を導入してください（`pip install --upgrade ./swiftoffice-*.whl` または `npm install ./swiftoffice-sdk-*.tgz`）。他環境やソースからビルドする場合は `swift build -c release --product SwiftOfficeC` を実行し、出力先を `SWIFTOFFICE_LIB_PATH` へ指定します。
+
+配布物は同一リリースの `SHA256SUMS.txt` および GitHub SLSA ビルド証明で検証できます。
 
 ```bash
 asset=swiftoffice-1.0.0-macos-universal.tar.gz
@@ -150,35 +156,43 @@ awk -v file="$asset" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c -
 gh attestation verify "$asset" --repo TKY-27/SwiftOffice
 ```
 
-## 対応形式
+## 対応フォーマット
 
-| | 読み込み | 書き込み |
+| 系統 | 読み込み | 書き込み |
 |---|---|---|
 | Word | `.docx` `.docm` `.dotx` `.dotm` `.doc` `.odt` | `.docx` `.docm` `.dotx` `.dotm` `.odt` |
 | Excel | `.xlsx` `.xlsm` `.xltx` `.xltm` `.xlsb` `.xls` `.ods` `.csv` `.tsv` | `.xlsx` `.xlsm` `.xltx` `.xltm` `.ods` `.csv` `.tsv` |
 | PowerPoint | `.pptx` `.pptm` `.potx` `.potm` `.ppsx` `.ppsm` `.ppt` `.odp` | `.pptx` `.pptm` `.potx` `.potm` `.ppsx` `.ppsm` `.odp` |
-| 書き出し専用 | | PDF、SVG、PNG、JPEG、HTML、Markdown、テキスト |
+| エクスポート専用 | — | PDF, PDF/A-2, SVG, PNG, JPEG, HTML, Markdown, プレーンテキスト |
 
-マクロを含むファイルは、明示的に許可した場合だけ開けます。形式とプラットフォームごとの制限は[互換性](docs/COMPATIBILITY.md)（英語）にまとめています。
+マクロ付きファイルは明示的な許可（`allowMacros: true` / `--allow-macros`）が必要です。フォーマット・プラットフォーム別の詳細は [Compatibility](docs/COMPATIBILITY.md) を参照してください。
 
 ## サニタイズ
 
-`OfficeDocument.sanitize(options:)` — 既定の `.standard` はメタデータ、コメント、発表者ノートを削除し、Word の変更履歴を承諾します。`.strict` は外部リンクと非表示の内容も削除します。どちらもマクロは残ります。`.maximum` はファイルを再構築し、マクロ、署名、未対応のオブジェクトも除去します。`.strict` と `.maximum` は JPEG、PNG、SVG 画像内のメタデータも削除しますが、それ以外の形式の画像や音声、動画には残ります。[各設定の詳細](docs/SECURITY.md#sanitizing)
+`OfficeDocument.sanitize(options:)` は 3 つのプロファイルを提供します。
 
-## 使う前に知っておくこと
+- **`.standard`**（既定）：メタデータ・コメント・発表者ノートを削除し、Word の変更履歴を承諾します。マクロは保持します。
+- **`.strict`**：上記に加え外部リンク・非表示要素・派生キャッシュ・JPEG/PNG/SVG 画像メタデータを除去します。マクロは保持します。
+- **`.maximum`**：マクロ・電子署名・未対応オブジェクトを除いてパッケージを再構築し、JPEG/PNG/SVG メタデータも除去します。
 
-- ページのレイアウトはWordやPowerPointに近いものの、同一ではありません。特にフォントがない環境では、改行や改ページの位置が変わることがあります。
-- `.doc`からは文字、表、ヘッダー、フッター、脚注と、文字に直接付けた書式を取り込みます。`.ppt`からはスライドの文字、表、ほとんどの画像を取り込みます。スタイル、スライドのデザイン、`.doc`の画像は取り込みません。
-- 保存時にはシート全体をメモリに読み込みます。`StreamingXLSXReader`での読み込みでは、その必要はありません。
-- [Office for Mac 16 での確認](docs/CONFORMANCE.md#files-opened-in-office)は、Word と Excel で一部のファイルをスクリプトで開く検査と、PowerPoint の表示例の目視比較に限られます。開けても見た目の一致は保証されません。Windows 版、Web 版、モバイル版の Office は未検証です。
-- macOS、Linux（Intel版）、Windows、WebAssemblyでは変更のたびに、iOSシミュレータではマージのたびにテストを実行しています。iOS、tvOS、watchOS、visionOSの実機向けはビルドの確認だけで、実機でのテストは行っていません。
-- WebAssemblyではファイルを直接開いたり保存したりできません。`Data`で読み書きしてください。また、[1 MBのスタック](docs/COMPATIBILITY.md#platforms)が必要です。
-- 暗号処理とサニタイズ機能は、第三者による監査を受けていません。詳しくは[セキュリティ](docs/SECURITY.md)（英語）をご覧ください。
+詳細は [Security](docs/SECURITY.md#sanitizing) を参照してください。
 
-## 関連資料
+## 制限事項
 
-[設計](docs/ARCHITECTURE.md) · [互換性](docs/COMPATIBILITY.md) · [描画](docs/Rendering.md) · [セキュリティ](docs/SECURITY.md) · [標準規格](docs/CONFORMANCE.md) · [ベンチマーク](docs/BENCHMARKS.md) · [変更履歴](CHANGELOG.md)（いずれも英語）
+- **レイアウト再現性**：ページレイアウトは Word / PowerPoint に近似しますがピクセル完全一致ではありません。特にフォント未導入環境では改行・改ページ位置が変化します。
+- **旧バイナリ形式**：`.doc` は本文・表・ヘッダー・フッター・脚注・直接適用書式を復元します（スタイル・画像は非対応）。`.ppt` はテキスト・表・主要画像を復元します（マスター・スライドデザインは非対応）。
+- **メモリ特性**：通常の保存時はシート全体をメモリへ展開します。大量行の入出力には `StreamingXLSXReader` / `StreamingXLSXWriter` を利用してください。
+- **Office 実機検証範囲**：[Office for Mac 16 検証](docs/CONFORMANCE.md#files-opened-in-office)は Word / Excel / PowerPoint の自動開閉検査と一部視覚確認に限定されます。Windows 版・Web 版・モバイル版 Office は未検証です。
+- **プラットフォーム検証範囲**：自動テストは macOS・Linux（x86-64）・Windows（x86-64）・WebAssembly・iOS シミュレータで実行しています。iOS・tvOS・watchOS・visionOS の実機ターゲットはコンパイル検証のみです。
+- **WebAssembly**：ファイル I/O は非対応のため `Data` 経由で入出力し、[1 MB 以上のスタック](docs/COMPATIBILITY.md#platforms)を割り当ててください。
+- **第三者監査**：暗号実装およびサニタイザーは外部の第三者セキュリティ監査を受けていません（詳細は [Security](docs/SECURITY.md) 参照）。
 
-不具合の報告やプルリクエストは、日本語でも英語でも歓迎します。まず[コントリビューションガイド](.github/CONTRIBUTING.md)をご覧ください。セキュリティ上の問題は[非公開で報告](SECURITY.md)してください。
+## ドキュメント
 
-[MITライセンス](LICENSE)・[第三者の著作物に関する表示](THIRD_PARTY_NOTICES.md)
+[API Guide](docs/SwiftOffice.md) · [Architecture](docs/ARCHITECTURE.md) · [Compatibility](docs/COMPATIBILITY.md) · [Rendering](docs/Rendering.md) · [Security](docs/SECURITY.md) · [Standards](docs/CONFORMANCE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Verification](docs/Verification.md) · [Changelog](CHANGELOG.md)（英語）
+
+## コントリビューション・ライセンス
+
+Issue 報告・Pull Request は日本語・英語いずれでも歓迎します。[CONTRIBUTING.md](.github/CONTRIBUTING.md) を参照してください。脆弱性は [SECURITY.md](SECURITY.md) の非公開窓口へご報告ください。
+
+[MIT License](LICENSE) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

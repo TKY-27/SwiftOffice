@@ -47,8 +47,8 @@ public struct OfficeExportFormat: Sendable, Hashable {
     }
 }
 
-/// What `plainText(options:)` adds to the text. Nothing is included by default, and what a document cannot have is
-/// ignored.
+/// Additional document sections included by `plainText(options:)`. None are included by default; sections unsupported
+/// by a format are ignored.
 public struct PlainTextOptions: Sendable, Hashable {
     /// Notes of a presentation.
     public var includesSpeakerNotes: Bool

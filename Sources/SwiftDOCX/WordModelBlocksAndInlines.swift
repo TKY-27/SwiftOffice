@@ -4,7 +4,7 @@ import SwiftOfficeRender
 
 // MARK: - Revisions and Content Controls
 
-/// What a tracked change did to its content.
+/// Operation recorded by a Word tracked change.
 public enum WordRevisionType: String, Sendable, Hashable, Codable {
     case insertion
     case deletion

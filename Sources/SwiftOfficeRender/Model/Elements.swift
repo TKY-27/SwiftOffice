@@ -138,7 +138,7 @@ public struct PresetGeometry: Sendable, Hashable, Codable, ExpressibleByStringLi
 
 /// Connects a shape to a placeholder of the slide layout, from which it takes position and style.
 public struct PlaceholderDescriptor: Sendable, Hashable, Codable {
-    /// What a placeholder is for. The raw value is the name in the file format. `validate()` reports others than these.
+    /// Semantic role of a slide placeholder. The raw value matches the OOXML placeholder type; `validate()` reports others.
     public struct Kind: RawRepresentable, Sendable, Hashable, Codable {
         public let rawValue: String
         public init(rawValue: String) { self.rawValue = rawValue }
@@ -224,7 +224,7 @@ struct ShapeFileMark: Sendable {
 public struct PreservedElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     /// Position on the slide, or `nil` when the file does not give one. Setting it moves the object.
@@ -307,7 +307,7 @@ public struct TextBox: Sendable, Hashable, Codable {
     /// duplicates are renumbered.
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     /// Shown in the Selection Pane of Office. `nil` gets a name such as `TextBox 3`.
     public var name: String?
@@ -380,7 +380,7 @@ public struct TextBox: Sendable, Hashable, Codable {
 public struct AutoShape: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     public var frame: OfficeFrame
@@ -549,7 +549,7 @@ public struct PictureMedia: Sendable, Hashable, Codable {
 public struct Picture: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     public var frame: OfficeFrame
@@ -632,7 +632,7 @@ public struct Picture: Sendable, Hashable, Codable {
 public struct Connector: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     /// Rectangle around the line. The line runs from the top-left to the bottom-right corner unless it is flipped.
@@ -741,7 +741,7 @@ public struct Connector: Sendable, Hashable, Codable {
 public struct ShapeGroup: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     public var frame: OfficeFrame
@@ -830,7 +830,7 @@ public struct ShapeGroup: Sendable, Hashable, Codable {
 public struct SlideTableElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     public var frame: OfficeFrame
@@ -872,7 +872,7 @@ public struct SlideTableElement: Sendable, Hashable, Codable {
 public struct ChartElement: Sendable, Hashable, Codable {
     package var shapeID: UInt32?
     var fileMark = FromFile(value: ShapeFileMark())
-    /// What the object belongs to in the structure of the document; see `PageElement.semantics`.
+    /// Semantic role of this element in the document structure; see `PageElement.semantics`.
     var semantics = FromFile<[SemanticNode]>(value: [])
     public var name: String?
     public var frame: OfficeFrame

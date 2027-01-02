@@ -119,7 +119,7 @@ public enum TextFieldKind: Sendable, Hashable, Codable {
     }
 }
 
-/// Look of text on a slide. `nil` values are inherited from the placeholder, the layout and the theme.
+/// Character formatting for slide text. `nil` properties inherit from the placeholder, layout, and theme.
 public struct TextStyle: Sendable, Hashable, Codable {
     /// In points. Written as 1 to 4,000.
     public var fontSize: Double?

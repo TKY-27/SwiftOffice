@@ -42,7 +42,7 @@ struct WordPreservedPartSnapshot: Sendable, Hashable {
 /// A Word document (.docx, .dotx, .docm, .dotm). Text, page setup, headers and footers live in `sections`;
 /// notes, comments and document properties belong to the document.
 public struct WordDocument: Sendable, Hashable, Codable, CustomStringConvertible {
-    /// What a save writes: a document or template, with or without macros.
+    /// Output package variant written on save: document or template, with or without macros.
     public var variant: OfficePackageVariant
     package var importIssues: [ValidationIssue] = []
     /// Never empty: a document without text has one empty section.

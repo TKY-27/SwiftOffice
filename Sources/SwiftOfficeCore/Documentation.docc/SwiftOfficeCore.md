@@ -10,7 +10,7 @@ Errors, limits, metadata and validation results that all Office modules share.
 
 You rarely import this module yourself: `SwiftOffice`, `SwiftDOCX`, `SwiftXLSX` and `SwiftPPTX` include it.
 
-Opening a file checks it against ``SecurityLimits`` before its content is unpacked. The default limits suit files from strangers.
+Opening a file validates it against ``SecurityLimits`` before unpacking its contents. Default limits guard against untrusted input.
 
 ```swift
 import Foundation

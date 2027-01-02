@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOCUMENTS = ["README.md", "README.ja.md", "docs/SwiftOffice.md", "docs/Rendering.md"]
+DOCUMENTS = ["README.md", "README.ja.md", "README.zh-CN.md", "README.ko.md", "docs/SwiftOffice.md", "docs/Rendering.md"]
 
 MANIFEST = """// swift-tools-version: 6.0
 import PackageDescription

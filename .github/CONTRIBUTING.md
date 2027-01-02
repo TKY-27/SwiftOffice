@@ -4,7 +4,7 @@ Issues and pull requests are welcome in English or Japanese. 日本語での報�
 
 Please follow the [Code of Conduct](../CODE_OF_CONDUCT.md). It explains how to report concerns and how the maintainer handles them.
 
-## Report a problem
+## Reporting Issues
 
 1. Check the [existing issues](https://github.com/TKY-27/SwiftOffice/issues).
 2. Include the commit or version, the output of `swift --version`, your operating system, and a small example that shows the problem.
@@ -12,7 +12,7 @@ Please follow the [Code of Conduct](../CODE_OF_CONDUCT.md). It explains how to r
 
 Office files can contain author names, notes, hidden slides and embedded files. Attach a newly made sample if you can. Report security problems [privately](../SECURITY.md).
 
-## Send a change
+## Pull Requests
 
 1. Create a branch from `main` and keep it to one problem.
 2. For a bug fix, add a test that fails without the fix. Test what a user can observe, such as the saved XML or the rendered page.
@@ -41,7 +41,7 @@ Changes to the C interface also need the C, Python and Node.js tests. The [CI wo
 
 When you change the version of Swift in the release workflow, also update `Scripts/generate-sbom.py` and `Scripts/SWIFT_RUNTIME_LICENSES.txt`.
 
-## Find your way around
+## Repository Layout
 
 | Folder | Contents |
 |---|---|

@@ -15,7 +15,7 @@ public struct SparklineGroup: Sendable, Hashable, Codable {
         case stacked
     }
 
-    /// What a line does at empty cells: stop (`gap`), go to zero, or connect the neighbors (`span`).
+    /// How empty cells are plotted: as a break (`gap`), as zero (`zero`), or connected across neighbors (`span`).
     public enum EmptyCellDisplay: String, Sendable, Hashable, Codable, CaseIterable {
         case gap
         case zero

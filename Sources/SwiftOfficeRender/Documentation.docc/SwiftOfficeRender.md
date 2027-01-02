@@ -34,7 +34,7 @@ print(pdf.count, picture.count)
 - ``OfficeError``
 - ``OfficeFontRegistry``
 
-### Distances and Positions
+### Geometry and Coordinates
 
 - ``Length``
 - ``OfficePoint``
@@ -42,7 +42,7 @@ print(pdf.count, picture.count)
 - ``OfficeFrame``
 - ``OfficeInsets``
 
-### Objects on a Page
+### Page Elements
 
 - ``PageElement``
 - ``TextBox``

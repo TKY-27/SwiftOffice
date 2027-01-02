@@ -3,7 +3,7 @@ import SwiftOfficeCore
 
 private typealias XMLElement = SwiftOfficeCore.XMLElement
 
-/// What a file contains, found without building a document from it and without running anything.
+/// Structural and security summary of a package, inspected without constructing a full document model or executing code.
 public struct PackageInspectionReport: Sendable, Hashable, Codable {
     /// Type of a file, named like its extension.
     public enum DetectedFormat: String, Sendable, Codable, CaseIterable {

@@ -1,6 +1,6 @@
 # ``SwiftOffice``
 
-Open, change, compare, clean, convert and save Word, Excel and PowerPoint files with one type.
+Read, edit, compare, sanitize, convert, and save Word, Excel, and PowerPoint documents through a unified API.
 
 @Metadata {
     @DisplayName("SwiftOffice")
@@ -8,7 +8,7 @@ Open, change, compare, clean, convert and save Word, Excel and PowerPoint files 
 
 ## Overview
 
-``OfficeDocument`` opens every supported format and tells you which one it was. To work with the content, switch over it and use ``WordDocument``, ``Workbook`` or ``Presentation``. This module includes the others, so one import is enough.
+``OfficeDocument`` detects and opens every supported document format. Switch over its cases to access the typed ``WordDocument``, ``Workbook``, or ``Presentation`` model directly. Importing `SwiftOffice` re-exports all format modules.
 
 ```swift
 import Foundation
@@ -44,12 +44,12 @@ print(pdf.count)
 - ``DocumentSummary``
 - ``DocumentTextMatch``
 
-### Saving in Other Formats
+### Format Conversion
 
 - ``OfficeSaveFormat``
 - ``OfficeExportFormat``
 
-### Removing Private Content
+### Sanitization
 
 - ``SanitizeOptions``
 - ``SanitizeReport``

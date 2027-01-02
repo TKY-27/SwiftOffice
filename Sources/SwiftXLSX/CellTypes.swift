@@ -375,8 +375,7 @@ public struct CellRange: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 }
 
-/// What a cell contains or shows as the result of its formula. Can be written as a literal: `"Item"`, `12`, `1.5`,
-/// `true`.
+/// Value stored in a cell or produced by its formula. Expressible as a literal (`"Item"`, `12`, `1.5`, `true`).
 ///
 /// New cases can appear in minor versions, so write a `default` branch.
 public enum CellValue: Hashable, Sendable, Codable, ExpressibleByStringLiteral, ExpressibleByIntegerLiteral,
@@ -482,7 +481,7 @@ public struct CellBorders: Sendable, Hashable, Codable {
     public var bottom: CellBorderEdge?
     public var left: CellBorderEdge?
     public var right: CellBorderEdge?
-    /// Look of the diagonal lines. It needs `hasDiagonalUp` or `hasDiagonalDown` to be visible.
+    /// Stroke style for diagonal borders. Requires `hasDiagonalUp` or `hasDiagonalDown` to render.
     public var diagonal: CellBorderEdge?
     /// From the bottom-left to the top-right corner.
     public var hasDiagonalUp: Bool
@@ -720,7 +719,7 @@ public struct DataValidation: Sendable, Hashable, Codable {
     }
 }
 
-/// Changes the look of cells depending on their values.
+/// Conditional formatting rule applied to cells matching a predicate or value range.
 public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     /// When the rule applies to a cell.
     public enum RuleType: String, Sendable, Hashable, Codable {
@@ -769,11 +768,11 @@ public struct ConditionalFormatRule: Sendable, Hashable, Codable {
     public var isPercent: Bool
     /// Turns `top10` and `aboveAverage` around.
     public var isBottom: Bool
-    /// The look to add. Only what differs from a default style is used.
+    /// Differential formatting applied when the rule matches; only non-default properties take effect.
     public var style: CellStyle? {
         didSet { format = style?.differentialFormat }
     }
-    /// What the file says about the look beyond `style`.
+    /// Additional differential formatting attributes preserved from the source file beyond `style`.
     var format: DifferentialFormat?
     /// Two or three colors of six hexadecimal digits: for the lowest value, the middle and the highest value.
     public var colorScaleColors: [OfficeColor]

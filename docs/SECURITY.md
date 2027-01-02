@@ -1,6 +1,6 @@
 # Security
 
-This page describes how SwiftOffice treats files from strangers, what sanitizing removes and leaves, and what signatures and encryption can tell you. No independent party has audited the code.
+This page documents how SwiftOffice processes untrusted files, what each sanitization profile removes and retains, and the security properties of signatures and encryption. No independent third party has audited the code.
 
 See the [security policy](../SECURITY.md) for supported versions, private reporting and coordinated disclosure.
 
@@ -11,7 +11,7 @@ For public uploads, process files in an isolated, low-privilege worker. Set exte
 SwiftOffice treats every file as untrusted. It never opens a network connection or a file that a document names, and it never runs a macro.
 
 - **Size.** `SecurityLimits` caps file size, unpacked size, compression ratio, number of parts, and depth and number of XML elements. Sizes that a file states are checked before memory is reserved for them, and what is really unpacked or built is counted while it grows. [Compatibility](COMPATIBILITY.md#limits) lists the most important defaults. They also apply to encrypted files after they are decrypted, to compound files and to pictures.
-- **Work.** The limits also cover content that a file writes once and uses many times: parts that thousands of references name, repeated cells and spaces in OpenDocument, comments that span a whole document, chains of styles, and what signatures ask to be hashed. Going over one throws `OfficeError.limitExceeded`. They bound the work of opening a file, not its time: a file within the default limits can still take many seconds and more than a gigabyte of memory. Lower the limits, and run the work in a process that you can stop, if strangers can send you files.
+- **Work.** Limits also bound amplification vectors: parts referenced thousands of times, repeated cells and spaces in OpenDocument, document-spanning comments, style inheritance chains, and signature hashing budgets. Exceeding a limit throws `OfficeError.limitExceeded`. These limits bound work rather than wall-clock duration: a file within default limits can still take several seconds and over a gigabyte of memory. For untrusted uploads, lower the limits and isolate parsing in a killable worker process.
 - **Formulas.** Reading the text of a workbook or exporting it calculates formulas that have no saved result, up to a fixed amount of work. `StreamingXLSXReader` only reads saved results. `recalculate()` has no such limit, because you asked for it.
 - **XML.** Document type declarations are refused, and with them entities that a file defines, so entity expansion and external entities cannot be used. The five entities of XML itself, such as `&amp;`, and character numbers work. OpenDocument files may contain a public `DOCTYPE` without definitions, and it is ignored.
 - **Macros.** Files with VBA macros, and `.xls` files with Excel 4.0 macro sheets, are refused unless you pass `allowMacros: true`. The check also covers `.doc`, `.ppt` and `.xlsb` files, and encrypted files after they are decrypted. `OfficeDocument.inspect(data:)`, `OfficeDocument.inspect(contentsOf:)` and `StreamingXLSXReader` read files with macros without that permission, but leave the macros alone.
@@ -45,7 +45,7 @@ SwiftOffice treats every file as untrusted. It never opens a network connection 
 
 **Embedded documents.** An embedded `.docx`, `.xlsx` or `.pptx` file is sanitized with the same options, up to four levels deep; deeper nesting and an embedded document that cannot be read throw.
 
-**What the profiles do not do:**
+**Profile limitations:**
 
 - `.standard` and `.strict` do not look for macros, ActiveX controls, `customXml` or embedded OLE objects. These stay unless they belong to something that is removed, such as a hidden sheet. Embedded files that are not Word, Excel or PowerPoint OOXML (`.bin`, `.xls`, `.xlsb`, encrypted or other files) stay as they are and are not inspected. `.maximum` drops all of them.
 - Hidden content means the marks listed above. White or tiny text, text covered by other shapes, off-slide shapes, cropped image areas, and content hidden only by conditional formatting or conditional table formatting stay.

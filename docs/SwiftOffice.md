@@ -1,10 +1,10 @@
-# API guide
+# API Guide
 
 `import SwiftOffice` gives you one type, `OfficeDocument`, for Word, Excel and PowerPoint files, and the models behind it: `WordDocument`, `Workbook` and `Presentation`. To work with one format only, import `SwiftDOCX`, `SwiftXLSX` or `SwiftPPTX`.
 
 The [README](../README.md) starts with templates, workbooks and streaming. This page covers the rest. All examples here are compiled and run before they are published.
 
-## Open
+## Opening Documents
 
 ```swift
 let document = try OfficeDocument(contentsOf: url)
@@ -26,7 +26,7 @@ case .presentation(let deck): print(deck.slides.count, "slides")
 
 Templates open by default. Files with macros are refused unless you pass `allowMacros: true`. SwiftOffice never runs a macro.
 
-## Handle errors
+## Error Handling
 
 Every function that throws throws `OfficeError`. Each case stands for something that a program can react to:
 
@@ -88,7 +88,7 @@ let checked = try OfficeDocument(contentsOf: url, limits: limits)
 
 [Compatibility](COMPATIBILITY.md#limits) lists the defaults.
 
-## Save and convert
+## Saving and Converting
 
 ```swift
 for issue in document.conversionIssues(to: .odt) { print(issue.code, issue.message) }
@@ -313,7 +313,7 @@ for issue in report.errors { print(issue.code, issue) }
 
 Errors are structural problems. Warnings are about links, accessibility, content that other applications may show differently, and parts of the file that name a missing relationship.
 
-## Remove what should not leave the building
+## Sanitization
 
 ```swift
 let (clean, removed) = try document.sanitized(options: .strict)
@@ -322,7 +322,7 @@ print(removed.removedComments, "comments removed")
 
 There are three levels: `.standard`, `.strict` and `.maximum`. [Security](SECURITY.md) lists what each one removes and what it leaves. If a step fails, the call throws and you get no document.
 
-## Check signatures
+## Digital Signatures and Inspection
 
 ```swift
 let inspection = try OfficeDocument.inspect(data: bytes)
@@ -335,7 +335,7 @@ A verified signature means that the content did not change after signing. It doe
 
 To sign an Office file, create an `OfficeSigningIdentity(privateKey:certificateChain:)` and call `document.signedData(using:)`. It returns the signed file; saving the document again does not include the signature. Implement `DocumentSigner` to keep the key in a hardware token.
 
-## Plot worksheet cells
+## Charts Linked to Worksheet Cells
 
 A chart can follow cells on its own sheet or on another sheet. Change the cells to update the chart, including after reopening the workbook.
 
@@ -353,7 +353,7 @@ try book.write(to: folder.appendingPathComponent("sales.xlsx"))
 
 Here the first row names the series and the first column supplies the months. Write separate columns as in Excel, such as `from: "A1:A3,C1:C3"`. For series in rows, pass `seriesInRows: true`. An overview sheet can use `from: "Orders!A1:C3"`. SwiftOffice looks up the range when saving or drawing. Call `book.recalculate()` first if you changed the inputs of formulas.
 
-## Write a large workbook
+## Streaming Large Workbooks
 
 `StreamingXLSXWriter` writes each row as you hand it over, so memory use does not grow with the number of rows:
 
@@ -397,7 +397,7 @@ let restored = try Worksheet(csv: csvText, sidecar: JSONDecoder().decode(Delimit
 print(restored.name)
 ```
 
-## Command line
+## Command Line
 
 `swiftoffice --help` lists the commands, `swiftoffice <command> --help` the options of one. `swiftoffice completions zsh` writes completions for your shell.
 

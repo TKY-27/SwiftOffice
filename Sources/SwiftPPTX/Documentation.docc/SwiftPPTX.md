@@ -44,7 +44,7 @@ print(file.count, picture.count)
 - ``AnimationEffect``
 - ``PresentationWriteOptions``
 
-### Slide Layouts from Closures
+### Declarative Layout Containers
 
 - ``Column``
 - ``Row``
@@ -55,7 +55,7 @@ print(file.count, picture.count)
 - ``FlexibleSpace``
 - ``Card``
 
-### Your Own Layout Content
+### Custom Layout Protocols
 
 - ``SlideContent``
 - ``LayoutContext``

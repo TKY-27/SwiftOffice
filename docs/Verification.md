@@ -1,11 +1,11 @@
-# What the verification scripts check
+# Verification
 
 Run `python3 Scripts/formal-verify.py` with `z3-solver` installed in a Python environment and Swift on PATH.
 It first searches for counterexamples in Python models. A satisfiable or unknown result fails the run.
 It then writes temporary vectors, runs `ModelComparisonTests` and requires a receipt from Swift.
 The models are handwritten. A theorem about them does not establish that every Swift input behaves the same way.
 
-## Review of the original queries
+## Formal Verification (Z3)
 
 | Query | Scope and judgment | Comparison with the implementation |
 |---|---|---|

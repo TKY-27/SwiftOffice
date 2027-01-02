@@ -6,9 +6,9 @@ Run an example from this folder:
 swift run QuickStart my-folder
 ```
 
-| Example | Shows |
+| Example | Description |
 |---|---|
-| `QuickStart output-directory` | The code of the README |
-| `Gallery output-directory` | A Word report and a workbook, and pictures of them |
-| `Convert input output-directory` | A file in all text and picture formats |
-| `SlidePreview [input.pptx [output-directory]]` | How to show a slide in SwiftUI and optionally export SVG and PNG files |
+| `QuickStart output-directory` | Presentation slide and PNG preview shown in the README |
+| `Gallery output-directory` | Word report and Excel workbook rendered to PNG |
+| `Convert input output-directory` | Export a document across all supported text and image formats |
+| `SlidePreview [input.pptx [output-directory]]` | Render a slide in SwiftUI with optional SVG and PNG export |

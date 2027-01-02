@@ -34,11 +34,11 @@ swift build -c release --swift-sdk swift-6.4.4-RELEASE_wasm -Xlinker -z -Xlinker
 
 WASI has no system fonts. Register the fonts you need with `OfficeFontRegistry.registerFontData`. Without a suitable font, Japanese, Chinese and Korean characters can appear as rectangles even when the PDF text can be extracted. See [Fonts](Rendering.md#fonts).
 
-## What a save preserves
+## Round-Trip Preservation
 
-SwiftOffice tries to preserve untouched parts of an opened OOXML package. Structural edits, format conversions, link filtering and sanitizing can change or remove parts. Keep the original when exact preservation matters.
+SwiftOffice preserves untouched parts of an opened OOXML package where possible. Structural edits, format conversions, link filtering, and sanitization can rewrite or remove parts. Retain the original file when byte-exact preservation is required.
 
-| | You change nothing | You change something |
+| Format | Unmodified save | Modified save |
 |---|---|---|
 | Word | The original document parts are kept | Replacing text keeps all other formatting. Structural edits rebuild `document.xml` from the model, and unknown run and paragraph properties are carried over. |
 | Excel | The original parts are kept | A sheet rename updates the parts that refer to it. Other edits can rewrite sheets. Unchanged cells keep their original XML, and untouched pivot tables keep their original parts. |
@@ -56,9 +56,9 @@ If a chart names a link or file that the document does not have, PowerPoint asks
 
 Parts that SwiftOffice does not model, such as custom XML and macros in files you allow, are copied unchanged.
 
-## Older and other formats
+## Legacy and Non-OOXML Formats
 
-| Format | What is read | What is not |
+| Format | Imported | Not imported |
 |---|---|---|
 | `.xls` and `.xlsb` | Values, formulas (`.xls` from Excel 97 on), names, links, number formats, cell styles and cell notes with authors | Charts, pictures, drawn shapes, data validation, pivot tables and conditional formatting. A formula that cannot be recovered keeps its last value and is reported as `XLSX_LEGACY_FORMULA_LOST`. |
 | `.doc` | Text, tables, headers, footers, notes, comments with authors and reference marks, text boxes, and font and paragraph formatting applied directly to text | Formatting that comes from styles, pictures and page layout |
@@ -188,7 +188,7 @@ Worksheet rows are read one at a time, so the element limit does not cap the num
 
 XML with a `DOCTYPE` is rejected in Office files. OpenDocument files may contain a public `DOCTYPE` without entities, and it is ignored.
 
-## How this was checked
+## Verification Methodology
 
 - The pages of 261 real Word files were compared with Word 16.112 for Mac on the same computer, up to 150 paragraphs in each. 247 have as many pages as in Word, and so have 68 of the 80 with two or more. Of 6,075 paragraphs, 93 % are on the same page, 61 % within 1 point of the same height and 67 % within 3 points. One difference moves everything below it, so distances say more: of the 4,546 steps from one paragraph down to the next on a page in Word, 89 % are right within 1.3 points. A step counts as wrong too if the two paragraphs are on different pages here or do not go down. Fonts that Word keeps for itself were available for this. Without them, 246 files have as many pages, and 59 % of the paragraphs are within 1 point.
 - Linux CI validates mapped sample parts against ECMA-376 and OpenDocument schemas. [Conformance](CONFORMANCE.md) explains the coverage.

@@ -49,7 +49,7 @@ struct PreservedDrawingAnchor: Sendable, Equatable {
 
 /// A picture or chart on a worksheet. It starts in the cell `from` and either has a `size` or ends in the cell `to`.
 public struct WorksheetDrawing: Sendable, Hashable, Codable {
-    /// What the drawing shows.
+    /// Content rendered by the worksheet drawing.
     public enum Content: Sendable, Hashable, Codable {
         case picture(ImageAsset)
         case chart(OfficeChart)

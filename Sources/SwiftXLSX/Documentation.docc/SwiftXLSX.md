@@ -10,7 +10,7 @@ Read, change, calculate and write Excel workbooks.
 
 A ``Workbook`` has ``Worksheet`` values, and a worksheet has ``Cell`` values. Rows and columns count from 1, sheets from 0. A cell is reached by a reference such as `sheet["B2"]` or by its numbers, `sheet[2, 2]`.
 
-Formulas are calculated when you call `recalculate()`. For files with very many rows, use ``StreamingXLSXReader`` and ``StreamingXLSXWriter``.
+Formulas are evaluated when you call `recalculate()`. For large workbooks, use ``StreamingXLSXReader`` and ``StreamingXLSXWriter``.
 
 ```swift
 import SwiftXLSX
@@ -51,7 +51,7 @@ print(file.count)
 - ``CellComment``
 - ``WorksheetThreadedComment``
 
-### Look of Cells
+### Cell Formatting
 
 - ``CellStyle``
 - ``CellBorders``
@@ -67,7 +67,7 @@ print(file.count)
 - ``ExcelError``
 - ``FormulaError``
 
-### Tables, Pivot Tables and Input Rules
+### Tables, Pivot Tables, and Data Validation
 
 - ``SpreadsheetTable``
 - ``PivotTable``
@@ -85,7 +85,7 @@ print(file.count)
 - ``WorksheetPageSetup``
 - ``WorksheetPageMargins``
 
-### Large Files
+### Streaming I/O
 
 - ``StreamingXLSXReader``
 - ``StreamingXLSXWriter``

@@ -321,9 +321,9 @@ extension OfficeError {
     package static let localDirectoryRequired = Self.invalidArgument("The destination must be a local folder.")
 }
 
-/// Bounds that protect against damaged or hostile files. Going over one throws `OfficeError.limitExceeded`.
+/// Parser and serializer limits that guard against malformed or hostile input. Exceeding a limit throws `OfficeError.limitExceeded`.
 ///
-/// The defaults suit files from strangers. Raise a limit only for files that you trust.
+/// Default limits are tuned for untrusted input. Raise a limit only for trusted files.
 public struct SecurityLimits: Sendable, Hashable, Codable {
     /// Size of the file itself in bytes, when opening and when saving. Default: 512 MB.
     public var maxArchiveSize: Int
